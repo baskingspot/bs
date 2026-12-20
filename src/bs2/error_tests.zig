@@ -8032,6 +8032,35 @@ test "optional error fields use Zig layout and preserve a caught error through a
     , "start", error.ReachedUnreachable);
 }
 
+test "a caught slice assignment runs cleanup without replacing the destination on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(buf: []u8, fail: bool) ![]u8 {
+        \\    if (fail) return error.Stop;
+        \\    return buf;
+        \\}
+        \\const Slot = struct { data: []const u8 };
+        \\fn put(out: *Slot, buf: []u8, fail: bool, count: *u8) !void {
+        \\    errdefer count.* += 10;
+        \\    out.data = get(buf, fail) catch |err| {
+        \\        count.* += 1;
+        \\        return err;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 31, 9 };
+        \\    var out = Slot{ .data = "old" };
+        \\    var count: u8 = 0;
+        \\    put(&out, &buf, true, &count) catch |err| {
+        \\        if (err != error.Stop or out.data.len != 3) return 1;
+        \\    };
+        \\    put(&out, &buf, false, &count) catch return 2;
+        \\    return count + out.data[0];
+        \\}
+    , "start", 42);
+}
+
 test "loop subtraction keeps the previous value when a captured catch returns" {
     var s = Session.init(gpa);
     defer s.deinit();

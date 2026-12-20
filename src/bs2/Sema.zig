@@ -61261,7 +61261,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, stored: ErrorDestination, attempt: *Attempt };
+const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, attempt: *Attempt };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
@@ -61414,6 +61414,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
             .returned => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
             .stored => .catch_return,
+            .slice => unreachable,
             .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
             .attempt => .error_statement,
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
@@ -61767,6 +61768,17 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         try s.bindPayload(unwrap.payload, call);
         try s.returnArm(cond.yes, result, p.tree.nodeData(node).node_and_node[0], depth + 1);
         return true;
+    }
+    if (use == .slice) {
+        // sequenceWithLength coerces the payload to the destination slice.
+        const value = try p.result(cond.yes);
+        if (value != unwrap.payload) {
+            const cast = value.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(cast) != .as_node) return error.UnsupportedBody;
+            const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+            if (as.operand != unwrap.payload or p.tag(as.dest_type.toIndex() orelse return error.UnsupportedBody) != .elem_type) return error.UnsupportedBody;
+        }
+        try s.bindPayload(ref, call);
     }
     if (use == .binding or use == .inplace) {
         try s.bindPayload(unwrap.payload, call);
@@ -97283,6 +97295,10 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     if (s.catch_label) |label| if (p.tree.nodeTag(node) == .@"catch" and fallbackTag(p.tree, node) == .@"break") {
         if (try s.guardedFieldAddress(i, cond, label, depth)) |address| return address;
     };
+    if (slice != null and isCapture(p.tree, node)) {
+        if (try s.capturedCatch(node, i.toRef(), s.body_result orelse return error.UnsupportedBody, depth, .slice)) return error.UnsupportedBody;
+        return (try s.findLocal(i.toRef())).?;
+    }
     if (cond.condition.toIndex()) |test_inst| if (p.tag(test_inst) == .is_non_err_ptr and fallbackTag(p.tree, node) == .unreachable_literal) {
         const operand = p.data(test_inst).un_node.operand;
         const stored = operand.toIndex() orelse return error.UnsupportedExpression;
