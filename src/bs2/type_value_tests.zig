@@ -7354,6 +7354,67 @@ test "a sibling union's anonymous payload keeps the declared error set" {
     }
 }
 
+test "a local tagged array snapshots recursive records and checks the slice element declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\const list = @import("list.zig");
+        \\pub const Value = union(enum) { number: u8, list: List, empty };
+        \\pub const List = list.Box(Value);
+        \\pub const Other = union(enum) { number: u8, list: List, empty };
+    };
+    const list: Session.Source = .{ .path = "list.zig", .bytes =
+        \\const Mode = enum { a, b };
+        \\pub fn Box(comptime T: type) type { return Storage(T, null); }
+        \\fn Storage(comptime T: type, comptime N: ?Mode) type {
+        \\    return struct {
+        \\        pub const Size = N;
+        \\        items: []T,
+        \\        pub fn make(items: []T) @This() { return .{ .items = items }; }
+        \\    };
+        \\}
+    };
+    const head =
+        \\const Value = @import("api.zig").Value;
+        \\const List = @import("api.zig").List;
+        \\export fn start() u8 {
+        \\    var items = [_]
+    ;
+    const tail =
+        \\{ .empty, .{ .number = 21 } };
+        \\    var list = List.make(&items);
+        \\    const a = [_]Value{ .empty, .{ .list = List.make(&items) }, .{ .list = list } };
+        \\    var other = [_]Value{ .empty, .{ .number = 1 } };
+        \\    list = List.make(&other);
+        \\    return a[1].list.items[1].number + a[2].list.items[1].number;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ "Value" ++ tail }, api, list }, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = head ++ "@import(\"api.zig\").Other" ++ tail }, api, list }, "start"));
+}
+
+test "a local tagged array keeps a constructor's slice borrow in its frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\pub const Inner = struct { bytes: []const u8 };
+        \\pub const Payload = struct { inner: Inner };
+        \\pub fn make(text: []const u8) Payload { return .{ .inner = .{ .bytes = text } }; }
+        \\pub const U = union(enum) { data: Payload, other: *const u8, empty };
+    };
+    const head = "const api = @import(\"api.zig\"); const U = api.U; ";
+    const body =
+        \\    var buf = [_]u8{17};
+        \\    const a = [_]U{ .empty, .{ .data = api.make(&buf) } };
+        \\    buf[0] = 42;
+        \\    return a[1].data.inner.bytes
+    ;
+    const local = head ++ "export fn start() u8 {" ++ body ++ "[0]; }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = local }, api }, "start", 42);
+    const escape = head ++ "fn escape() []const u8 {" ++ body ++ "; } export fn start() u8 { return escape()[0]; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = escape }, api }, "start"));
+}
+
 test "an inline tagged constructor keeps its temporary borrow in the caller" {
     var s = Session.init(gpa);
     defer s.deinit();

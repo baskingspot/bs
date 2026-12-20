@@ -44001,7 +44001,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             .incomplete => unreachable,
             .union_storage => |u| {
                 const tagged = u.tagged orelse return error.UnsupportedBody;
-                const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
+                const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, .local_array);
                 if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
             },
             .error_record => |r| {
@@ -45196,7 +45196,9 @@ fn unionSwitchInto(s: *Sema, slot: UnionSlot, i: Inst.Index, depth: u32, input: 
     while (it.next()) |jump| _ = try s.merge(jump.split, jump.yes, try s.endArm(slot.ptr), .qword);
 }
 
-fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32, layout: ?u32) !bool {
+const VariantOwner = union(enum) { local_array, record: u32 };
+
+fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32, owner: ?VariantOwner) !bool {
     const p = &s.file.program;
     if (operand == .undef) {
         if (tagged.tag_offset != null) try s.poison(try s.fieldPtr(ptr, offset), try s.coerce(.{ .literal = tagged.layout.size }, usize_type));
@@ -45232,11 +45234,11 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             // Each arm needs the destination union to type its anonymous literal.
             const cond = try p.conditional(i);
             const edge = try s.conditionBranch(i, cond.condition, depth);
-            if (edge == .known) return s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(if (edge.known) cond.yes else cond.no)), stores, depth + 1, layout);
-            const a = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.yes)), stores, depth + 1, layout);
+            if (edge == .known) return s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(if (edge.known) cond.yes else cond.no)), stores, depth + 1, owner);
+            const a = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.yes)), stores, depth + 1, owner);
             const yes = try s.endArm(ptr);
             try s.beginElse(edge.runtime);
-            const b = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.no)), stores, depth + 1, layout);
+            const b = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.no)), stores, depth + 1, owner);
             _ = try s.merge(edge.runtime, yes, try s.endArm(ptr), .qword);
             return a or b;
         }
@@ -45308,7 +45310,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     if (p.tag(i) == .union_init) {
         const literal = try s.unionInitField(i, depth);
         if (!tagged.declaredBy(literal.ty.file.path, literal.ty.owner)) return error.TypeMismatch;
-        return s.initVariantField(ptr, offset, tagged, literal.field, stores, depth, layout);
+        return s.initVariantField(ptr, offset, tagged, literal.field, stores, depth, owner);
     }
     var fields: [1]aggregate.InitField = undefined;
     const items = if (p.tag(i) == .decl_literal or p.tag(i) == .enum_literal) blk: {
@@ -45330,7 +45332,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         break :blk literal.fields;
     };
     if (items.len != 1) return error.TypeMismatch;
-    return s.initVariantField(ptr, offset, tagged, items[0], stores, depth, layout);
+    return s.initVariantField(ptr, offset, tagged, items[0], stores, depth, owner);
 }
 
 fn storeVariantTag(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, tag: ir.Ref) !void {
@@ -45339,14 +45341,15 @@ fn storeVariantTag(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Re
     _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + pos, .value = tag } } });
 }
 
-fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, item: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, layout: ?u32) !bool {
+fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, item: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, owner: ?VariantOwner) !bool {
     const p = &s.file.program;
     const index = try tagged.index(item.name);
     if (tagged.implicit_tag) try s.clearVariant(ptr, offset, tagged.layout);
     if (tagged.tag_offset != null) try s.storeVariantTag(ptr, offset, tagged, try s.coerce(.{ .literal = index }, byte));
     const base = offset + tagged.payloadOffset();
-    if (layout != null and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
-        const record = s.reads.items[layout.?].fact.record;
+    if (owner != null and owner.? == .record and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
+        const layout = owner.?.record;
+        const record = s.reads.items[layout].fact.record;
         const path = try s.importPath(item.operand);
         const address = blk: {
             if (path) |target| {
@@ -45360,7 +45363,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                     }
                 }
             }
-            const slot: CallbackSlot = .{ .layout = layout.?, .field = @intCast(try record.fieldIndex(tagged.name)), .variant = @intCast(index), .direct = path == null };
+            const slot: CallbackSlot = .{ .layout = layout, .field = @intCast(try record.fieldIndex(tagged.name)), .variant = @intCast(index), .direct = path == null };
             const observed = try s.observeCallback(slot, path orelse .decl(item.name), s.next_order);
             s.next_order += 1;
             try s.scalars.append(s.arena, observed);
@@ -45427,8 +45430,13 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 return value.borrows_local;
             };
             if (tagged.variants[index].resolved == null and r.publishesBorrow()) direct: {
-                if (!tagged.has_slice or s.locals.contains(item.operand)) return error.UnsupportedUnionType;
+                if (!tagged.has_slice) return error.UnsupportedUnionType;
                 const i = item.operand.toIndex() orelse return error.UnsupportedUnionType;
+                // A local array owns the snapshot, not the slice it contains.
+                // initRecordElement copies the record and reports the borrow.
+                if (owner != null and owner.? == .local_array and
+                    (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(item.operand)))) break :direct;
+                if (s.locals.contains(item.operand)) return error.UnsupportedUnionType;
                 // initRecordElement tracks each literal field's borrow even
                 // when the destination belongs to the caller.
                 if (p.tag(i) == .validate_ptr_struct_init) break :direct;
@@ -45718,7 +45726,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .packed_record => |r| try s.storePackedField(ptr, offset + field.offset, r, init_field.operand, stores, depth),
             .tagged => |tagged| {
-                if (try s.initVariant(ptr, offset + field.offset, tagged, init_field.operand, stores, depth, layout)) borrows_local = true;
+                if (try s.initVariant(ptr, offset + field.offset, tagged, init_field.operand, stores, depth, .{ .record = layout })) borrows_local = true;
             },
             .context, .optional_context => |writable| {
                 if (try s.storeContext(ptr, offset + field.offset, writable, field.ty == .optional_context, init_field.operand, depth)) |address| {
