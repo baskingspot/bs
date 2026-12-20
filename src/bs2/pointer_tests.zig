@@ -15058,6 +15058,31 @@ test "entry methods reload captured integer pointers with their mutability" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
 }
 
+test "inline entry addresses distinguish captured functions and field names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Field = enum { first, second };
+        \\fn a() u8 { return 10; }
+        \\fn b() u8 { return 15; }
+        \\fn call(entry: *const fn () u8) u8 { return entry(); }
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn run(comptime field: Field, f: anytype, args: Args(@TypeOf(f))) u8 {
+        \\    const Context = struct {
+        \\        args: @TypeOf(args),
+        \\        fn start() u8 { return f() + @as(u8, if (field == .first) 0 else 7); }
+        \\    };
+        \\    return call(Context.start);
+        \\}
+        \\export fn start() u8 { return run(.first, a, .{}) + run(.first, b, .{}) + run(.second, a, .{}); }
+    , "start", 42);
+}
+
 test "entry methods reload captured tuple pointers and keep the selected callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

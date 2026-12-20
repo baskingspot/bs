@@ -41125,7 +41125,7 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
         factory.origin.local.enclosing = parent;
         break;
     };
-    if (factory.args.len > params.len) {
+    if (factory.args.len > params.len or s.inline_parent != null) {
         const frozen = factory.args[params.len..];
         // The method must resolve sibling field types in the same scope
         // that laid out the local struct before the expansion ended.
@@ -41137,12 +41137,12 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
         };
         var parent = s.caller;
         parent.symbol = prefix;
-        // Inline expansions share a symbol even when they pass different
-        // callbacks to a method with the same tuple layout.
+        // Inline expansions share a symbol. A local entry can capture the
+        // callback and field directly, without freezing any extra locals.
         for (s.caller.instance, 0..) |arg, index| {
-            if (arg == .function) try parent.instantiate(s.symbols, s.caller.instance[index..][0..1]);
+            if (arg == .function or arg == .enum_arg) try parent.instantiate(s.symbols, s.caller.instance[index..][0..1]);
         }
-        try parent.instantiate(s.symbols, frozen);
+        if (frozen.len != 0) try parent.instantiate(s.symbols, frozen);
         scope.prefix = parent.symbol;
         factory.origin.local.prefix = scope.prefix;
     }
