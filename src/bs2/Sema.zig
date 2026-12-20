@@ -62101,7 +62101,7 @@ const ArgumentBinding = struct {
             // A full-width scalar also needs its result slot on the success edge.
             const indirect_scalar = call.ty == .error_scalar and call.result_ptr != null;
             // An open set needs its identity beside the status, just as at a branch join.
-            if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_optional_single) and call.ty.errors() != null)) {
+            if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_single or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                 if (call.borrows_local) frame.local.data = true;
                 const saved = try s.arena.create(Local);
                 saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;
@@ -65249,7 +65249,8 @@ fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, dept
         return seq;
     };
     // Initialize the length on null too: callers load both words before testing presence.
-    if (arg == .null_value) {
+    const bound = s.locals.getPtr(arg);
+    if (arg == .null_value or (bound != null and bound.?.* == .null_value)) {
         const zero = try s.coerce(.{ .literal = 0 }, usize_type);
         var seq: Sequence = .sliceValue(slice, arg, zero, zero);
         if (slice.passing.allowZero()) seq.present = zero;

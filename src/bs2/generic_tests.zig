@@ -6414,6 +6414,26 @@ test "nested aliases preserve the error set and slice payload" {
     try testing.expectError(error.UnsupportedSignature, s.begin(caller ++ "\nfn Identity(comptime _: type) type { return u32; }", "start"));
 }
 
+test "a forwarded null coerces to its optional slice peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    if (a != null) return 1;
+        \\    const bytes = b orelse return 2;
+        \\    return bytes[0];
+        \\}
+        \\inline fn forward(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\export fn start() u8 {
+        \\    const bytes: ?[]const u8 = "*";
+        \\    return forward(null, bytes);
+        \\}
+    , "start", 42);
+}
+
 test "nested type calls preserve runtime optional slices" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

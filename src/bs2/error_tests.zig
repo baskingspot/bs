@@ -201,6 +201,25 @@ test "a comptime enum selects a generic result error set" {
     , "start", 42);
 }
 
+test "anytype keeps a pointer payload with its error status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *u8, ok: bool) error{Empty,Invalid}!*u8 {
+        \\    if (!ok) return error.Invalid;
+        \\    return p;
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |p| return p.* else |err| return if (err == error.Invalid) 2 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    const bad = read(&n, false);
+        \\    return check(bad) + check(read(&n, true));
+        \\}
+    , "start", 42);
+}
+
 test "anytype keeps an indirect integer payload with its error status" {
     var s = Session.init(gpa);
     defer s.deinit();
