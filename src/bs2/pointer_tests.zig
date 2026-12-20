@@ -2048,6 +2048,36 @@ test "deferred record replacement can forward caller bytes but not the receiver'
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&w.scratch" ++ tail, "start"));
 }
 
+test "record replacement checks the method's extra slice argument across edits" {
+    const head =
+        \\const Result = struct { items: []u8, count: u8 };
+        \\const Writer = struct {
+        \\    scratch: [2]u8 = undefined,
+        \\    count: u8,
+        \\    fn take(w: *Writer, items: []u8) Result {
+        \\        return .{ .items = items, .count = w.count };
+        \\    }
+        \\};
+        \\fn write(out: *Result) void {
+        \\    var w: Writer = .{ .count = 40 };
+        \\    out.* = w.take(
+    ;
+    const tail =
+        \\    );
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 9, 2 };
+        \\    var out: Result = .{ .items = &bytes, .count = 0 };
+        \\    write(&out);
+        \\    return out.count + out.items[0];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "out.items[1..]" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&w.scratch" ++ tail, "start"));
+}
+
 test "deferred reset uses the destination factory specialization and requires writable storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
