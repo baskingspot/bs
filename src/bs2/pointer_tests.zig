@@ -13900,6 +13900,34 @@ test "slice casts group bytes even when neither stride divides the other" {
     try tests.checkSource(&s, head ++ "const part: [][2]u8" ++ tail, "main", error.UnexpectedRemainder);
 }
 
+test "allocator byte ranges cast back to slice descriptors with checked alignment and stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn restore(comptime T: type, bytes: []u8) []T {
+        \\    return @ptrCast(@alignCast(bytes));
+        \\}
+        \\fn run(comptime T: type, bytes: T) u8 {
+        \\    var rows: [2]T = .{bytes, bytes};
+        \\    const raw: []u8 = @ptrCast(&rows);
+        \\    const out: []T =
+    ;
+    const tail =
+        \\;
+        \\    if (out.len != 2) return 1;
+        \\    return out[1][0];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [1]u8 align(16) = .{42};
+        \\    return run([]align(16) u8, &bytes);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "restore(T, raw)" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "restore(T, raw[1..17])" ++ tail, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "restore(T, raw[0..raw.len - 1])" ++ tail, "start", error.UnexpectedRemainder);
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "@ptrCast(@alignCast(raw))" ++ tail, "start"));
+}
+
 test "allocator byte ranges cast to slices of tagged unions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

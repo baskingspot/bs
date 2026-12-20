@@ -36262,9 +36262,11 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     }
     if (!column and (elem == .slice or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
         const bytes = runtime_many and !source.slice_ptr.local_storage and source.slice_ptr.elem.same(.byte);
+        const descriptors = elem == .slice and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
+            !source.sequence.local_storage and source.sequence.elem.same(.byte);
         const tags = elem == .enumeration and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
             (source.sequence.elem.same(.byte) or source.sequence.elem.same(.{ .scalar = .{ .integer = elem.enumeration.tag } }));
-        if (!bytes and !tags) return error.UnsupportedExpression;
+        if (!bytes and !descriptors and !tags) return error.UnsupportedExpression;
     }
     if (elem == .record and elem.record.hasBorrow(.any)) {
         if (s.evaluation.depth != 0) return error.TypeMismatch;
