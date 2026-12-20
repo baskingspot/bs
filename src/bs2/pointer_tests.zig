@@ -14009,13 +14009,14 @@ test "a fallible group launch needs completion even when a later submission fail
         \\pub const Alignment = enum(u6) { eight = 3, _ };
         \\pub const Failure = error{Busy};
         \\const Table = struct {
-        \\    a: usize, b: usize, c: usize, d: usize, e: usize, f: usize,
+        \\    a: usize, b: usize, c: usize, d: usize, e: usize,
+        \\    groupAsync: *const fn (?*anyopaque, *Group, []const u8, Alignment, *const fn (*const anyopaque) void) void,
         \\    groupConcurrent: *const fn (?*anyopaque, *Group, []const u8, Alignment, *const fn (*const anyopaque) void) Failure!void,
         \\    groupCancel: *const fn (?*anyopaque, *Group) void,
         \\};
         \\pub fn instance() Io {
-        \\    return .{ .userdata = null, .vtable = &.{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0, .f = 0,
-        \\        .groupConcurrent = Pool.groupConcurrent, .groupCancel = Pool.groupCancel } };
+        \\    return .{ .userdata = null, .vtable = &.{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0,
+        \\        .groupAsync = Pool.groupAsync, .groupConcurrent = Pool.groupConcurrent, .groupCancel = Pool.groupCancel } };
         \\}
         \\fn Params(comptime F: type) type {
         \\    const params = @typeInfo(F).@"fn".param_types;
@@ -14025,6 +14026,16 @@ test "a fallible group launch needs completion even when a later submission fail
         \\}
         \\pub const Group = struct {
         \\    token: usize, pad: usize,
+        \\    pub fn async(g: *Group, io: Io, function: anytype, args: Params(@TypeOf(function))) void {
+        \\        const Args = @TypeOf(args);
+        \\        const Entry = struct {
+        \\            fn start(src: *const anyopaque) void {
+        \\                const in: *const Args = @ptrCast(@alignCast(src));
+        \\                @call(.auto, function, in.*);
+        \\            }
+        \\        };
+        \\        io.vtable.groupAsync(io.userdata, g, @ptrCast(&args), .eight, Entry.start);
+        \\    }
         \\    pub fn concurrent(g: *Group, io: Io, function: anytype, args: Params(@TypeOf(function))) Failure!void {
         \\        const Args = @TypeOf(args);
         \\        const Entry = struct {
@@ -14041,6 +14052,14 @@ test "a fallible group launch needs completion even when a later submission fail
     const pool =
         \\const Io = @import("../Io.zig");
         \\pub fn io(n: *usize) Io { var handle = Io.instance(); handle.userdata = n; return handle; }
+        \\var pending: ?*Io.Group = null;
+        \\pub fn groupAsync(ctx: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) void {
+        \\    groupCancel(ctx, g);
+        \\    pending = g;
+        \\    const word: *const usize = @ptrCast(@alignCast(in.ptr));
+        \\    g.pad = word.*;
+        \\    g.token = @intFromPtr(task);
+        \\}
         \\pub fn groupConcurrent(_: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) Io.Failure!void {
         \\    if (g.token != 0) return error.Busy;
         \\    const word: *const usize = @ptrCast(@alignCast(in.ptr));
@@ -14048,6 +14067,7 @@ test "a fallible group launch needs completion even when a later submission fail
         \\    g.token = @intFromPtr(task);
         \\}
         \\pub fn groupCancel(_: ?*anyopaque, g: *Io.Group) void {
+        \\    pending = null;
         \\    if (g.token == 0) return;
         \\    const task: *const fn (*const anyopaque) void = @ptrFromInt(g.token);
         \\    const word = g.pad;
@@ -14102,6 +14122,27 @@ test "a fallible group launch needs completion even when a later submission fail
     files[0].bytes = multiple ++ "fn sub(item: *Item) void { item.n.* = 38; }";
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = multiple ++ "var saved: ?*Item = null; fn sub(item: *Item) void { saved = item; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    const fixed =
+        \\const Io = @import("std").Io;
+        \\const Pool = @import("std").Pool;
+        \\var state: usize = 0;
+        \\var result: u32 = 0;
+        \\export fn start() u32 { run(); return result; }
+        \\fn run() void {
+        \\    const io: Io = .{ .userdata = &state, .vtable = &.{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0,
+        \\        .groupAsync = Pool.groupAsync, .groupConcurrent = Pool.groupConcurrent, .groupCancel = Pool.groupCancel } };
+        \\    var n: u32 = 14;
+        \\    var group: Io.Group = .{ .token = 0, .pad = 0 };
+        \\    for (0..3) |_| group.async(io, add, .{&n});
+    ;
+    const finish = "group.cancel(io); }";
+    const add = "fn add(n: *u32) void { result += n.*; }";
+    files[0].bytes = fixed ++ finish ++ add;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = fixed ++ "}" ++ add;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = fixed ++ finish ++ "var saved: ?*u32 = null; fn add(n: *u32) void { saved = n; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = safe;
     try tests.checkFiles(&s, &files, "start", 42);

@@ -304,16 +304,8 @@ pub const Future = struct {
             return true;
         }
 
-        // A constant Io materializes as two addresses. After initialization
-        // only field reads and by-value calls to Io methods may use it.
-        fn constantIo(f: ir.Function, bindings: anytype, io: Ref, before: Ref) bool {
-            if (io + 5 > before or f.values[io].kind != .alloc) return false;
-            for (0..2) |i| {
-                const v = f.values[io + 2 + 2 * i];
-                if (v.kind != .store or v.width != .qword or v.kind.store.ptr != io or v.kind.store.offset != i * 8) return false;
-                if (v.kind.store.value != io + 1 + 2 * i or f.values[v.kind.store.value].kind != .data) return false;
-            }
-            if (!privateSlot(f, io, io + 5, true)) return false;
+        // A concurrent submission may also pass its Io to a wait method.
+        fn byValueUses(f: ir.Function, bindings: anytype, io: Ref) bool {
             var uses: usize = 0;
             for (f.values, 0..) |v, i| {
                 if (v.kind != .call) continue;
@@ -378,6 +370,24 @@ pub const Future = struct {
             return .{ .receiver = slot, .success = success, .after = next - 1, .kind = .future };
         }
 
+        // A constant Io materializes as two static addresses, a fresh group
+        // as two zero words. Neither initializer can create a slot alias.
+        fn initializedPair(f: ir.Function, slot: Ref, limit: Ref, comptime kind: enum { io, group }) bool {
+            if (slot + 5 > limit) return false;
+            for (0..2) |i| {
+                const value = slot + 1 + 2 * i;
+                const v = f.values[value + 1];
+                if (v.kind != .store or v.kind.store.ptr != slot or v.kind.store.offset != 8 * i or v.width != .qword) return false;
+                if (v.kind.store.value != value) return false;
+                const word = f.values[value].kind;
+                switch (kind) {
+                    .io => if (word != .data) return false,
+                    .group => if (word != .constant or word.constant != 0) return false,
+                }
+            }
+            return true;
+        }
+
         pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype, submissions: usize) !?Future {
             if (l.end > f.values.len or l.slot >= l.end or f.values[l.slot].kind != .alloc) return null;
             // A pre-existing result slot might already have aliases.
@@ -392,10 +402,12 @@ pub const Future = struct {
             };
             if (method.offset != offset) return null;
             const local_io = f.values[method.handle].kind != .parameter;
-            if (local_io and l.method == .concurrent) {
-                if (!constantIo(f, bindings, method.handle, l.slot)) return null;
+            if (f.values[method.handle].kind == .alloc) {
+                if (l.method == .async or !initializedPair(f, method.handle, l.slot, .io)) return null;
+                if (!privateSlot(f, method.handle, method.handle + 5, true)) return null;
+                if (l.method == .concurrent and !byValueUses(f, bindings, method.handle)) return null;
             } else if (local_io) {
-                if (method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
+                if (l.method == .concurrent or method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
                 const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
                 if (!std.mem.eql(u8, bindings[binding].decl.symbol, "std:Io/Threaded.zig:io")) return null;
                 // The aggregate return aliases its hidden result slot. Only
@@ -423,14 +435,8 @@ pub const Future = struct {
             // No handle copy, overwrite, projection or alias is allowed after
             // the expansion. Only completion may receive the private slot.
             const after = if (group) init: {
-                if (f.arguments[call.start + 1] != l.slot or l.slot + 5 > producer or f.values[f.arguments[call.start + 2]].kind != .alloc) return null;
-                for (0..2) |i| {
-                    const v = f.values[l.slot + 2 + 2 * i];
-                    if (v.kind != .store or v.kind.store.ptr != l.slot or v.kind.store.offset != 8 * i or v.width != .qword) return null;
-                    if (v.kind.store.value != l.slot + 1 + 2 * i) return null;
-                    const zero = f.values[v.kind.store.value].kind;
-                    if (zero != .constant or zero.constant != 0) return null;
-                }
+                if (f.arguments[call.start + 1] != l.slot or f.values[f.arguments[call.start + 2]].kind != .alloc) return null;
+                if (!initializedPair(f, l.slot, producer, .group)) return null;
                 break :init l.slot + 5;
             } else l.end;
             // A rejected group submission still leaves earlier tasks outstanding.
