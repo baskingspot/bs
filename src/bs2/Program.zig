@@ -2139,6 +2139,7 @@ pub const Record = struct {
             .optional_record => |r_child| r_child.layout.alignment,
             .tagged => |t| t.layout.alignment,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout().alignment,
+            .packed_record => |child| (Scalar{ .integer = child.int }).layout().alignment,
             else => field.ty.addressElement().?.layout().alignment,
         };
         return r.layout.fieldPointer(r.kind, base, field.offset, natural, field.alignment);
@@ -7374,10 +7375,16 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
 const AlignedPointer = struct { ty: pointer.Aligned, alignment: std.mem.Alignment };
 
 fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?AlignedPointer {
-    if (body.len < 2 or body.len > 4) return null;
+    if (body.len < 2) return null;
     const last = body[body.len - 2];
     if (ref != last.toRef() or p.tag(last) != .ptr_type or !p.data(last).ptr_type.flags.has_align) return null;
     const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
+    if (ptr.size == .one) if (ptr.child.toIndex()) |child| if (p.tag(child) == .field_ptr_load) {
+        const tail = try names.setPrefix(&p.zir, body[0 .. body.len - 2], ptr.child);
+        if (tail.len != 0 and (tail.len != 1 or tail[0].toRef() != ptr.alignment)) return error.UnsupportedSignature;
+        return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
+    };
+    if (body.len > 4) return null;
     for (body[0 .. body.len - 2]) |i| {
         if (ptr.alignment == i.toRef()) continue;
         if (p.tag(i) == .decl_val) if (ptr.alignment.toIndex()) |a| {
@@ -11288,7 +11295,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const alignment = try p.signatureAlignment(ptr.alignment, resolver);
             if (ptr.size == .one) {
                 const child = try p.optionalChild(ptr.child, resolver);
-                if (child != .scalar) return error.UnsupportedSignature;
+                if (child != .scalar and (child != .incomplete or ptr.allow_zero)) return error.UnsupportedSignature;
                 var single = Result.Single.init(child, ptr.passing());
                 single.alignment = alignment;
                 break :blk .{ .error_single = .{ .payload = single, .errors = set } };

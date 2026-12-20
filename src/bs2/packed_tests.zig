@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local extern record preserves neighboring bits across an erased borrow and packed field store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bits = packed struct(u8) { flag: bool, n: u7 };
+        \\const Row = extern struct { tag: u8, bits: Bits };
+        \\fn make(comptime T: type) T {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    var v: T = if (info.layout == .@"extern") unreachable else undefined;
+        \\    v.flag = true;
+        \\    v.n = @as(@TypeOf(v.n), 39);
+        \\    return v;
+        \\}
+        \\fn present(p: ?*const anyopaque) bool { return p != null; }
+        \\export fn start() u8 {
+        \\    var row = Row{ .tag = 3, .bits = make(Bits) };
+        \\    if (present(@as(*const anyopaque, @ptrCast(&row)))) row.bits.flag = false;
+        \\    if (row.bits.flag) return 1;
+        \\    return row.tag + row.bits.n;
+        \\}
+    , "start", 42);
+}
+
 test "a returned packed array field splats one value and leaves its neighbor undefined" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

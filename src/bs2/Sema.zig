@@ -10550,11 +10550,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     store = null;
                     continue;
                 }
-                if (mutable and rhs == .undef and try s.bindUndefinedPacked(ref, ty)) {
-                    if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
-                    store = null;
-                    continue;
-                }
                 if (mutable and rhs == .undef and aligned == null) if ((try p.typeOperand(ty)).toIndex()) |t| {
                     if (p.tag(t) == .optional_type) if (try s.contextRecordType(try p.typeOperand(p.data(t).un_node.operand))) |record| {
                         const storage = try s.stackSpace(try record.layout.withPresence(true));
@@ -10568,7 +10563,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const target = try p.typeOperand(ty);
                     const owner = target.toIndex() orelse break :blk rhs;
                     if (s.locals.get(target)) |local_ty| {
-                        if (local_ty != .record_type) break :blk rhs;
+                        if (local_ty != .record_type and (p.tree.fullIf(init_node) == null or try s.localPackedType(target) == null)) break :blk rhs;
                     } else {
                         if (p.tag(owner) != .decl_val or p.tree.fullIf(init_node) == null) break :blk rhs;
                         _ = try s.contextRecordType(target) orelse try s.tryImportRecord(target) orelse break :blk rhs;
@@ -10576,6 +10571,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const selected, _ = try s.comptimeIfOperand(rhs, depth);
                     break :blk aggregate.initializerOperand(&p.zir, alloc.toRef(), selected);
                 } else rhs;
+                if (mutable and operand == .undef and try s.bindUndefinedPacked(ref, ty)) {
+                    if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
+                    store = null;
+                    continue;
+                }
                 if (mutable and aligned == null) if (try s.optionalCallbackSlot(ty, operand)) |slot| {
                     try s.initCursor(slot, .{ .lhs = ref, .rhs = operand });
                     store = null;
@@ -18208,14 +18208,24 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     if (use == .discard and s.evaluation.depth != 0) if (ref.toIndex()) |i| if (p.tag(i) == .deref) {
         return s.bindConst(ref, try s.inferLoad(i, 0, null, true));
     };
-    // A folded call discards its frame. Keep literal integer tables in
-    // immutable storage so a returned type can capture their bytes.
-    if (s.folded_return != null) if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
+    // Folded calls discard their frame. In a loop, avoid rebuilding the
+    // same literal table on every iteration, but keep its local lifetime.
+    if (s.folded_return != null or (s.in_loop and s.evaluation.depth == 0)) if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
         const literal = try p.arrayInit(i);
         if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
             const array = try p.arrayType(literal.ty);
             if (p.typeValue(array.elem_type).integer() catch null) |int| {
-                if (int.bits() != 0 and int.bits() <= 64) return s.bindConst(ref, try s.arrayLiteral(i, 0, null, true));
+                if (int.bits() != 0 and int.bits() <= 64) {
+                    if (s.folded_return != null) return s.bindConst(ref, try s.arrayLiteral(i, 0, null, true));
+                    for (literal.operands) |op| {
+                        if (s.staticInteger(op) == null) break;
+                    } else {
+                        var value = try s.arrayLiteral(i, 0, null, true);
+                        value.sequence.local_storage = true;
+                        value.sequence.initializer = i;
+                        return s.bindConst(ref, value);
+                    }
+                }
             }
         };
     };
@@ -31052,7 +31062,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         const elem: Program.Element = if (dest.child == .optional) try Program.optionalScalarElement(dest.child.optional) else .{ .address = try dest.child.single_pointer.addressElement() };
                         if (one.is_volatile or one.allow_zero or bytes.is_c or bytes.record_array != null) return error.UnsupportedSignature;
                         if (one.alignment) |a| if (a.toByteUnits() != elem.layout().alignment) return error.UnsupportedSignature;
-                        try ptr.checkRecordBytes(s, bytes, elem, one.writable);
+                        try ptr.checkRecordBytes(s, bytes, elem, one.writable, one.alignment);
                         return (OptionalSingle{ .ty = .{ .child = elem, .passing = .forSingle(one.writable, false), .nested = false }, .ptr = bytes.ptr, .local_storage = bytes.local_storage }).payload();
                     }
                     if (one.is_volatile and dest.child == .array) return ptr.volatileArray(s, source, dest);
@@ -35724,7 +35734,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
                     return try s.loadCursor(base, &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
                 }
-                if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
+                if (f.value == .record_pointer) return try s.loadRecordLink(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.value == .tagged) return .{ .tagged_field = .{
                     .ptr = ptr.ptr,
                     .offset = f.offset,
@@ -36712,7 +36722,7 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
                 const source = try cast.operand(s, depth);
                 if (source != .sequence or source.sequence.array or source.sequence.array_ptr) return error.UnsupportedExpression;
                 const seq = source.sequence.many(s);
-                try cast.checkRecordBytes(s, seq, ty.child, ty.writable());
+                try cast.checkRecordBytes(s, seq, ty.child, ty.writable(), ty.alignment);
                 return .{ .ty = ty, .ptr = seq.ptr, .local_storage = seq.local_storage };
             };
         }
@@ -39282,10 +39292,10 @@ const PointerCast = struct {
         return p.zir.extraData(Inst.BinNode, ext.operand).data.rhs;
     }
 
-    fn checkRecordBytes(cast: PointerCast, s: *Sema, seq: Many, elem: Program.Element, writable: bool) !void {
+    fn checkRecordBytes(cast: PointerCast, s: *Sema, seq: Many, elem: Program.Element, writable: bool, alignment: ?std.mem.Alignment) !void {
         if (!seq.elem.same(.byte) or seq.allow_zero or cast.flags.const_cast) return error.UnsupportedExpression;
         if (writable and !seq.writable) return error.TypeMismatch;
-        const required = try s.pointeeAlignment(elem);
+        const required = if (alignment) |a| a.toByteUnits() else try s.pointeeAlignment(elem);
         try s.checkParentAlignment(seq.ptr, alignmentBytes(seq.elem, seq.alignment), required, cast.flags.align_cast);
     }
 
@@ -39316,9 +39326,10 @@ const PointerCast = struct {
             } else try params.nestedSelfPointer(i.toRef()) orelse return null;
             if (elem != .record and elem != .incomplete) return null;
             if (one.allow_zero or one.is_volatile) return error.UnsupportedExpression;
-            if (one.alignment) |a| if (a.toByteUnits() != try s.pointeeAlignment(elem)) return error.UnsupportedExpression;
-            try cast.checkRecordBytes(s, seq, elem, one.writable);
-            return recordBorrow(elem, seq.ptr, one.writable, seq.local_storage);
+            try cast.checkRecordBytes(s, seq, elem, one.writable, one.alignment);
+            var ty = Program.Result.Single.init(elem, .forSingle(one.writable, false));
+            ty.alignment = one.alignment;
+            return recordPointer(ty, seq.ptr, seq.local_storage);
         }
         const imported = if (local == null) try s.tryImportRecord(i.toRef()) orelse return null else null;
         if (imported) |ty| if (ty.kind != .@"extern") return null;
@@ -44378,6 +44389,7 @@ const PackedPointer = struct {
 
     fn checkInitialized(self: PackedPointer, s: *const Sema) !void {
         const state = self.initialization orelse return;
+        if (s.query_depth != 0) return;
         if (!state.contains(self.slot.offset, self.slot.ty.carrier().bits(), s.blocks.items.len)) return error.Uninitialized;
     }
 
@@ -44625,6 +44637,21 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
         // member chain starts contributing bit offsets within its carrier.
         if (depth == 0) return null;
         const local = s.locals.get(object) orelse return null;
+        if (local == .record) {
+            const r = local.record;
+            const f = r.ty.fields[try r.ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+            if (f.ty != .packed_record) return null;
+            if (f.fixed) return error.TypeMismatch;
+            const child = try s.packedChild(f.ty.packed_record);
+            return .{
+                .ptr = try s.fieldPtr(r.ptr, f.offset),
+                .carrier = child.carrier,
+                .slot = .{ .ty = .{ .record = child }, .offset = 0 },
+                .writable = r.writable(object),
+                .alignment = r.ty.fieldPointer(r.field_alignment, f),
+                .borrowed = r.borrow != .none,
+            };
+        }
         if (local != .incomplete_pointer) return null;
         const ptr = local.incomplete_pointer;
         const id = ptr.identity orelse return null;
@@ -46849,7 +46876,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 break :blk child.ptr;
             };
         }
-        if (field.target != null and field.alignment == null) {
+        if (field.target != null) {
             const obj = s.locals.get(operand);
             const union_addr = obj != null and (obj.? == .union_slot or obj.? == .union_value);
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
@@ -46859,9 +46886,9 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
-                    try (try s.pointedUnion(captured.?)).?.argument(elem, field.writable, null)
+                    try (try s.pointedUnion(captured.?)).?.argument(elem, field.writable, field.alignment)
                 else
-                    try s.recordAddress(operand, elem, field.writable, field.optional, null, depth);
+                    try s.recordAddress(operand, elem, field.writable, field.optional, field.alignment, depth);
                 local = projected or addr.local;
                 if (call and local and s.checkParameterStore(ptr)) local = false;
                 break :blk addr.ptr;
@@ -56393,11 +56420,20 @@ const PointerLayout = struct {
         // Non-allowzero pointers and slices use their null pointer as the
         // optional discriminator. Their pointees need no layout here.
         const passing = blk: {
-            if (child.toIndex()) |i| if (LayoutQuery.alignedSlice(p, i)) {
+            if (child.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
                 const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);
-                // Validate the pointee alignment in the field's namespace. The
-                // slice itself still occupies two naturally aligned words.
+                // Alignment describes the pointee, not the stored address.
                 const alignment = try pointer.byteAlignment(try fieldDimension(s, file, scope, ptr.alignment, depth, reached));
+                if (ptr.size == .one and !ptr.allow_zero) {
+                    if (field) |f| {
+                        const owner = if (scope) |ns| ns.owner else .main_struct_inst;
+                        f.value = try p.namedPointerField(s.evaluation.symbols, owner, .{ .elem = ptr.child, .passing = ptr.passing() });
+                        f.value.record_pointer.alignment = alignment;
+                        f.value.record_pointer.optional = child != ref;
+                    }
+                    break :blk ptr.passing();
+                }
+                if (ptr.size != .slice) return error.UnsupportedSignature;
                 if (field != null and child == ref and ptr.child == .u8_type) {
                     field.?.aligned_bytes = .{ .alignment = alignment, .passing = ptr.passing() };
                 }
@@ -58874,12 +58910,13 @@ fn recordLink(s: *Sema, dest: Local, field: @FieldType(Program.Record.FieldType,
     return result;
 }
 
-fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
-    return .{ .optional_single = .{
+fn loadRecordLink(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
+    const link: OptionalSingle = .{
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } }),
         .ty = try s.optionalRecordPointerType(owner, field),
         .local_storage = local,
-    } };
+    };
+    return if (field.optional) .{ .optional_single = link } else link.payload();
 }
 
 fn recordBorrow(elem: Program.Element, addr: ir.Ref, writable: bool, local: bool) Local {
@@ -59551,7 +59588,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         }
         const f = try s.pointerField(ptr.identity, name);
         const link = f.value == .record_pointer and f.value.record_pointer.optional and !f.value.record_pointer.is_volatile;
-        if (obj == .cursor and p.tag(parent) != .make_ptr_const and (intermediate or !link)) return error.UnsupportedBody;
+        if (obj == .cursor and p.tag(parent) != .make_ptr_const and (intermediate or (!link and f.value != .scalar))) return error.UnsupportedBody;
         if (!intermediate and f.value == .layout_only and f.field.tagged_union != null) {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .layout_only };
@@ -78476,7 +78513,11 @@ fn factoryBorrow(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), scope: 
 
 fn checkIncompleteAlignment(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), alignment: ?std.mem.Alignment) !void {
     if (ptr.alignment == alignment) return;
-    if (ptr.alignment != null) return error.TypeMismatch;
+    if (ptr.alignment) |actual| {
+        const required = if (alignment) |a| a.toByteUnits() else try s.recordAlignment(ptr.identity orelse return error.TypeMismatch);
+        if (actual.toByteUnits() < required) return error.TypeMismatch;
+        return;
+    }
     // A missing qualifier promises natural alignment, not arbitrary alignment.
     if (alignment.?.toByteUnits() == 1) return;
     if (try s.pointedUnion(ptr)) |slot| return slot.checkBorrowAlignment(alignment);
@@ -80738,12 +80779,15 @@ const CallArguments = struct {
             (ty.passing == .read_only or ty.passing == .writable) and blk: {
             if (s.locals.get(arg)) |v| break :blk v == .record or
                 (sig.optional_pointers.isSet(index) and v == .incomplete_pointer and !v.incomplete_pointer.optional and v.incomplete_pointer.base != null);
-            if (!sig.optional_pointers.isSet(index)) break :blk false;
             const p = &s.file.program;
             const i = arg.toIndex() orelse break :blk false;
             if (p.tag(i) != .as_node) break :blk false;
-            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            const target = try s.opaqueTarget(cast.dest_type, depth) orelse break :blk false;
+            const as = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (!sig.optional_pointers.isSet(index)) {
+                const cast = PointerCast.read(p, as.operand) orelse break :blk false;
+                if ((s.locals.get(cast.source) orelse .void_value) != .record) break :blk false;
+            }
+            const target = try s.opaqueTarget(as.dest_type, depth) orelse break :blk false;
             break :blk !target.optional and target.ty.child.incomplete == null;
         };
         if (ty.wideInteger()) |int| {
@@ -91089,6 +91133,7 @@ const RecordAttributes = struct {
                 const u = try s.namedUnion(t.file, t.index);
                 return .{ .inline_optional = .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) } };
             }
+            if (t.pointer_mutable == null and isPacked(&t.file.program, t.index.toRef())) return .{ .inline_optional = .null_value };
             const record = recordIdentity(expected) orelse blk: {
                 const d = t.structDeclaration() orelse return error.UnsupportedSignature;
                 var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
@@ -92177,7 +92222,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         }
         if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .void_value) return if (ptr.optional) error.TypeMismatch else .void_value;
-        if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
+        if (f.value == .record_pointer) return s.loadRecordLink(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
         if (f.value == .optional_single and f.value.optional_single.passing.isMany()) return s.loadOptionalSingle(.{
             .ty = f.value.optional_single,
@@ -92731,7 +92776,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     if (payload == .record_pointer and payload.record_pointer.optional) {
         if (field.frozen != null) return error.UnsupportedBody;
         const ns: Files.Namespace = .init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, null);
-        return s.loadOptionalRecordPointer(ns, payload.record_pointer, field.ptr, pos, field.borrows_local);
+        return s.loadRecordLink(ns, payload.record_pointer, field.ptr, pos, field.borrows_local);
     }
     if (payload == .record) {
         if (field.frozen != null) return error.UnsupportedBody;
@@ -93233,7 +93278,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 .ptr = try s.fieldPtr(record.ptr, f.offset),
                 .local_storage = record.borrows_local,
             });
-            if (field.optional) return s.loadOptionalRecordPointer(.init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name), field, record.ptr, f.offset, record.borrows_local);
+            if (field.optional) return s.loadRecordLink(.init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name), field, record.ptr, f.offset, record.borrows_local);
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             if (field.optional_child) |child| return .{ .optional_record_address = .{
                 .ty = try s.bodyRecord(child) orelse return error.UnsupportedSignature,

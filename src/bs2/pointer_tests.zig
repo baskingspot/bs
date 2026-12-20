@@ -10,6 +10,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible record result preserves an aligned pointer to a qualified record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const boundary = 64;
+        \\const Types = struct { const Item = extern struct { n: u32 }; };
+        \\const View = struct { tag: u8, item: *align(boundary) Types.Item };
+        \\fn pass(p: *align(boundary) Types.Item) !*align(boundary) Types.Item { return p; }
+        \\fn make(p: *align(boundary) Types.Item) !View { return .{ .tag = 2, .item = p }; }
+        \\export fn start() u32 {
+        \\    var item: Types.Item align(boundary) = .{ .n = 40 };
+        \\    const p = pass(&item) catch return 3;
+        \\    const v = make(p) catch return 1;
+        \\    return v.item.n + v.tag;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const Types = struct { const Item = extern struct { n: u32 }; };
+        \\const View = struct { item: *align(64) Types.Item };
+        \\fn make(p: *align(8) Types.Item) !View { return .{ .item = p }; }
+        \\export fn start() u32 {
+        \\    var item: Types.Item align(8) = .{ .n = 40 };
+        \\    const v = make(&item) catch return 1;
+        \\    return v.item.n;
+        \\}
+    , "start"));
+}
+
 test "generic byte view borrows a slice parameter length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

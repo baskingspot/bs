@@ -271,12 +271,13 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
             }
         }
         if (ptr.flags.has_align) if (zir.refSlice(extra.end, 1)[0].toIndex()) |alignment| {
-            if (prefix.len == 0 or prefix[0] != alignment) return error.UnsupportedSignature;
+            // AstGen emits the child type before the alignment operand.
+            if (prefix.len == 0 or prefix[prefix.len - 1] != alignment) return error.UnsupportedSignature;
             switch (zir.instructions.items(.tag)[@backingInt(alignment)]) {
                 .int, .decl_val => {},
                 else => return error.UnsupportedSignature,
             }
-            prefix = prefix[1..];
+            prefix = prefix[0 .. prefix.len - 1];
         };
         if (depth != 0 or ptr.size != .slice) break;
         const elem = ref.toIndex() orelse break;
@@ -724,18 +725,19 @@ test "fallible pointers consume the qualified element and reject computed prefix
         \\const Api = @import("api.zig");
         \\fn open() Api.Error!*Api.Handle { return error.Bad; }
         \\fn lookup() !*const Api.Nested.Handle { return error.Bad; }
+        \\fn aligned() !*align(64) Api.Handle { return error.Bad; }
         \\fn computed() !*const @TypeOf(Api.value) { return error.Bad; }
     );
     defer f.deinit();
     const tags = f.zir.instructions.items(.tag);
-    for (0..2) |i| {
+    for (0..3) |i| {
         const ty = (try returnType(f.zir, f.function(i))).?;
         const ptr = f.zir.instructions.get(@backingInt(ty.payload.toIndex().?));
         try testing.expectEqual(.ptr_type, ptr.tag);
         const elem = f.zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type;
         try testing.expectEqual(.field_ptr_load, tags[@backingInt(elem.toIndex().?)]);
     }
-    try testing.expectError(error.UnsupportedSignature, returnType(f.zir, f.function(2)));
+    try testing.expectError(error.UnsupportedSignature, returnType(f.zir, f.function(3)));
 }
 
 test "optional returns consume the whole child type before the wrapper" {
