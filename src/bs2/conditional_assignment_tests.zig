@@ -7,6 +7,27 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional array initializer snapshots the selected value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn flip(a: [2]u8) [2]u8 {
+        \\    return .{ a[1], a[0] };
+        \\}
+        \\fn pick(direct: bool) u32 {
+        \\    var src: [2]u8 = .{ 2, 7 };
+        \\    const saved = if (direct) src else flip(src);
+        \\    src[0] = 9;
+        \\    return saved[0] * 10 + saved[1];
+        \\}
+        \\export fn start() u32 {
+        \\    if (pick(true) != 27) return 1;
+        \\    if (pick(false) != 72) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "conditional fixed array return selects a local or a call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

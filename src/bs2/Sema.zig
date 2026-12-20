@@ -98538,16 +98538,16 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
 const AggregateJoin = struct {
     peer: Program.AggregatePeer,
 
-    // Check concatenations and field loads on their own edges rather than
+    // Check calls, concatenations and field loads on their own edges rather than
     // evaluating operands early or duplicating their typing in boundPeer.
     fn deferredArray(s: *const Sema, ref: Inst.Ref) bool {
         const p = &s.file.program;
         var i = ref.toIndex() orelse return false;
         if (p.tag(i) == .as_node) i = p.storeOperands(i).rhs.toIndex() orelse return false;
-        return p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load;
+        return error_flow.isCall(p.tag(i)) or p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load;
     }
 
-    fn switchArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {
+    fn checkedArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {
         if (deferredArray(s, ref)) {
             const peer = try s.aggregatePeer(value) orelse return error.TypeMismatch;
             const joined = try AggregateJoin.resolve(s, &.{ j.peer, peer });
@@ -99027,7 +99027,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             }
             aggregate_join = try AggregateJoin.resolve(s, peers[0..peer_count]);
         }
-        const ref = if (aggregate_join) |*j| try j.switchArm(s, case.arm.result, value) else switch (value) {
+        const ref = if (aggregate_join) |*j| try j.checkedArm(s, case.arm.result, value) else switch (value) {
             .packed_value => |v| blk: {
                 if (!std.meta.eql(record.?.def, v.ty.def)) return error.TypeMismatch;
                 break :blk v.ref;
@@ -99136,7 +99136,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         return .{ .captured_error = .{ .names = codes, .ref = code } };
     }
     if (aggregate_join) |*j| {
-        var ptr = try j.switchArm(s, sw.fallback.result, try context.value(s, sw.fallback.result, depth + 1));
+        var ptr = try j.checkedArm(s, sw.fallback.result, try context.value(s, sw.fallback.result, depth + 1));
         var it = std.mem.reverseIterator(arms);
         while (it.next()) |arm| ptr = try s.merge(arm.split, arm.yes, try s.endArm(ptr), .qword);
         return j.finish(s, ptr);
@@ -100745,11 +100745,12 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     }
     if (arm_value.arrayValue() or arm_value.hasLanes() or arm_value == .tuple) {
         const peer = (try s.aggregatePeer(arm_value)).?;
-        const j = try AggregateJoin.resolve(s, if (else_ref == .undef) &.{peer} else &.{ peer, try s.boundPeer(s.armOperand(else_ref)) });
+        const operand = s.armOperand(else_ref);
+        var j = try AggregateJoin.resolve(s, if (else_ref == .undef or AggregateJoin.deferredArray(s, operand)) &.{peer} else &.{ peer, try s.boundPeer(operand) });
         const yes = try s.endArm(try j.arm(s, arm_value));
         try second.beginElse(s, split);
         const other: Local = if (else_ref == .undef) .undefined_value else try s.conditionalOperand(else_ref, depth + 1, null, null);
-        const no = try s.endArm(try j.arm(s, other));
+        const no = try s.endArm(try j.checkedArm(s, operand, other));
         return j.finish(s, try s.merge(split, yes, no, .qword));
     }
     var success_set: ?error_sets.Set = null;
