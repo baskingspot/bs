@@ -3224,6 +3224,28 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "a fallible result alias forwards both types through a wrapper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V };
+        \\}
+        \\fn Wrap(comptime K: type, comptime V: type) type {
+        \\    return Pair(V, K);
+        \\}
+        \\const Entry = Wrap(u8, u16);
+        \\fn make(n: u8) error{Bad}!Entry {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .key = 300, .value = n };
+        \\}
+        \\export fn start() u16 {
+        \\    const e = make(7) catch return 1;
+        \\    return e.key + e.value - 265;
+        \\}
+    , "start", 42);
+}
+
 test "a factory method computes its fallible result through a file alias after anytype inference" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

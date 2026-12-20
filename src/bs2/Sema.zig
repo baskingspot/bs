@@ -22369,15 +22369,22 @@ pub const NamedParams = struct {
         const order = s.next_order;
         const def = s.typeDefinition(params.file, path, &reached) catch |err| {
             if (err != error.UnsupportedSignature) return err;
-            const decl = p.decls.get(try p.declName(i.toRef())) orelse return err;
+            const index = p.decls.getIndex(try p.declName(i.toRef())) orelse return err;
+            const decl = p.decls.values()[index];
             if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
             const body = decl.value_body orelse return err;
             const call = (try p.result(body)).toIndex() orelse return err;
             if (p.tag(call) != .call) return err;
             if (try params.factoryResult(i.toRef())) |record| return .{ .record = record };
-            const target = try PointerLayout.aliasFactory(s, params.file, body, call, &reached);
-            if (target.params.len != 2) return err;
             try p.checkDecl(decl);
+            const target = PointerLayout.aliasFactory(s, params.file, body, call, &reached) catch |failure| {
+                if (failure != error.UnsupportedSignature) return failure;
+                // A wrapper can compute or reorder arguments to the returned factory.
+                const value = try s.fileTypeCall(params.file.declaration(index), call) orelse return failure;
+                if (value != .factory) return failure;
+                return .{ .record = try s.factoryLayout(value.factory) };
+            };
+            if (target.params.len != 2) return err;
             const factory = try target.forwardedInstance(s, params.file, null, call, &reached);
             try s.visit(reached.items);
             return .{ .record = try s.factoryLayout(&try s.factoryMethodScope(target.file, factory, call)) };
