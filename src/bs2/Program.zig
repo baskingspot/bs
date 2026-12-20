@@ -5753,22 +5753,25 @@ pub const Factory = struct {
         return arg.type_arg.array.asRow();
     }
 
+    fn capturedElement(arg: Argument) !Element {
+        return switch (arg) {
+            .inline_enum => |e| .{ .enumeration = e },
+            .record_type => |r| .{ .record = r.record },
+            .type_arg => |ty| switch (ty) {
+                .pointer => |ptr| .{ .slice = try .fromInfo(ptr) },
+                .array => |array| array.asRow(),
+                else => .{ .scalar = try ty.scalar() },
+            },
+            else => error.UnsupportedSignature,
+        };
+    }
+
     fn capturedPointer(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref, resolver: anytype) !Result {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
         const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
-            const child: Element = switch (arg) {
-                .inline_enum => |e| .{ .enumeration = e },
-                .record_type => |r| .{ .record = r.record },
-                .type_arg => |ty| switch (ty) {
-                    .pointer => |ptr_ty| .{ .slice = try .fromInfo(ptr_ty) },
-                    .array => |array| array.asRow(),
-                    else => .{ .scalar = try ty.scalar() },
-                },
-                else => return error.UnsupportedSignature,
-            };
-            return .{ .slice = .{ .elem = child, .passing = ptr.passing } };
+            return .{ .slice = .{ .elem = try capturedElement(arg), .passing = ptr.passing } };
         }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             if (arg == .record_type) return .{ .single = .init(.{ .record = arg.record_type.record }, ptr.passing) };
@@ -7987,10 +7990,15 @@ pub const Signature = struct {
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
         if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
             const ptr = spec.result.pointer;
-            if (!ptr.writable or ptr.many or ptr.aligned != null) return error.UnsupportedSignature;
+            if (ptr.many or ptr.aligned != null) return error.UnsupportedSignature;
             const arg = try (context orelse return error.UnsupportedSignature).factory.capture(p, ptr.child.capture);
-            if (arg != .type_arg or arg.type_arg != .pointer) return error.UnsupportedSignature;
-            sig.result = .optionalDescriptor(try .fromInfo(arg.type_arg.pointer));
+            // Only many pointers carry a nominal enum's identity through indexing.
+            if (arg != .type_arg or (arg.type_arg == .array and arg.type_arg.array.sentinel != null)) return error.UnsupportedSignature;
+            sig.result = .{ .optional_single = .{
+                .child = try Factory.capturedElement(arg),
+                .passing = if (ptr.writable) .writable else .read_only,
+                .nested = false,
+            } };
             return;
         }
         if (spec.wrapper != .fallible and spec.result == .callback) {

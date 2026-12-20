@@ -6716,6 +6716,39 @@ test "a factory many-pointer result indexes captured rows by their stride" {
     , "start", 42);
 }
 
+test "a generic factory method returns an optional pointer to its captured scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn find(p: anytype, yes: anytype) ?*T {
+        \\            if (yes) return p;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 41;
+        \\    if (Table(u8).find(&x, false) != null) return 1;
+        \\    Table(u8).find(&x, true).?.* += 1;
+        \\    return x;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\const E = enum(u8) { a = 42 };
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn find(_: anytype) ?*T { return null; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    if (Table(E).find(true)) |p| return @intFromPtr(p);
+        \\    return 42;
+        \\}
+    , "start"));
+}
+
 test "a factory passes an optional row address to a captured array pointer parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
