@@ -295,6 +295,24 @@ test "an immediate tuple lends a fallible record pointer to its consumer" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
 }
 
+test "an immediate tuple accepts a record of read-only byte variants" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Extra = union(enum) { raw: []";
+    const body =
+        \\u8, encoded: []const u8 };
+        \\const Part = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const View = struct { part: Part, extra: ?Extra, port: ?u16 };
+        \\fn consume(args: anytype) u8 { return args[0].part.raw[1]; }
+        \\fn check(view: View) u8 { return consume(.{view}); }
+        \\export fn start() u8 {
+        \\    return check(.{ .part = .{ .raw = "a*" }, .extra = null, .port = null });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const " ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ body, "start"));
+}
+
 test "anytype keeps an indirect integer payload with its error status" {
     var s = Session.init(gpa);
     defer s.deinit();

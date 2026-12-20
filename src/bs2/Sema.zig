@@ -10300,7 +10300,7 @@ const LayoutQuery = struct {
                 if (kind != .tagged_enum) return err;
                 const fallback = try PointerLayout.taggedStorage(s, def.file, owner, def.union_name.?, null, depth, &walk.reached);
                 try s.visit(walk.reached.items);
-                return .{ .layout = fallback.layout, .bits = null };
+                return .{ .layout = fallback.shape.layout, .bits = null };
             },
             else => return err,
         };
@@ -20504,7 +20504,7 @@ fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
     if (field != .tagged) return error.UnsupportedSignature;
     try s.visit(reached.items);
     const u = try s.symbols.create(Program.Element.UnionStorage);
-    u.* = .{ .inst = ty.owner, .tagged = field.tagged, .storage = storage };
+    u.* = .{ .inst = ty.owner, .tagged = field.tagged, .storage = storage.shape };
     return .{ .union_storage = u };
 }
 
@@ -44388,11 +44388,12 @@ const PointerLayout = struct {
     }
 
     fn optionalUnionStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
-        const shape = try taggedStorage(s, file, owner, "", null, depth, reached);
-        const layout = try optionalStorage(shape.layout, field);
+        const tagged = try taggedStorage(s, file, owner, "", null, depth, reached);
+        const layout = try optionalStorage(tagged.shape.layout, field);
         if (field) |f| {
-            try f.unionStorage(s, file, owner, shape);
+            try f.unionStorage(s, file, owner, tagged.shape);
             f.value.optional_storage.has_slice = true;
+            if (tagged.read_only_bytes) f.value.optional_storage.view = .read_only_bytes;
         }
         return layout;
     }
@@ -44461,14 +44462,14 @@ const PointerLayout = struct {
         const shape = if (file.program.zir.getUnionDecl(owner).kind == .auto)
             try s.unionStorage(try s.namedUnion(file, owner))
         else
-            try taggedStorage(s, file, owner, name orelse return error.UnsupportedSignature, if (field) |f| &f.value else null, depth, reached);
+            (try taggedStorage(s, file, owner, name orelse return error.UnsupportedSignature, if (field) |f| &f.value else null, depth, reached)).shape;
         if (field) |f| try f.unionStorage(s, file, owner, shape);
         return shape.layout;
     }
 
     // A result slot needs every variant's storage, even when no code reads
     // the union. A noreturn payload still contributes a tag, but no bytes.
-    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Program.Record.FieldType, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout.Union {
+    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Program.Record.FieldType, depth: u32, reached: *std.ArrayList(Files.Namespace)) !struct { shape: Layout.Union, read_only_bytes: bool } {
         const p = &file.program;
         var decl = try union_decl.read(&p.zir, owner);
         const count = p.zir.getUnionDecl(owner).field_names.len;
@@ -44586,7 +44587,7 @@ const PointerLayout = struct {
                             record_pointer = record_pointer or r.hasBorrow(.scalar_pointer) or r.hasBorrow(.record_address) or r.hasBorrow(.context);
                         } else only_byte_views = false;
                     } else only_byte_views = false;
-                }
+                } else only_byte_views = false;
                 break :blk storage_layout;
             } else if (try variantPointerType(p, ref)) |ptr| blk: {
                 const storage_layout = (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
@@ -44615,6 +44616,7 @@ const PointerLayout = struct {
         try reached.appendSlice(s.arena, walk.reached.items);
         const abi = backend.target(s.files.abi, s.files.cpu);
         const shape = try payload.finish(&abi, true, count, if (explicit) |e| e.tag else null);
+        const read_only_bytes = borrows and only_byte_views;
         if (variants) |items| {
             const tagged = try arena.create(Program.Record.Tagged);
             tagged.* = .{
@@ -44625,7 +44627,7 @@ const PointerLayout = struct {
                 .variants = items,
                 .has_slice = borrows or borrowed_record,
                 .has_pointer = borrows,
-                .read_only_bytes = borrows and only_byte_views,
+                .read_only_bytes = read_only_bytes,
                 .relocatable = borrows and only_const_views,
                 .has_record_pointer = record_pointer,
                 .tag_offset = shape.tag_offset,
@@ -44633,7 +44635,7 @@ const PointerLayout = struct {
             };
             field.?.* = .{ .tagged = tagged };
         }
-        return shape;
+        return .{ .shape = shape, .read_only_bytes = read_only_bytes };
     }
 
     const BoundFactory = struct {
@@ -60155,10 +60157,11 @@ fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
 // descriptor. Nested tables and pointer-bearing variants need their own proof.
 fn tupleSliceRecord(s: *Sema, ty: *const Program.Record) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
-        .scalar, .tag => {},
+        .scalar, .tag, .optional => {},
         .slice => |view| if (view.elem != .scalar) return false,
         .record => |child| if (!try s.tupleSliceRecord(child)) return false,
-        .tagged => |tagged| if (tagged.has_slice or tagged.mayBorrowPointer()) return false,
+        .tagged => |tagged| if (!tagged.read_only_bytes and (tagged.has_slice or tagged.mayBorrowPointer())) return false,
+        .optional_storage => |opt| if (opt.view != .read_only_bytes) return false,
         .layout_only => {
             if (ty.factory != null or ty.reified != null) return false;
             const member = try PointerLayout.recordMember(s, ty, index);
