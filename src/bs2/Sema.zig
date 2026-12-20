@@ -66508,6 +66508,7 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
         .single, .descriptor_ptr => if (!direct) return false,
+        .record_pointer => |ptr| if (!direct or ptr.array_scalar == null or ptr.writable) return false,
         .slice => |view| if (view.elem != .scalar) return false,
         .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
         .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,

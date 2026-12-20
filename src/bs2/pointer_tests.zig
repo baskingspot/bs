@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record with a sibling length constant bounds an array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const H = struct {
+        \\    const size = 16;
+        \\    bytes: *const [size]u8,
+        \\    fn read(h: H) !u8 { return h.bytes[3]; }
+        \\};
+        \\export fn start() u8 {
+        \\    var bytes: [H.size]u8 = @splat(0);
+        \\    bytes[3] = 42;
+        \\    var h = H{ .bytes = &bytes };
+        \\    return h.read() catch 0;
+        \\}
+    , "start", 42);
+}
+
 test "pointer field stores can link caller records but cannot publish a callee local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

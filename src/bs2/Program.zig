@@ -1518,7 +1518,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             const len = try p.fieldDimension(value, array.lhs, resolver) orelse return null;
             break :blk .{ .array = .{ .elem = .{ .record_address = record }, .len = len } };
         } else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
-            if (array.mode != .value) return null;
+            if (array.mode != .value) {
+                if (f.fixed or f.default_body != null) return null;
+                break :blk .{ .record_pointer = .{
+                    .target = null,
+                    .array_len = try p.fieldDimension(value, array.len, resolver) orelse return null,
+                    .array_scalar = .{ .integer = intType(array.elem) catch return null },
+                    .writable = array.mode == .writable,
+                } };
+            }
             var leaf = array;
             var rows: ?u32 = null;
             if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
