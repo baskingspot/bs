@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record factory result joins runtime field types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn Identity(comptime T: type) type { return T; }
+        \\const Pair = struct { small: u8, large: u32 };
+        \\fn first(p: anytype) Identity(@TypeOf(p.small)) { return p.small; }
+        \\fn combine(p: anytype) Box(@TypeOf(p.small, p.large)) {
+        \\    return .{ .value = first(p) + p.large };
+        \\}
+        \\export fn start() u32 {
+        \\    return combine(Pair{ .small = 7, .large = 300 }).value;
+        \\}
+    , "start", 307);
+}
+
 test "comptime enum selects a callback passed alongside a named tuple of slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

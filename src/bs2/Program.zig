@@ -5701,6 +5701,8 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
             }
         };
         if (signature.result == .type_call and signature.wrapper != .optional and p.tag(signature.result.type_call.inst) == .call) {
+            // A hoisted parameter address needs the instantiated record layout.
+            if (p.tag(info.ret_ty_body[0]) == .ref) return signature;
             // A local method's siblings are visible to Sema, not to file lookup.
             if (context == null) {
                 const file_decl = p.decls.get(p.zir.nullTerminatedString(decl.name)) orelse return signature;

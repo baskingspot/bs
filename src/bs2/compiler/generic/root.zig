@@ -889,8 +889,15 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         for (body[0 .. body.len - 1]) |step| if (zir.instructions.items(.tag)[@backingInt(step)] != .int) return error.UnsupportedSignature;
         return .{ .ref = result };
     }
-    if (zir.instructions.items(.tag)[@backingInt(last)] == .call)
-        return .{ .type_call = try directCall(zir, body, result, params) };
+    if (zir.instructions.items(.tag)[@backingInt(last)] == .call) {
+        // AstGen hoists parameter addresses out of @TypeOf in call arguments.
+        var start: usize = 0;
+        while (zir.instructions.items(.tag)[@backingInt(body[start])] == .ref) : (start += 1) {
+            if (try direct(zir.instructions.items(.data)[@backingInt(body[start])].un_tok.operand, params) != .parameter)
+                return error.UnsupportedSignature;
+        }
+        return .{ .type_call = try directCall(zir, body[start..], result, params) };
+    }
     // Leave qualified names to the declaring file's resolver.
     if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .field_ptr_load) {
         for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {

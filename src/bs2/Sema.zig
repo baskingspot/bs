@@ -20534,7 +20534,7 @@ const NamedParams = struct {
             };
             try s.locals.putNoClobber(s.arena, i.toRef(), value);
         }
-        const ty = try s.typeQuery(query, &.{}, &.{});
+        const ty = try s.typeQuery(query, .{});
         if (ty != .type_value) return error.UnsupportedSignature;
         if (ty.type_value == .array) {
             if (field.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return error.UnsupportedDeclaration;
@@ -21271,6 +21271,11 @@ const NamedParams = struct {
             const body = call.argument(p.zir, i);
             if (body.len < 2) continue;
             const last = body[body.len - 2];
+            if (isTypeQuery(p, last) and (p.tag(last) == .extended or p.blockBody(last).len > 1)) {
+                const ty = try child.typeQuery(last, .{ .indices = call.params, .instance = instance });
+                try child.locals.put(child.arena, last.toRef(), ty);
+                continue;
+            }
             switch (p.tag(last)) {
                 .call => {
                     const inner = (try call.typeArgument(p.zir, i)).type_call;
@@ -21458,7 +21463,7 @@ const NamedParams = struct {
                 try child.locals.put(s.arena, param.inst.toRef(), try child.callbackLocal(param.inst, .{ .returned = arg.function }));
             };
             break :blk try child.infer(query.toRef(), 0, null);
-        } else try child.typeQuery(query, formals, instance);
+        } else try child.typeQuery(query, .{ .formals = formals, .instance = instance });
         if (ty == .record_type) return .{ .record = ty.record_type.record };
         if (ty != .type_value) return error.UnsupportedSignature;
         return valueResult(ty.type_value);
@@ -26428,7 +26433,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     if (try types.pointerOrOptionalType(ref, depth)) |ty| return .{ .type_value = ty };
     if (try s.pointerType(ref)) |info| return .{ .type_value = .{ .pointer = info } };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) {
-        return s.typeQuery(i, &.{}, &.{}) catch |err| {
+        return s.typeQuery(i, .{}) catch |err| {
             if (err == error.TypeMismatch and s.diagnostic == null and p.tag(i) == .extended) {
                 s.peerFailure(i) catch |failure| if (failure == error.OutOfMemory) return failure;
             }
@@ -32464,7 +32469,7 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.localAt(ref, depth)) |local| return local;
     const p = &s.file.program;
     if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .typeof_builtin) {
-        const ty = try s.typeQuery(i, &.{}, &.{});
+        const ty = try s.typeQuery(i, .{});
         return ty;
     };
     return null;
@@ -66940,7 +66945,11 @@ fn peerSpelling(s: *Sema, ty: Program.TypeValue) ![]const u8 {
     return s.typeSpelling(ty);
 }
 
-fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
+fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
+    formals: []const Program.generic.Parameter = &.{},
+    indices: ?[]const Inst.Index = null,
+    instance: []const Program.Argument = &.{},
+}) anyerror!Local {
     if (s.query_depth >= 64) return error.ExpressionTooDeep;
     s.query_depth += 1;
     defer s.query_depth -= 1;
@@ -66982,9 +66991,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
         return ty;
     };
-    for (formals, instance) |param, arg| {
+    const locals = s.locals.count();
+    defer if (inputs.instance.len != 0) s.locals.shrinkRetainingCapacity(locals);
+    for (inputs.instance, 0..) |arg, index| {
+        const inst = if (inputs.indices) |indices| indices[index] else inputs.formals[index].inst;
+        if (s.locals.contains(inst.toRef())) continue;
         const value: Local = switch (arg) {
-            .string => |str| if (param.isStringArgument()) try s.comptimeBytes(str.view()) else try s.inlineString(.{ .literal = str.view() }),
+            .string => |str| if (inputs.indices == null and inputs.formals[index].isStringArgument()) try s.comptimeBytes(str.view()) else try s.inlineString(.{ .literal = str.view() }),
             .literal => |n| .{ .integer = .{ .literal = n } },
             .value_arg => |v| try s.scalarBinding(v),
             // Like captureWord, give runtime inputs an unknown value in the
@@ -67005,7 +67018,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             } },
             else => continue,
         };
-        try s.locals.put(s.arena, param.inst.toRef(), value);
+        try s.locals.put(s.arena, inst.toRef(), value);
     }
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: ScalarPeers = .empty;
