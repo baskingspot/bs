@@ -1601,6 +1601,22 @@ test "namespace conditions skip undemanded boolean operands" {
     , "start", 42);
 }
 
+test "target switches evaluate calls in the selected member initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const builtin = @import("builtin");
+        \\fn scaled(n: usize) usize { return n * 3; }
+        \\const S = struct {
+        \\    const size = switch (builtin.os.tag) {
+        \\        .linux => scaled(@sizeOf(u32)) + scaled(10),
+        \\        else => @compileError("inactive"),
+        \\    };
+        \\};
+        \\export fn main() usize { return S.size; }
+    , "main", 42);
+}
+
 test "target switches require a builtin binding, valid labels and a valid selected result" {
     const binding = "const builtin = @import(\"builtin\");";
     const start = "const n: u8 = switch (builtin.os.tag) { .linux => 7, ";

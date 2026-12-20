@@ -3021,6 +3021,10 @@ fn initializerValue(s: *Sema, root: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(root) == .block) return s.initializerOperand(root.toRef());
     const block = p.zir.getSwitchBlock(root);
+    if (block.prong_infos.len != 0) {
+        const selected = try p.targetArm(s.files.platform(), root);
+        return s.initializerOperand(try p.scalarBody(selected));
+    }
     const sel = try switch_cases.selectFallback(block);
     // Even an unused key can have effects. Evaluate it exactly once.
     const key = try s.initializerOperand(block.main_operand);
@@ -10927,7 +10931,11 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 .add, .sub, .mul, .bit_and, .bit_or, .xor, .shl, .shr, .clz, .ctz, .pop_count, .optional_payload_safe => true,
                 else => Extrema.read(p, root) != null,
             };
-            const calls = if (!scan_operands) error_flow.isCall(p.tag(root)) and !target_query else for (bound.decl.value_body.?) |inst| {
+            const operands = if (scan_operands) bound.decl.value_body.? else if (p.tag(root) == .switch_block)
+                p.targetArm(s.files.platform(), root) catch &.{}
+            else
+                &.{};
+            const calls = if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
                 if (error_flow.isCall(p.tag(inst))) break true;
             } else false;
             const call_query = p.tag(root) == .typeof_builtin and
