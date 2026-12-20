@@ -2606,6 +2606,31 @@ test "fallible @This results resolve qualified field types in their defining fil
     }, "start", 42);
 }
 
+test "a mutable optional record returns through an error union without reading absent storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const KV = struct { key: u32, value: u32 };
+        \\const Other = struct { key: u32, value: u32 };
+        \\fn fetch(n: u8) error{Bad}!?
+    ;
+    const suffix =
+        \\ {
+        \\    if (n == 2) return error.Bad;
+        \\    var result: ?KV = null;
+        \\    if (n == 1) result = KV{ .key = 19, .value = 23 };
+        \\    return result;
+        \\}
+        \\fn check(n: u8) u32 {
+        \\    const entry = fetch(n) catch return 7;
+        \\    return if (entry) |e| e.key + e.value else 3;
+        \\}
+        \\export fn start() u32 { return check(0)*1000 + check(1)*10 + check(2); }
+    ;
+    try tests.checkSource(&s, prefix ++ "KV" ++ suffix, "start", 3427);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "start"));
+}
+
 test "recursive try forwards a record, null and distinct ranked failures" {
     var s = Session.init(gpa);
     defer s.deinit();

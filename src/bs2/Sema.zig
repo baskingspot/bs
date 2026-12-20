@@ -59668,24 +59668,31 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.recordPayload()) |ty| {
         if (result == .optional_record and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
-        if (result == .optional_record and !s.locals.contains(ref)) if (ref.toIndex()) |idx| {
+        const fallible_optional = result == .error_record and result.error_record.wrapper == .optional;
+        const optional = result == .optional_record or fallible_optional;
+        if (optional and !s.locals.contains(ref)) if (ref.toIndex()) |idx| {
             if (p.tag(idx) == .elem_ptr_load) try s.bindConst(ref, try s.lowerSubscript(idx, depth + 1));
+            if (p.tag(idx) == .load) if (s.locals.get(s.recordSource(ref))) |slot| {
+                if (slot == .optional_record_slot or slot == .optional_record_storage) try s.bindConst(ref, try s.infer(ref, depth + 1, null));
+            };
         };
-        if (result == .optional_record) if (s.locals.get(ref)) |value| if (value == .optional_record) {
+        if (optional) if (s.locals.get(ref)) |value| if (value == .optional_record) {
             const r = value.optional_record;
             if (!ty.sameType(r.ty)) return error.TypeMismatch;
             if (r.borrows_local) return error.UnsupportedBody;
             // A present result must live in the caller's slot. Never read a null payload.
             const absent = try s.optionalCompare(.eq, value);
-            if (absent == .known and absent.known) return s.endReturn(r.ptr);
-            if (absent == .runtime) {
-                const yes = try s.endArm(r.ptr);
-                try s.beginElse(absent.runtime);
+            if (absent == .known and !absent.known) {
                 try s.copyRecordFields(s.return_ptr.?, r);
-                return s.endReturn(try s.merge(absent.runtime, yes, try s.endArm(s.return_ptr.?), .qword));
+                return s.endAggregateReturn(result);
             }
+            const none = if (fallible_optional) try s.packPayload(try s.coerce(.{ .literal = 1 }, byte)) else r.ptr;
+            if (absent == .known) return s.endReturn(none);
+            const yes = try s.endArm(none);
+            try s.beginElse(absent.runtime);
             try s.copyRecordFields(s.return_ptr.?, r);
-            return s.endReturn(s.return_ptr.?);
+            const some = if (fallible_optional) try s.coerce(.{ .literal = 0 }, usize_type) else s.return_ptr.?;
+            return s.endReturn(try s.merge(absent.runtime, yes, try s.endArm(some), .qword));
         };
         if (result == .record and ref == .undef) {
             try s.poisonElement(s.return_ptr.?, .{ .record = ty });
