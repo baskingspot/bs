@@ -2692,6 +2692,29 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "factory captured array type keeps its default across independent edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Row(comptime bits: u16) type {
+        \\    const Item = @Int(.unsigned, bits);
+        \\    const Cells = [3]Item;
+        \\    return struct { cells: Cells = @splat(
+    ;
+    const middle = ") }; }\nexport fn start() usize { const R = Row(";
+    const tail =
+        \\);
+        \\    const a: R = .{};
+        \\    const b: R = .{ .cells = @splat(7) };
+        \\    return @as(usize, a.cells[2]) + b.cells[0] + @sizeOf(R);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "32" ++ middle ++ "8" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "32" ++ middle ++ "16" ++ tail, "start", 45);
+    try tests.checkSource(&s, head ++ "10" ++ middle ++ "16" ++ tail, "start", 23);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "256" ++ middle ++ "8" ++ tail, "start"));
+}
+
 test "factory constant calls a sibling with a captured width and local array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

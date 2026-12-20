@@ -6631,9 +6631,9 @@ pub const Factory = struct {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
                 }
+                if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
-                    if (arg.type_arg == .array) return arg.type_arg.array.asField();
                     if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .many) {
                         const ptr = arg.type_arg.pointer;
                         return .{ .many = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
