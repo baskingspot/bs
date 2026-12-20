@@ -11108,6 +11108,9 @@ const LayoutQuery = struct {
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) {
+            if (q.file == q.sema.file) if (q.sema.caller.enclosing) |scope| if (scope.factory) |factory| {
+                if (factory.capturedErrorRecord(p, ref)) |r| return .{ .error_record = r };
+            };
             if (q.file == q.sema.file) if (try q.sema.unionTarget(ref)) |target| {
                 if (target.ty != .error_record or target.ty.error_record.wrapper != .plain) return error.UnsupportedSignature;
                 const r = target.ty.error_record;
@@ -12553,6 +12556,12 @@ const LayoutQuery = struct {
                 if (try q.sema.fileFactoryRecord(ref)) |record| return q.recordLayout(record);
             }
             if (try q.sema.errorSetType(ref) != null) return error_shape;
+            if (q.file == q.sema.file) if (q.sema.caller.enclosing) |scope| if (scope.factory) |factory| {
+                if (factory.capturedErrorRecord(p, ref)) |r| {
+                    _ = try q.sema.observeRecord(r.payload);
+                    return .{ .layout = r.storage.layout, .bits = null };
+                }
+            };
             if (try q.sema.findLocal(ref)) |local| {
                 if (local == .tagged_type) return .{ .layout = local.tagged_type.storage.layout, .bits = null };
                 if (local == .union_type and local.union_type.bare) return .{ .layout = (try q.sema.unionStorage(local.union_type)).layout, .bits = null };
@@ -36451,6 +36460,10 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             .borrows_local = address.borrows_local,
         } };
     }
+    if (seq.elem == .error_record and use == .store) {
+        if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+        return .{ .field = .{ .ptr = try s.elementPtr(seq, index), .elem = seq.elem, .writable = true, .local = seq.local_storage } };
+    }
     if (seq.elem == .slice) {
         if (use == .borrow and underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
         var slot = try s.descriptorElement(seq, target.lhs, index);
@@ -46801,7 +46814,17 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
             break :blk s.runtimeOptionalVector(v, ptr, present);
         },
-        .error_record => return error.UnsupportedBody,
+        .error_record => |r| blk: {
+            // Slices can cross declarations that list the same errors in a
+            // different order. Store the ABI rank, not a field-local index.
+            const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = r.storage.error_offset } } });
+            break :blk .{ .fallible = .{
+                .ty = .{ .error_record = .{ .payload = r.payload, .errors = r.errors } },
+                .value = try s.intCast(.typed(error_int, bits), byte, false),
+                .result_ptr = try s.fieldPtr(ptr, r.storage.payload_offset),
+                .borrows_local = seq.local_storage,
+            } };
+        },
         .error_vector => |v| .{ .fallible = .{
             .ty = .{ .error_vector = .{ .payload = v.payload, .errors = v.errors } },
             .value = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = v.storage.error_offset } } }),
@@ -57280,6 +57303,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const index = addr.tuple_slice.index;
             return t.write(s, index, try s.tupleOperand(t.fields[index].ty, store.rhs, 0));
         }
+        if (addr == .field and addr.field.elem == .error_record) {
+            const elem = addr.field.elem.error_record;
+            const code = try s.failureCode(try s.infer(store.rhs, 0, null), elem.errors, .implicit);
+            const bits = try s.coerce(.typed(byte, code), error_int);
+            _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = addr.field.ptr, .offset = elem.storage.error_offset, .value = bits } } });
+            return;
+        }
         if (addr == .field and addr.field.elem == .record) {
             // Copy directly from a borrowed pointee, including inactive union
             // payloads and undefined array tails. Snapshot before overwriting.
@@ -58562,6 +58592,14 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
         if (call.binding == null) {
             inner.result_ptr = try s.stackSpace(call.ty.indirectLayout().?);
             try s.copyPresentPayload(inner.result_ptr.?, call, .shared);
+        }
+        if (call.ty == .error_record and call.ty.error_record.wrapper == .nested) {
+            // Only the low byte belongs to the outer call. Its success can
+            // still carry a failed element with no initialized record.
+            const r = call.ty.error_record.wrapper.nested;
+            inner.ty = .{ .error_record = .{ .payload = r.payload, .errors = r.errors } };
+            inner.value = try s.unpackPayload(call.value, .byte);
+            return s.bindConst(ref, .{ .fallible = inner });
         }
         inner.value = try s.unpackPayload(call.value, .qword);
         return s.bindConst(ref, .{ .optional_union = inner });
@@ -65470,7 +65508,7 @@ fn sequenceReturnMismatch(s: *Sema, result: Program.Result, call: Emitted, node:
 fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: Emitted) !void {
     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty) or enumeration != call.payload_enum) return error.TypeMismatch;
     if (result == .error_record) {
-        if (result.error_record.wrapper != call.ty.error_record.wrapper or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
+        if (!result.error_record.wrapper.same(call.ty.error_record.wrapper) or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
         if (call.recordValue().borrows_local) return error.UnsupportedBody;
     } else if (result == .error_vector) {
         if (!result.sameSequencePayload(call.ty)) return error.TypeMismatch;
@@ -66631,6 +66669,17 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.recordPayload()) |ty| {
         if (result == .optional_record and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+        if (result == .error_record and result.error_record.wrapper == .nested) {
+            const inner = result.error_record.wrapper.nested;
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .fallible) return error.TypeMismatch;
+            const call = value.fallible;
+            try checkStoredPayload(.{ .error_record = .{ .payload = ty, .errors = inner.errors } }, null, call);
+            const errors = call.ty.errors() orelse return error.UnsupportedSignature;
+            if (!errors.explicit().eql(inner.errors.explicit())) return error.TypeMismatch;
+            try s.copyPresentPayload(s.return_ptr.?, call, .shared);
+            return s.endReturn(try s.packPayload(call.value));
+        }
         const fallible_optional = result == .error_record and result.error_record.wrapper == .optional;
         const optional = result == .optional_record or fallible_optional;
         if (fallible_optional) if (s.locals.get(ref)) |value| if (value == .optional_union) {
@@ -76811,7 +76860,7 @@ fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call
         .optional_pointers = sig.optional_pointers,
     };
     if (sig.result.recordPayload()) |record| {
-        const wrapper: u64 = if (sig.result == .error_record) @backingInt(sig.result.error_record.wrapper) else 0;
+        const wrapper: u64 = if (sig.result == .error_record) @backingInt(std.meta.activeTag(sig.result.error_record.wrapper)) else 0;
         shape.records = @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(wrapper, record.file), record.name));
     }
     for (0..sig.count) |i| {

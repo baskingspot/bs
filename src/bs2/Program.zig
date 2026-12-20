@@ -4257,7 +4257,7 @@ pub const Result = union(enum) {
     error_wide: struct { payload: WidePayload, errors: ?ErrorSet },
     error_vector: struct { payload: Vector, errors: ?ErrorSet, optional: bool = false },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
-    error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: Wrapper = .plain },
+    error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: RecordWrapper = .plain },
     error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, wrapper: Wrapper },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet, optional: bool = false },
 
@@ -4274,6 +4274,17 @@ pub const Result = union(enum) {
     };
 
     const Wrapper = enum { plain, optional, optional_union };
+    const RecordWrapper = union(enum) {
+        plain,
+        optional,
+        optional_union,
+        nested: *const Element.ErrorRecord,
+
+        pub fn same(a: RecordWrapper, b: RecordWrapper) bool {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return a != .nested or a.nested.errors.explicit().eql(b.nested.errors.explicit());
+        }
+    };
     const ErrorScalar = struct {
         payload: Scalar,
         errors: ?ErrorSet,
@@ -4537,7 +4548,7 @@ pub const Result = union(enum) {
         if (a == .error_wide and !std.meta.eql(a.error_wide.payload, b.error_wide.payload)) return false;
         if ((a == .error_vector or a == .error_array) and !a.sameSequencePayload(b)) return false;
         if (a == .array) return a.array.same(b.array);
-        if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
+        if (a == .error_record and !a.error_record.wrapper.same(b.error_record.wrapper)) return false;
         if (a == .error_tagged and a.error_tagged.optional != b.error_tagged.optional) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
@@ -6788,6 +6799,12 @@ pub const Factory = struct {
             if (!x.sameCapture(y)) return false;
         }
         return true;
+    }
+
+    pub fn capturedErrorRecord(f: *const Factory, p: *const Program, ref: Inst.Ref) ?*const Element.ErrorRecord {
+        const slot = generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
+        const arg = f.capture(p, slot) catch return null;
+        return if (arg == .explicit_error_record) arg.explicit_error_record.elem else null;
     }
 
     pub fn capture(f: *const Factory, p: *const Program, slot: u16) !Argument {
@@ -9786,6 +9803,8 @@ fn arrayScalarRef(p: *const Program, ref: Inst.Ref, resolver: anytype) !Inst.Ref
 }
 
 fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
+    if (context) |c| if (c.factory.capturedErrorRecord(p, ref)) |inner|
+        return .{ .error_record = .{ .payload = inner.payload, .errors = set, .wrapper = .{ .nested = inner } } };
     if (try p.taggedResult(ref, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
     const payload = try p.namedResult(ref, .fallible, resolver, context) orelse return null;
     return switch (payload) {

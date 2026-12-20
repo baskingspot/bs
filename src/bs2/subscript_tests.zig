@@ -90,6 +90,56 @@ test "factory slice parameters preserve the error set and record payload" {
     }
 }
 
+test "a factory returns a captured error union through a second error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Entry = struct { word: u64 };
+        \\const Closed = error{Closed};
+        \\const Canceled = error{Canceled};
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        mode: u8,
+        \\        fn get(q: *@This(), items: []Elem) (Closed || Canceled)!void {
+        \\            if (q.mode == 1) return error.Closed;
+        \\            if (q.mode == 2) {
+        \\                items[0] = error.Busy;
+        \\                return;
+        \\            }
+        \\            const bytes: []u8 = @ptrCast(items);
+        \\            if (bytes.len != @sizeOf(Elem)) unreachable;
+        \\            @memset(bytes, 0);
+        \\            bytes[0] = 42;
+        \\        }
+        \\        fn getOne(q: *@This()) (Closed || Canceled)!Elem {
+        \\            var buf: [1]Elem = undefined;
+        \\            try q.get(&buf);
+        \\            return buf[0];
+        \\        }
+        \\    };
+        \\}
+        \\fn read(mode: u8) u64 {
+        \\    var q = Queue(error{Busy, Absent}!Entry){ .mode = mode };
+        \\    if (q.getOne()) |result| {
+        \\        if (result) |entry| return entry.word else |err| return if (err == error.Busy) 7 else 8;
+        \\    } else |err| return if (err == error.Closed) 11 else 12;
+        \\}
+        \\export fn start() u64 {
+        \\    if (read(1) != 11 or read(2) != 7) return 1;
+        \\    return read(0);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    for ([_][2][]const u8{
+        .{ "items: []Elem", "items: []const Elem" },
+        .{ "items[0] = error.Busy", "items[0] = error.Closed" },
+    }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, gpa, source ++ "\x00", edit[0], edit[1]);
+        defer gpa.free(bad);
+        try testing.expectError(error.TypeMismatch, s.begin(bad[0 .. bad.len - 1 :0], "start"));
+    }
+}
+
 test "a method lends an array of sibling records to a slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
