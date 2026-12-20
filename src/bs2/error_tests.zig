@@ -107,6 +107,52 @@ test "forwarded fallible optional records run the presence branch" {
     , "start", 42);
 }
 
+test "labeled catch switch arm joins its value and its assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u32) error{Bad, Large}!u32 {
+        \\    if (n > 9) return error.Large;
+        \\    return n;
+        \\}
+        \\fn read(n: u32) u32 {
+        \\    var count: u32 = 1;
+        \\    const value = get(n) catch |err| switch (err) {
+        \\        error.Bad => unreachable,
+        \\        error.Large => fallback: {
+        \\            count += 2;
+        \\            break :fallback 7;
+        \\        },
+        \\    };
+        \\    return count * 10 + value;
+        \\}
+        \\export fn start() u32 {
+        \\    if (read(4) != 14 or read(11) != 37) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a wider catch switch recovery sets the joined integer width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(ok: bool) error{Missing}!u8 {
+        \\    if (!ok) return error.Missing;
+        \\    return 255;
+        \\}
+        \\fn read(ok: bool) u32 {
+        \\    const value = get(ok) catch |err| switch (err) {
+        \\        error.Missing => fallback: {
+        \\            break :fallback @as(u32, 700);
+        \\        },
+        \\    };
+        \\    return value;
+        \\}
+        \\export fn start() u32 { return read(false) - read(true); }
+    , "start", 445);
+}
+
 test "a captured catch return leaves the destination untouched on error" {
     var s = Session.init(gpa);
     defer s.deinit();

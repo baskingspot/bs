@@ -57700,6 +57700,20 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
         return false;
     }
     sw.cases = values[0..count];
+    // After terminal errors leave, a single recovery is an ordinary catch.
+    // Join its assignments with the success path along with the payload.
+    if (count == 1 and payload == ref and call.ty == .error_scalar and call.ty.error_scalar.payload == .integer and !call.nominalPayload()) {
+        if (s.armOperand(sw.fallback.result).toIndex()) |i| if (p.tag(i) == .block) {
+            var buf: [2]Ast.Node.Index = undefined;
+            if (p.tree.blockStatements(&buf, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |stmts| {
+                const failed: Edge = .{ .runtime = try s.catchDefault(key.value, sw.cases) };
+                try s.bindSwitchCapture(key, sw, sw.fallback);
+                const value = try s.catchRecovery(failed, .{ .ref = ref, .call = call.* }, i, stmts, result, depth);
+                try s.bindConst(ref, value);
+                return false;
+            }
+        };
+    }
     if (null_join) {
         // Run each recovery's statements on its own edge, including the
         // last live case promoted to the default.
@@ -58390,7 +58404,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
 // Only the failure edge executes the labeled block. Join its writes and
 // its break value together, reading the call's payload only on success.
 fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: Inst.Index, stmts: []const Ast.Node.Index, result: Program.Result, depth: u32) !Local {
-    const ty = payload.call.ty.error_scalar.payload;
+    var ty = payload.call.ty.error_scalar.payload;
     const incoming = s.variables;
     const pending = s.early_returns.items.len;
     const recovered = blk: {
@@ -58400,6 +58414,8 @@ fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: In
         const outer = s.variables.count();
         defer s.variables.shrinkRetainingCapacity(outer);
         const value = try s.valueBlock(block, stmts, result, depth) orelse return error.UnsupportedBody;
+        if (ty == .integer and value == .integer and value.integer == .value)
+            ty = .{ .integer = try ty.integer.peer(value.integer.value.ty) };
         break :blk try s.payloadBits(try Program.Payload.fromScalar(ty), value);
     };
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
