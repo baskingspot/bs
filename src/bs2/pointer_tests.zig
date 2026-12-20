@@ -15887,6 +15887,29 @@ test "whole-record stores preserve a sibling union's pointer and tag across call
     try tests.checkSource(&s, head ++ " *" ++ body, "start", 60);
 }
 
+test "many byte pointers can address records with mutable record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: usize };
+        \\const Entry = struct { key: usize, item: *Item };
+        \\fn view(bytes: [*]
+    ;
+    const body =
+        \\ u8, n: usize) []Entry {
+        \\    const entries: [*]Entry = @ptrCast(bytes);
+        \\    return entries[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [32]u8 align(8) = undefined;
+        \\    return view(&buf, 2).len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(8)" ++ body, "start", 2);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(8) const" ++ body, "start"));
+}
+
 test "publishing an aligned record view preserves access and rejects local bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

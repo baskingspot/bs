@@ -2348,7 +2348,10 @@ pub const Record = struct {
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,
                 .relocate => if (!ptr.optional or ptr.writable) return false,
-                .many => if (ptr.writable or ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false,
+                .many => {
+                    if (ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false;
+                    found = true;
+                },
             },
             .array_storage => |a| {
                 if (use != .many or a.copy != .byte_views) return false;
