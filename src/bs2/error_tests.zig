@@ -135,6 +135,37 @@ test "comptime catch in assertion preserves a partial array between calls" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a slice assignment runs a captured rollback only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn copy(n: *u8) error{Full}![]const u8 {
+        \\    n.* += 1;
+        \\    if (n.* == 2) return error.Full;
+        \\    return "new";
+        \\}
+        \\fn insert(n: *u8) error{Full}!u8 {
+        \\    var items = [_][]const u8{ "a" };
+        \\    if (n.* < 2) {
+        \\        items[0] = copy(n) catch |err| {
+        \\            if (items[0].len == 1 and items[0][0] == 'a') n.* += 10;
+        \\            return err;
+        \\        };
+        \\    }
+        \\    return items[0][2];
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const last = insert(&n) catch return 1;
+        \\    if (n != 1 or last != 'w') return 2;
+        \\    return insert(&n) catch |err| {
+        \\        if (err != error.Full or n != 12) return 3;
+        \\        return 42;
+        \\    };
+        \\}
+    , "start", 42);
+}
+
 test "a fallible receiver updates an indirect slice only after success" {
     var s = Session.init(gpa);
     defer s.deinit();

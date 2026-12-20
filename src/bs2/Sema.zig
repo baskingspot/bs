@@ -61916,8 +61916,11 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     if (unwrap.capture) {
         var body = branch_data.no;
         if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
-        if (s.returnGuard(block.toRef()) == null) {
-            if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
+        // A block can run rollback statements before returning. valueExit
+        // lowers the whole handler; only the success arm supplies a value.
+        const last = p.tag(body[body.len - 1]);
+        if (s.returnGuard(block.toRef()) == null and last != .ret_node and last != .ret_err_value and last != .ret_load) {
+            if (s.evaluation.depth == 0 or unwrap.source != .call or last != .compile_error) return error.UnsupportedExpression;
             if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
         }
         const code = body[0];
