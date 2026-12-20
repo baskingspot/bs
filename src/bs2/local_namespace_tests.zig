@@ -1080,6 +1080,26 @@ test "runtime parameter captures fail only when the method or fields are demande
     try testing.expectEqual(0, field.notes.len);
 }
 
+test "local methods rebind imported record constants but cannot capture runtime loads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    const a = api.answer;
+        \\    const S = struct { fn get() u8 { return a.n; } };
+        \\    return S.get();
+        \\}
+    };
+    const head = "pub const Answer = struct { n: u8 }; pub ";
+    var api: Session.Source = .{ .path = "api.zig", .bytes = head ++ "const answer: Answer = .{ .n = 42 };" };
+    try tests.checkFiles(&s, &.{ root, api }, "start", 42);
+    api.bytes = head ++ "var answer: Answer = .{ .n = 42 };";
+    try testing.expectError(error.UnsupportedCapture, s.beginFiles(&.{ root, api }, "start"));
+    api.bytes = head ++ "const answer: Answer = .{ .n = 19 };";
+    try tests.checkFiles(&s, &.{ root, api }, "start", 19);
+}
+
 test "local methods capture folded constants but not runtime values" {
     var s = Session.init(gpa);
     defer s.deinit();

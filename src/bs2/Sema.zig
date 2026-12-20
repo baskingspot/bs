@@ -3792,7 +3792,18 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
             .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
-            .fixed => if (s.caller.decl.kind == .@"var") error.UnsupportedExpression else error.UnsupportedCapture,
+            .fixed => blk: {
+                if (s.caller.decl.kind == .@"var") return error.UnsupportedExpression;
+                // Reconstruct an imported constant in the method's IR. The
+                // enclosing function's materialized record dies with its frame.
+                if (p.tag(binding.param) != .field_ptr_load) return error.UnsupportedCapture;
+                var fields: [names.max_fields][]const u8 = undefined;
+                const path = names.read(&p.zir, binding.param.toRef(), null, &fields) catch return error.UnsupportedCapture;
+                var walk: ScalarWalk = .{};
+                const bound = try s.importedDecl(path, &walk.reached) orelse return error.UnsupportedCapture;
+                if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const") return error.UnsupportedCapture;
+                break :blk try s.recordConstant(bound, &walk) orelse error.UnsupportedCapture;
+            },
             else => error.UnsupportedCapture,
         };
     }
