@@ -57,6 +57,22 @@ test "aligned byte offset returns a pointer to a fixed array" {
     , "start", 42);
 }
 
+test "const record pointers in arguments borrow a mutable local without copying it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const View = struct { item: *const Item };
+        \\fn read(v: View) u8 { return v.item.n; }
+        \\export fn start() u8 {
+        \\    var item: Item = .{ .n = 12 };
+        \\    const v: View = .{ .item = &item };
+        \\    item.n = 42;
+        \\    return read(v);
+        \\}
+    , "start", 42);
+}
+
 test "publishing a nested counter does not publish the neighboring slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -7640,6 +7656,20 @@ test "factory pointer loads and stores check specialization, const and local lif
     try testing.expectEqual(77, try mem.load(ptr, 8));
     try testing.expectEqual(42, try mem.load(old, 4));
     try testing.expectEqual(17, try mem.load(value, 4));
+    s.cancel();
+
+    files[0].bytes =
+        \\const cells = @import("cell.zig");
+        \\const M = struct { guard: u32, slot: *cells.Cell(u32) };
+        \\export fn start() u8 {
+        \\    var x: cells.Cell(u32) = .init(35);
+        \\    const m: M = .{ .guard = 4, .slot = &x };
+        \\    const slot = m.slot;
+        \\    _ = slot.bump(3);
+        \\    return @intCast(x.raw + m.guard);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "atomic loads of optional pointers rebind named and opaque children across edits" {

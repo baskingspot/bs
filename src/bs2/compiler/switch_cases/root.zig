@@ -1334,9 +1334,23 @@ const Reader = struct {
             };
         }
         var result_arm: Arm = .init(body, value, index);
+        // The counter store belongs to an inline for expression. Sema decodes
+        // the loop when it follows the arm result, including its inputs.
+        var start: usize = 0;
+        var end = body.len - 1;
+        const tags = r.zir.instructions.items(.tag);
+        if (body.len >= 5 and tags[@backingInt(body[0])] == .alloc_comptime_mut and tags[@backingInt(body[1])] == .store_node and
+            tags[@backingInt(body[end - 2])] == .for_len and tags[@backingInt(body[end - 1])] == .block_inline and body[end - 1].toRef() == value)
+        {
+            const data = r.zir.instructions.items(.data);
+            const store = r.zir.extraData(Inst.Bin, data[@backingInt(body[1])].pl_node.payload_index).data;
+            if (data[@backingInt(body[0])].un_node.operand != .usize_type or store.lhs != body[0].toRef() or store.rhs != .zero_usize) return error.UnsupportedExpression;
+            start = 2;
+            end -= 2;
+        }
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
-        for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+        for (body[start..end], start + 1..) |i, next| switch (tags[@backingInt(i)]) {
             .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!exits) return error.UnsupportedExpression,
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,

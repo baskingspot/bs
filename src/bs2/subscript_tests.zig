@@ -124,6 +124,29 @@ test "mutable and const slice parameters resolve imported integer aliases" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "tuple borrows a returned record slice from its enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    const Item = struct { n: u8 };
+        \\    const View = struct { items: []const Item };
+        \\    fn view(self: *const Box) View { return .{ .items = self.items }; }
+        \\};
+        \\fn sum(args: anytype) u8 {
+        \\    var result: u8 = 0;
+        \\    for (args[0].items) |item| result += item.n;
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]Box.Item{ .{ .n = 13 }, .{ .n = 29 } };
+        \\    const box: Box = .{ .items = &items };
+        \\    return sum(.{box.view()});
+        \\}
+    , "start", 42);
+}
+
 test "imported extern record array literals initialize packed fields and defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1287,6 +1310,25 @@ test "record slice initializers resolve sibling types in the declaring record" {
     const tail = " = undefined; return count(.{ .fields = &storage }); }";
     try tests.checkSource(&s, source ++ "Attr" ++ tail, "start", 3);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
+}
+
+test "a returned view resolves its slice element in the enclosing record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    items: []const Item,
+        \\    const Item = struct { n: u32 };
+        \\    const View = struct { items: []const Item };
+        \\    fn view(self: *const Box) View { return .{ .items = self.items }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var items: [3]Box.Item = undefined;
+        \\    const box: Box = .{ .items = &items };
+        \\    const v = box.view();
+        \\    return @intCast(v.items.len);
+        \\}
+    , "start", 3);
 }
 
 test "iteration reads a record slice through a fallible pointer result" {

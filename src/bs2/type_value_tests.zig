@@ -52,6 +52,74 @@ test "conditional union field initializer binds the optional payload only when p
     , "start", 42);
 }
 
+test "comptime returns capture reflected pointer types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(T: type) bool { comptime return isConst(T); }
+        \\fn isConst(T: type) bool { return @typeInfo(T).pointer.attrs.@"const"; }
+        \\export fn start() u8 {
+        \\    if (!comptime check(*const ?[*c]u8)) return 1;
+        \\    if (comptime check(*?[*c]u8)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "tuple field types preserve explicit error sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matches(T: type, E: type) bool {
+        \\    for (@typeInfo(T).@"struct".field_types) |F| return F == E;
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!comptime matches(struct { error{A, B} }, error{B, A})) return 1;
+        \\    if (comptime matches(struct { error{A} }, error{B})) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "record field types preserve many and C pointer identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matches(T: type, P: type) bool {
+        \\    for (@typeInfo(T).@"struct".field_types) |F| return F == P;
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!comptime matches(struct { f: [*]u8 }, [*]u8)) return 1;
+        \\    if (!comptime matches(struct { f: [*c]const u16 }, [*c]const u16)) return 2;
+        \\    if (comptime matches(struct { f: [*]u8 }, [*]const u8)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "implicit comptime type slices accept literals and preserve order when extended" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(T: type, visited: []const type) bool {
+        \\    for (visited) |V| if (T == V) return false;
+        \\    const more = visited ++ .{T};
+        \\    return verify(more);
+        \\}
+        \\fn verify(xs: []const type) bool {
+        \\    return xs.len == 2 and xs[0] == u16 and xs[1] == u8;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime check(u8, &.{})) return 1;
+        \\    if (comptime check(u16, &.{u8})) return 2;
+        \\    if (!comptime check(u8, &.{u16})) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "empty literals resolve @This aliases in their declaring structs" {
     var s = Session.init(gpa);
     defer s.deinit();

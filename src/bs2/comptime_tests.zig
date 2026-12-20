@@ -222,6 +222,18 @@ test "comptime variables retain the extended float type and round on assignment"
     , "start", 42);
 }
 
+test "bare comptime return exits a specialized function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn wide(T: type) bool { comptime return @sizeOf(T) > 1; }
+        \\export fn start() u8 {
+        \\    if (!(comptime wide(u32)) or (comptime wide(u8))) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "undefined consumers blame the call, tag operand or explicit discriminant" {
     var s = Session.init(gpa);
     defer s.deinit();

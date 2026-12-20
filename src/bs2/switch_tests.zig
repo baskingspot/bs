@@ -442,6 +442,31 @@ test "comptime slice literals give constructor calls the record element type" {
     , "start", 517);
 }
 
+test "a selected type switch returns an inline loop's break or fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn containsPointer(T: type) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => true,
+        \\        .optional => |o| containsPointer(o.child),
+        \\        .array => |a| return a.len > 0 and containsPointer(a.child),
+        \\        .@"union" => |info| inline for (info.field_types) |F| {
+        \\            if (containsPointer(F)) break true;
+        \\        } else false,
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (containsPointer(union(enum) { a: u8, b: u16 })) return 1;
+        \\    if (!containsPointer(union { a: u8, b: []const u8 })) return 2;
+        \\    if (containsPointer([0][]u8) or !containsPointer([2][]u8)) return 3;
+        \\    if (!containsPointer(*struct { u8, u8 }) or !containsPointer(?[]u8)) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a selected type switch block can return a scalar from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

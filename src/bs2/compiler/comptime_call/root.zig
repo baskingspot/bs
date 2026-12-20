@@ -347,6 +347,7 @@ pub fn ifStatement(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index)
 
 pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, returns: ?*bool) error{UnsupportedBody}![]const Inst.Index {
     const body = try checkedBody(tree, zir, node, block, null, returns);
+    if (zir.instructions.items(.tag)[@backingInt(body[body.len - 1])] == .ret_node) return body;
     if (zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand != .void_value) return error.UnsupportedBody;
     return body[0 .. body.len - 1];
 }
@@ -358,7 +359,10 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     const body = zir.bodySlice(extra.end, extra.data.body_len);
     if (extra.data.reason != .comptime_keyword or body.len == 0) return error.UnsupportedBody;
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (end.tag != .break_inline or
+    // A bare `comptime return` exits directly, without a trailing break.
+    if (end.tag == .ret_node) {
+        if (returns == null or tree.nodeTag(node) != .@"comptime" or tree.nodeTag(tree.nodeData(node).node) != .@"return") return error.UnsupportedBody;
+    } else if (end.tag != .break_inline or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     // Only a statement wrapper with a return destination may select a
     // function exit. Its result cannot also encode a try failure site.

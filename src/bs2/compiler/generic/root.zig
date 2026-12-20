@@ -315,6 +315,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             .ty = ty,
         };
         if (ty == .ref and comptimeOnly(zir, ty.ref)) buf[i].is_comptime = true;
+        if (ty == .slice and ty.slice.elem == .type_type and !ty.slice.writable) buf[i].is_comptime = true;
     }
     errdefer site.* = .result;
     const body = info.ret_ty_body;

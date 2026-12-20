@@ -566,6 +566,14 @@ test "a record field uses the nested layout of an imported factory alias across 
         },
     };
     try tests.checkFiles(&s, &files, "start", 32);
+    files[1].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { a: u8, b: u16, c: u32, d: u64 };
+        \\view: lib.Table(Row).Slice,
+        \\offset: usize,
+        \\pub fn init() @This() { return .{ .view = undefined, .offset = 30 }; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 34);
     files[1].bytes = state ++ "const Row = struct { a: u8, b: u16, c: u32, comptime { if (@sizeOf(u8) != 1) unreachable; } };";
     try tests.checkFiles(&s, &files, "start", 33);
     files[1].bytes = state ++ "const Row = struct { data: Data, const Index = enum(u32) { _ }; const Data = union { i: Index, pair: struct { Index, Index } }; };";

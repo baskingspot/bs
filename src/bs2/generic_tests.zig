@@ -355,6 +355,21 @@ test "inline field type switches select enum and integer projections" {
     , "start", 42);
 }
 
+test "generic single pointers preserve bool and float pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(T: type, dst: *T, value: T) void { dst.* = value; }
+        \\export fn start() u8 {
+        \\    var b = false;
+        \\    var f: f32 = 0;
+        \\    set(bool, &b, true);
+        \\    set(f32, &f, 3.5);
+        \\    return if (b and f == 3.5) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -9682,6 +9697,23 @@ test "forwarded factory pointees bind the defining namespace and null capture" {
     };
     try tests.checkFiles(&s, &files, "start", 51);
     files[0].bytes = root ++ "lib.Item" ++ end;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+
+    const holder =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { value: u32, name: ?[]const u8 };
+        \\fn List(comptime T: type) type { return lib.Make(T, null); }
+        \\fn read(h: Holder) u8 { return h.guard; }
+        \\export fn start() u8 {
+        \\    var buf: [2]Item = undefined;
+        \\    var list = List(Item).init(&buf);
+        \\    return read(.{ .list = &list, .guard = 42 });
+        \\}
+        \\const Holder = struct { guard: u8, list: *List(
+    ;
+    files[0].bytes = holder ++ "Item) };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = holder ++ "lib.Item) };";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 
     const field =

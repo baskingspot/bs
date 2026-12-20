@@ -751,7 +751,11 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     switch (try names.lookup(&p.zir, &p.decls, .{ .owner = container, .scope = .local }, name)) {
                         .sibling => |member| _ = try p.recordDecl(p.zir.getDeclaration(member)),
                         .file => |index| _ = try p.recordDecl(p.decls.values()[index]),
-                        .missing => return error.UnsupportedSignature,
+                        .missing => {
+                            const outer = try namespace.lexicalScope(&p.zir, &p.decls, container, .decl(name)) orelse return error.UnsupportedSignature;
+                            const member = (try namespace.siblingDecl(&p.zir, outer, .decl(name))).?;
+                            _ = try p.recordDecl(p.zir.getDeclaration(member));
+                        },
                     }
                     target = .decl(name);
                 }
@@ -4439,6 +4443,7 @@ pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     // Tuple fields keep their nominal identity within this file revision.
     tuple_enum: *const Enum,
+    tuple_error_set: error_sets.Set,
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment },
     optional_comptime_int,
@@ -4526,7 +4531,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .tuple_enum, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -4572,7 +4577,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide, .optional_many => error.UnsupportedSignature,
-            .tuple_enum, .tuple_record, .tuple_pointer, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector => unreachable,
+            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector => unreachable,
         };
     }
 
@@ -4595,7 +4600,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .tuple_enum, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -5481,7 +5486,9 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                     const i = ref.toIndex() orelse continue;
                     if (p.tag(i) != .ptr_type) continue;
                     const ptr = p.data(i).ptr_type;
-                    if (ptr.size != .slice or p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != .comptime_int_type) continue;
+                    if (ptr.size != .slice) continue;
+                    const elem = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+                    if (elem != .comptime_int_type and elem != .type_type) continue;
                 }
             }
         }
@@ -7776,7 +7783,7 @@ pub const Signature = struct {
                 if (arg_type.type_arg != .ref) return error.UnsupportedSignature;
                 break :blk arg_type.type_arg.ref;
             };
-            sig.scalars[index] = .{ .integer = try intType(child) };
+            sig.scalars[index] = if (ptr.many) .{ .integer = try intType(child) } else try Scalar.fromElementRef(child);
             if (ptr.many_sentinel) |source| {
                 const bits = if (source == .parameter) blk: {
                     const end = sig.instance[source.parameter];
@@ -8202,26 +8209,26 @@ pub const Signature = struct {
             }
             return;
         }
-        const result_ptr = sig.boundPointer(spec.result);
-        if (spec.optional_payload and spec.result == .parameter and result_ptr == null) {
-            const ty = sig.boundType(p, spec.result) orelse return error.UnsupportedSignature;
+        if (spec.wrapper == .fallible and spec.result == .parameter) payload: {
+            const ty = sig.boundType(p, spec.result) orelse break :payload;
             switch (ty) {
                 .vector => |v| {
                     sig.result = try Result.errorVector(v, set);
-                    sig.result.error_vector.optional = true;
+                    sig.result.error_vector.optional = spec.optional_payload;
                 },
                 .array => |a| {
                     if (a.sentinel != null) return error.UnsupportedSignature;
                     sig.result = .{ .error_array = .{
                         .payload = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len },
                         .errors = set,
-                        .wrapper = .optional,
+                        .wrapper = if (spec.optional_payload) .optional else .plain,
                     } };
                 },
-                else => return error.UnsupportedSignature,
+                else => break :payload,
             }
             return;
         }
+        const result_ptr = sig.boundPointer(spec.result);
         if (spec.result == .type_call or result_ptr != null) {
             const payload: Result = if (spec.result == .type_call) blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -8254,6 +8261,7 @@ pub const Signature = struct {
             };
             return;
         }
+        if (spec.optional_payload and spec.result == .parameter) return error.UnsupportedSignature;
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
             if (spec.optional_payload) return error.UnsupportedSignature;
             const payload = try resolver.enumResult(e, spec.wrapper == .optional);
@@ -8354,7 +8362,7 @@ pub const Signature = struct {
         }
         sig.result = switch (spec.wrapper) {
             .plain => .{ .scalar = ty },
-            .fallible => try Result.errorScalar(ty, set),
+            .fallible => .{ .error_scalar = .{ .payload = ty, .errors = set } },
             .optional => .{ .scalar = .{ .optional = try Payload.fromScalar(ty) } },
         };
     }

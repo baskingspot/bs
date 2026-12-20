@@ -293,6 +293,24 @@ test "mutable locals use the imported switch-selected enum" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "generic fallible enum preserves explicit tags and errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 9, b = 42 };
+        \\fn read(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    return .b;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = read(E, false) catch return 1;
+        \\    if (v != E.b) return 2;
+        \\    _ = read(E, true) catch return @intFromEnum(v);
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "enum method on a union payload in a record" {
     var s = Session.init(gpa);
     defer s.deinit();
