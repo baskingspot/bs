@@ -59198,36 +59198,21 @@ const CallArguments = struct {
         return @intCast(a.local_bytes.findFirstSet().?);
     }
 
-    // Prove the only local address cannot reach the by-value context.
-    // It can be the writable record itself or a slice beside a nonlocal
-    // receiver. A static byte literal needs no loan.
     fn addressLoan(a: *CallArguments, s: *const Sema, destinations: call_borrow.Inputs, result: ?ir.Ref) ?u8 {
         if (s.in_loop or a.local.table or a.local_scalar or a.receiver_address_only) return null;
-        if (destinations.count() != 1 or a.records.items.len != 2) return null;
-        const dest: u8 = @intCast(destinations.findFirstSet().?);
+        if (a.records.items.len != 2) return null;
         const receiver = a.records.items[0];
         const handle = a.records.items[1];
-        if (receiver.local or handle.local or handle.writable or handle.value_slot != dest) return null;
-        const slot = if (receiver.local_address) blk: {
-            if (result != null or !receiver.owned or !receiver.writable or (receiver.ty orelse return null).publishesBorrow()) return null;
-            if (s.values.items[a.inputs[dest]].kind != .parameter) return null;
-            break :blk receiver.address_slot orelse return null;
-        } else blk: {
-            if (!a.local.data) return null;
-            const slots = a.read_only_bytes.intersectWith(a.local_bytes).unionWith(a.union_literals);
-            if (slots.count() != 1) return null;
-            break :blk slots.findFirstSet().?;
-        };
-        if (s.values.items[a.inputs[slot]].kind != .alloc) return null;
-        for (a.words(), 0..) |word, i| {
-            if (i == slot or i == dest or word == result) continue;
-            switch (s.values.items[word].kind) {
-                .constant, .parameter => {},
-                .data => if (!a.read_only_bytes.isSet(i)) return null,
-                else => return null,
-            }
-        }
-        return @intCast(slot);
+        if (receiver.local or handle.local or handle.writable) return null;
+        const dest = handle.value_slot orelse return null;
+        const source: call_borrow.AddressSource = if (receiver.local_address) blk: {
+            if (!receiver.owned or !receiver.writable or (receiver.ty orelse return null).publishesBorrow()) return null;
+            break :blk .{ .receiver = receiver.address_slot orelse return null };
+        } else if (a.local.data)
+            .{ .bytes = .{ .local = a.local_bytes, .literals = a.union_literals } }
+        else
+            return null;
+        return source.loan(s.values.items, a.words(), dest, destinations, a.read_only_bytes, result);
     }
 
     // One borrowed receiver and ordinary byte slices. An incoming pointer

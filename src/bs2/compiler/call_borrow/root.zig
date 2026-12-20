@@ -448,6 +448,98 @@ pub fn resultOrigin(f: ir.Function, output: ?ir.Ref, bindings: anytype) Origin {
     };
 }
 
+// A writable receiver can lend its own storage only beside an incoming
+// context. With an external receiver the loan covers a single byte address.
+pub const AddressSource = union(enum) {
+    receiver: u8,
+    bytes: struct { local: Inputs, literals: Inputs },
+
+    pub fn loan(source: AddressSource, values: []const ir.Value, args: []const ir.Ref, context: u8, destinations: Inputs, read_only: Inputs, result: ?ir.Ref) ?u8 {
+        if (destinations.count() != 1 or !destinations.isSet(context)) return null;
+        const slot = switch (source) {
+            .receiver => |slot| blk: {
+                if (result != null or values[args[context]].kind != .parameter) return null;
+                break :blk slot;
+            },
+            .bytes => |bytes| blk: {
+                const candidates = read_only.intersectWith(bytes.local).unionWith(bytes.literals);
+                if (candidates.count() != 1) return null;
+                break :blk candidates.findFirstSet().?;
+            },
+        };
+        if (values[args[slot]].kind != .alloc) return null;
+        // Exempt the argument slot, not its aliases. Only the hidden
+        // result is identified by its value rather than its position.
+        for (args, 0..) |word, i| {
+            if (i == slot or i == context or word == result) continue;
+            switch (values[word].kind) {
+                .constant, .parameter => {},
+                .data => if (!read_only.isSet(i)) return null,
+                else => return null,
+            }
+        }
+        return @intCast(slot);
+    }
+};
+
+test "address loan covers exactly one private word beside the sole context" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .constant = 8 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+    };
+    // Two potential sources flank the context. Describe each position
+    // independently, then enumerate legal assignments of the loan to a side.
+    const Side = struct {
+        word: ir.Ref,
+        local: bool = false,
+        literal: bool = false,
+        read_only: bool = false,
+        role: enum { safe, loan, reject },
+    };
+    const sides = [_]Side{
+        .{ .word = 0, .role = .safe },
+        .{ .word = 1, .role = .safe },
+        .{ .word = 2, .role = .reject }, // unmarked alias
+        .{ .word = 2, .local = true, .role = .reject },
+        .{ .word = 2, .literal = true, .role = .loan },
+        .{ .word = 2, .local = true, .read_only = true, .role = .loan },
+        .{ .word = 2, .local = true, .literal = true, .read_only = true, .role = .loan },
+        .{ .word = 3, .role = .reject },
+        .{ .word = 3, .read_only = true, .role = .safe },
+        .{ .word = 0, .local = true, .read_only = true, .role = .reject }, // marked but not allocated
+    };
+    for (sides) |left| for (sides) |right| {
+        var bytes: AddressSource = .{ .bytes = .{ .local = .empty, .literals = .empty } };
+        var read_only: Inputs = .empty;
+        for ([_]Side{ left, right }, [_]u8{ 0, 2 }) |side, slot| {
+            if (side.literal) bytes.bytes.literals.set(slot);
+            if (side.local) bytes.bytes.local.set(slot);
+            if (side.read_only) read_only.set(slot);
+        }
+        for ([_]ir.Ref{ 0, 2 }) |context| for ([_]?ir.Ref{ null, 4 }) |result| {
+            const refs = [_]ir.Ref{ left.word, context, right.word, 4 };
+            const args: []const ir.Ref = if (result == null) refs[0..3] else &refs;
+            for (0..4) |mask| {
+                var destinations: Inputs = .empty;
+                if (mask & 1 != 0) destinations.set(1);
+                if (mask & 2 != 0) destinations.set(2);
+                var expected: ?u8 = null;
+                if (mask == 1) {
+                    if (left.role == .loan and right.role == .safe) expected = 0;
+                    if (right.role == .loan and left.role == .safe) expected = 2;
+                }
+                try testing.expectEqual(expected, bytes.loan(&values, args, 1, destinations, read_only, result));
+                const receiver: AddressSource = .{ .receiver = 0 };
+                const writable = mask == 1 and context == 0 and result == null and left.word == 2 and (right.role == .safe or right.word == 0);
+                try testing.expectEqual(@as(?u8, if (writable) 0 else null), receiver.loan(&values, args, 1, destinations, read_only, result));
+            }
+        };
+    };
+}
+
 // Instead of proving that a destination is unused, close over every word
 // that could carry an address from this frame. Only incoming parameters
 // and constants predate it. In particular a loop phi, a second alias, and
