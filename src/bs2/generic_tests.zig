@@ -20616,3 +20616,39 @@ test "an anytype argument resolves a borrowed record with a factory field" {
         },
     }, "start", 42);
 }
+
+test "static method reads a re-exported factory type and optional slice defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("item.zig");
+        \\const B = lib.Item(12);
+        \\fn Adapter(comptime T: type) type { return struct { pub const Item = T; }; }
+        \\const A = Adapter(B);
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\fn Writer(comptime V: type, comptime step: fn (u8) u8) type {
+        \\    return struct {
+        \\        pub const Options = struct { suffix: ?[]const u8 = null };
+        \\        pub fn put(input: []const u8, out: []u8, options: Options) !void {
+        \\            const Item = V.Item;
+        \\            out[0] = step(input[0]) + @as(u8, if (options.suffix == null) Item.count() else 1);
+        \\        }
+        \\    };
+        \\}
+        \\const W = Writer(A, inc);
+        \\export fn start() u8 {
+        \\    var out: [2]u8 = undefined;
+        \\    W.put("\x1d", &out, .{}) catch return 1;
+        \\    return out[0];
+        \\}
+        },
+        .{ .path = "item.zig", .bytes =
+        \\pub fn Item(tag: ?u7) type { return Inner(tag); }
+        \\fn Inner(comptime tag: ?u7) type {
+        \\    const n = tag orelse 9;
+        \\    return struct { data: ?[4]u8, pub fn count() u8 { return n; } };
+        \\}
+        },
+    }, "start", 42);
+}

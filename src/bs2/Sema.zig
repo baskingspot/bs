@@ -14669,13 +14669,15 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
             const arg = try outer.capture(p, slot);
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (arg == .inline_struct or arg == .record_type) {
-                const fields: Program.StructFields = if (arg == .inline_struct) arg.inline_struct else .{ .record = .{
-                    .file = s.files.by_path.get(arg.record_type.record.file).?,
-                    .ty = arg.record_type.record,
-                } };
+            if (arg == .inline_struct or arg == .record_type or arg == .factory_type) {
+                const fields: Program.StructFields = switch (arg) {
+                    .inline_struct => arg.inline_struct,
+                    .record_type => |r| .{ .record = .{ .file = s.files.by_path.get(r.record.file).?, .ty = r.record } },
+                    .factory_type => |e| .{ .declared = .{ .file = e.factory_file.?, .inst = e.owner } },
+                    else => unreachable,
+                };
                 const owner = fields.declaration() orelse return error.UnsupportedCapture;
-                const factory = if (fields == .record) fields.record.ty.factory else null;
+                const factory = if (arg == .factory_type) arg.factory_type.factory else if (fields == .record) fields.record.ty.factory else null;
                 const target = &owner.file.program;
                 const member = try names.findMember(&target.zir, if (factory) |f| f.scope else .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
                 const decl = target.zir.getDeclaration(member);
@@ -16475,6 +16477,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
         if (try Program.Factory.memberInitializer(p, index)) |initial| if (Program.generic.captureSlot(p.zir, initial)) |slot| {
             const arg = try f.capture(p, slot);
             if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+            if (arg == .factory_type) return .{ .factory = arg.factory_type };
         };
         if (try f.memberType(p, index)) |ty| return .{ .type_value = ty };
     }
@@ -73690,13 +73693,15 @@ fn localRecordArgument(s: *Sema, scope: Program.Enclosing) !Program.Argument {
     return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
 }
 
-fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, saved: **const Local, depth: u32) !Program.Argument {
+const TypeUse = enum { ordinary, field_names, namespace };
+
+fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: **const Local, depth: u32) !Program.Argument {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, arg);
     if (try s.selectedCapture(ref)) |capture| {
         if (namespace.structIndex(&p.zir, capture)) |owner| return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
-        return s.typeArgument(call, capture, returns_names, saved, depth + 1);
+        return s.typeArgument(call, capture, use, saved, depth + 1);
     }
     if (ref.toIndex()) |sw| if (p.tag(sw) == .switch_block) {
         if (try s.typeSwitch(sw)) |sel| {
@@ -73706,9 +73711,9 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             // supplies `type`, so evaluate its operand as a type argument.
             if (result.toIndex()) |idx| if (p.tag(idx) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
-                if (cast.dest_type == call.toRef()) return s.typeArgument(call, cast.operand, returns_names, saved, depth + 1);
+                if (cast.dest_type == call.toRef()) return s.typeArgument(call, cast.operand, use, saved, depth + 1);
             };
-            return s.typeArgument(call, result, returns_names, saved, depth + 1);
+            return s.typeArgument(call, result, use, saved, depth + 1);
         }
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
@@ -73794,7 +73799,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         }
     }
     return switch (ty) {
-        .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
+        .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, use, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
         .type_value => |value| if (value == .optional_schema) s.inlineTypeArgument(ty, saved) else .{ .type_arg = value },
@@ -73803,9 +73808,13 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.tagged.?.file).?, .index = u.inst, .storage = u } },
         .factory => |e| if (e.factory_file.?.program.data(e.owner).extended.opcode == .union_decl)
             .{ .factory_type = e }
-        else
-            .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
-        .struct_type => |fields| if (returns_names or fields != .record)
+        else if (use == .namespace and !borrowsScope(e.factory.?)) blk: {
+            // A namespace can re-export this specialization without laying out its fields.
+            const scope = try s.symbols.create(Program.Enclosing);
+            scope.* = e.*;
+            break :blk .{ .factory_type = scope };
+        } else .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
+        .struct_type => |fields| if (use == .field_names or fields != .record)
             .{ .inline_struct = fields }
         else blk: {
             const named = try s.recordTypeArgument(fields.record.ty) orelse break :blk .{ .inline_struct = fields };
@@ -82025,6 +82034,12 @@ const ArgumentBinding = struct {
             }
             break :blk .fixed;
         } else if (sig.typeArgument(param)) blk: {
+            const use: TypeUse = if (returns_names) .field_names else use: {
+                if (g.result != .ref or g.result.ref != .type_type) break :use .ordinary;
+                const info = callee.zir.getFnInfo((try callee.result(decl.decl.value_body.?)).toIndex().?);
+                const owner = callee.returnedOwner(info) orelse break :use .ordinary;
+                break :use if (callee.zir.getStructDecl(owner).field_names.len == 0) .namespace else .ordinary;
+            };
             const ref = try Program.generic.castTarget(p.zir, arg);
             if (ref.toIndex()) |block| if (p.tag(block) == .block) {
                 const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
@@ -82042,7 +82057,7 @@ const ArgumentBinding = struct {
                     }
                     const arm = if (edge.known) cond.yes else cond.no;
                     const selected = try p.scalarResult(arm, try p.result(arm));
-                    break :blk try s.typeArgument(i, s.armOperand(selected), returns_names, &named.inline_locals[index], depth + 1);
+                    break :blk try s.typeArgument(i, s.armOperand(selected), use, &named.inline_locals[index], depth + 1);
                 }
             };
             // When T is type, a forwarded value of T needs its factory identity,
@@ -82060,7 +82075,7 @@ const ArgumentBinding = struct {
                     break :blk .{ .record_type = .{ .record = try owner.parent.bodyRecord(child) orelse return error.UnsupportedSignature, .symbol = sibling.factory.prefix } };
                 }
             }
-            const ty = try s.typeArgument(i, arg, returns_names, &named.inline_locals[index], depth);
+            const ty = try s.typeArgument(i, arg, use, &named.inline_locals[index], depth);
             if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and ty == .inline_struct and ty.inline_struct == .declared) {
                 const t = ty.inline_struct.declared;
                 // Reflection can use a declaration alone, but a runtime result

@@ -6719,7 +6719,7 @@ pub const Factory = struct {
             }
         }
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
-            if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", null);
+            if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", resolver);
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };

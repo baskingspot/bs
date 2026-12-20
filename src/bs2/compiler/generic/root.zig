@@ -272,12 +272,12 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                         if (inst.tag == .param or (child.toIndex() == null and child != .slice_const_u8_type)) break :blk .{ .ref = body[0].toRef() };
                     }
                 }
-                if (inst.tag == .param and body.len == 3 and
+                if (body.len == 3 and
                     tags[@backingInt(body[1])] == .optional_type and zir.instructions.items(.data)[@backingInt(body[1])].un_node.operand == body[0].toRef() and
                     try operand(zir, param, body[2]) == body[1].toRef())
                 {
                     const child = zir.instructions.get(@backingInt(body[0]));
-                    if (child.tag == .decl_val or (child.tag == .ptr_type and child.data.ptr_type.size == .slice))
+                    if (child.tag == .int_type or (inst.tag == .param and (child.tag == .decl_val or (child.tag == .ptr_type and child.data.ptr_type.size == .slice))))
                         break :blk .{ .ref = body[1].toRef() };
                 }
                 if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
