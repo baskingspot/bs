@@ -28559,6 +28559,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
                                 if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
+                                if (child == .type_value and child.type_value == .single_pointer and !child.type_value.single_pointer.optional)
+                                    break :aggregate_elem .{ .address = try child.type_value.single_pointer.addressElement() };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
                                     break :aggregate_elem .{ .slice = try .fromInfo(child.type_value.pointer) };
                                 const record = if (child == .namespace_ref) try s.tryImportRecord(child.namespace_ref) else recordIdentity(child);
@@ -36998,8 +37000,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = target.elem;
     switch (elem) {
-        .scalar, .row, .record, .record_address, .packed_record, .slice, .enumeration => {},
-        .address => |addr| if (!addr.optional) return error.UnsupportedExpression,
+        .scalar, .row, .record, .record_address, .packed_record, .slice, .enumeration, .address => {},
         .union_storage => |u| if (u.tagged) |tagged| {
             const local = switch (source) {
                 .sequence => |seq| if (mode.isSlice() and seq.elem.same(.byte)) seq.local_storage else return error.UnsupportedExpression,
@@ -37019,9 +37020,10 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     if (runtime_many) {
         if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
     }
-    if (!column and (elem == .slice or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
+    const descriptor = elem == .slice or (elem == .address and !elem.address.optional);
+    if (!column and (descriptor or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
         const bytes = runtime_many and !source.slice_ptr.local_storage and source.slice_ptr.elem.same(.byte);
-        const descriptors = elem == .slice and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
+        const descriptors = descriptor and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
             !source.sequence.local_storage and source.sequence.elem.same(.byte);
         const tags = elem == .enumeration and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and
             (source.sequence.elem.same(.byte) or source.sequence.elem.same(.{ .scalar = .{ .integer = elem.enumeration.tag } }));

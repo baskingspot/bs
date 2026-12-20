@@ -14330,6 +14330,43 @@ test "slice casts group bytes even when neither stride divides the other" {
     try tests.checkSource(&s, head ++ "const part: [][2]u8" ++ tail, "main", error.UnexpectedRemainder);
 }
 
+test "aligned generic many pointers recover pointer slots from bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn view(comptime T: type, bytes: [*]";
+    const caller =
+        \\export fn start() i32 {
+        \\    var a: i32 = 5;
+        \\    var b: i32 = 37;
+        \\    var slots = [_]*i32{ &a, &b };
+        \\    const bytes: [*]align(8) u8 = @ptrCast(&slots);
+        \\    const out = view(*i32, bytes, 2);
+        \\    if (out.len != 2) return 1;
+        \\    out[1].* += out[0].*;
+        \\    return b;
+        \\}
+    ;
+    const body =
+        \\u8, n: usize) []T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+    ++ caller;
+    try tests.checkSource(&s, head ++ "align(8) " ++ body, "start", 42);
+    try tests.checkSource(&s, head ++ "u8, n: usize) []T { return @ptrCast(@alignCast(bytes[0..n * 8])); }" ++ caller, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(8) const " ++ body, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(
+        \\fn local(comptime T: type, n: usize) []T {
+        \\    var storage: [16]u8 align(8) = undefined;
+        \\    const bytes: [*]align(8) u8 = &storage;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() usize { return local(*i32, 2).len; }
+    , "start"));
+}
+
 test "allocator byte ranges cast back to slice descriptors with checked alignment and stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
