@@ -234,6 +234,7 @@ pub const Function = struct {
     params: []const Param,
     variadic: bool,
     convention: ?[]const u8,
+    incoming_stack_alignment: ?u64 = null,
     inferred_from: ?[]const u8 = null,
     result: []const u8,
 
@@ -254,7 +255,13 @@ pub const Function = struct {
         }
         if (f.variadic) try w.writeAll(if (f.params.len == 0) "..." else ", ...");
         try w.writeAll(") ");
-        if (f.convention) |cc| try w.print("callconv(.{s}) ", .{cc});
+        if (f.convention) |cc| {
+            if (f.incoming_stack_alignment) |alignment| {
+                try w.print("callconv(.{{ .{s} = .{{ .incoming_stack_alignment = {d} }} }}) ", .{ if (std.mem.eql(u8, cc, "c")) "x86_64_sysv" else cc, alignment });
+            } else if (std.mem.eql(u8, cc, "x86_64_win")) {
+                try w.writeAll("callconv(.{ .x86_64_win = .{ .incoming_stack_alignment = null } }) ");
+            } else try w.print("callconv(.{s}) ", .{cc});
+        }
         if (f.inferred_from) |path| try w.print("@typeInfo(@typeInfo(@TypeOf({s})).@\"fn\".return_type.?).error_union.error_set!", .{path});
         try w.writeAll(f.result);
         return out.written();

@@ -736,6 +736,47 @@ test "calling conventions check the target architecture on demand" {
     try testing.expectEqualStrings("calling convention 'x86_stdcall' only available on architectures 'x86'", s.diagnostic.?.reason.lowering);
 }
 
+test "calling conventions validate interrupt slots before target support" {
+    const cc = " callconv(.{ .x86_64_interrupt = .{} }) ";
+    try checkConvention("fn foo(_: u32)" ++ cc ++ "void {}", 8, "first parameter of function with 'x86_64_interrupt' calling convention must be a pointer type");
+    try checkConvention("fn foo(_: *u8, _: u32)" ++ cc ++ "void {}", 16, "second parameter of function with 'x86_64_interrupt' calling convention must be a 64-bit integer");
+    try checkConvention("fn foo(_: *u8, _: u64, _: u8)" ++ cc ++ "void {}", 24, "'x86_64_interrupt' calling convention supports up to 2 parameters, found 3");
+    try checkConvention("fn foo()" ++ cc ++ "u32 { return 1; }", 9 + cc.len, "function with calling convention 'x86_64_interrupt' must return 'void' or 'noreturn'");
+    try checkConvention("fn foo(_: *u8, _: f64)" ++ cc ++ "void {}", 34, "calling convention 'x86_64_interrupt' not supported by compiler backend 'stage2_x86_64'");
+    try checkConvention("fn foo(_: u8) callconv(.avr_signal) void {}", 8, "parameters are not allowed with 'avr_signal' calling convention");
+}
+
+test "calling conventions cannot read a runtime global" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(
+        \\var mode: @import("std").builtin.CallingConvention = .c;
+        \\export fn entry() callconv(mode) void {}
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(28, d.location.column);
+    try testing.expectEqualStrings("unable to resolve comptime value", d.reason.lowering);
+    try testing.expectEqualStrings("calling convention must be comptime-known", d.notes[0].message);
+}
+
+test "calling conventions compare the incoming stack guarantee on exported pointers" {
+    try checkConvention("fn foo() callconv(.{ .x86_64_sysv = .{ .incoming_stack_alignment = 24 } }) void {}", 20, "calling convention incoming stack alignment '24' is not a power of two");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn f() callconv(.{ .x86_64_sysv = .{ .incoming_stack_alignment = 64 } }) void {}
+        \\const Handler = *const fn () callconv(.c) void;
+        \\export var ptr: Handler = &f;
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(27, d.location.column);
+    try testing.expectEqualStrings("expected type '*const fn () callconv(.c) void', found '*const fn () callconv(.{ .x86_64_sysv = .{ .incoming_stack_alignment = 64 } }) void'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("calling convention 'x86_64_sysv' cannot cast into calling convention 'x86_64_sysv'", d.notes[1].message);
+}
+
 test "a sibling table checks every comptime index against the parameter width" {
     var s = Session.init(gpa);
     defer s.deinit();

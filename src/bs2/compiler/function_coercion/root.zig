@@ -31,7 +31,9 @@ pub const Comparison = struct {
             "non-variadic function cannot cast into a variadic function"
         else
             "variadic function cannot cast into a non-variadic function";
-        if (!std.mem.eql(u8, convention(a), convention(w))) {
+        // The caller guarantees the destination alignment. An x86_64 Linux
+        // function without an explicit requirement assumes 16 bytes.
+        if (!std.mem.eql(u8, convention(a), convention(w)) or (a.incoming_stack_alignment orelse 16) > (w.incoming_stack_alignment orelse 16)) {
             const message = try arena.print("calling convention '{s}' cannot cast into calling convention '{s}'", .{ convention(a), convention(w) });
             return message;
         }
@@ -66,6 +68,19 @@ pub const Comparison = struct {
         return null;
     }
 };
+
+test "stack requirements may weaken but never exceed the caller guarantee" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const c: Function = .{ .params = &.{}, .result = "void", .variadic = false, .convention = "c" };
+    var cmp: Comparison = .{ .wanted = c, .actual = c };
+    cmp.wanted.incoming_stack_alignment = 32;
+    try std.testing.expect(try cmp.note(arena.allocator()) == null);
+    cmp.actual.incoming_stack_alignment = 32;
+    try std.testing.expect(try cmp.note(arena.allocator()) == null);
+    cmp.wanted = c;
+    try std.testing.expect(try cmp.note(arena.allocator()) != null);
+}
 
 test "check the return before arity and all noalias bits before parameter types" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

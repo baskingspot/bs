@@ -2462,7 +2462,11 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
     const tree = &decl.file.program.tree;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return err;
-    if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(decl.file, cc);
+    if (proto.ast.callconv_expr != .none) {
+        const p = &decl.file.program;
+        const func = if (decl.decl.linkage == .@"extern") try p.externPrototype(decl.decl) else (try p.result(decl.decl.value_body orelse return err)).toIndex() orelse return err;
+        try s.checkConvention(decl.file, proto, func);
+    }
     if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkPointerReturnSpace(decl, proto);
     const span = switch (site) {
         .declaration => {
@@ -9062,7 +9066,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (binding != .file) return err;
                     const decl = p.decls.values()[binding.file];
                     const node = expression_site.Scalar.initializer.node(p.tree, decl.src_node) orelse return err;
-                    try s.checkPrototypeArch(s.file, node);
+                    const func = LayoutQuery.prototypeInst(p, try p.result(decl.value_body orelse return err)) orelse return err;
+                    try s.checkPrototypeConvention(s.file, node, func);
                 }
                 return err;
             };
@@ -28705,6 +28710,7 @@ fn checkExternEnum(e: *const Enum) !void {
 pub fn checkDataType(s: *Sema, decl: Program.Decl, export_site: ?Ast.Node.Index) !void {
     const p = &s.file.program;
     const variable = p.tree.fullVarDecl(decl.src_node) orelse return;
+    if (export_site != null) if (decl.type_body) |body| if (body.len > 1) try s.checkCallbackExport(decl);
     var node = variable.ast.type_node.unwrap() orelse decl.src_node;
     const site = export_site orelse node;
     const ref = if (decl.type_body) |body| externAlias(p, try p.result(body), &node, true) orelse return else blk: {
@@ -28753,6 +28759,52 @@ fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     if (address) return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = writable } };
     const value = try s.loadTag(ptr, 0, e);
     return value;
+}
+
+// Check pointer initializers before asking the data emitter for storage.
+// A valid convention need not have a bs2 call codec.
+fn checkCallbackExport(s: *Sema, decl: Program.Decl) !void {
+    const p = &s.file.program;
+    const operand = try p.result(decl.value_body orelse return);
+    if (p.tag(operand.toIndex() orelse return) != .decl_ref) return;
+    const source = p.decls.get(try p.declName(operand)) orelse return;
+    if (p.tree.nodeTag(source.src_node) != .fn_decl) return;
+    const target = try p.result(decl.type_body orelse return);
+    const owner = if (p.tag(target.toIndex() orelse return) == .decl_val) p.decls.get(try p.declName(target)) orelse return else decl;
+    const ty = if (owner.src_node == decl.src_node) target else try p.result(owner.value_body orelse return);
+    const ptr = ty.toIndex() orelse return;
+    if (p.tag(ptr) != .ptr_type) return;
+    const data = p.data(ptr).ptr_type;
+    if (data.size != .one or @as(u8, @bitCast(data.flags)) != 0) return;
+    const dst = LayoutQuery.prototypeInst(p, try pointer.plainChild(&p.zir, data)) orelse return;
+    const src = (try p.result(source.value_body orelse return)).toIndex() orelse return;
+    const comparison: function_coercion.Comparison = .{
+        .wanted = try s.exportPrototype(owner.src_node, dst) orelse return,
+        .actual = try s.exportPrototype(p.tree.nodeData(source.src_node).node_and_node[0], src) orelse return,
+    };
+    const note = try comparison.note(s.arena) orelse return;
+    const node = expression_site.Scalar.initializer.node(p.tree, decl.src_node) orelse return;
+    try s.reportFunctionMismatch(p.tree.nodeToSpan(node), comparison, "*const ", "*const ", true, note);
+    return error.TypeMismatch;
+}
+
+fn exportPrototype(s: *Sema, baseline: Ast.Node.Index, func: Inst.Index) !?names.Function {
+    const p = &s.file.program;
+    if (p.tag(func) != .func_fancy) return null;
+    const node = p.data(func).pl_node.src_node.toAbsolute(baseline);
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = p.tree.fullFnProto(&buf, node) orelse return null;
+    try s.checkConvention(s.file, proto, func);
+    const cc = conventionLiteral(&p.tree, proto.ast.callconv_expr.unwrap() orelse return null) orelse return null;
+    if (cc.tag != .x86_64_sysv and cc.tag != .x86_64_win) return null;
+    const saved = s.baseline;
+    s.baseline = baseline;
+    defer s.baseline = saved;
+    const bits = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index).data.bits;
+    var name = try s.functionSpelling(try s.prototypeSlots(func, .c, bits.is_var_args));
+    if (cc.tag == .x86_64_win) name.convention = @tagName(cc.tag);
+    name.incoming_stack_alignment = cc.stack;
+    return name;
 }
 
 pub fn enumExport(s: *Sema) !AtomData {
@@ -64397,42 +64449,146 @@ fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.S
     return .{ .signature = actual.signature, .result_enum = named.result, .enums = named.enums };
 }
 
-fn checkPrototypeArch(s: *Sema, file: *const Files.File, node: Ast.Node.Index) !void {
+fn checkPrototypeConvention(s: *Sema, file: *const Files.File, node: Ast.Node.Index, func: Inst.Index) !void {
     var buf: [1]Ast.Node.Index = undefined;
     const proto = file.program.tree.fullFnProto(&buf, node) orelse return;
-    if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(file, cc);
+    try s.checkConvention(file, proto, func);
 }
 
-// Only diagnose literal conventions whose payload is known to be valid.
-fn checkConventionArch(s: *Sema, file: *const Files.File, cc: Ast.Node.Index) !void {
-    const tree = &file.program.tree;
+const ConventionLiteral = struct {
+    tag: std.lang.CallingConvention.Tag,
+    stack: ?u64 = null,
+};
+
+fn conventionLiteral(tree: *const Ast, cc: Ast.Node.Index) ?ConventionLiteral {
     const bare = tree.nodeTag(cc) == .enum_literal;
+    var stack: ?u64 = null;
     const token = if (bare) tree.nodeMainToken(cc) else blk: {
         var buf: [2]Ast.Node.Index = undefined;
-        const literal = tree.fullStructInit(&buf, cc) orelse return;
-        if (literal.ast.type_expr != .none or literal.ast.fields.len != 1) return;
+        const literal = tree.fullStructInit(&buf, cc) orelse return null;
+        if (literal.ast.type_expr != .none or literal.ast.fields.len != 1) return null;
         const payload = literal.ast.fields[0];
-        const options = tree.fullStructInit(&buf, payload) orelse return;
-        if (options.ast.type_expr != .none or options.ast.fields.len != 0) return;
+        const options = tree.fullStructInit(&buf, payload) orelse return null;
+        if (options.ast.type_expr != .none or options.ast.fields.len > 1) return null;
+        if (options.ast.fields.len == 1) {
+            const value = options.ast.fields[0];
+            if (tree.nodeTag(value) != .number_literal or !std.mem.eql(u8, tree.tokenSlice(tree.firstToken(value) - 2), "incoming_stack_alignment")) return null;
+            stack = std.fmt.parseInt(u64, tree.getNodeSource(value), 0) catch return null;
+        }
         break :blk tree.firstToken(payload) - 2;
     };
     const Convention = std.lang.CallingConvention;
-    const tag = std.meta.stringToEnum(Convention.Tag, tree.tokenSlice(token)) orelse return;
+    const name = tree.tokenSlice(token);
+    if (bare and std.mem.eql(u8, name, "c")) return .{ .tag = .x86_64_sysv };
+    const tag = std.meta.stringToEnum(Convention.Tag, name) orelse return null;
     switch (tag) {
-        .auto, .async, .naked, .@"inline" => return,
         inline else => |t| {
             const Payload = @FieldType(Convention, @tagName(t));
-            if (bare != (Payload == void)) return;
-            if (Payload != void and Payload != Convention.CommonOptions and Payload != Convention.X86RegparmOptions) return;
-            const message: ?[]const u8 = comptime blk: {
+            if (bare != (Payload == void)) return null;
+            switch (Payload) {
+                void, Convention.CommonOptions, Convention.X86RegparmOptions, Convention.MipsInterruptOptions, Convention.MicroblazeInterruptOptions, Convention.ShInterruptOptions => {},
+                else => return null, // Other payloads can have required fields.
+            }
+        },
+    }
+    return .{ .tag = tag, .stack = stack };
+}
+
+fn interruptParameter(scratch: Allocator, name: []const u8, p: *const Program, param: Inst.Index, index: usize) !?[]const u8 {
+    if (index >= 2) return try scratch.print("'{s}' calling convention supports up to 2 parameters, found {d}", .{ name, index + 1 });
+    const extra = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+    const operand = p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)) catch return null;
+    const ty = p.unalias(operand, null) catch return null;
+    const ptr = if (ty.toIndex()) |i| p.tag(i) == .ptr_type else switch (ty) {
+        .ptr_usize_type, .ptr_const_comptime_int_type, .manyptr_u8_type, .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type, .manyptr_const_slice_const_u8_type, .manyptr_const_type_type, .slice_const_u8_type, .slice_const_u8_sentinel_0_type, .slice_const_slice_const_u8_type, .slice_const_type_type => true,
+        else => false,
+    };
+    if (index == 0) return if (ptr) null else try scratch.print("first parameter of function with '{s}' calling convention must be a pointer type", .{name});
+    // Zig checks the bit size, even for non-integer error codes.
+    const fits = ptr or switch (ty) {
+        .f64_type => true,
+        .f16_type, .f32_type, .f80_type, .f128_type, .bool_type => false,
+        else => (externIntBits(p, ty) orelse return null) == 64,
+    };
+    return if (fits) null else try scratch.print("second parameter of function with '{s}' calling convention must be a 64-bit integer", .{name});
+}
+
+fn checkConvention(s: *Sema, file: *const Files.File, proto: Ast.full.FnProto, func: Inst.Index) !void {
+    const p = &file.program;
+    const tree = &p.tree;
+    const cc = proto.ast.callconv_expr.unwrap() orelse return;
+    if (tree.nodeTag(cc) == .identifier) {
+        const decl = p.decls.get(tree.getNodeSource(cc)) orelse return;
+        if (decl.kind != .@"var") return;
+        const ty = p.unalias(try p.result(decl.type_body orelse return), null) catch return;
+        if (!p.stdPath(ty, &.{ "builtin", "CallingConvention" }) and !p.stdPath(ty, &.{ "lang", "CallingConvention" })) return;
+        const span = tree.nodeToSpan(cc);
+        s.report(file, span, .{ .lowering = "unable to resolve comptime value" });
+        try s.addNote(&s.diagnostic.?, file, span, "calling convention must be comptime-known");
+        return error.UnsupportedCallConv;
+    }
+    const literal = conventionLiteral(tree, cc) orelse return;
+    const tag = literal.tag;
+    const scratch = s.evaluation.scratch;
+    const interrupt = switch (tag) {
+        .x86_64_interrupt, .x86_interrupt, .avr_signal, .avr_interrupt, .mips_interrupt, .mips64_interrupt, .microblaze_interrupt, .sh_interrupt, .csky_interrupt, .m68k_interrupt, .msp430_interrupt => true,
+        else => false,
+    };
+    // Parameter and result constraints belong to the type, even when the
+    // target cannot lower a valid function of that type.
+    if (interrupt) {
+        const info = p.zir.getFnInfo(func);
+        var it = proto.iterate(tree);
+        for (info.param_body[0..info.total_params_len], 0..) |i, index| {
+            const param = it.next() orelse return;
+            const token = param.comptime_noalias orelse param.name_token orelse param.anytype_ellipsis3 orelse tree.firstToken(param.type_expr.?);
+            const message = switch (p.tag(i)) {
+                .param_comptime, .param_anytype_comptime => try scratch.print("comptime parameters not allowed in function with calling convention '{s}'", .{@tagName(tag)}),
+                .param_anytype => try scratch.print("generic parameters not allowed in function with calling convention '{s}'", .{@tagName(tag)}),
+                .param => if (tag == .x86_64_interrupt or tag == .x86_interrupt)
+                    try interruptParameter(scratch, @tagName(tag), p, i, index) orelse continue
+                else
+                    try scratch.print("parameters are not allowed with '{s}' calling convention", .{@tagName(tag)}),
+                else => return,
+            };
+            s.report(file, tree.tokenToSpan(token), .{ .lowering = message });
+            return error.UnsupportedCallConv;
+        }
+    }
+    if (literal.stack) |stack| if (!std.math.isPowerOfTwo(stack)) {
+        s.report(file, tree.nodeToSpan(cc), .{ .lowering = try scratch.print("calling convention incoming stack alignment '{d}' is not a power of two", .{stack}) });
+        return error.UnsupportedCallConv;
+    };
+    if (interrupt) {
+        const info = p.zir.getFnInfo(func);
+        const node = proto.ast.return_type.unwrap() orelse return;
+        if (info.ret_ty_is_generic or info.inferred_error_set) {
+            const message = if (info.ret_ty_is_generic)
+                try scratch.print("generic return type not allowed in function with calling convention '{s}'", .{@tagName(tag)})
+            else
+                try scratch.print("return type '!{s}' not allowed in function with calling convention '{s}'", .{ tree.getNodeSource(node), @tagName(tag) });
+            s.report(file, tree.nodeToSpan(node), .{ .lowering = message });
+            return error.UnsupportedCallConv;
+        }
+        const result = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+        const ty = p.unalias(result, null) catch return;
+        if (ty != .void_type and ty != .noreturn_type) {
+            s.report(file, tree.nodeToSpan(node), .{ .lowering = try scratch.print("function with calling convention '{s}' must return 'void' or 'noreturn'", .{@tagName(tag)}) });
+            return error.UnsupportedCallConv;
+        }
+    }
+    switch (tag) {
+        .auto, .async, .naked, .@"inline", .x86_64_sysv, .x86_64_win => return,
+        inline else => |t| {
+            const message: []const u8 = comptime blk: {
                 var text: []const u8 = "calling convention '" ++ @tagName(t) ++ "' only available on architectures ";
                 for (std.Target.Cpu.Arch.fromCallingConvention(t), 0..) |arch, i| {
-                    if (arch == .x86_64) break :blk null;
+                    if (arch == .x86_64) break :blk "calling convention '" ++ @tagName(t) ++ "' not supported by compiler backend 'stage2_x86_64'";
                     text = text ++ (if (i == 0) "'" else ", '") ++ @tagName(arch) ++ "'";
                 }
                 break :blk text;
             };
-            s.report(file, tree.nodeToSpan(cc), .{ .lowering = message orelse return });
+            s.report(file, tree.nodeToSpan(cc), .{ .lowering = message });
             return error.UnsupportedCallConv;
         },
     }
@@ -64449,7 +64605,7 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
     const bits = extra.data.bits;
 
     const cc: FunctionType.Convention = if (bits.has_cc_body or bits.has_cc_ref) blk: {
-        try s.checkPrototypeArch(file, decl.src_node);
+        try s.checkPrototypeConvention(file, decl.src_node, func);
         const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
         const value = ref.toIndex() orelse return;
         const literal = if (p.tag(value) == .block) p.conventionLiteral(value) catch return else value;
@@ -73077,17 +73233,13 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     else
         null;
     const note = alignment_note orelse try comparison.note(scratch) orelse return;
-    const from = try comparison.actual.spell(s.arena);
-    const to = try comparison.wanted.spell(s.arena);
     const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else if (cast == .optional) "?" else "";
     const src_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.actual.code_alignment) else "";
     // AstGen folds &name into a decl_ref located at the identifier.
     const ident = p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
     const start = if (p.tag(i) == .decl_ref and ident > 0 and p.tree.tokenTag(ident - 1) == .ampersand) ident - 1 else ident;
     const span = p.tree.tokensToSpan(start, ident, start);
-    s.report(s.file, span, .{ .lowering = try scratch.print("expected type '{s}{s}', found '{s}{s}'", .{ dst_prefix, to, src_prefix, from }) });
-    if (pointers != null and alignment_note == null) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
-    try s.addNote(&s.diagnostic.?, s.file, span, note);
+    try s.reportFunctionMismatch(span, comparison, dst_prefix, src_prefix, pointers != null and alignment_note == null, note);
     if (comparison.bad_param) |index| {
         if (alignment_note != null or !comparison.result_ok or expected.convention != actual.convention or expected.varargs != actual.varargs or expected.generic() != actual.generic()) return;
         const incoming = expected.params[index].ty.?.type_value;
@@ -73096,6 +73248,15 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
             try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("'{s}' could have null values which are illegal in type '{s}'", .{ comparison.wanted.params[index].ty, comparison.actual.params[index].ty }));
         }
     }
+}
+
+fn reportFunctionMismatch(s: *Sema, span: Ast.Span, comparison: function_coercion.Comparison, dst_prefix: []const u8, src_prefix: []const u8, child_note: bool, note: []const u8) !void {
+    const scratch = s.evaluation.scratch;
+    const from = try comparison.actual.spell(s.arena);
+    const to = try comparison.wanted.spell(s.arena);
+    s.report(s.file, span, .{ .lowering = try scratch.print("expected type '{s}{s}', found '{s}{s}'", .{ dst_prefix, to, src_prefix, from }) });
+    if (child_note) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
+    try s.addNote(&s.diagnostic.?, s.file, span, note);
 }
 
 fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *const FunctionType, i: Inst.Index) !*const Program.Argument.Callback {
@@ -73815,28 +73976,35 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         .func, .func_inferred, .func_fancy => {},
         else => return error.ExpectedFunction,
     }
+    var cc: FunctionType.Convention = .auto;
+    var varargs = false;
+    if (p.tag(func) == .func_fancy) {
+        const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
+        const bits = extra.data.bits;
+        varargs = bits.is_var_args;
+        if (Program.generic.isInline(p.zir, func)) {
+            cc = .@"inline";
+        } else if (bits.has_cc_body or bits.has_cc_ref) {
+            try s.checkPrototypeConvention(s.file, p.data(func).pl_node.src_node.toAbsolute(s.baseline), func);
+            const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
+            cc = try convention(p, try fnOperand(p, ref));
+        }
+        if (varargs and cc != .c) {
+            var buf: [1]Ast.Node.Index = undefined;
+            const proto = p.tree.fullFnProto(&buf, p.data(func).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedCallConv;
+            try s.rejectVariadicProto(s.file, proto, cc);
+        }
+    }
+    return s.prototypeSlots(func, cc, varargs);
+}
+
+fn prototypeSlots(s: *Sema, func: Inst.Index, cc: FunctionType.Convention, varargs: bool) !*const FunctionType {
+    const p = &s.file.program;
     const info = p.zir.getFnInfo(func);
     if (info.total_params_len > Program.max_parameters) return error.UnsupportedSignature;
     const params = try s.arena.alloc(FunctionType.Param, info.total_params_len);
     const f = try s.arena.create(FunctionType);
-    f.* = .{ .params = params, .result = null };
-    if (p.tag(func) == .func_fancy) {
-        const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
-        const bits = extra.data.bits;
-        f.varargs = bits.is_var_args;
-        if (Program.generic.isInline(p.zir, func)) {
-            f.convention = .@"inline";
-        } else if (bits.has_cc_body or bits.has_cc_ref) {
-            try s.checkPrototypeArch(s.file, p.data(func).pl_node.src_node.toAbsolute(s.baseline));
-            const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
-            f.convention = try convention(p, try fnOperand(p, ref));
-        }
-        if (f.varargs and f.convention != .c) {
-            var buf: [1]Ast.Node.Index = undefined;
-            const proto = p.tree.fullFnProto(&buf, p.data(func).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedCallConv;
-            try s.rejectVariadicProto(s.file, proto, f.convention);
-        }
-    }
+    f.* = .{ .params = params, .result = null, .convention = cc, .varargs = varargs };
     var noalias_bits = Program.generic.noaliasBits(p.zir, func, info);
     for (info.param_body[0..params.len], params) |i, *param| {
         const tag = p.tag(i);

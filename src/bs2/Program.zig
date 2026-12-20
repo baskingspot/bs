@@ -11156,7 +11156,7 @@ pub fn targetArm(p: *const Program, platform: ?backend.Platform, i: Inst.Index) 
     return (try switch_cases.selectEnumField(p.zir, block, operand.field)).body;
 }
 
-fn stdPath(p: *const Program, ref: Inst.Ref, expected: []const []const u8) bool {
+pub fn stdPath(p: *const Program, ref: Inst.Ref, expected: []const []const u8) bool {
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, ref, null, &fields) catch return false;
     if (!p.stdNamespace(path.start) or path.fields.len != expected.len) return false;
