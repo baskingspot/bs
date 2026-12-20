@@ -49,6 +49,10 @@ const Step = struct {
 // store to the link in any element cannot overwrite a neighboring pointer.
 const Offset = enum(u32) {
     zero = 0,
+    // A dynamic unsigned index can reach any later byte, but not a
+    // descriptor before the buffer. Stride one reserves the low word
+    // for this lower bound instead of a residue.
+    forward = 0x10000,
     any = 0xffff0000,
     direct,
     deep, // Two or more loads after widening paths of different depths.
@@ -78,15 +82,25 @@ const Offset = enum(u32) {
         const step = a.stride(b);
         const sum = a.residue() + b.residue();
         if (step == 0) return from(@bitCast(@as(i64, sum)));
+        if (a.forwardOnly() or b.forwardOnly()) {
+            if (@backingInt(a) >= 0x20000 or @backingInt(b) >= 0x20000 or sum < 0 or sum > 65535) return .any;
+            return @fromBackingInt(@intCast(0x10000 + sum));
+        }
         if (step <= 8) return .any;
         const bias: u32 = @intCast(@mod(sum, @as(i32, @intCast(step))));
         return @fromBackingInt(@intCast((step << 16) | bias));
+    }
+
+    fn forwardOnly(a: Offset) bool {
+        return @backingInt(a) >> 16 == 1;
     }
 
     fn overlaps(a: Offset, b: Offset) bool {
         if (a == .any or b == .any) return true;
         const x = a.residue();
         const y = b.residue();
+        if (a.forwardOnly()) return @backingInt(b) >= 0x10000 or x < y + 8;
+        if (b.forwardOnly()) return @backingInt(a) >= 0x10000 or y < x + 8;
         const delta = @abs(x - y);
         const step = a.stride(b);
         if (step == 0) return delta < 8;
@@ -239,11 +253,12 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                         }
                     }
                 };
-                const offset: Offset = switch (op.op) {
+                var offset: Offset = switch (op.op) {
                     .add, .add_wrap => .increment(f.values, op.rhs),
                     .sub, .sub_wrap => if (f.values[op.rhs].kind == .constant) .from(0 -% f.values[op.rhs].kind.constant) else .any,
                     else => .any,
                 };
+                if (op.pointer_check == .offset and op.op == .add and offset == .any) offset = .forward;
                 break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset, .field_key = op.field_key, .refinement = if (op.pointer_check == .parent) .parent else .none };
             },
             .call => |c| blk: {
@@ -465,7 +480,7 @@ const Write = struct {
     // original word's start, or the caller could miss a pointer fragment.
     fn loaded(w: *const Write, offset: Offset) Address {
         const stride: i32 = @intCast(offset.stride(.zero));
-        if (stride == 0 or offset == .any or w.from.first != .direct or @backingInt(w.from.via) >= 0x10000) return w.from;
+        if (stride <= 1 or offset == .any or w.from.first != .direct or @backingInt(w.from.via) >= 0x10000) return w.from;
         const field = init(w.from.via, w.from);
         if (field.block != w.block or field.words != w.words) return w.from;
         if (@mod(w.from.via.residue(), stride) != offset.residue()) return w.from;
@@ -759,7 +774,7 @@ const Scan = struct {
     }
 
     fn copyOffset(start: Offset, field: Offset, bytes: u32) ?Offset {
-        if (start == .any or field == .any) return .any;
+        if (start == .any or field == .any or start.forwardOnly() or field.forwardOnly()) return .any;
         const delta = field.residue() - start.residue();
         const stride: i32 = @intCast(start.stride(field));
         // A pointer may start up to seven bytes before the copied span.

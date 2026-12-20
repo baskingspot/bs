@@ -910,6 +910,33 @@ test "word math moves operand contents across limbs without publishing storage o
     };
 }
 
+test "an indexed read through a tail slice cannot publish a preceding pointer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reader = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1, .pointer_check = .offset } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+    }, &.{}, 3);
+    // The caller passes bytes 16..32. Even a single byte of the local
+    // pointer in that span must keep the frame open.
+    for ([_]u32{ 0, 8, 9, 16, 24 }) |field| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = field, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 16 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 4, 0 }, 5);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(reader, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(field + 8 <= 16, actual[1].closed());
+    }
+}
+
 test "an indexed pointer in a copied array escapes only from the selected field" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
