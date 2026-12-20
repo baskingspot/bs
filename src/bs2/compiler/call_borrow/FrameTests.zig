@@ -1712,6 +1712,24 @@ test "a private allocation may hold a stack-backed pointer until the table is pu
             .init(root, &.{&.{1}}),
         });
         try testing.expectEqual(!publish, actual[2].closed());
+        if (publish) {
+            try testing.expect(!actual[2].closesCall(root, 0));
+            // The same publication can close over a global handle, but an
+            // incoming handle may still point at its caller's stack buffer.
+            for ([_]ir.Ref{ 0, 1 }) |handle| {
+                const caller = try analyze(a, &.{
+                    .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                    .{ .width = .qword, .kind = .{ .data = 1 } },
+                    .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+                }, &.{handle}, 2);
+                const summaries = try Frame.solve(a, testing.allocator, &.{
+                    .{ .body = null, .library = true, .targets = &.{} },
+                    .init(helper, &.{&.{0}}),
+                    .init(caller, &.{&.{1}}),
+                });
+                try testing.expectEqual(handle == 1, summaries[2].closesCall(caller, 0));
+            }
+        }
     }
     // Without a private-table proof the caller has to substitute the
     // backing alternatives. A second store of the raw buffer through the

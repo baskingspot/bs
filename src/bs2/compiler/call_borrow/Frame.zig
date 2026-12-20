@@ -938,9 +938,14 @@ pub const Summary = struct {
 
     // Substitution can resolve fields of a copied argument that the call
     // instruction alone cannot identify as static. Require the call to be
-    // present (trap-only paths are omitted), with no transfers left over.
+    // present (trap-only paths are omitted). A fallback allocation stored
+    // outside the frame has no loan once both ends are independent of any
+    // owner. Stack alternatives escape and input alternatives stay symbolic.
     pub fn closesCall(s: Summary, body: ?*const Frame, binding: usize) bool {
-        if (!s.closed() or s.effects.items.len != 0) return false;
+        if (!s.closed()) return false;
+        for (s.effects.items) |e| {
+            if (e.from.base != outside or e.to.base != outside or e.from.owner != .none or e.to.owner != .none) return false;
+        }
         for ((body orelse return false).calls) |call| {
             if ((call.binding orelse continue) == binding) return true;
         }
