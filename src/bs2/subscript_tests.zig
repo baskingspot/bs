@@ -1518,6 +1518,24 @@ test "assign a reflected union field to a slice element" {
     , "start", 42);
 }
 
+test "copying ordinary union slices preserves each safety tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const copy =
+        \\const U = union { a: u32, b: u64 };
+        \\fn copy(to: []U, from: []U) void { @memcpy(to, from); }
+        \\export fn start() u64 {
+        \\    var x: [2]U = undefined;
+        \\    x[0] = .{ .a = 4 };
+        \\    x[1] = .{ .b = 25 };
+        \\    var y: [2]U = undefined;
+        \\    copy(&y, &x);
+        \\    return y[0].a + y[1].
+    ;
+    try tests.checkSource(&s, copy ++ "b; }", "start", 29);
+    try tests.checkSource(&s, copy ++ "a; }", "start", error.ReachedUnreachable);
+}
+
 test "mutable ordinary union slices check the declaration, writer and active member" {
     var s = Session.init(gpa);
     defer s.deinit();

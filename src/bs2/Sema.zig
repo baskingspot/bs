@@ -47673,8 +47673,8 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         .union_storage => |u| blk: {
             if (p.tag(inst) == .memset and bin.rhs == .undef) break :blk false;
             if (p.tag(inst) != .memcpy) return error.UnsupportedBody;
-            // Bare payloads can contain descriptors even without a language tag.
-            if (u.bare) break :blk true;
+            // Neither a bare payload nor a safety tag rules out descriptors.
+            if (u.bare or u.ordinary_file != null) break :blk true;
             const tagged = u.tagged orelse return error.UnsupportedBody;
             break :blk tagged.has_slice or tagged.mayBorrowPointer();
         },
