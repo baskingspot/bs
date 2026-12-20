@@ -760,6 +760,30 @@ test "inline switch returns the selected namespace's array with its own element 
     try testing.expectError(error.ComptimeError, s.begin(good ++ "comptime { @compileError(\"invalid table\"); } };", "start"));
 }
 
+test "inline switch returns a nested constant address from a method-selected namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Root = @This();
+        \\const Item = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Family = enum { alpha, beta };
+        \\const Kind = enum {
+        \\    a, b,
+        \\    inline fn family(k: Kind) Family { return switch (k) { .a => .beta, .b => .alpha }; }
+        \\};
+        \\fn pick(k: Kind) *const Item {
+        \\    return switch (k) { inline else => |v| &@field(Root, @tagName(v.family())).table.item };
+        \\}
+        \\export fn start() u8 { return 10 * pick(.a).n + pick(.b).n; }
+        \\const alpha = struct { const table = struct { const item: Item = .{ .n = 2 }; }; };
+        \\const beta = struct { const table = struct { const item:
+    ;
+    try tests.checkSource(&s, head ++ "Item = .{ .n = 4 }; }; };", "start", 42);
+    try tests.checkSource(&s, head ++ "Item = .{ .n = 7 }; }; };", "start", 72);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other = .{ .n = 4 }; }; };", "start"));
+}
+
 test "inline switch passes a selected imported namespace as a type argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

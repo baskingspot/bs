@@ -28570,6 +28570,15 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
     return if (boolean) .{ .boolean = try s.boolValue(ref, depth) } else .{ .integer = try s.expression(ref, depth, arg_type) };
 }
 
+fn constantRecordAddress(s: *Sema, path: names.Path) !Local {
+    var walk: ScalarWalk = .lexical(s);
+    const bound = try s.bindConstant(s.file, path, &walk, null);
+    if (bound.field != null or bound.receiver != null or bound.decl.type_body == null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
+    try bound.file.program.checkDecl(bound.decl);
+    const decl = try s.dataDecl(bound);
+    return try s.readRecordConstant(bound, &walk, decl.symbol) orelse error.UnsupportedExpression;
+}
+
 fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const ref = i.toRef();
@@ -28583,6 +28592,8 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 return (try t.project(s, try TupleStorage.member(proj.obj, proj.name))).value();
             };
             const value = try s.localMemberValue(i, field) orelse {
+                var fields: [names.max_fields][]const u8 = undefined;
+                if (try s.selectedMemberPath(field, &fields, depth)) |path| return s.constantRecordAddress(path);
                 const base = try s.localAt(field.lhs, depth + 1) orelse base: {
                     if (try s.siblingTypeRecord(field.lhs, depth)) |obj| return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                     if (s.evaluation.depth != 0) if (field.lhs.toIndex()) |lhs| if (p.tag(lhs) == .decl_ref) {
@@ -28599,14 +28610,8 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         return .{ .pointer = try s.globalPointer(binding) };
                     }
                     if (try s.tryFunctionArgument(ref)) |key| return .{ .function_pointer = try s.runtimeCallback(.{ .returned = key }) };
-                    var fields: [names.max_fields][]const u8 = undefined;
                     const path = names.readLexical(&p.zir, ref, null, &fields) catch return error.UnsupportedExpression;
-                    var walk: ScalarWalk = .lexical(s);
-                    const bound = try s.bindConstant(s.file, path, &walk, null);
-                    if (bound.field != null or bound.receiver != null or bound.decl.type_body == null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
-                    try bound.file.program.checkDecl(bound.decl);
-                    const decl = try s.dataDecl(bound);
-                    return try s.readRecordConstant(bound, &walk, decl.symbol) orelse error.UnsupportedExpression;
+                    return s.constantRecordAddress(path);
                 };
                 const obj: Local = if (base == .incomplete_pointer and base.incomplete_pointer.identity != null) blk: {
                     const factory = s.factory_pointers.get(base.incomplete_pointer.identity.?) orelse break :blk base;
@@ -72414,11 +72419,26 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
 
 fn selectedMemberPath(s: *Sema, field: Inst.Field, fields: *[names.max_fields][]const u8, depth: u32) !?names.Path {
     const p = &s.file.program;
-    const lhs = field.lhs.toIndex() orelse return null;
-    if (p.tag(lhs) != .field_ptr_named) return null;
-    const select = p.zir.extraData(Inst.FieldNamed, p.data(lhs).pl_node.payload_index).data;
-    const tag = try s.stringArgument(select.field_name, depth + 1);
-    return names.selectedMember(&p.zir, select.lhs, tag, p.zir.nullTerminatedString(field.field_name_start), fields) catch null;
+    var part = field;
+    var pos = fields.len;
+    // Keep the static suffix after the selected namespace in source order.
+    while (pos > 1) {
+        const lhs = part.lhs.toIndex() orelse return null;
+        const member = p.zir.nullTerminatedString(part.field_name_start);
+        if (p.tag(lhs) == .field_ptr_named) {
+            const select = try p.namedField(lhs);
+            if (s.locals.contains(referenceBase(p, select.object))) return null;
+            const tag = try s.stringArgument(select.name.toRef(), depth + 1);
+            const base = names.selectedMember(&p.zir, select.object, tag, member, fields[0..pos]) catch return null;
+            return .init(base.start, fields[pos - base.fields.len ..]);
+        }
+        if (p.tag(lhs) != .field_ptr) return null;
+        if (std.mem.findScalar(u8, member, ':') != null) return null;
+        pos -= 1;
+        fields[pos] = member;
+        part = p.zir.extraData(Inst.Field, p.data(lhs).pl_node.payload_index).data;
+    }
+    return null;
 }
 
 fn inlineDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {

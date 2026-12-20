@@ -7410,6 +7410,7 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         if (body[body.len - 2] != name) return error.UnsupportedExpression;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
             .ref, .int, .dbg_stmt, .str, .array_cat => {},
+            .field_call => if (p.tag(name) != .tag_name or p.data(name).un_node.operand != inst.toRef()) return error.UnsupportedExpression,
             .field_ptr => if (p.tag(name) != .elem_ptr_load or p.storeOperands(name).lhs != inst.toRef()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
