@@ -2261,6 +2261,31 @@ test "record slice initializers resolve sibling types in the declaring record" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
 }
 
+test "nested options preserve a qualified record slice and its empty default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Data = struct {
+        \\    const Item = struct { n: u32 };
+        \\    const Other = struct { n: u32 };
+        \\};
+        \\const Request = struct {
+        \\    const Options = struct { items: []const Data.Item = &.{} };
+        \\    const Stream = struct { options: Options = .{} };
+        \\    fn count(o: Stream) usize { return o.options.items.len; }
+        \\};
+        \\export fn start() usize {
+        \\    var items: [3]Data.
+    ;
+    const tail =
+        \\ = undefined;
+        \\    return Request.count(.{}) + Request.count(.{ .options = .{ .items = &items } });
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "Item" ++ tail, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
+}
+
 test "a returned view resolves its slice element in the enclosing record" {
     var s = Session.init(gpa);
     defer s.deinit();
