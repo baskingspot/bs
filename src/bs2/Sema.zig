@@ -44663,7 +44663,7 @@ const PointerLayout = struct {
                 var origin: Files.Origin = .empty;
                 ty = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
             }
-            if (namespace.containerIndex(&ty.file.program.zir, ty.ref) == null) {
+            if (ty.ref != .void_type and namespace.containerIndex(&ty.file.program.zir, ty.ref) == null) {
                 if (ty.ref.toIndex() != null) return error.UnsupportedSignature;
                 _ = try ty.file.program.typeValue(ty.ref).scalar();
             }

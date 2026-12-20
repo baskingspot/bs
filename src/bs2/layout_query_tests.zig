@@ -2561,6 +2561,24 @@ test "layout factories resolve nested list elements in the returned namespace" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "a void factory argument contributes no storage to a nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const lib = @import(\"lib.zig\"); const State = struct { entry: lib.Entry(u32, ";
+    const tail = "), tag: u8 }; export fn start() usize { return @sizeOf(State); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "void" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Entry(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = head ++ "u64" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+}
+
 test "array assignment copies a specialized field without reading its undefined pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
