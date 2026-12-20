@@ -579,6 +579,22 @@ const Cursor = struct {
         return .{ .slot = slot, .elem = ty.pointee(), .passing = ty.passing, .optional = ty.optional, .local_storage = local };
     }
 
+    fn output(slot: ir.Ref, ty: Program.TypeValue) !Cursor {
+        if (ty == .array_pointer) {
+            const a = ty.array_pointer;
+            if (a.allow_zero or a.sentinel != null) return error.UnsupportedSignature;
+            return .{
+                .slot = slot,
+                .elem = .{ .scalar = a.ty.elem },
+                .passing = if (a.mode == .writable) .mutable_array else .const_array,
+                .optional = false,
+                .array_len = a.ty.len,
+                .field_alignment = a.alignment,
+            };
+        }
+        return .element(slot, try ty.single_pointer.addressElement(), false);
+    }
+
     fn manyField(slot: ir.Ref, ty: Program.Result.Slice, local: bool) Cursor {
         return .{ .slot = slot, .elem = ty.elem, .passing = ty.passing, .optional = false, .field_alignment = ty.alignment, .sentinel_bits = ty.sentinel_bits, .local_storage = local };
     }
@@ -23514,7 +23530,7 @@ pub const NamedParams = struct {
         }
         const bound: CallResult = switch (arg) {
             .inline_struct => |record| .{ .struct_type = record },
-            .type_arg => |ty| if (ty == .single_pointer) .{ .type_value = ty } else return null,
+            .type_arg => |ty| if (ty == .single_pointer or ty == .array_pointer) .{ .type_value = ty } else return null,
             .inline_local => switch (params.inline_locals[slot].*) {
                 .inline_array_type => |a| {
                     if (a.attrs != null or a.elem != .slice) return null;
@@ -37015,11 +37031,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.locals.put(s.arena, store.lhs, try s.undefinedVector(bound.vector));
             return null;
         }
-        if (bound == .single_pointer and (bound.single_pointer.child == .scalar or bound.single_pointer.child == .address) and store.rhs == .undef) {
-            const elem = try bound.single_pointer.addressElement();
+        const address_slot = bound == .array_pointer or (bound == .single_pointer and (bound.single_pointer.child == .scalar or bound.single_pointer.child == .address));
+        if (address_slot and store.rhs == .undef) {
             const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
             try s.poison(ptr, try s.coerce(.{ .literal = 8 }, usize_type));
-            try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = .element(ptr, elem, false), .writable = true, .owns_slot = true } });
+            try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = try .output(ptr, bound), .writable = true, .owns_slot = true } });
             return null;
         }
         if (bound == .array) {
@@ -84434,9 +84450,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const child = instance[ptr.child.parameter];
                 if (s.locals.get(arg)) |value| if (value == .address_slot and value.address_slot.writable and ptr.writable and !param.optional and !ptr.many and ptr.aligned == null and op.value == null) {
                     const slot = value.address_slot.cursor;
-                    if (child != .type_arg or child.type_arg != .single_pointer) break :pointer_param;
-                    const ty = try child.type_arg.single_pointer.addressElement();
-                    if (!ty.pointee().same(slot.elem) or ty.passing != slot.passing or ty.optional != slot.optional) return error.TypeMismatch;
+                    if (child != .type_arg or (child.type_arg != .single_pointer and child.type_arg != .array_pointer)) break :pointer_param;
+                    const expected = try Cursor.output(slot.slot, child.type_arg);
+                    if (expected.optional != slot.optional or expected.array_len != slot.array_len or !std.meta.eql(expected.sequenceType(), slot.sequenceType())) return error.TypeMismatch;
                     frame.local.data = true;
                     instance[index] = try named.inlineLocal(index, value);
                     inline_only = true;
@@ -98510,26 +98526,31 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     if (slice) |a| {
         const peer = try pointers.result();
         if (plan.len != 0 or peer.facts.optional or peer.facts.is_volatile) return error.UnsupportedBody;
-        if (single) {
-            if (peer.facts.kind != .single) return error.TypeMismatch;
-            if (pending == s.early_returns.items.len) return peer.addressValue(try s.merge(split, yes, try s.endArm(right), .qword));
-            const w = width orelse return error.UnsupportedBody;
+        if (single and peer.facts.kind != .single) return error.TypeMismatch;
+        if (!single and peer.facts.addressOnly()) return error.UnsupportedBody;
+        const writer = s.value_block.?.toRef();
+        if (pending == s.early_returns.items.len) {
+            if (single) return peer.addressValue(try s.merge(split, yes, try s.endArm(right), .qword));
+            return .{ .sequence = try s.mergeSequence(split, yes, try s.endArm(right), a, other, peer, writer, null) };
+        }
+        const table = if (a.table == other.table) a.table else null;
+        const w = width orelse return error.UnsupportedBody;
+        // A fixed array bound belongs to the type, not the guarded return.
+        if (single or peer.facts.len != null) {
             const live = [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), other.ptr };
             var words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, live, incoming);
             words = try s.mergeWords(split, yes, try s.endArm(words[0]), 3, supplied[0..3].*, words);
             try s.resumeGuardedReturn(words[0], words[1]);
-            return peer.addressValue(words[2]);
+            if (single) return peer.addressValue(words[2]);
+            const len = try s.coerce(.{ .literal = peer.facts.len.? }, usize_type);
+            return .{ .sequence = joinedSequence(table, peer, writer, words[2], len) };
         }
-        if (peer.facts.addressOnly()) return error.UnsupportedBody;
-        const writer = s.value_block.?.toRef();
-        if (pending == s.early_returns.items.len) return .{ .sequence = try s.mergeSequence(split, yes, try s.endArm(right), a, other, peer, writer, null) };
         // A failed try in the fallback exits before either slice word is used.
-        const w = width orelse return error.UnsupportedBody;
         const live = [4]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), other.ptr, other.len.? };
         var words = try s.joinReturnArms(pending, 4, .{ taken, undefined, unused, unused }, live, incoming);
         words = try s.mergeWords(split, yes, try s.endArm(words[0]), 4, supplied, words);
         try s.resumeGuardedReturn(words[0], words[1]);
-        return .{ .sequence = joinedSequence(if (a.table == other.table) a.table else null, peer, writer, words[2], words[3]) };
+        return .{ .sequence = joinedSequence(table, peer, writer, words[2], words[3]) };
     }
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     const no = try s.endArm(right);

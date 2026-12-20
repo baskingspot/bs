@@ -5647,6 +5647,26 @@ test "fallible generic optional pointers distinguish null from an error" {
     , "start"));
 }
 
+test "generic output slots preserve array length and pointee access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var bytes = [3]u8{ 1, 2, 42 };
+        \\fn write(T: type, out: *T) void { out.* = &bytes; }
+        \\fn get(T: type, U: type) error{Bad}!T {
+        \\    var p: T = undefined;
+        \\    write(U, &p);
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = get(*const [3]u8,
+    ;
+    const tail = ") catch return 1; return p[2]; }";
+    try tests.checkSource(&s, source ++ "*const [3]u8" ++ tail, "start", 42);
+    inline for (.{ "*[3]u8", "*const [4]u8", "*const [3]u16" }) |other|
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ other ++ tail, "start"));
+}
+
 test "fallible pointer slots keep optionality on the declared layer" {
     var s = Session.init(gpa);
     defer s.deinit();
