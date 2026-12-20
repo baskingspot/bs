@@ -786,7 +786,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
             const resolved = body[pos + 1];
             const binding = body[pos + 2];
-            const expected: Inst.Tag = if (scope == .inline_body and tree.simpleVarDecl(stmt).comptime_token != null) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
+            const expected: Inst.Tag = if (tree.simpleVarDecl(stmt).comptime_token != null) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
             if (z.tag(ptr) != expected or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
                 z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
             pos += 2;

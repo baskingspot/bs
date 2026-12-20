@@ -5505,6 +5505,27 @@ test "nested inline loops step on continue and preserve the break index" {
     , "answer", 1352818);
 }
 
+test "runtime while carries updates from an inline while with a local counter" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn sum(items: []const u8) u8 {
+        \\    var i: usize = 0;
+        \\    var total: u8 = 0;
+        \\    while (i + 2 <= items.len) : (i += 2) {
+        \\        comptime var j = 0;
+        \\        inline while (j < 2) : (j += 1) {
+        \\            total += items[i + j];
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn answer() u8 { return sum(&.{ 1, 3, 5, 9, 21 }); }
+    , "answer", 18);
+}
+
 test "inline while preserves comptime integers and emits each runtime call" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
