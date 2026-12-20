@@ -956,9 +956,9 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             };
             if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl and p.zir.getUnionDecl(capture.instruction).kind == .@"extern")
                 return .{ .tagged = try p.unionField("", capture.instruction) };
+            if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl)
+                return p.enumField("", capture.instruction);
             if (capture == .instruction and f.default_body == null) {
-                if (p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl)
-                    return p.enumField("", capture.instruction);
                 if (try p.vectorField(capture.instruction.toRef())) |ty| return ty;
                 if (prefix.len != 0) if (try generic.fixedArray(p.zir, &.{capture.instruction}, capture.instruction.toRef(), &.{})) |array| {
                     const fixed = try Signature.fixedArray(&.{}, p, array);

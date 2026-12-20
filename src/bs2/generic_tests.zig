@@ -2714,6 +2714,29 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "factory captures the selected local struct across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Shelf(comptime enabled: bool) type {
+        \\    const Mode = enum { idle, busy };
+        \\    const State = if (enabled) struct { mode: Mode = .busy, count: u8 = 7 } else struct { count: u32 = 32 };
+        \\    return struct { state: State = .{} };
+        \\}
+        \\export fn start() usize {
+        \\    const S = Shelf(
+    ;
+    const tail =
+        \\);
+        \\    const shelf: S = .{};
+        \\    return @as(usize, shelf.state.count) + @sizeOf(S);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "true" ++ tail, "start", 9);
+    try tests.checkSource(&s, head ++ "false" ++ tail, "start", 36);
+    try tests.checkSource(&s, head ++ "true); const shelf: S = .{}; return @intFromEnum(shelf.state.mode); }", "start", 1);
+}
+
 test "factory captured array type keeps its default across independent edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

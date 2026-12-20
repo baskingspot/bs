@@ -85509,6 +85509,11 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
     }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .type_value and value.type_value == .ref) {
+        if (namespace.structIndex(&p.zir, value.type_value.ref)) |owner| {
+            return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
+        }
+    }
     if (value.arrayValue()) {
         const seq = value.sequence;
         const ptr = s.values.items[seq.ptr].kind;
