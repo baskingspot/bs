@@ -1599,6 +1599,7 @@ const Local = union(enum) {
     enum_type: *const Enum,
     enum_array: struct { ty: *const Enum, storage: Sequence },
     frozen_enums: @FieldType(Comptime.Result, "enum_slice"),
+    tag_array: []const ?InlineArray.Tag,
     optional_enum_type: *const Enum,
     union_type: *const UnionType,
     optional_tagged_type: *const UnionType,
@@ -3955,6 +3956,16 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     const array = try p.arrayType(target);
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, 0);
+                    if (s.value_block != null and array.sentinel == .none) if (s.locals.get(array.elem_type)) |elem| if (elem == .enum_type or elem == .error_set) {
+                        if (len > Comptime.max_values) return error.NoSpaceLeft;
+                        const values = try s.arena.alloc(?InlineArray.Tag, len);
+                        @memset(values, null);
+                        try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{
+                            .runtime_depth = s.runtime_depth,
+                            .slots = .{ .tags = .{ .elem = array.elem_type, .values = values } },
+                        } });
+                        continue;
+                    };
                     if (try s.enumTarget(array.elem_type)) |e| {
                         if (array.sentinel != .none or e.tag.bits() > 64) return error.UnsupportedBody;
                         const seq = try s.arrayStorage(.{ .enumeration = e }, len, null);
@@ -28246,9 +28257,9 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             }
             if (s.locals.get(ptr)) |local| {
                 if (local == .comptime_array and !local.comptime_array.slice) switch (local.comptime_array.slots) {
-                    inline .records, .tuples => |rows, tag| {
+                    inline .records, .tuples, .tags => |rows, tag| {
                         var copy = local.comptime_array;
-                        @field(copy.slots, @tagName(tag)).values = try s.arena.dupe(?Local, rows.values);
+                        @field(copy.slots, @tagName(tag)).values = try s.arena.dupe(@TypeOf(rows.values[0]), rows.values);
                         return .{ .comptime_array = copy };
                     },
                     else => {},
@@ -49683,6 +49694,12 @@ fn bindRecordArray(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !bool {
 // Captures alias these slots through successive unrolled iterations. A type
 // built from the finished array snapshots the values, never the pointers.
 const InlineArray = struct {
+    // Keep constants, never IR references into the folded call.
+    const Tag = union(enum) {
+        enumeration: struct { ty: *const Enum, number: Literal },
+        err: error_sets.Value,
+    };
+
     const Type = union(enum) {
         operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
         optional_record: *const Program.Record,
@@ -49698,6 +49715,7 @@ const InlineArray = struct {
         types: []?Type,
         numbers: []Number,
         records: Records,
+        tags: struct { elem: Inst.Ref, values: []?Tag },
         tuples: struct { fields: []const TupleField, values: []?Local },
     },
 
@@ -49773,7 +49791,7 @@ const InlineArray = struct {
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
-            inline .records, .tuples, .scalars, .extended => |items| items.values.len,
+            inline .records, .tuples, .tags, .scalars, .extended => |items| items.values.len,
             .numbers => |items| items.len,
             .names => |items| items.len,
             .types => |items| items.len,
@@ -57841,6 +57859,17 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
                 .tuples => return error.UnsupportedExpression,
+                .tags => |tags| {
+                    const ty = s.locals.get(tags.elem) orelse return error.UnsupportedExpression;
+                    const item = try s.infer(store.rhs, 0, null);
+                    if (ty == .enum_type) {
+                        const tag = try s.enumValue(store.lhs.toIndex().?, ty.enum_type, item);
+                        tags.values[elem.index] = .{ .enumeration = .{ .ty = ty.enum_type, .number = s.knownEnumTag(tag) orelse return error.RuntimeArgument } };
+                    } else {
+                        if (item != .error_literal or !item.error_literal.fits(ty.error_set)) return error.TypeMismatch;
+                        tags.values[elem.index] = .{ .err = try error_sets.Value.field(ty.error_set, item.error_literal.name) };
+                    }
+                },
                 .records => |rows| try rows.write(s, elem.index, try s.infer(store.rhs, 0, null)),
                 .extended => |items| items.values[elem.index] = try s.comptimeFloatBits(items.ty, store.rhs),
                 .scalars => |items| {
@@ -71160,6 +71189,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .field_types) return .{ .tuple_fields = .{ .fields = result.field_types, .attrs = false } };
     if (result == .frozen_slice) return .{ .sequence = result.frozen_slice };
     if (result == .frozen_enums) return .{ .frozen_enums = result.frozen_enums };
+    if (result == .tag_array) return .{ .tag_array = result.tag_array };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .inline_packed) return result.inline_packed;
     if (result == .comptime_record) return result.comptime_record;
@@ -72767,6 +72797,7 @@ const CallResult = union(enum) {
     field_types: []const TupleField,
     frozen_slice: Sequence,
     frozen_enums: @FieldType(Local, "frozen_enums"),
+    tag_array: @FieldType(Local, "tag_array"),
     enum_value: EnumValue,
     optional_enum: EnumValue,
     null_value,
@@ -80069,6 +80100,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (!ordinary and slots == 0) break :result .extended_float;
         }
         if (returns_names) break :result .field_names;
+        if (g.result == .array and g.result.array.mode == .read_only and g.result.array.sentinel == null) {
+            const a = g.result.array;
+            for (a.params, 0..) |param, n| if (param.toRef() == a.elem) {
+                if (instance[n] == .inline_enum or (instance[n] == .inline_local and named.inline_locals[n].* == .error_set)) break :result .tag_array;
+            };
+        }
         if (g.result == .slice and g.result.slice.elem == .type_type and !g.result.slice.writable and g.result.slice.sentinel == null and g.result.slice.aligned == null) break :result .field_types;
         if (s.type_result and g.result == .slice and !g.result.slice.writable and g.result.slice.sentinel == null and g.result.slice.aligned == null) {
             if (g.result.slice.parameter) |n| if (instance[n] == .inline_enum) {
@@ -81387,6 +81424,40 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     }
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
+    if (kind == .tag_array) {
+        // Interpret the initializer before the frame goes away. Only an
+        // address of an immutable snapshot can escape the comptime block.
+        if (inputs.len != 0) return error.UnsupportedSignature;
+        if (statements.len != 1 or p.tree.nodeTag(statements[0]) != .@"return") return error.UnsupportedBody;
+        const last = info.body[info.body.len - 1];
+        if (p.tag(last) != .ret_node) return error.UnsupportedBody;
+        const block = p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+        const body = p.comptimeBody(block.toRef()) orelse return error.UnsupportedBody;
+        const expr = p.tree.nodeData(statements[0]).opt_node.unwrap() orelse return error.UnsupportedBody;
+        if (p.tree.nodeTag(expr) != .@"comptime") return error.UnsupportedBody;
+        var inner_buf: [2]Ast.Node.Index = undefined;
+        const stmts = p.tree.blockStatements(&inner_buf, p.tree.nodeData(expr).node) orelse return error.UnsupportedBody;
+        if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
+        const ret = (try p.result(info.ret_ty_body)).toIndex().?;
+        const spec = try p.arrayType(p.zir.extraData(Inst.PtrType, p.data(ret).ptr_type.payload_index).data.elem_type);
+        child.value_block = block;
+        var returned: ?Inst.Ref = null;
+        child.folded_return = &returned;
+        const previous = child.evaluation.depth;
+        child.evaluation.depth = @max(1, previous);
+        defer child.evaluation.depth = previous;
+        const query: LayoutQuery = .{ .sema = &child, .file = decl.file };
+        const len = try query.length(spec.len, 0);
+        if (try child.wrapStatements(stmts[0 .. stmts.len - 1], body[0 .. body.len - 1], 0)) return error.UnsupportedBody;
+        const ptr = returnOperand(p, try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+        if (p.tag(ptr) != .ref) return error.UnsupportedBody;
+        const final = child.locals.get(p.data(ptr).un_tok.operand) orelse return error.UnsupportedBody;
+        if (final != .comptime_array or final.comptime_array.slots != .tags) return error.TypeMismatch;
+        const tags = final.comptime_array.slots.tags;
+        if (tags.elem != spec.elem_type or tags.values.len != len) return error.TypeMismatch;
+        try child.finishFold(s, body_start);
+        return .{ .tag_array = tags.values };
+    }
     if (kind == .frozen_enums) {
         // Run the block before its storage disappears. Only the sealed array's
         // tags escape the interpreter, never the temporary slice address.
@@ -84588,6 +84659,7 @@ const ReflectedList = union(enum) {
     field_names: Program.StructFields,
     name_rows: []const Program.StructFields,
     enum_values: @FieldType(Local, "enum_values"),
+    tag_array: @FieldType(Local, "tag_array"),
     frozen_enums: @FieldType(Local, "frozen_enums"),
     record_fields: @FieldType(Local, "record_fields"),
     reified_fields: @FieldType(Local, "reified_fields"),
@@ -84597,7 +84669,7 @@ const ReflectedList = union(enum) {
 
     fn from(base: Local) ?ReflectedList {
         return switch (base) {
-            inline .field_names, .name_rows, .enum_values, .frozen_enums, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
+            inline .field_names, .name_rows, .enum_values, .tag_array, .frozen_enums, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
             else => null,
         };
     }
@@ -84621,6 +84693,7 @@ const ReflectedList = union(enum) {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
             .name_rows => |rows| rows.len,
+            .tag_array => |tags| tags.len,
             .enum_values => |e| if (e == .known) e.known.fields.count() else e.runtime_len,
             .frozen_enums => |e| e.len,
             .record_fields => |r| r.owner.schema().field_names.len,
@@ -84634,6 +84707,10 @@ const ReflectedList = union(enum) {
         switch (list) {
             .field_names => |fields| return s.fieldNameValue(fields, index),
             .name_rows => |rows| return .{ .field_names = rows[index] },
+            .tag_array => |tags| return switch (tags[index] orelse return error.Uninitialized) {
+                .enumeration => |tag| s.enumConstantValue(tag.ty, tag.number),
+                .err => |err| .{ .error_literal = err },
+            },
             .enum_values => |e| return if (e == .known) numberLocal(e.known.number(index)) else error.RuntimeArgument,
             .frozen_enums => |e| {
                 const stride = (Program.Element{ .enumeration = e.ty }).layout().size;

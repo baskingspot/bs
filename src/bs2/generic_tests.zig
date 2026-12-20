@@ -6125,6 +6125,44 @@ test "selected field records preserve the attribute declaration" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "comptime tag arrays retain the declared length and element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn names(comptime T: type) []const [:0]const u8 {
+        \\    return switch (@typeInfo(T)) { .@"enum" => |i| i.field_names, .error_set => |i| i.error_names.?, else => unreachable };
+        \\}
+        \\fn all(comptime T: type) *const [
+    ;
+    const tail =
+        \\]T {
+        \\    return comptime blk: {
+        \\        const keys = names(T);
+        \\        var tmp: [keys.len]T = undefined;
+        \\        for (keys, 0..) |key, i| tmp[i] = @field(T, key);
+    ;
+    const snapshot =
+        \\        const final = tmp;
+        \\        tmp[0] = @field(T, keys[1]);
+        \\        break :blk &final;
+    ;
+    const end =
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(i16) { first = -5, second = 275 };
+        \\    const a = all(E);
+        \\    if (a.len != 2 or a[0] != .first or a[1] != .second) return 1;
+        \\    const b = all(error{ A, B });
+        \\    if (b.len != 2 or b[1] != error.B) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "names(T).len" ++ tail ++ snapshot ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "3" ++ tail ++ snapshot ++ end, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "names(T).len" ++ tail ++ "break :blk &tmp;" ++ end, "start"));
+}
+
 test "recursive factory member traversal stops at a runtime depth" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -789,8 +789,15 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
         };
         const last_step = body[index - 1];
         const tag = zir.instructions.items(.tag)[@backingInt(last_step)];
-        if (ty.len == last_step.toRef() and (tag == .call or tag == .block or (ty.sentinel != .none and tag == .mul))) {
+        const call_field = if (tag == .field_ptr_load and index >= 3) blk: {
+            const field = zir.extraData(Inst.Field, zir.instructions.items(.data)[@backingInt(last_step)].pl_node.payload_index).data;
+            const base = zir.instructions.get(@backingInt(body[index - 2]));
+            break :blk field.lhs == body[index - 2].toRef() and base.tag == .ref and
+                base.data.un_tok.operand == body[index - 3].toRef() and zir.instructions.items(.tag)[@backingInt(body[index - 3])] == .call;
+        } else false;
+        if (ty.len == last_step.toRef() and (tag == .call or tag == .block or call_field or (ty.sentinel != .none and tag == .mul))) {
             for (body[0 .. index - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                .call => if (!call_field or step != body[index - 3]) return error.UnsupportedSignature,
                 .decl_val, .dbg_stmt, .decl_ref, .ref, .field_ptr_load, .int => {},
                 else => return error.UnsupportedSignature,
             };
