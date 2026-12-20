@@ -20228,18 +20228,14 @@ const NamedParams = struct {
                 var walk: ScalarWalk = .specialization(params.file, outer);
                 const target = try s.nestedMember(params.file, result.toRef(), &walk, 0) orelse break :factory;
                 const child = &target.file.program;
-                const inst = namespace.container(&child.zir, target.decl) orelse break :factory;
-                if (child.data(inst).extended.opcode != .struct_decl) break :factory;
                 const scope = try s.factoryScope(target.file, target.factory);
                 var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = scope, .call = params.call };
-                const record = try scope.factory.?.memberRecord(s.symbols, child, child.zir.nullTerminatedString(target.decl.name), &resolver) orelse break :factory;
+                const record = try scope.factory.?.memberRecord(s.symbols, child, child.zir.nullTerminatedString(target.decl.name), &resolver) orelse
+                    try resolver.generatedResult(target.decl) orelse break :factory;
                 if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
                 return .{ .record = record };
             };
-            if (p.tag(result) != .call) break :factory;
-            try p.checkDecl(decl);
-            const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result.toRef(), &.{});
-            return .{ .record = try params.generatedRecord(decl, call.inst, null, null) };
+            if (try params.generatedResult(decl)) |record| return .{ .record = record };
         }
         if (e.source == null and e.factory == null) {
             if (try params.lexicalType(e, ref)) |ty| return ty;
@@ -20311,6 +20307,17 @@ const NamedParams = struct {
             .record_type => |r| .{ .record = r.record },
             else => null,
         };
+    }
+
+    fn generatedResult(params: *NamedParams, decl: Program.Decl) !?*const Program.Record {
+        const p = &params.file.program;
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        const body = decl.value_body orelse return null;
+        const result = try p.result(body);
+        if (p.tag(result.toIndex() orelse return null) != .call) return null;
+        try p.checkDecl(decl);
+        const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result, &.{});
+        return try params.generatedRecord(decl, call.inst, null, null);
     }
 
     pub fn factoryResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
@@ -51391,6 +51398,10 @@ const PointerLayout = struct {
             if (f.sibling_factory) |alias| {
                 if (f.underaligned or (mode == .global and layout.factory == null)) return error.UnsupportedSignature;
                 ty = .{ .record = try alias.receiver(s, layout.factory) };
+                // A method result can project a type from this exact specialization.
+                if (layout.factory) |factory| if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+                    try factory.members.put(s.symbols, try p.declName(f.raw.ty), ty.record);
+                };
             }
             // Value copies and borrow checks need the same specialized fields as method calls.
             if (mode == .value and !f.underaligned) if (f.specialization) |spec| {

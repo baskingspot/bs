@@ -128,6 +128,39 @@ test "a sibling factory alias selects a specialized method across edits" {
     try tests.checkFiles(&s, &files, "start", 36);
 }
 
+test "a factory method returns a generated iterator projected from a specialized field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Storage(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        const Keys = Iterator(K);
+        \\        const Values = Iterator(V);
+        \\        fn Iterator(comptime T: type) type {
+        \\            return struct { width: u8, first: T };
+        \\        }
+        \\        fn keys(self: @This()) Keys { return .{ .width = @sizeOf(K), .first = self.n }; }
+        \\    };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Inner = Storage(T, u8);
+        \\        const Keys = Inner.Keys;
+        \\        inner: Inner,
+        \\        fn keys(self: @This()) Keys { return self.inner.keys(); }
+        \\    };
+        \\}
+        \\const Outer = struct {
+        \\    table: Map,
+        \\    fn init() Outer { return .{ .table = .{ .inner = .{ .n = 17 } } }; }
+        \\    const Map = Table(
+    ;
+    const end = "); }; export fn start() u8 { const it = Outer.init().table.keys(); return @intCast(it.first + it.width); }";
+    try tests.checkSource(&s, source ++ "u32" ++ end, "start", 21);
+    try tests.checkSource(&s, source ++ "u16" ++ end, "start", 19);
+}
+
 test "zero argument sibling aliases distinguish factories and constructed receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
