@@ -515,6 +515,17 @@ pub const ScalarDecl = struct {
     field: ?[]const u8 = null,
     receiver: ?Receiver = null,
 
+    pub fn intInfoOperand(bound: ScalarDecl) ?Inst.Ref {
+        if (bound.decl.type_body != null or bound.decl.linkage != .normal) return null;
+        const p = &bound.file.program;
+        const ref = p.scalarBody(bound.decl.value_body orelse return null) catch return null;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .field_ptr_load) return null;
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "int")) return null;
+        return Program.generic.typeInfoOperand(p.zir, field);
+    }
+
     pub fn isTypeId(bound: ScalarDecl) bool {
         const name = bound.file.program.decls.keys()[bound.index orelse return false];
         return std.mem.eql(u8, name, "TypeId") and std.mem.eql(u8, import_path.stdRelative(bound.file.path) orelse return false, "lang.zig");
@@ -1156,7 +1167,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             }
             if (kind == .projection and rest + 1 == fields.len) {
                 const bound: ScalarDecl = .{ .file = file, .decl = decl, .index = index, .field = fields[rest] };
-                if (bound.isTypeId()) return bound;
+                if (bound.isTypeId() or bound.intInfoOperand() != null) return bound;
             }
             // A literal member of a returned struct needs no capture bindings.
             // Leave computed members to specialization in Sema.

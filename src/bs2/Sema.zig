@@ -2049,6 +2049,7 @@ pub const FactoryConstants = std.StringHashMapUnmanaged(ScalarValue);
 const ScalarValue = union(enum) {
     info_type,
     info_tag,
+    signedness: std.lang.Signedness,
     undefined_default,
     void_value,
     null_value,
@@ -9806,7 +9807,7 @@ const LayoutQuery = struct {
                 .integer => |n| @intCast(n.number & elem.scalar.storage().mask()),
                 .float => |value_bits| value_bits.bits,
                 .void_value => return error.UnsupportedExpression,
-                .info_type, .info_tag, .type_value, .float_literal, .null_value, .undefined_default => unreachable,
+                .info_type, .info_tag, .signedness, .type_value, .float_literal, .null_value, .undefined_default => unreachable,
             };
         }
         return s.sentinelValue(elem, ref, depth);
@@ -11604,10 +11605,23 @@ fn recordList(s: *Sema, def: TypeDefinition, file: *const Files.File, ref: Inst.
     return items;
 }
 
+fn intInfoField(value: ScalarValue, name: []const u8) !ScalarValue {
+    if (value != .type_value) return error.TypeMismatch;
+    const info = try NumericInfo.init(value.type_value);
+    const sign = info.signedness orelse return error.TypeMismatch;
+    if (std.mem.eql(u8, name, "signedness")) return .{ .signedness = sign };
+    if (!std.mem.eql(u8, name, "bits")) return error.MissingMember;
+    return .{ .integer = .{ .number = info.bits, .ty = try Program.intType(.u16_type) } };
+}
+
 /// Follow the selected initializer without requiring a runtime layout for
 /// unrelated fields. Defaults live in the type's file, overrides in the caller's.
 fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !Projection {
     const program = &bound.file.program;
+    if (!unwrap) if (bound.intInfoOperand()) |operand| {
+        const value = try s.scalarExpr(bound.file, operand, walk, initial_depth + 1, bound.decl.src_node);
+        return .{ .scalar = try intInfoField(value, name) };
+    };
     if (!unwrap and std.mem.eql(u8, name, "len") and bound.decl.kind == .@"const") {
         if (try program.constantArray(bound.decl)) |literal| {
             // Array bounds can refer back to this projection. Layout queries
@@ -11972,7 +11986,7 @@ fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !Scalar
     if (value == .void_value or ty == .void_value) return if (value == .void_value and ty == .void_value) value else error.TypeMismatch;
     if (ty == .float) return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, false) } };
     if (ty == .integer and value.isFloat()) return s.scalarInteger(try value.asQuad(false), ty.integer, false);
-    if (value.isFloat() or value == .type_value or value == .info_type or value == .info_tag or value == .null_value) return error.TypeMismatch;
+    if (value.isFloat() or value == .type_value or value == .info_type or value == .info_tag or value == .signedness or value == .null_value) return error.TypeMismatch;
     if (value == .boolean) {
         if (ty != .boolean) {
             s.reason = .{ .found_bool = diagnosticInt(ty.integer) };
@@ -12541,7 +12555,11 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             if (p.tag(i) == .field_ptr_load) if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
             if (p.tag(i) == .field_ptr_load) string: {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-                if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) break :string;
+                const member = p.zir.nullTerminatedString(field.field_name_start);
+                if (Program.generic.typeInfoMember(p.zir, i, "int", member)) |operand| {
+                    return intInfoField(try s.scalarExpr(file, operand, walk, depth + 1, baseline), member);
+                }
+                if (!std.mem.eql(u8, member, "len")) break :string;
                 const name = p.declName(field.lhs) catch break :string;
                 const bound = try s.bindConstant(file, .decl(name), walk, null);
                 const str = try p.constantString(bound.decl) orelse break :string;
@@ -14116,7 +14134,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             return value;
         }
     };
-    if (bound.field) |name| if (bound.decl.type_body == null) {
+    if (bound.field) |name| if (bound.decl.type_body == null and bound.intInfoOperand() == null) {
         try s.visit(walk.reached.items);
         if (bound.isTypeId()) return s.enumValue(i, (try s.infoUnion()).tag.?, .{ .enum_literal = name });
         return s.anonymousField(bound, name);
@@ -14349,6 +14367,7 @@ fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
         .null_value => .null_value,
         .info_type => .info_type,
         .info_tag => .{ .enum_type = (try s.infoUnion()).tag.? },
+        .signedness => |sign| .{ .signedness = sign },
         .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
         .float => |x| .{ .float = try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }) },
         .type_value => |ty| .{ .type_value = ty },

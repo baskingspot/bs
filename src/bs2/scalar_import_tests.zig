@@ -6,6 +6,41 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "container constant shifts by the reflected integer width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = struct {
+        \\    const top: usize = 1 << (@typeInfo(usize).int.bits - 1);
+        \\};
+        \\export fn start() usize { return Flags.top >> 56; }
+    , "start", 128);
+}
+
+test "integer reflection payload alias supplies imported widths across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\pub const info = @typeInfo(Word).int;
+        \\pub const Double = @Int(.unsigned, 2 * info.bits);
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u16 {
+        \\    if (lib.info.signedness != .unsigned) return 1;
+        \\    return @bitSizeOf(lib.Double) + lib.info.bits;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "const Word = u16;\n" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[1].bytes = "const Word = u32;\n" ++ body;
+    try tests.checkFiles(&s, &files, "start", 96);
+    files[1].bytes = "const Word = i32;\n" ++ body;
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "field defaults truncate to the declared integer across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
