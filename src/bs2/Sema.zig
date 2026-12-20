@@ -89846,11 +89846,16 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
         .never => .{ .type_value = .{ .ref = .noreturn_type } },
         .scalar => |ty| .{ .type_value = try scalarTypeValue(ty) },
         .optional_single => |ty| try optionalPointerShape(ty) orelse return error.UnsupportedSignature,
-        .error_single => |ty| blk: {
-            const set = ty.errors orelse return error.UnsupportedSignature;
-            if (ty.payload.child != .scalar and ty.payload.child != .incomplete) return error.UnsupportedSignature;
+        .error_void, .error_single => blk: {
+            const set = sig.result.errors() orelse return error.UnsupportedSignature;
             const payload = try s.arena.create(Local);
-            payload.* = .{ .type_value = ty.payload.typeValue() };
+            if (sig.result == .error_void) {
+                payload.* = .{ .type_value = .{ .ref = .void_type } };
+            } else {
+                const single = sig.result.error_single.payload;
+                if (single.child != .scalar and single.child != .incomplete) return error.UnsupportedSignature;
+                payload.* = .{ .type_value = single.typeValue() };
+            }
             break :blk .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = payload } };
         },
         .slice => |slice| if (slice.elem == .scalar and slice.elem.scalar == .integer and slice.sentinel_bits == null)

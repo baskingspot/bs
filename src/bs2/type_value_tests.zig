@@ -3647,14 +3647,14 @@ test "reflected callback names include nested functions and named pointees" {
     , "start", 42);
 }
 
-test "callback reflection preserves the error set and named pointer result" {
+test "callback reflection preserves error sets with pointer and void payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Future = opaque {};
         \\const Other = opaque {};
         \\const Fail = error{Busy};
-        \\const Ops = struct { call: *const fn () Fail!*Future };
+        \\const Ops = struct { call: *const fn () Fail!*Future, finish: *const fn (*Future) Fail!void };
         \\fn check(ops: Ops) u8 {
         \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
         \\    const result = @typeInfo(ptr.child).@"fn".return_type.?;
@@ -3666,6 +3666,11 @@ test "callback reflection preserves the error set and named pointer result" {
         \\    const expected = "fn () error{Busy}!*root.Future";
         \\    if (name.len != expected.len) return 4;
         \\    inline for (expected, 0..) |c, i| if (name[i] != c) return 5;
+        \\    const finish = @typeInfo(@TypeOf(ops.finish)).pointer;
+        \\    const done = @typeInfo(finish.child).@"fn".return_type.?;
+        \\    const status = @typeInfo(done).error_union;
+        \\    if (status.error_set != Fail) return 6;
+        \\    if (status.payload != void) return 7;
         \\    return 42;
         \\}
         \\export fn start() u8 { return check(undefined); }
