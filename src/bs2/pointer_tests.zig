@@ -6637,6 +6637,8 @@ test "a returned field snapshots aligned forwarded factory descriptors" {
     try checkFactorySnapshot(&s, &files);
     files[1].bytes = "const State = @This(); guard: u8, list: @import(\"api.zig\").List(*State) align(16) = .empty,";
     try checkFactorySnapshot(&s, &files);
+    files[1].bytes = "guard: u8, list: @import(\"api.zig\").List([]const u8) align(16) = .empty,";
+    try checkFactorySnapshot(&s, &files);
     files[1].bytes = state ++ "align(1) = .empty,";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
     files[0].bytes =

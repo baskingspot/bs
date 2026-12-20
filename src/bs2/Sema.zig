@@ -46198,6 +46198,7 @@ const PointerLayout = struct {
         fn forwardedArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
             const p = &file.program;
             const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+            if (try sliceArgument(p, body, ref)) |slice| return slice;
             if (body.len >= 3 and body[body.len - 2].toRef() == ref and p.tag(body[body.len - 2]) == .ptr_type) {
                 const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
                 if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
@@ -46817,6 +46818,11 @@ const PointerLayout = struct {
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
             if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
+                if (args.len == 1) {
+                    const info = try typeFactoryInfo(s, callee, target.index);
+                    const inner = tailCall(callee, info) catch null;
+                    if (inner != null and inner.?.count == 2) return null;
+                }
                 arg.* = slice;
                 continue;
             }
