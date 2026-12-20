@@ -32669,7 +32669,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const operand = p.data(inst).un_node.operand;
             if (s.sliceAliasAddress(operand)) |addr| return try addr.load(s);
             const local = s.pointerLocal(operand) orelse switch (p.tag(operand.toIndex() orelse return null)) {
-                .as_node, .deref, .optional_payload_safe => return try s.infer(base, depth + 1, null),
+                .as_node, .deref, .field_ptr_load, .optional_payload_safe => return try s.infer(base, depth + 1, null),
                 else => return null,
             };
             if (local == .constant_pointer) return local.constant_pointer.*;

@@ -2542,6 +2542,7 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\    fn last(self: *const Map, values: [][]const u8) ?*[]const u8 { return self.a.getPtr(values); }
         \\    fn count(self: Map) usize { return self.a.count() + self.b.count(); }
         \\};
+        \\fn firstByte(key: []const u8) u8 { return key[0]; }
         \\fn read(raw: *const anyopaque) usize {
         \\    const map: *const Map = @ptrCast(@alignCast(raw));
         \\    var keys = [_][]const u8{ "abc", "hello world" };
@@ -2552,7 +2553,10 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\    if (@intFromPtr(last) != @intFromPtr(&keys[1]) or last.len != 11) return 0;
         \\    var it = map.iterator(&keys);
         \\    var total = map.count();
-        \\    while (it.next()) |entry| total += entry.key.len;
+        \\    while (it.next()) |entry| {
+        \\        total += entry.key.len;
+        \\        total += firstByte(entry.key.*);
+        \\    }
         \\    return total;
         \\}
         \\export fn start() u8 {
@@ -2571,7 +2575,7 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
     try mem.store(ptr + 8, 8, 0);
     var frames: [6]ir.Frame = undefined;
     var scratch: [512]u64 = undefined;
-    try testing.expectEqual(81, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+    try testing.expectEqual(81 + 'a' + 'h', try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
 test "a forwarded factory method recognizes the caller's enum declaration" {
