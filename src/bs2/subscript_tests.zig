@@ -5215,6 +5215,20 @@ test "orelse destructures an optional tuple only on the live edge" {
     , "start"));
 }
 
+test "generic tuple results preserve scalar field widths and order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(comptime T: type, data: []const T) struct { T, T } {
+        \\    return .{ data[1], data[0] };
+        \\}
+        \\export fn start() u16 {
+        \\    const a, const b = pair(u16, &[_]u16{ 14, 513 });
+        \\    return a - b;
+        \\}
+    , "start", 499);
+}
+
 test "generic optional tuples preserve both slice bounds and element widths" {
     var s = Session.init(gpa);
     defer s.deinit();

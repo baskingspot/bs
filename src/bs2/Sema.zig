@@ -48562,6 +48562,15 @@ const PointerLayout = struct {
         resolver: *NamedParams,
         formals: []const Program.generic.Parameter,
         args: []const Program.Argument,
+
+        fn scalarArgument(ctx: TupleContext, ref: Inst.Ref) !?Program.Scalar {
+            for (ctx.formals, ctx.args) |param, arg| {
+                if (param.inst.toRef() != ref) continue;
+                if (!param.isTypeArgument() or arg != .type_arg) return error.UnsupportedSignature;
+                return try arg.type_arg.scalar();
+            }
+            return null;
+        }
     };
 
     fn resultTuple(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, params: ?TupleContext, reached: *std.ArrayList(Files.Namespace)) !struct { layout: Layout, record: ?*const Program.Record } {
@@ -48578,17 +48587,17 @@ const PointerLayout = struct {
             const raw: aggregate.Field = .{ .fixed = false, .name = name, .ty = item.ty, .type_body = &.{}, .align_body = null, .default_body = null };
             var field: Field = .{ .raw = &raw };
             layout.* = blk: {
+                if (params) |ctx| if (try ctx.scalarArgument(item.ty)) |scalar| {
+                    field.value = .{ .scalar = scalar };
+                    break :blk scalar.layout();
+                };
                 if (params) |ctx| if (try pointer.decode(&p.zir, item.ty)) |ptr| {
                     if (ptr.passing == .read_only or ptr.passing == .writable) {
                         field.value = try p.namedPointerField(s.symbols, if (scope) |ns| ns.owner else .main_struct_inst, ptr);
                         break :blk (try LayoutQuery.pointerShape(false, false)).layout;
                     }
                     if (ptr.passing != .slice) return error.UnsupportedSignature;
-                    const elem = for (ctx.formals, ctx.args) |param, arg| {
-                        if (param.inst.toRef() != ptr.elem) continue;
-                        if (!param.isTypeArgument() or arg != .type_arg) return error.UnsupportedSignature;
-                        break try arg.type_arg.scalar();
-                    } else try Program.Scalar.fromRef(ptr.elem);
+                    const elem = try ctx.scalarArgument(ptr.elem) orelse try Program.Scalar.fromRef(ptr.elem);
                     field.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = false } };
                     break :blk (try LayoutQuery.pointerShape(true, false)).layout;
                 };
