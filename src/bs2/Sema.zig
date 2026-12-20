@@ -19080,7 +19080,13 @@ const NamedParams = struct {
             return .{ .slice = slice };
         }
         if (result != .type_value) return error.UnsupportedSignature;
-        if (result.type_value == .packed_pointer) return .{ .slice = result.type_value.packed_pointer.slice() };
+        if (result.type_value == .packed_pointer) {
+            const view = result.type_value.packed_pointer.slice();
+            if (!view.passing.isSingle()) return .{ .slice = view };
+            var ptr = Program.Result.Single.init(view.elem, view.passing);
+            ptr.alignment = view.alignment;
+            return .{ .single = ptr };
+        }
         if (result.type_value == .array_pointer) {
             const a = result.type_value.array_pointer;
             if (a.allow_zero or a.sentinel != null) return error.UnsupportedSignature;
@@ -25156,6 +25162,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const a = attrs.pointer_attrs;
                     if (decl.schema().layout != .@"packed" or a.is_volatile or a.allow_zero or try p.typeOperand(args.sentinel) != .null_value) return error.UnsupportedSignature;
                     const passing = switch (size.pointer_size) {
+                        .one => pointer.Passing.forSingle(!a.is_const, false),
                         .many => pointer.Passing.forMany(a.is_const, false),
                         .slice => pointer.Passing.forSlice(a.is_const, false),
                         else => return error.UnsupportedSignature,
@@ -25363,7 +25370,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     target.alignment = ty.attrs.alignment;
                     return s.pointerCast(ref, target, source, ptr.flags);
                 }
-                if (dest == .type_value and dest.type_value == .packed_pointer) return s.pointerCast(ref, dest.type_value.packed_pointer.slice(), source, ptr.flags);
+                if (dest == .type_value and dest.type_value == .packed_pointer) {
+                    const view = dest.type_value.packed_pointer.slice();
+                    const value = try s.pointerCast(ref, view, source, ptr.flags);
+                    if (!view.passing.isSingle()) return value;
+                    const addr = value.slice_ptr;
+                    return .{ .packed_ptr = try s.packedAddress(view.elem, addr.ptr, addr.alignment, addr.writable, addr.local_storage) };
+                }
                 if (dest != .type_value or dest.type_value != .pointer) return error.UnsupportedExpression;
                 const info = dest.type_value.pointer;
                 return s.pointerCast(ref, .{ .elem = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment, .sentinel_bits = info.sentinel }, source, ptr.flags);
@@ -40442,9 +40455,14 @@ fn writableElement(seq: Sequence, base: Inst.Ref) bool {
 }
 
 fn packedElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !PackedPointer {
-    const decl = seq.elem.packed_record.decl;
+    const alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment;
+    return s.packedAddress(seq.elem, try s.elementPtr(seq, index), alignment, writableElement(seq, base), seq.local_storage);
+}
+
+fn packedAddress(s: *Sema, elem: Program.Element, ptr: ir.Ref, alignment: ?std.mem.Alignment, writable: bool, local: bool) !PackedPointer {
+    const decl = elem.packed_record.decl;
     var walk: ScalarWalk = .{};
-    // Reuse the namespace resolved for the slice signature so the queue
+    // Reuse the namespace resolved for the signature so the queue
     // owns its comptime checks when we reconstruct the element layout.
     const identity = &decl.file.program.zir.instructions.items(.data)[@backingInt(decl.inst)];
     if (s.incomplete_types.get(identity)) |ns| try walk.reached.append(s.arena, ns);
@@ -40452,10 +40470,10 @@ fn packedElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Packed
     return .{
         .carrier = record.carrier,
         .slot = .{ .ty = .{ .record = record }, .offset = 0 },
-        .ptr = try s.elementPtr(seq, index),
-        .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
-        .writable = writableElement(seq, base),
-        .borrowed = !seq.local_storage,
+        .ptr = ptr,
+        .alignment = alignment,
+        .writable = writable,
+        .borrowed = !local,
     };
 }
 
@@ -57464,9 +57482,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 break :blk ptr;
             };
-            if (single.child == .record_address) {
+            if (single.child == .record_address or single.child == .packed_record) {
                 const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
-                const view = (try cast.contextual(s, ref, .{ .elem = single.child, .passing = .forMany(!single.writable, false) }, depth)).slice_ptr;
+                const view = (try cast.contextual(s, ref, .{ .elem = single.child, .passing = .forMany(!single.writable, false), .alignment = single.alignment }, depth)).slice_ptr;
                 if (view.local_storage) return error.UnsupportedBody;
                 break :blk view.ptr;
             }
@@ -61482,6 +61500,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
             .local_storage = call.borrows_local,
         } };
     } else call.ty.singlePayload().?;
+    if (ty.child == .packed_record) return .{ .packed_ptr = try s.packedAddress(ty.child, ptr, ty.alignment, ty.writable, call.borrows_local) };
     if (ty.child == .record_address) return .{ .record_slot_ptr = .{
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
         .writable = ty.writable,

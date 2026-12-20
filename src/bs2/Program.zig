@@ -4040,6 +4040,11 @@ pub const Result = union(enum) {
         }
 
         pub fn typeValue(ptr: Single) TypeValue {
+            if (ptr.child == .packed_record) return .{ .packed_pointer = .{
+                .child = ptr.child.packed_record,
+                .passing = .forSingle(ptr.writable, false),
+                .alignment = ptr.alignment,
+            } };
             if (ptr.array_len) |len| return .{ .array_pointer = .{
                 .ty = .{ .elem = ptr.child.scalar, .len = len },
                 .mode = if (ptr.writable) .writable else .read_only,

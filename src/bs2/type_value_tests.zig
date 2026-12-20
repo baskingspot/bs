@@ -3121,6 +3121,29 @@ test "computed single pointer results preserve alignment and alias the argument"
     try tests.checkFiles(&s, &files, "start", 'B');
 }
 
+test "computed packed pointer results retain the field layout and alias bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn View(comptime T: type, comptime B: type) type {
+        \\    var attrs = @typeInfo(B).pointer.attrs;
+        \\    attrs.@"align" = 1;
+        \\    return @Pointer(.one, attrs, T, null);
+        \\}
+        \\fn view(comptime T: type, bytes: anytype) View(T, @TypeOf(bytes)) {
+        \\    return @ptrCast(bytes);
+        \\}
+        \\export fn start() u8 {
+        \\    const Pair = packed struct { lo: u4, hi: u4, tag: u8 };
+        \\    var data = [_]u8{ 0x21, 2 };
+        \\    const p = view(Pair, &data);
+        \\    p.hi = view(Pair, "AB").hi;
+        \\    return data[0];
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 0x41);
+}
+
 test "optional C pointer type exposes its child in generic reflection" {
     var s = Session.init(gpa);
     defer s.deinit();
