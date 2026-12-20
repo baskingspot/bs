@@ -577,6 +577,7 @@ pub const Expression = struct {
     node: Node,
     dimensions: ?*const Sema.NamedParams = null,
     reify_element: ?Program.Element = null,
+    record_default: ?*const Program.Record = null,
 };
 pub const Request = union(enum) { expression: Expression, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };

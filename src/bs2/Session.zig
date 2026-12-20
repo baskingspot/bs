@@ -1886,7 +1886,16 @@ const Snapshot = struct {
         if (clone.kind != .call or !std.mem.eql(u8, clone.target, "std:os/linux.zig:clone") or
             join.kind != .call or !std.mem.eql(u8, join.target, "std:Thread.zig:join") or entry.kind != .code_address) return false;
         const target = s.units.getIndex(entry.target) orelse return false;
-        return frames[target].consumesPacket();
+        if (!frames[target].consumesPacket()) return false;
+        if (proof.output == null) return true;
+        const wrapper = &s.units.values()[target];
+        const body = wrapper.retention.linux_body;
+        if (body != .packet_call) return false;
+        const callback = wrapper.bindings()[body.packet_call];
+        // A fallible callback's output is only guaranteed on success. The
+        // join returns no status, so it cannot discharge that requirement.
+        return callback.kind == .call and callback.kind.call.result == .plain_void and
+            s.writesOutput(wrapper.relocations[body.packet_call], 0, .dword);
     }
 
     // Recheck the resolved graph, including reused callers. A body edit
@@ -1911,7 +1920,12 @@ const Snapshot = struct {
                 if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
-                const closed = if (u.retention.check_frame != null) frame.containsLoans() or s.joinedThread(u, frame, frames.?) else !frame.unknown and !frame.loan_escapes;
+                const joined = s.joinedThread(u, frame, frames.?);
+                if (!joined) if (u.retention.joined) |proof| if (proof.output) |read| {
+                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + read.line, .column = read.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
+                    return error.Uninitialized;
+                };
+                const closed = if (u.retention.check_frame != null) frame.containsLoans() or joined else !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts).intersectWith(lent);
                 if (!closed or published.count() != 0) {

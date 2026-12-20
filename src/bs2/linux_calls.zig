@@ -7,7 +7,7 @@ const call_borrow = @import("call_borrow");
 const ir = @import("ir");
 const Location = @import("source").Location;
 
-pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, sendmsg: u32, sendmmsg: u32, futex: u32, wait4: u32, decoder };
+pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, sendmsg: u32, sendmmsg: u32, futex: u32, wait4: u32, decoder, packet_call: u32 };
 pub const Requirement = struct { wait: u32, decoder: u32, site: Location };
 
 // An expanded Thread.spawn publishes a packet before returning the handle.
@@ -18,6 +18,37 @@ pub const Joined = struct {
     entry: u32,
     clone: u32,
     join: u32,
+    output: ?Location = null,
+
+    // The sole output address must be the first word of the clone packet.
+    // Require straight-line publication and a load in the join's own block.
+    pub fn initializes(j: Joined, f: ir.Function, bindings: anytype, read: Read) bool {
+        const clone = bindings[j.clone].call_ref.?;
+        const join = bindings[j.join].call_ref.?;
+        if (read.slot >= j.packet or read.load <= join or read.load >= f.values.len) return false;
+        const value = f.values[read.load];
+        if (value.width != .dword or value.kind != .load or value.kind.load.ptr != read.slot or value.kind.load.offset != 0) return false;
+        var start: ir.Ref = 0;
+        for (f.blocks) |block| {
+            if (block.exit == .enter or block.exit == .repeat) return false;
+            if (block.end <= clone) start = block.end;
+            if (block.end > join) {
+                if (block.end <= read.load) return false;
+                break;
+            }
+        }
+        if (start >= clone) return false;
+        const first = f.values[start];
+        if (first.kind != .store or first.width != .qword or first.kind.store.ptr != j.packet or
+            first.kind.store.offset != 0 or first.kind.store.value != read.slot) return false;
+        for (f.values[start + 1 .. clone]) |v| switch (v.kind) {
+            .constant, .data, .binary, .bounds => {},
+            .store => |st| if (!afterWord(f, st.ptr, j.packet)) return false,
+            .poison => |p| if (!afterWord(f, p.dst, j.packet)) return false,
+            else => return false,
+        };
+        return private(f, read.slot, .{ .packet_store = start }, read.load);
+    }
 
     pub const Spawn = struct {
         slot: ir.Ref,
@@ -81,6 +112,20 @@ pub const Joined = struct {
     }
 };
 
+fn afterWord(f: ir.Function, ptr: ir.Ref, packet: ir.Ref) bool {
+    var base = ptr;
+    var offset: u32 = 0;
+    while (base != packet) {
+        const k = f.values[base].kind;
+        if (k != .binary or k.binary.op != .add) return false;
+        const n = f.values[k.binary.rhs].kind;
+        if (n != .constant or n.constant > std.math.maxInt(u32) - offset) return false;
+        offset += @intCast(n.constant);
+        base = k.binary.lhs;
+    }
+    return offset >= @sizeOf(u64);
+}
+
 test "thread join follows the success edge and private handle copy" {
     const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
     const zero: ir.Value = .{ .width = .qword, .kind = .{ .constant = 0 } };
@@ -131,6 +176,48 @@ test "thread join follows the success edge and private handle copy" {
     try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
 }
 
+test "thread join needs a private output, matching packet word and later load" {
+    const Binding = struct { call_ref: ?ir.Ref };
+    var bindings = [_]Binding{ .{ .call_ref = 6 }, .{ .call_ref = 7 } };
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 4, .alignment = 4, .scalar = true } } },
+        .{ .width = .qword, .kind = .{ .constant = 4 } },
+        .{ .width = .qword, .kind = .{ .poison = .{ .dst = 0, .bytes = 1 } } },
+        .{ .width = .qword, .kind = .{ .data = 2 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 7, .len = 1 } } },
+        .{ .width = .dword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+    };
+    var blocks = [_]ir.Block{
+        .{ .end = 4, .exit = .{ .jump = .{ .target = 1, .len = 0, .value = 0 } } },
+        .{ .end = 9, .exit = .{ .ret = 8 } },
+    };
+    var args = [_]ir.Ref{ 3, 5, 5, 3, 5, 5, 5, 3 };
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &blocks, .result = .dword };
+    try f.validate();
+    const proof: Joined = .{ .packet = 3, .entry = 2, .clone = 0, .join = 1 };
+    const read: Read = .{ .slot = 0, .load = 8, .site = .{ .line = 1, .column = 1 } };
+    try std.testing.expect(proof.initializes(f, &bindings, read));
+    args[1] = 0;
+    try std.testing.expect(!proof.initializes(f, &bindings, read));
+    args[1] = 5;
+    values[4].kind.store.offset = 8;
+    try std.testing.expect(!proof.initializes(f, &bindings, read));
+    values[4].kind.store.offset = 0;
+    values[5].kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 1 } };
+    try std.testing.expect(!proof.initializes(f, &bindings, read));
+    values[5].kind = .{ .constant = 0 };
+    std.mem.swap(ir.Value, &values[7], &values[8]);
+    blocks[1].exit.ret = 7;
+    bindings[1].call_ref = 8;
+    try f.validate();
+    var early = read;
+    early.load = 7;
+    try std.testing.expect(!proof.initializes(f, &bindings, early));
+}
+
 fn constant(f: ir.Function, ref: ir.Ref, n: u64) bool {
     const k = f.values[ref].kind;
     return k == .constant and k.constant == n;
@@ -141,6 +228,50 @@ fn arguments(f: ir.Function, ref: ir.Ref, len: usize) ?[]const ir.Ref {
     if (k != .call or k.call.target != null or k.call.len != len or k.call.variadic or
         k.call.abi.extended_result != null or !std.meta.eql(k.call.abi.floats, ir.FloatAbi.empty)) return null;
     return f.arguments[k.call.start..][0..len];
+}
+
+// Follow the entry wrapper through pointer safety guards. Only a direct
+// callback receiving the first packet word can initialize the caller's slot.
+pub fn packetCall(f: ir.Function, bindings: anytype) ?u32 {
+    if (f.values.len == 0 or f.values[0].width != .qword or f.values[0].kind != .parameter or f.values[0].kind.parameter != 0) return null;
+    var block: usize = 0;
+    while (true) {
+        const start = if (block == 0) 0 else f.blocks[block - 1].end;
+        for (f.values[start..f.blocks[block].end], start..) |v, i| switch (v.kind) {
+            .parameter, .constant, .binary, .load, .data => {},
+            .call => {
+                const ref: ir.Ref = @intCast(i);
+                if (arguments(f, ref, 0) != null) continue;
+                const args = arguments(f, ref, 1) orelse return null;
+                const arg = f.values[args[0]];
+                if (arg.width != .qword or arg.kind != .load or arg.kind.load.ptr != 0 or arg.kind.load.offset != 0) return null;
+                return call_borrow.bindingIndex(bindings, ref);
+            },
+            else => return null,
+        };
+        const exit = f.blocks[block].exit;
+        if (exit != .branch or f.blocks[exit.branch.yes].exit != .trap) return null;
+        block = exit.branch.no;
+    }
+}
+
+test "thread join follows the callback argument from the packet" {
+    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 2 }, .{ .call_ref = 3 } };
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 0 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    };
+    var args = [_]ir.Ref{1};
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }}, .result = .byte };
+    try f.validate();
+    try std.testing.expectEqual(1, packetCall(f, &bindings).?);
+    args[0] = 0;
+    try std.testing.expect(packetCall(f, &bindings) == null);
+    args[0] = 1;
+    values[1].kind.load.offset = 8;
+    try std.testing.expect(packetCall(f, &bindings) == null);
 }
 
 pub fn classify(f: ir.Function, bindings: anytype) Body {
@@ -267,7 +398,7 @@ pub const Read = struct {
             // Both calls must execute on this trip through the guard.
             if (block != 0 and wait < f.blocks[block - 1].end) continue;
             if (args[1] != r.slot or !constant(f, args[2], 0) or f.values[wait].width != .qword or
-                f.values[b.lhs].width != .word or !private(f, r.slot, wait, r.load)) continue;
+                f.values[b.lhs].width != .word or !private(f, r.slot, .{ .wait = wait }, r.load)) continue;
             return .{
                 .wait = call_borrow.bindingIndex(bindings, wait) orelse return null,
                 .decoder = call_borrow.bindingIndex(bindings, b.lhs) orelse return null,
@@ -281,13 +412,16 @@ pub const Read = struct {
 // A private address permits unrelated calls and stores in the success arm.
 // Reject even a potential escape on a back edge. The initial poison also
 // returns the address, so it must not be used as an alias.
-fn private(f: ir.Function, slot: ir.Ref, wait: ir.Ref, load: ir.Ref) bool {
+fn private(f: ir.Function, slot: ir.Ref, use: union(enum) { wait: ir.Ref, packet_store: ir.Ref }, load: ir.Ref) bool {
     const alloc = f.values[slot].kind;
     if (alloc != .alloc or alloc.alloc.size != 4 or !alloc.alloc.scalar) return false;
     const poison = slot + 2;
-    if (poison >= wait or f.values[poison].kind != .poison or f.values[poison].kind.poison.dst != slot) return false;
+    const publication = switch (use) {
+        inline else => |ref| ref,
+    };
+    if (poison >= publication or f.values[poison].kind != .poison or f.values[poison].kind.poison.dst != slot) return false;
     for ([_]ir.Ref{ slot, poison }) |ptr| {
-        for (f.arguments, 0..) |arg, i| if (arg == ptr and (ptr != slot or i != f.values[wait].kind.call.start + 1)) return false;
+        for (f.arguments, 0..) |arg, i| if (arg == ptr and (ptr != slot or use != .wait or i != f.values[use.wait].kind.call.start + 1)) return false;
         for (f.blocks) |b| switch (b.exit) {
             .jump => |j| if (j.len == 1 and j.value == ptr) return false,
             .branch => |br| if (br.lhs == ptr or br.rhs == ptr) return false,
@@ -296,14 +430,17 @@ fn private(f: ir.Function, slot: ir.Ref, wait: ir.Ref, load: ir.Ref) bool {
         };
         for (f.values[slot + 1 ..], slot + 1..) |v, i| switch (v.kind) {
             .alloc, .constant, .loop_param, .merge => {},
+            .trace_save, .data => if (use != .packet_store) return false,
+            .bounds => |b| if (use != .packet_store or b.index == ptr or b.len == ptr) return false,
             .load => |l| if (l.ptr == ptr and i != load) return false,
             .poison => |p| if ((i != poison and p.dst == ptr) or p.bytes == ptr) return false,
             .call => |c| if (c.target == ptr or (c.abi.extended_result != null and c.abi.extended_result.?.ptr == ptr)) return false,
             .binary => |b| if (b.lhs == ptr or b.rhs == ptr) return false,
             .shift => |s| if (s.operand == ptr or s.count == ptr) return false,
-            .store => |s| if (s.ptr == ptr or s.value == ptr) return false,
+            .store => |s| if (s.ptr == ptr or (s.value == ptr and (ptr != slot or use != .packet_store or i != use.packet_store))) return false,
             .copy_bytes => |c| if (c.src == ptr or c.dst == ptr) return false,
             .narrow => |n| if (n.operand == ptr) return false,
+            .trace_restore, .copy => |ref| if (use != .packet_store or ref == ptr) return false,
             .trace_push, .widen => |ref| if (ref == ptr) return false,
             else => return false,
         };

@@ -3679,7 +3679,10 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
             if ((file.program.local_records.types.get(record.inst) orelse null) != record) return error.UnsupportedSignature;
         }
-        result.* = .{ .record = record };
+        // Factory layouts can belong to the evaluation graph. Check the
+        // constructor here and freeze the result with the caller's layout.
+        if (request.record_default) |expected| if (!expected.sameType(record)) return error.TypeMismatch;
+        result.* = .{ .record = request.record_default orelse record };
     } else if (emitted.ty == .array) {
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
@@ -8026,6 +8029,9 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     }
     var input = try s.functionBody(info.body, result);
     if (deferred_abi) |slot| return s.signatureFailure(s.caller, slot, error.UnsupportedSignature);
+    if (info.signature.c_abi and layout.count == 1 and input.result == .byte) {
+        if (linux_calls.packetCall(input, s.bindings.items)) |binding| s.retention.linux_body = .{ .packet_call = binding };
+    }
     if (inputs == null and !info.signature.variadic and !info.signature.c_abi) {
         if (writable_outputs.count() != 0 and (result == .error_void or result == .scalar or result == .plain_void))
             s.retention.outputs = try call_borrow.Output.analyze(s.arena, s.symbols, input, s.bindings.items, writable_outputs, result == .error_void);
@@ -46867,6 +46873,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const file = s.files.by_path.get(record.file).?;
             const p = &file.program;
             const body = field.default_body.?;
+            if (try p.undefinedDefault(body)) {
+                if (overridden) continue;
+                const child = field.ty.record;
+                if (child.layout.size != 0) try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .record = child });
+                initialized += 1;
+                continue;
+            }
             const initializer = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (p.tag(initializer) == .field_ptr_load or (record.factory != null and p.tag(initializer) == .decl_val)) {
                 var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
@@ -46896,8 +46909,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             }
             if (p == &s.file.program and p.tag(initializer) == .field_call and !record.fileOwned()) {
                 if (try p.scalarBody(body) != initializer.toRef()) return error.UnsupportedBody;
-                const value = try s.evaluate(s.caller, body[body.len - 1], record.baseline);
-                if (value.result != .record or value.result.record.ty != field.ty.record) return error.TypeMismatch;
+                const value = try s.evaluateExpression(s.caller, body[body.len - 1], .{ .node = record.baseline, .record_default = field.ty.record });
+                if (value.result != .record) return error.TypeMismatch;
                 if (overridden) continue;
                 try s.storeFrozenRecord(try s.fieldPtr(ptr, offset + field.offset), value.result.record, .borrowed);
                 initialized += 1;
@@ -51506,6 +51519,17 @@ fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
     return null;
 }
 
+// A spawn passes the address in a packet, not in the call's argument list.
+// Don't defer unrelated undefined comparisons in the same function.
+fn possibleThreadOutput(s: *const Sema, slot: ir.Ref) bool {
+    const spawn = s.spawn_loan orelse return false;
+    if (slot >= spawn.slot or spawn.slot >= spawn.status or spawn.status >= s.values.items.len) return false;
+    for (s.values.items[spawn.slot..spawn.status]) |v| {
+        if (v.kind == .store and v.kind.store.value == slot) return true;
+    }
+    return false;
+}
+
 fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     const binding = s.locals.get(ptr) orelse if (s.outer) |outer| outer.locals.get(ptr) else null;
     if (binding) |local| {
@@ -51569,7 +51593,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
             // Defer one possible status read until the full CFG (including
             // back edges and all address uses) is available. Never set ref.
             if (s.status_read == null and s.evaluation.depth == 0 and s.query_depth == 0 and current.ty.integer.bits() == 32 and
-                s.blocks.items.len != 0 and std.mem.findScalar(ir.Ref, s.arguments.items, slot) != null)
+                s.blocks.items.len != 0 and (s.possibleThreadOutput(slot) or std.mem.findScalar(ir.Ref, s.arguments.items, slot) != null))
             {
                 const value = try s.loadScalar(slot, current.ty);
                 s.status_read = .{ .slot = slot, .load = value.integer.value.ref, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
@@ -64118,10 +64142,14 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     if (s.spawn_loan) |spawn| s.retention.joined = spawn.prove(f, s.bindings.items, s.retention.loan_roots.items);
     s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
-        s.retention.require_wait = read.prove(f, s.bindings.items) orelse {
+        if (s.retention.joined != null and s.retention.joined.?.initializes(f, s.bindings.items, read)) {
+            s.retention.joined.?.output = read.site;
+        } else if (read.prove(f, s.bindings.items)) |wait| {
+            s.retention.require_wait = wait;
+        } else {
             s.diagnostic = .at(s.file.path, .{ .line = s.caller.decl.src_line + 1 + read.site.line, .column = read.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" });
             return error.Uninitialized;
-        };
+        }
     }
     for (s.external_fields.items) |field| {
         if (field.projection.base >= f.values.len or !call_borrow.externalField(f, field.projection, s.bindings.items, @as(?Location, field.site))) return error.UnsupportedBody;
@@ -68297,7 +68325,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
             if (s.query_depth == 0 and v.ref == null and v.loop_scratch == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
-                (v.uninitialized_slot == null or s.callOutput(v.uninitialized_slot.?) == null))
+                (v.uninitialized_slot == null or (!s.possibleThreadOutput(v.uninitialized_slot.?) and s.callOutput(v.uninitialized_slot.?) == null)))
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };

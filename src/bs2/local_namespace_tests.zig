@@ -5,6 +5,42 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local record defaults compare factory specializations by type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+    };
+    const head =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const Context = struct { item: lib.Cell(u8) = lib.Cell(
+    ;
+    const tail = ").init(42) }; const ctx = Context{}; return ctx.item.raw; }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ "u8" ++ tail }, lib }, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = head ++ "i8" ++ tail }, lib }, "start"));
+}
+
+test "local record defaults permit a nested record initialized later" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u8 };
+        \\export fn start() u8 {
+        \\    const Context = struct { item: Item = undefined, extra: u8 = 5 };
+        \\    var ctx = Context{};
+        \\    ctx.item = .{ .value = 37 };
+        \\    return ctx.item.value + ctx.extra;
+        \\}
+    , "start", 42);
+}
+
 test "anonymous type arguments keep methods and captures distinct" {
     var s = Session.init(gpa);
     defer s.deinit();
