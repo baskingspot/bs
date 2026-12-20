@@ -5019,7 +5019,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .inline_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
-    if (local == .tuple or local == .anonymous) {
+    if (local == .tuple or local == .anonymous or local == .tuple_ref) {
         var remaining: usize = Comptime.max_values;
         return s.captureTuple(outer, local, &remaining, 0);
     }
@@ -5269,12 +5269,16 @@ fn captureFrozen(s: *Sema, local: Local) !?Local {
 
 fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
-    const source = if (local == .tuple) local.tuple.values else local.anonymous.values;
+    const source = switch (local) {
+        inline .tuple, .anonymous => |v| v.values,
+        .tuple_ref => |values| values,
+        else => unreachable,
+    };
     if (source.len > remaining.*) return error.NoSpaceLeft;
     remaining.* -= source.len;
     const values = try s.arena.dupe(Local, source);
     for (values) |*field| {
-        if (field.* == .tuple or field.* == .anonymous) {
+        if (field.* == .tuple or field.* == .anonymous or field.* == .tuple_ref) {
             field.* = try s.captureTuple(outer, field.*, remaining, depth + 1);
             continue;
         }
@@ -5305,6 +5309,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
         const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
         field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
     }
+    if (local == .tuple_ref) return .{ .tuple_ref = values };
     if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
     return .{ .tuple = .{ .values = values, .fields = local.tuple.fields, .types_only = local.tuple.types_only } };
 }
@@ -78153,7 +78158,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .union_slot => |slot| if (slot.writable) {
                 element.* = try s.unionCopy(slot);
             },
-            .captured_error, .error_identity, .error_literal, .type_info => {},
+            .captured_error, .error_identity, .error_literal, .type_info, .tuple_ref => {},
             .identity_union, .slice_success => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_value => {},
@@ -78392,9 +78397,9 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
         },
-        inline .tuple, .anonymous => |tuple| {
+        inline .tuple, .anonymous, .tuple_ref => |tuple, tag| {
             needs_expansion = true;
-            _ = try s.checkTuple(tuple.values, is_comptime, frame, remaining, depth + 1);
+            _ = try s.checkTuple(if (tag == .tuple_ref) tuple else tuple.values, is_comptime, frame, remaining, depth + 1);
         },
         .address_slot => |v| {
             if (is_comptime) return error.RuntimeArgument;
@@ -78744,6 +78749,15 @@ fn tuplePointer(s: *Sema, fields: []const Local) !Local {
 
 fn tupleSlice(s: *Sema, arg: Inst.Ref, fields: []const Local, elem: Program.Element) !Local {
     if (elem != .scalar and elem != .slice) return error.TypeMismatch;
+    // A slice of literal bytes can outlive the comptime frame that coerced it.
+    if (elem.same(.byte)) bytes: {
+        const data = try s.arena.alloc(u8, fields.len);
+        for (fields, data) |field, *out| {
+            if (field != .integer or field.integer != .literal) break :bytes;
+            out.* = std.math.cast(u8, field.integer.literal) orelse return error.OutOfRange;
+        }
+        return s.comptimeBytes(data);
+    }
     const array = try s.arrayStorage(elem, fields.len, null);
     const stride = elem.layout().size;
     for (fields, 0..) |field, index| {
@@ -78817,6 +78831,12 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
                 break :literal;
             },
             .array_init => try aggregate.arrayInit(&p.zir, i),
+            .array_init_ref => {
+                if (call != null) break :literal;
+                const items = try aggregate.referenceOperands(&p.zir, i) orelse break :literal;
+                const tuple = try s.tupleInit(items, depth, .stored);
+                return .{ .tuple_ref = tuple.tuple.values };
+            },
             .struct_init_empty_ref_result => if (call != null and p.data(i).un_node.operand == call.?.toRef()) return s.emptyTuplePointer() else break :literal,
             .struct_init_empty_result => .{ .ty = p.data(i).un_node.operand, .operands = &.{} },
             else => break :literal,
@@ -89679,6 +89699,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             break :blk try s.infer(base, depth + 1, null);
         };
     if (target.passing.isSlice()) {
+        if (value == .tuple_ref) return s.tupleSlice(arg, value.tuple_ref, target.elem);
         if (value == .qualified_address and target.is_volatile) return .{ .sequence = try s.volatileSequence(value.qualified_address, arg) };
         if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
         if (value == .enum_array and address) return arrayAddress(value.enum_array.sequence());
@@ -93675,6 +93696,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (std.mem.eql(u8, name, "len")) {
+        if (obj == .tuple_ref) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple_ref.len, usize_type)));
         if (obj == .enum_array) return .typed(.{ .integer = usize_type }, obj.enum_array.storage.len);
         if (obj == .union_array) return .{ .integer = .typed(usize_type, obj.union_array.len) };
         if (obj == .union_slice) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.union_slice.len, usize_type)));

@@ -4665,6 +4665,20 @@ test "tuple string fields can be indexed in a comptime call" {
     , "start", 'i');
 }
 
+test "nested tuple references coerce to byte slices in a comptime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn select(comptime pairs: anytype) u8 {
+        \\    var keys: [pairs.len][]const u8 = undefined;
+        \\    inline for (pairs, 0..) |pair, i| keys[i] = pair[0];
+        \\    if (pairs[0][0].len != 3 or keys[0][1] != 0 or keys[0][2] != 255) return 1;
+        \\    return keys[1][0] - 'o' + pairs[0][1];
+        \\}
+        \\export fn start() u8 { return comptime select(.{ .{ &.{ 'c', 0, 255 }, 42 }, .{ "ox", 7 } }); }
+    , "start", 42);
+}
+
 test "an anonymous namespace in a local method names its own type" {
     var s = Session.init(gpa);
     defer s.deinit();
