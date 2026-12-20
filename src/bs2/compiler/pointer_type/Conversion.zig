@@ -11,6 +11,7 @@ pub const Type = struct {
     ptr: Peer,
     elem: []const u8,
     natural: usize,
+    space: enum { generic, fs, gs } = .generic,
     child_allows_zero: ?bool = null,
 
     fn alignment(t: Type) usize {
@@ -38,7 +39,8 @@ pub const Type = struct {
             .c => "[*c]",
         };
         const align_text = if (t.alignment() == t.natural) "" else try arena.print("align({d}) ", .{t.alignment()});
-        return arena.print("{s}{s}{s}{s}{s}{s}{s}", .{ if (p.optional) "?" else "", prefix, align_text, if (p.allow_zero and p.kind != .c) "allowzero " else "", if (p.writable) "" else "const ", if (p.is_volatile) "volatile " else "", try t.child(arena) });
+        const space = if (t.space == .generic) "" else try arena.print("addrspace(.{t}) ", .{t.space});
+        return arena.print("{s}{s}{s}{s}{s}{s}{s}{s}", .{ if (p.optional) "?" else "", prefix, align_text, if (p.allow_zero and p.kind != .c) "allowzero " else "", space, if (p.writable) "" else "const ", if (p.is_volatile) "volatile " else "", try t.child(arena) });
     }
 };
 
@@ -46,7 +48,7 @@ from: Type,
 to: Type,
 
 pub const Cast = struct { alignment: bool = false, constant: bool = false, volatile_: bool = false };
-pub const Issue = enum { alignment, constant, volatile_, zero, child, length, sentinel };
+pub const Issue = enum { alignment, constant, volatile_, zero, space, child, length, sentinel };
 
 pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     const src = c.from.ptr;
@@ -68,6 +70,7 @@ pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     };
     if (dst.writable and !src.writable and !empty) return .constant;
     if (src.is_volatile and !dst.is_volatile) return .volatile_;
+    if (c.from.space != c.to.space) return .space;
     if (src.allow_zero and !dst.allow_zero and dst.kind != .c) return .zero;
     if (dst.kind == .array and src.kind == .array and src.len != dst.len) return .length;
     if (!std.mem.eql(u8, c.from.elem, c.to.elem)) {
@@ -101,7 +104,7 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
         },
         .constant => .{ .text = "@ptrCast discards const qualifier", .note = "use @constCast to discard const qualifier" },
         .volatile_ => .{ .text = "@ptrCast discards volatile qualifier", .note = "use @volatileCast to discard volatile qualifier" },
-        .zero, .child, .length, .sentinel => unreachable,
+        .zero, .space, .child, .length, .sentinel => unreachable,
     };
     const arrays = c.from.ptr.kind == .array and c.to.ptr.kind == .array;
     const decay = c.from.ptr.kind == .array and c.to.ptr.kind != .array and c.to.ptr.kind != .single;
@@ -114,6 +117,7 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
         .note = switch (if (detail != null) Issue.child else problem) {
             .constant => "cast discards const qualifier",
             .volatile_ => "cast discards volatile qualifier",
+            .space => try arena.print("address space '{t}' cannot cast into address space '{t}'", .{ c.from.space, c.to.space }),
             .zero => try arena.print("'{s}' could have null values which are illegal in type '{s}'", .{ src, dst }),
             .alignment => try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ c.from.alignment(), c.to.alignment() }),
             .child => try arena.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ if (decay) c.from.elem else try c.from.child(arena), try c.to.child(arena) }),
@@ -164,6 +168,15 @@ test "implicit and explicit pointer conversions blame different qualifiers first
     c.from.ptr.is_volatile = true;
     try expect(Issue.volatile_, c.issue(null).?);
     try expect(null, c.issue(.{ .volatile_ = true }));
+    c.from.space = .fs;
+    try expect(Issue.volatile_, c.issue(null).?);
+    c.to.ptr.is_volatile = true;
+    c.to.ptr.allow_zero = false;
+    try expect(Issue.space, c.issue(null).?);
+    c.to.space = .fs;
+    try expect(Issue.zero, c.issue(null).?);
+    c.from.ptr.allow_zero = false;
+    try expect(null, c.issue(null));
 }
 
 test "array conversions distinguish the stored endpoint from an empty view" {

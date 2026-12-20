@@ -87,6 +87,28 @@ test "a helper may read but not publish a pointer loaded from a recovered parent
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(x);" ++ tail, "start"));
 }
 
+test "pointer address space survives reborrowing and optional unwrap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail = " export fn start() u8 { _ = &convert; return 1; }";
+    inline for (.{
+        "fn convert(p: *addrspace(.fs) u16) *addrspace(.gs) u16 { return p; }",
+        "fn convert(p: *addrspace(.fs) u16) *addrspace(.gs) u16 { return &p.*; }",
+        "fn convert(p: ?*addrspace(.fs) u16) *addrspace(.gs) u16 { return p.?; }",
+    }) |source| {
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("address space 'fs' cannot cast into address space 'gs'", d.notes[0].message);
+        try testing.expectEqualStrings("function return type declared here", d.notes[1].message);
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn convert(p: *addrspace(.gs) u16) *addrspace(.gs) u16 { return p; }" ++ tail, "start"));
+    try tests.checkSource(&s,
+        \\fn convert(p: *u8) *const u8 { return &p.*; }
+        \\var n: u8 addrspace(.generic) = 31;
+        \\export fn start() u8 { return convert(&n).*; }
+    , "start", 31);
+}
+
 test "compound update of a wide integer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -2448,6 +2448,7 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return err;
     if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(decl.file, cc);
+    if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkPointerReturnSpace(decl, proto);
     const span = switch (site) {
         .declaration => {
             if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkFunctionConvention(decl.file, decl.decl, decl.enclosing);
@@ -5027,6 +5028,7 @@ fn checkFailedDecl(s: *Sema, origin: Files.Origin) !void {
 }
 
 fn checkDeclAttributes(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    try s.checkConstantPlacement(file, decl);
     if (decl.lib_name != .empty) {
         const p = &file.program;
         const name = p.zir.nullTerminatedString(decl.lib_name);
@@ -5047,6 +5049,32 @@ fn checkDeclAttributes(s: *Sema, file: *const Files.File, decl: Program.Decl) !v
     }
     const issue = try file.program.alignmentIssue(decl) orelse return;
     return s.alignmentFailure(file, issue.node, issue.reason);
+}
+
+fn checkConstantPlacement(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    if (decl.kind != .@"const" or (decl.align_body == null and decl.addrspace_body == null and decl.linksection_body == null)) return;
+    const p = &file.program;
+    const variable = p.tree.fullVarDecl(decl.src_node) orelse return;
+    const kind: []const u8 = if (decl.type_body) |body| blk: {
+        if (!Program.generic.comptimeOnly(p.zir, p.result(body) catch return)) return;
+        break :blk "comptime-only type";
+    } else blk: {
+        const value = p.result(decl.value_body orelse return) catch return;
+        if (value.toIndex()) |i| switch (p.tag(i)) {
+            .decl_val => {
+                const target = p.decls.get(try p.declName(value)) orelse return;
+                if (!p.isFunctionDecl(target)) return;
+                break :blk "function alias";
+            },
+            .float, .float128, .int, .int_big => {},
+            else => return,
+        } else if (value != .zero and value != .one and value != .negative_one) return;
+        break :blk "comptime-only type";
+    };
+    const node = variable.ast.align_node.unwrap() orelse variable.ast.addrspace_node.unwrap() orelse variable.ast.section_node.unwrap() orelse return;
+    const attr: []const u8 = if (decl.align_body != null) "alignment" else if (decl.addrspace_body != null) "addrspace" else "linksection";
+    s.report(file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("cannot specify {s} of {s}", .{ attr, kind }) });
+    return error.TypeMismatch;
 }
 
 fn alignmentFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index, reason: Reason) anyerror {
@@ -14821,6 +14849,10 @@ fn discardCall(s: *Sema, inst: Inst.Index, site: ?Ast.Node.Index) !bool {
 fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     const p = &s.file.program;
     const zir = &p.zir;
+    // A discarded file constant may fold to an alias without binding storage.
+    if (ref.toIndex()) |i| if (p.tag(i) == .decl_val and s.caller.enclosing == null and s.file == s.caller.file) {
+        if (p.decls.get(try p.declName(ref))) |decl| try s.checkConstantPlacement(s.file, decl);
+    };
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr_named) {
         const field = try s.file.program.namedField(i);
         if (try s.localAt(field.object, 0)) |value| if (s.nominalIdentity(value)) |ty| {
@@ -32192,6 +32224,59 @@ fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u3
 }
 
 const Conversion = pointer_type.Conversion;
+
+// Segmented pointers have no runtime representation here. On signature
+// failure we can still prove a mismatch when a return forwards a parameter.
+fn checkPointerReturnSpace(s: *Sema, decl: Files.Decl, proto: Ast.full.FnProto) !void {
+    const p = &decl.file.program;
+    const func = (p.result(decl.decl.value_body orelse return) catch return).toIndex() orelse return;
+    if (!Program.generic.isRegular(p.zir, func)) return;
+    const info = p.zir.getFnInfo(func);
+    if (info.inferred_error_set or info.ret_ty_body.len == 0 or info.body.len == 0) return;
+    const ret = info.body[info.body.len - 1];
+    if (p.tag(ret) != .ret_node) return;
+    const result = p.data(ret).un_node;
+    var param = result.operand.toIndex() orelse return;
+    if (p.tag(param) == .ref_deref) param = p.data(param).un_node.operand.toIndex() orelse return;
+    const unwrap = p.tag(param) == .optional_payload_safe;
+    if (unwrap) param = p.data(param).un_node.operand.toIndex() orelse return;
+    if (p.tag(param) != .param or std.mem.findScalar(Inst.Index, info.param_body[0..info.total_params_len], param) == null) return;
+    var source = p.parameterType(param) catch return;
+    if (unwrap) {
+        const opt = source.toIndex() orelse return;
+        if (p.tag(opt) != .optional_type) return;
+        source = p.data(opt).un_node.operand;
+    }
+    const c: Conversion = .{
+        .from = try s.signaturePointer(p, source) orelse return,
+        .to = try s.signaturePointer(p, p.result(info.ret_ty_body) catch return) orelse return,
+    };
+    if (c.from.space == c.to.space) return;
+    const node = result.src_node.toAbsolute(proto.ast.proto_node);
+    if (p.tree.nodeTag(node) != .@"return") return;
+    const span = p.tree.nodeToSpan(p.tree.nodeData(node).opt_node.unwrap() orelse return);
+    const msg = try c.explain(s.evaluation.scratch, null) orelse return;
+    s.report(decl.file, span, .{ .lowering = msg.text });
+    try s.addNote(&s.diagnostic.?, decl.file, span, msg.note);
+    try s.addNote(&s.diagnostic.?, decl.file, p.tree.nodeToSpan(proto.ast.return_type.unwrap().?), "function return type declared here");
+    return error.TypeMismatch;
+}
+
+fn signaturePointer(s: *Sema, p: *const Program, ref: Inst.Ref) !?Conversion.Type {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .ptr_type) return null;
+    const ptr = p.data(i).ptr_type;
+    const flags = ptr.flags;
+    if (ptr.size != .one or flags.has_align or flags.has_bit_range or flags.has_sentinel) return null;
+    const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+    const child = Program.singleChild(extra.data.elem_type, .forSingle(flags.is_mutable, flags.is_volatile)) catch return null;
+    var ty = try s.conversionType(.{ .scalar = child }, .{ .kind = .single, .writable = flags.is_mutable, .is_volatile = flags.is_volatile, .allow_zero = flags.is_allowzero });
+    if (flags.has_addrspace) {
+        const name = literalName(p, p.typeOperand(p.zir.refSlice(extra.end, 1)[0]) catch return null) catch return null;
+        ty.space = std.meta.stringToEnum(@TypeOf(ty.space), name) orelse return null;
+    }
+    return ty;
+}
 
 fn unaryOperand(tree: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
     var buf: [2]Ast.Node.Index = undefined;

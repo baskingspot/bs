@@ -1994,6 +1994,32 @@ test "data and code exports share a namespace across files" {
     }
 }
 
+test "global placement requires runtime storage even in the generic address space" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn target() void {}
+        \\const a addrspace(.generic) = target;
+        \\const b align(8) = 2.5;
+        \\const c: comptime_int linksection(".rodata") = 4;
+        \\const unused align(4) = target;
+        \\comptime { _ = a; }
+        \\comptime { _ = b; }
+        \\comptime { _ = c; }
+    ));
+    for ([_][]const u8{
+        "cannot specify addrspace of function alias",
+        "cannot specify alignment of comptime-only type",
+        "cannot specify linksection of comptime-only type",
+    }, 0..) |message, i| {
+        const d = s.diagnosticAt(i) orelse return error.MissingDiagnostic;
+        try testing.expectEqualStrings(message, d.reason.lowering);
+    }
+    try testing.expect(s.diagnosticAt(3) == null);
+}
+
 test "generic address space uses ordinary storage and calls across declaration edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
