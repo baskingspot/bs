@@ -22377,9 +22377,17 @@ pub const NamedParams = struct {
     pub fn capturedNamespaceField(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!?Program.Record.FieldType {
         const p = &params.file.program;
         const body = field.type_body;
-        if (body.len < 4 or Program.generic.captureSlot(p.zir, body[0]) == null or p.tag(body[body.len - 3]) != .field_ptr) return null;
         const s = params.sema;
         var walk: ScalarWalk = .specialization(params.file, f);
+        if (try Program.Factory.capturedProjection(p, body)) |projection| {
+            const arg = try f.capture(p, projection.slot);
+            const member = try s.capturedTypeMember(params.file, arg, &.{}, projection.name, &walk.reached);
+            const parent = member.factory orelse return null;
+            var resolver: NamedParams = .{ .sema = s, .file = member.file, .enclosing = try s.factoryScope(member.file, parent.*), .call = params.call };
+            const record = try resolver.siblingFieldRecord(resolver.enclosing.?.factory.?, projection.name) orelse return null;
+            return .{ .record = record };
+        }
+        if (body.len < 4 or Program.generic.captureSlot(p.zir, body[0]) == null or p.tag(body[body.len - 3]) != .field_ptr) return null;
         if (try p.scalarBody(body) != field.ty) return null;
         const value = try s.factoryProjection(params.file, field.ty.toIndex().?, &walk, 0) orelse return null;
         if (value != .type_value) return error.TypeMismatch;

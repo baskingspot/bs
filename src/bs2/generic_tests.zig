@@ -8080,6 +8080,60 @@ test "a convention switch reads the current constant before laying out an anonym
     try testing.expectError(error.UnsupportedSignature, s.compile("const choice = 3;" ++ source, "start"));
 }
 
+test "factory fields use the captured type's state specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Cell(comptime bias: u8) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn init(a: [2]u8, b: [3]u8) @This() {
+        \\            return .{ .n = a[1] + b[2] + bias };
+        \\        }
+        \\    };
+        \\}
+        \\fn Model(comptime bias: u8) type {
+        \\    return struct {
+        \\        const State = Cell(bias);
+        \\        const width = 2;
+        \\        const height = 3;
+        \\    };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const cols = T.width;
+        \\        const rows = T.height;
+        \\        state: T.
+    ;
+    const method =
+        \\,
+        \\        fn both(a: *const [cols]u8, b: *const [rows]u8) Self {
+        \\            return .{ .state =
+    ;
+    const tail =
+        \\.init(a.*, b.*) };
+        \\        }
+        \\        fn one(a: *const [cols]u8) Self {
+        \\            return .{ .state = .init(a.*, @splat(0)) };
+        \\        }
+        \\    };
+        \\}
+        \\const A = Model(1);
+        \\const B = Model(4);
+        \\const First = Table(A);
+        \\const Second = Table(B);
+        \\export fn start() u8 {
+        \\    const a = [2]u8{ 9, 5 };
+        \\    const b = [3]u8{ 0, 1, 7 };
+        \\    return First.both(&a, &b).state.n + Second.one(&a).state.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "State" ++ method ++ "T.State" ++ tail, "start", 22);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "State" ++ method ++ "Cell(4)" ++ tail, "start"));
+    try testing.expectError(error.MissingMember, s.compile(head ++ "Missing" ++ method ++ "T.State" ++ tail, "start"));
+}
+
 test "array elements use the sibling alias of an imported factory specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
