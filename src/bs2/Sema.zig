@@ -22732,12 +22732,18 @@ pub const NamedParams = struct {
         const s = params.sema;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const member = s.files.memberType(s.arena, params.file, outer, path, &reached, &origin) catch |err| {
+        const resolved = s.files.memberTypeOrCall(s.arena, params.file, outer, path, &reached, &origin) catch |err| {
             if (err != error.ExpectedNamespace) return err;
             const ty = try s.computedMemberType(params.file, outer, scope.factory, path, &reached, 0) orelse return err;
             try s.visit(reached.items);
             return .{ .integer = try ty.integer() };
         };
+        if (resolved == .call) {
+            const record = try s.factoryRecordAt(resolved.call.file, resolved.call.index, &reached) orelse return error.ExpectedNamespace;
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .record = record };
+        }
+        const member = resolved.ty;
         if (Program.intType(member.ref)) |int| {
             try s.visit(reached.items);
             return .{ .integer = int };
@@ -22747,7 +22753,7 @@ pub const NamedParams = struct {
             return .{ .vector = try member.file.program.literalVector(i) };
         };
         const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return null;
-        if (outer.owner != scope.owner and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
+        if ((member.file != params.file or outer.owner != scope.owner) and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
             const record = try member.file.program.recordType(index) orelse
                 try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return null;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);

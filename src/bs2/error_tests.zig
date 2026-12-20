@@ -9,6 +9,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible methods resolve file error aliases and sibling payload aliases independently" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Reader = @import("reader.zig").Reader;
+        \\export fn start() u8 {
+        \\    const a = Reader.read(false) catch return 1;
+        \\    _ = Reader.read(true) catch return a.value + 2;
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "reader.zig", .bytes =
+        \\const io = @import("api.zig").io;
+        \\const Failure = io.errors.Failure;
+        \\pub const Reader = struct {
+        \\    const Item = @import("item.zig").Item;
+        \\    pub fn read(fail: bool) Failure!Item {
+        \\        if (fail) return error.Empty;
+        \\        return .{ .value = 40 };
+        \\    }
+        \\};
+        },
+        .{ .path = "api.zig", .bytes = "pub const io = @import(\"io.zig\");" },
+        .{ .path = "io.zig", .bytes = "pub const errors = @import(\"errors.zig\");" },
+        .{ .path = "item.zig", .bytes =
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\pub const Item = Box(u8);
+        },
+        .{ .path = "errors.zig", .bytes = "pub const Failure = error{Empty};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[5].bytes = "pub const Failure = error{Closed};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("'error.Empty' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[5].bytes = "pub const Failure = error{Closed,Empty};";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[4].bytes = "pub const Item = struct { value: u8 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a tagged field switch initializes a fallible record through the return pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
