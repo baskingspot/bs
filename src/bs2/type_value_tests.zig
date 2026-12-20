@@ -5185,6 +5185,52 @@ test "union receivers snapshot values before later arguments and borrow pointers
     try testing.expectError(error.TypeMismatch, session.begin(head ++ "aligned(); }", "start"));
 }
 
+test "a method on a tagged record payload updates its owner, not a snapshot" {
+    const head =
+        \\const Counter = struct {
+        \\    n: u8,
+        \\    fn add(c: *Counter, n: u8) void { c.n += n; }
+        \\};
+        \\const Value = union(enum) { counter: Counter, empty };
+        \\const Holder = struct { prefix: u64, value: Value };
+        \\export fn start() u8 {
+    ;
+    const tail =
+        \\ h = Holder{ .prefix = 5, .value = .{ .counter = .{ .n = 35 } } };
+        \\    const old = h.value.counter;
+        \\    h.value.counter.add(7);
+        \\    if (h.prefix != 5 or old.n != 35) return 1;
+        \\    return h.value.counter.n;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
+test "a union element lends its factory payload to a method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return Storage(T, u8); }
+        \\fn Storage(comptime T: type, comptime N: type) type {
+        \\    return struct {
+        \\        n: N,
+        \\        pub const Element = T;
+        \\        fn read(self: *const @This()) N { return self.n; }
+        \\    };
+        \\}
+        \\const Byte = Box(Value);
+        \\const Value = union(enum) { item: Byte, empty };
+        \\fn read(v: *const Value) u8 { return v.item.read(); }
+        \\export fn start() u8 {
+        \\    const v = Value{ .item = .{ .n = 42 } };
+        \\    return read(&v);
+        \\}
+    , "start", 42);
+}
+
 test "a tagged field borrows its offset for a const method receiver" {
     const prefix = "const Address = union(enum) { one: u8, two: u16, fn read(a: *";
     const suffix =

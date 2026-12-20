@@ -33482,6 +33482,10 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 const ptr = obj.incomplete_pointer;
                 if (ptr.captured) |c| return try c.address(s, ptr, name);
                 if (try s.pointedUnion(ptr)) |slot| {
+                    if (p.tag(inst) == .field_ptr and slot.ty.factory_layouts.len != 0) {
+                        const index = slot.ty.fields.getIndex(name) orelse return error.MissingMember;
+                        if (slot.ty.factory_layouts[index] != null) return try slot.field(s, name, base);
+                    }
                     const member = try s.unionMember(slot, name);
                     if (p.tag(inst) == .field_ptr and member == .record) {
                         return try slot.address(s, member, name, base);
@@ -33641,7 +33645,14 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 }
                 if (member.ty == .tagged) {
                     if (member.ty.tagged.captured) return try s.recordField(obj.record, member, field.lhs, base);
-                    return taggedField(obj.record, member);
+                    var value = taggedField(obj.record, member);
+                    if (p.tag(inst) == .field_ptr and !member.fixed and member.alignment == null and obj.record.field_alignment == null and
+                        obj.record.borrow == .none and obj.record.writer == field.lhs)
+                    {
+                        value.tagged_field.writable = true;
+                        value.tagged_field.borrows_local = obj.record.borrows_local;
+                    }
+                    return value;
                 }
                 if (member.ty == .tag and !member.fixed and member.alignment == null and obj.record.field_alignment == null) {
                     return .{ .enum_slot = .{
@@ -86143,6 +86154,15 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     }
     if (payload == .record) {
         if (field.frozen != null) return error.UnsupportedBody;
+        if (field.writable) if (writer.toIndex()) |site| {
+            if (s.file.program.tag(site) == .field_ptr) return (FieldAddress{
+                .elem = .{ .record = payload.record },
+                .ptr = try s.fieldPtr(field.ptr, pos),
+                .writable = true,
+                .local = true,
+                .borrows_local = field.borrows_local,
+            }).value();
+        };
         return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = variantBorrows(obj, index, payload) });
     }
     if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
