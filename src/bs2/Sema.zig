@@ -7153,7 +7153,7 @@ const LabelTail = struct {
     statements: []const Ast.Node.Index,
     body: []const Inst.Index,
 
-    fn join(t: LabelTail, s: *Sema, split: ir.Ref, left: Variables, payload: ?ValueBranch.Payload, result: Program.Result, depth: u32) !void {
+    fn join(t: LabelTail, s: *Sema, split: ir.Ref, left: Variables, payload: ?ValueBranch.Payload, result: Program.Result, depth: u32, returned: ?[2]ir.Ref) !void {
         if (s.deferred.items.len != 0 or s.folded_return != null or s.value_block != null) return error.UnsupportedBody;
         if (t.body.len == 0 or try s.file.program.voidTarget(t.body[t.body.len - 1]) != t.scope.target) return error.UnsupportedBody;
         const operand = s.blocks.items[split].exit.branch.lhs;
@@ -7165,6 +7165,14 @@ const LabelTail = struct {
         const pending = s.early_returns.items.len;
         if (try s.statementsBeforeReturn(t.statements, t.body, result, depth + 1, t.scope)) return error.UnsupportedBody;
         if (pending != s.early_returns.items.len or s.deferred.items.len != 0) return error.UnsupportedBody;
+        if (returned) |a| {
+            const right = s.variables;
+            s.variables = incoming;
+            const b = try s.armReturns(pending, a[0], result.storage(), right);
+            var plan = try assignment_join.plan(incoming, left, right);
+            const pair = try s.mergeReturns(split, yes, try s.endArm(b[0]), &plan, a, b);
+            return s.resumeGuardedReturn(pair[0], pair[1]);
+        }
         const no = try s.endArm(operand);
         const right = s.variables;
         s.variables = incoming;
@@ -8205,7 +8213,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             return false;
                         }
                         const tail: LabelTail = .{ .scope = scope, .statements = statements[count..], .body = body[index + 1 ..] };
-                        try tail.join(s, edge.runtime, s.variables, null, result, depth);
+                        try tail.join(s, edge.runtime, s.variables, null, result, depth, null);
                         return false;
                     }
                     if (edge.known) {
@@ -48429,7 +48437,7 @@ fn assignmentCatch(s: *Sema, block: Inst.Index, tail: LabelTail, result: Program
     const code = try s.fieldErrorCode(eu.codes, try s.infer(failure.rhs, depth + 1, null));
     const bits = try s.coerce(.typed(byte, code), ir.Width.word.integer());
     _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = dest.ptr, .offset = dest.offset + eu.error_offset, .value = bits } } });
-    try tail.join(s, split.edge.runtime, s.variables, .{ .ref = block.toRef(), .call = value.call }, result, depth);
+    try tail.join(s, split.edge.runtime, s.variables, .{ .ref = block.toRef(), .call = value.call }, result, depth, null);
     return true;
 }
 
@@ -51236,9 +51244,10 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                     s.runtime_depth += 1;
                     defer s.runtime_depth -= 1;
                     const pending = s.early_returns.items.len;
+                    const flag = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
                     const left = try s.lowerArm(block, .{ .statements = actions }, instructions, result, depth, null) orelse return error.UnsupportedBody;
-                    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
-                    try tail.join(s, edge.runtime, left, .{ .ref = ref, .call = call }, result, depth);
+                    const returned = if (pending != s.early_returns.items.len) try s.armReturns(pending, flag orelse return error.UnsupportedBody, result.storage(), left) else null;
+                    try tail.join(s, edge.runtime, left, .{ .ref = ref, .call = call }, result, depth, returned);
                 } else if (try s.lowerStatements(actions, instructions, result, depth + 1)) return true;
                 tail.scope.ends_break = true;
                 return false;
@@ -56627,6 +56636,12 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
 
 fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
     const p = &s.file.program;
+    if (tail) |label| if (p.tag(label) == .block) {
+        const expr = try switch_cases.statement(arm.index, p.tree, node);
+        var buf: [2]Ast.Node.Index = undefined;
+        const statements = p.tree.blockStatements(&buf, expr) orelse &.{expr};
+        return s.returnBlock(label, statements, arm.body, result, depth + 1);
+    };
     if (tail) |ret| if (p.tag(ret) == .ret_load) {
         if (switch_cases.directExit(p.zir, arm.body, .@"unreachable")) |exit| return s.blockFailure(exit);
         // Each prong initializes the same return pointer. Close its stores
@@ -56880,7 +56895,16 @@ fn endAggregateReturn(s: *Sema, result: Program.Result) !void {
 fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or body.len == 0 or try p.breakTarget(body[body.len - 1]) != target) return error.UnsupportedBody;
+    if (stmts.len == 0 or body.len == 0 or try p.breakTarget(body[body.len - 1]) != target) return error.UnsupportedBody;
+    const last = stmts[stmts.len - 1];
+    if (p.tree.fullSwitch(last) != null) {
+        for (body, 0..) |inst, pos| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == last) {
+            if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body[0..pos], result, depth + 1, null)) return;
+            const key, const sw = try s.decodeSwitch(inst, depth, .{ .catch_label = target });
+            return s.returnSwitch(inst, key, sw, result, last, depth, target, null);
+        };
+    }
+    if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
     // A break to the returned label finishes the function. Only the false
     // edge runs the remaining statements and evaluates the final operand.
     if (p.tree.nodeTag(stmts[0]) == .if_simple) guard: {
@@ -57076,7 +57100,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         }
         if (p.tag(i) == .block and !s.locals.contains(ref)) {
             var buf: [2]Ast.Node.Index = undefined;
-            if (p.tree.blockStatements(&buf, node)) |stmts| {
+            // A returned switch can preserve a whole labeled prong as its operand.
+            const syntax = if (p.tree.fullSwitch(node) != null) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else node;
+            if (p.tree.blockStatements(&buf, syntax)) |stmts| {
                 return s.returnBlock(i, stmts, p.blockBody(i), result, depth);
             }
             const cond = try p.conditional(i);
@@ -68017,7 +68043,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const narrow = fallible and call_context.dest != null and (if (spec) |g|
         g.error_set == .none
     else
-        (s.inline_depth != 0 or decl.enclosing != null or call_context.dest.?.members.len > 1) and sig.result.errors() == null);
+        (s.inline_depth != 0 or decl.enclosing != null or call_context.dest.?.members.len > 1 or sig.result == .error_slice) and sig.result.errors() == null);
     // A declared set already has stable status codes. Translate them at
     // the call site without changing how the producer is lowered.
     const stable_codes = ordinary and (if (spec) |g|

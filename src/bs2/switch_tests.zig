@@ -33,6 +33,46 @@ test "terminal switch breaks snapshot records before block cleanup" {
     try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
 }
 
+test "a terminal switch breaks to a returned prong's label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(k: u8, s: []const u8) []const u8 {
+        \\    return switch (k) {
+        \\        0 => s,
+        \\        else => one: {
+        \\            const z = k - 1;
+        \\            switch (z) {
+        \\                0 => break :one s[1..],
+        \\                else => break :one s[2..],
+        \\            }
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() usize { return pick(0, "abcd").len + pick(1, "abcd").len * 10 + pick(2, "abcd").len * 100; }
+    , "start", 234);
+}
+
+test "a returned switch computes a slice in a labeled prong and propagates inferred errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(k: u8, s: []const u8) ![]const u8 {
+        \\    return switch (k) {
+        \\        0 => error.Bad,
+        \\        1 => one: { const n: usize = 1; break :one s[n..]; },
+        \\        else => s,
+        \\    };
+        \\}
+        \\fn outer(k: u8) error{Bad}![]const u8 { return try pick(k, "abcd"); }
+        \\export fn start() usize {
+        \\    return (outer(0) catch @as([]const u8, "a")).len +
+        \\        (outer(1) catch @as([]const u8, "")).len * 10 +
+        \\        (outer(2) catch @as([]const u8, "")).len * 100;
+        \\}
+    , "start", 431);
+}
+
 test "a boolean guard and terminal switch break to the same label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -50,6 +50,29 @@ test "factory methods return the captured scalar in an error union" {
     , "start", 42);
 }
 
+test "an inferred method catch can propagate or break past the payload use" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn load(fail: bool) error{Bad}!u8 { if (fail) return error.Bad; return 8; }
+        \\const S = struct {
+        \\    fn run(fail: bool, stop: bool) !u8 {
+        \\        var n: u8 = 3;
+        \\        exit: {
+        \\            const x = load(fail) catch |err| {
+        \\                if (stop) return err;
+        \\                break :exit;
+        \\            };
+        \\            n += x;
+        \\        }
+        \\        return n;
+        \\    }
+        \\};
+        \\fn outer(fail: bool, stop: bool) error{Bad}!u8 { return try S.run(fail, stop); }
+        \\export fn start() u8 { return (outer(true,true) catch 21) + (outer(true,false) catch 40) + (outer(false,true) catch 60); }
+    , "start", 35);
+}
+
 test "target builtins are checked only in reached bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
