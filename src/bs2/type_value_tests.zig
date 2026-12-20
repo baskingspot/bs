@@ -4278,6 +4278,26 @@ test "a qualified union parameter resolves in the method's enclosing record" {
     try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
 }
 
+test "a tuple in an ordinary union keeps its nested enum methods across layout edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    inline for (.{ "u16", "u32" }) |word| {
+        try tests.checkSource(&session, "const Node = struct { const Index = enum(" ++ word ++
+            \\) {
+            \\    root = 0, other = 315, _,
+            \\    fn number(v: @This()) u32 { return @backingInt(v); }
+            \\};
+            \\    const Data = union { pair: struct { Index, Index }, token: u32 };
+            \\};
+            \\export fn start() u32 {
+            \\    var buf: [1]Node.Data = undefined;
+            \\    buf[0] = .{ .pair = .{ .root, .other } };
+            \\    return buf[0].pair[1].number();
+            \\}
+        , "start", 315);
+    }
+}
+
 test "union element assignment checks the enum payload declaration" {
     const head =
         \\const Index = enum(u16) { root = 0, other = 315, _ };

@@ -10200,21 +10200,39 @@ const LayoutQuery = struct {
         return .{ .storage = try payload.finish(&abi, decl.kind.layout() == .auto, decl.field_names.len, if (explicit_tag) |e| e.tag else null) };
     }
 
-    fn unionTuple(q: LayoutQuery, ty: *const UnionType, i: Inst.Index, depth: u32, shapes: *Shapes) !Layout {
+    fn unionTuple(q: LayoutQuery, ty: *const UnionType, i: Inst.Index, depth: u32, shapes: *Shapes, comptime materialize: bool) !if (materialize) *const Program.Record else Layout {
         const p = &q.file.program;
         const tuple = try aggregate.Tuple.read(&p.zir, i);
         const layouts = try q.sema.arena.alloc(Layout, tuple.len());
+        const fields = if (materialize) try q.sema.symbols.alloc(Program.Record.Field, tuple.len());
         for (layouts, 0..) |*layout, index| {
             const item = tuple.field(index);
             if (item.default != .none) return error.UnsupportedUnionType;
             // Tuple fields share the union's lexical scope, not the caller's.
             const ref = try q.sema.unionPayloadType(q.file, ty.owner, try aggregate.Tuple.operand(&p.zir, item.ty));
-            layout.* = if (try ty.payloadEnum(q.sema, ref)) |e|
-                q.integerShape(e.tag.bits()).layout
+            const tag = try ty.payloadEnum(q.sema, ref);
+            if (!materialize) {
+                layout.* = if (tag) |e| q.integerShape(e.tag.bits()).layout else (try q.shape(ref, depth + 1, shapes)).layout;
+                continue;
+            }
+            const value: Program.Record.FieldType = if (tag) |e|
+                .{ .tag = .{ .file = q.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } }
             else
-                (try q.shape(ref, depth + 1, shapes)).layout;
+                .{ .scalar = try unionScalar(p, ref) };
+            layout.* = if (tag) |e| q.integerShape(e.tag.bits()).layout else value.scalar.layout();
+            fields[index] = .{
+                .name = try q.sema.symbols.print("{d}", .{index}),
+                .ty = value,
+                .offset = undefined,
+                .default_body = null,
+                .fixed = false,
+                .empty_slice_default = false,
+            };
         }
-        return Layout.structure(.tuple, layouts, try q.sema.arena.alloc(u32, tuple.len()));
+        const offsets = try q.sema.arena.alloc(u32, tuple.len());
+        const layout = try Layout.structure(.tuple, layouts, offsets);
+        if (!materialize) return layout;
+        return p.resolvedTuple(q.sema.symbols, i, p.zir.getUnionDecl(ty.owner).fields_baseline_src_node, fields, offsets, layout);
     }
 
     fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
@@ -10242,7 +10260,7 @@ const LayoutQuery = struct {
                 };
                 const p = &ty.file.program;
                 if (!ty.reified()) if (ref.toIndex()) |i| if (isTupleDecl(p, i))
-                    break :blk try query.unionTuple(ty, i, depth, shapes);
+                    break :blk try query.unionTuple(ty, i, depth, shapes, false);
                 // Plain pointers need no child layout. Leave explicit alignment
                 // and other attributes to the full type query below.
                 if (pointer.decode(&p.zir, ref) catch null) |ptr|
@@ -35052,7 +35070,7 @@ fn nestedContainer(s: *Sema, ref: Inst.Ref, depth: u32) !?Inst.Index {
 
 fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
     if (ty.name != null or ty.key.file != s.file) return .{ .file_namespace = try ty.namespace(s.files) };
-    return s.localMethodScope(ty.key.index);
+    return s.containerMethodScope(ty.key.file.path, ty.key.index);
 }
 
 // Layout can reach a nested record before its declaring name. Its instruction
@@ -42018,9 +42036,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return s.overflowField(base, n);
     }
     if (base == .tuple_ref and op == .elem_ptr_load) return base.tuple_ref[try s.tupleIndex(start_ref, depth, base.tuple_ref.len)];
-    if (base == .record and base.record.ty.kind == .tuple and op == .elem_ptr_load) {
+    if (base == .record and base.record.ty.kind == .tuple and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const fields = base.record.ty.fields;
         const index = try s.tupleIndex(start_ref, depth, fields.len);
+        if (op == .elem_ptr_node and fields[index].ty != .tag) return error.TypeMismatch;
         return s.recordMember(base.record, fields[index].name, lhs, i.toRef());
     }
     if ((base == .tuple or base == .tuple_storage) and (op == .elem_ptr_load or op == .elem_ptr_node)) {
@@ -73620,7 +73639,15 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
         if (spec.elem != .scalar) return error.UnsupportedUnionType;
         return .{ .array = .{ .elem = spec.elem, .len = std.math.cast(u32, spec.len) orelse return error.Overflow } };
     }
-    if (ty.toIndex()) |i| if (isTupleDecl(p, i)) return .{ .record = try p.tupleRecord(i, owner.owner) };
+    if (ty.toIndex()) |i| if (isTupleDecl(p, i)) {
+        const record = p.tupleRecord(i, owner.owner) catch |err| blk: {
+            if (err != error.UnsupportedSignature or owner.reified()) return err;
+            const query: LayoutQuery = .{ .sema = s, .file = owner.file };
+            var shapes: LayoutQuery.Shapes = .empty;
+            break :blk try query.unionTuple(owner, i, 0, &shapes, true);
+        };
+        return .{ .record = record };
+    };
     if (namespace.structIndex(&p.zir, ty)) |inst| return .{ .record = try s.unionRecord(owner.file, owner.owner, inst) };
     return .{ .scalar = try unionScalar(p, ty) };
 }
