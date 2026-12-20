@@ -302,6 +302,24 @@ test "layout loop diagnostics follow field edits and ignore unused declarations"
     try testing.expect(s.diagnostic == null);
 }
 
+test "only demanded function types and runtime fields require a complete declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const F = fn () ?*const F;
+        \\const Node = struct { next: ?*Node };
+        \\const Pair = union { link: *Pair, callback: fn () void };
+        \\export fn start() usize {
+    ;
+    const tail = "return @sizeOf(Node); }";
+    try tests.checkSource(&s, head ++ tail, "start", 8);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: Pair = undefined; _ = &p;" ++ tail, "start"));
+    try testing.expectEqualStrings("variable of type 'root.Pair' must be const or comptime", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("union requires comptime because of this field", s.diagnostic.?.notes[0].message);
+    try testing.expectEqual(3, s.diagnostic.?.notes[0].location.line);
+    try tests.checkSource(&s, head ++ tail, "start", 8);
+}
+
 test "enum loop only diagnoses a demanded field value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

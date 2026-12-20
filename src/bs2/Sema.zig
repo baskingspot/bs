@@ -6130,6 +6130,42 @@ fn checkDefaultCaptures(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void 
     }
 }
 
+// A runtime variable demands storage. Inspect direct fields only: following
+// pointees here would force declarations that need no layout.
+fn checkRuntimeFields(s: *Sema, ty: Inst.Ref, site: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    if (p.tag(ref.toIndex() orelse return) != .decl_val) return;
+    const name = try p.declName(ref);
+    const decl = p.decls.get(name) orelse return;
+    const owner = namespace.container(&p.zir, decl) orelse return;
+    switch (p.data(owner).extended.opcode) {
+        .struct_decl => try s.runtimeFields(p.zir.getStructDecl(owner), name, site, "struct"),
+        .union_decl => try s.runtimeFields(p.zir.getUnionDecl(owner), name, site, "union"),
+        else => {},
+    }
+}
+
+fn runtimeFields(s: *Sema, decl: anytype, name: []const u8, site: Ast.Node.Index, kind: []const u8) !void {
+    const p = &s.file.program;
+    var fields = decl.iterateFields();
+    while (fields.next()) |field| {
+        const maybe_body: ?[]const Inst.Index = field.type_body;
+        const body = maybe_body orelse continue;
+        const ref = p.result(body) catch continue;
+        if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) try s.checkPointerChild(s.file, decl.fields_baseline_src_node, i);
+        if (@hasField(@TypeOf(field), "is_comptime") and field.is_comptime) continue;
+        if (LayoutQuery.prototypeInst(p, ref) == null) continue;
+        const node = fieldTypeNode(&p.tree, decl.src_node, field.idx);
+        const span = p.tree.nodeToSpan(node);
+        const a = s.evaluation.symbols;
+        s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = try a.print("variable of type '{s}.{s}' must be const or comptime", .{ try s.file.typePrefix(a), name }) });
+        try s.addNote(&s.diagnostic.?, s.file, span, try a.print("{s} requires comptime because of this field", .{kind}));
+        try s.addNote(&s.diagnostic.?, s.file, span, try a.print("use '*const {s}' for a function pointer type", .{p.tree.getNodeSource(node)}));
+        return error.TypeMismatch;
+    }
+}
+
 fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
     if (decl.captures.len == 0) return;
     try s.checkDefaultCaptures(decl);
@@ -8645,6 +8681,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const aligned = if (extendedAlloc(p, alloc)) try s.alignedLocal(alloc, false) else null;
                 if (aligned == null and !mutable and p.tag(alloc) != .alloc) return unsupported;
                 const ty = if (aligned) |a| a.ty orelse return unsupported else p.data(alloc).un_node.operand;
+                if (mutable and local.comptime_token == null and s.evaluation.depth == 0) {
+                    if (local.ast.type_node.unwrap()) |site| try s.checkRuntimeFields(ty, site);
+                }
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
                 const rhs = if (store) |assignment| assignment.rhs else components.take(alloc.toRef()) catch blk: {
                     const selected = try s.collectSelected(&components, body[0..index], init_node, depth, alloc.toRef(), ty);
@@ -10650,7 +10689,7 @@ const LayoutQuery = struct {
                 .decl_val, .field_ptr_load, .call, .field_call, .import => {
                     if (parent == null and try p.result(field.type_body) == step.toRef()) {
                         if (try q.fieldErrorSet(inst, step)) |set| {
-                            const node = packedFieldNode(&p.tree, decl.src_node, field.idx);
+                            const node = fieldTypeNode(&p.tree, decl.src_node, field.idx);
                             return q.sema.unionToPayload(q.file, node, "type", set);
                         }
                     }
@@ -14535,6 +14574,9 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     }
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
         if (err == error.UnsupportedExpression and s.diagnostic == null) try s.checkErrorBitwise(bound, &walk);
+        if (s.diagnostic == null and bound.owner == null and LayoutLoop.candidate(err)) {
+            if (bound.index) |index| s.diagnostic = try LayoutLoop.diagnoseValue(s.evaluation.symbols, bound.file, bound.file.program.decls.keys()[index]);
+        }
         if (s.reason == null) s.reason = switch (err) {
             error.Uninitialized => null,
             error.TypeMismatch => .constant_type_mismatch,
@@ -37801,7 +37843,7 @@ fn defaultNode(p: *const Program, inst: Inst.Index, index: usize) Ast.Node.Index
     return containerFieldAt(&p.tree, p.zir.getStructDecl(inst).src_node, index).ast.value_expr.unwrap().?;
 }
 
-fn packedFieldNode(tree: *const Ast, owner: Ast.Node.Index, index: usize) Ast.Node.Index {
+fn fieldTypeNode(tree: *const Ast, owner: Ast.Node.Index, index: usize) Ast.Node.Index {
     return containerFieldAt(tree, owner, index).ast.type_expr.unwrap().?;
 }
 
@@ -37831,7 +37873,7 @@ fn checkPackedField(s: *Sema, file: *const Files.File, owner: Inst.Index, node: 
     };
     const issue = aggregate.unpackable(&p.zir, ref) orelse return;
     const tree = &p.tree;
-    const expr = packedFieldNode(tree, node, index);
+    const expr = fieldTypeNode(tree, node, index);
     const span = tree.nodeToSpan(expr);
     const arena = s.evaluation.symbols;
     const kind = if (p.data(owner).extended.opcode == .union_decl) "union" else "struct";
@@ -37878,11 +37920,11 @@ fn packedVariants(s: *Sema, file: *const Files.File, node: Ast.Node.Index, layou
     for (members, 0..) |member, index| layout.variant(member.slot.ty.carrier(), backing) catch |err| {
         const tree = &file.program.tree;
         const arena = s.evaluation.symbols;
-        const expr = packedFieldNode(tree, node, index);
+        const expr = fieldTypeNode(tree, node, index);
         const span = tree.nodeToSpan(expr);
         var d = sourceDiagnostic(file, span, .{ .lowering = if (backing != null) "field bit width does not match backing integer" else "field bit width does not match earlier field" });
         const other = if (backing) |int| try s.backingWidthNote(&d, file, node, int) else blk: {
-            const first = packedFieldNode(tree, node, 0);
+            const first = fieldTypeNode(tree, node, 0);
             const name = try members[0].slot.ty.spelling(s, tree.getNodeSource(first));
             break :blk sourceNote(&d, file, tree.nodeToSpan(first), try arena.print("other field type '{s}' has bit width '{d}'", .{ name, layout.bits.? }));
         };
@@ -42642,7 +42684,7 @@ const ComptimeElement = union(enum) {
                 if (field.is_comptime or field.type_body.len == 0) continue;
                 const ty = try p.result(field.type_body);
                 if (!comptimeField(p, ty)) continue;
-                const span = p.tree.nodeToSpan(packedFieldNode(&p.tree, decl.src_node, field.idx));
+                const span = p.tree.nodeToSpan(fieldTypeNode(&p.tree, decl.src_node, field.idx));
                 try s.addNote(&d, t.file, span, "struct requires comptime because of this field");
                 if (ty == .type_type) try s.addNote(&d, t.file, span, "types are not available at runtime");
             }
@@ -48467,7 +48509,11 @@ const PointerLayout = struct {
         if (s.pointer_layouts.get(key)) |cached| return cached orelse error.ExpressionTooDeep;
         try s.pointer_layouts.put(s.arena, key, null);
         errdefer _ = s.pointer_layouts.remove(key);
-        const result = try compute(s, ns, depth, null);
+        const result = compute(s, ns, depth, null) catch |err| {
+            if (depth == 0 and ns.parent != .main_struct_inst and s.diagnostic == null and (err == error.MissingMember or LayoutLoop.candidate(err)))
+                s.diagnostic = try LayoutLoop.diagnoseNested(s.evaluation.symbols, file, ns.parent, ns.container);
+            return err;
+        };
         s.pointer_layouts.getPtr(key).?.* = result;
         return result;
     }
@@ -58464,6 +58510,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(ptr.ptr);
     }
     if (result.slicePayload()) |slice| {
+        if (result == .slice and slice.elem == .scalar and slice.elem.scalar == .integer) {
+            if (ref.toIndex()) |i| if (p.tag(i) == .bitcast and !s.locals.contains(ref)) {
+                const dest = try pointer.Info.fromPassing(slice.elem.scalar.integer, slice.passing, slice.alignment);
+                _ = try s.bitCastOperand(i, depth, .{ .pointer = .{ .pointer = dest } });
+            };
+        }
         if (slice.passing.isMany()) {
             const ptr = (s.manyArgument(ref, slice, depth + 1) catch |err| return s.viewFailureAt(node, ref, slice, null, err)).slice_ptr;
             if (ptr.local_storage) return error.UnsupportedBody;
@@ -66764,6 +66816,10 @@ const CallArguments = struct {
             a.inputs[slot] = ptr.ptr;
         } else if (ty.passing.isSlice() or ty.passing.isArray()) {
             if (ty.elem == .type_value and s.evaluation.depth == 0) return error.RuntimeArgument;
+            if (arg == .undef and op.value == null and op.inferred == .none and ty.passing.isSlice() and s.evaluation.depth == 0) {
+                try a.undefinedInput(s, slot, .pair);
+                return null;
+            }
             const target = ty.sequenceType();
             const seq = if (op.inferred != .none) op.inferred.sequence else if (op.value) |v|
                 try s.coerceSequence(arg, if (v.* == .sequence) v.sequence else return error.TypeMismatch, target)
@@ -69255,7 +69311,7 @@ const ComptimeField = struct {
                 const captured = decl.captures[slot].unwrap();
                 if (captured != .instruction or captured.instruction != c.param) continue;
             } else if (ty != .type_type and LayoutQuery.prototypeInst(p, ty) == null) continue;
-            const node = packedFieldNode(&p.tree, decl.src_node, field.idx);
+            const node = fieldTypeNode(&p.tree, decl.src_node, field.idx);
             return .{
                 .name = if (capture) |c| c.name else s.containerName(file, owner) catch |err| return if (err == error.OutOfMemory) err else null,
                 .span = p.tree.nodeToSpan(node),
@@ -73655,9 +73711,11 @@ pub fn reportNoalias(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
 fn checkPointerChild(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index) !void {
     const p = &file.program;
     const ptr = p.zir.extraData(Inst.PtrType, p.data(i).ptr_type.payload_index).data;
-    if (try p.typeOperand(ptr.elem_type) != .noreturn_type) return;
+    const elem = try p.typeOperand(ptr.elem_type);
+    if (elem != .noreturn_type and elem != .anyopaque_type) return;
     const source = p.tree.fullPtrType(ptr.src_node.toAbsolute(baseline)) orelse return error.TypeMismatch;
-    s.report(file, p.tree.nodeToSpan(source.ast.child_type), .{ .lowering = "pointer to noreturn not allowed" });
+    if (elem == .anyopaque_type and source.size == .one) return;
+    s.report(file, p.tree.nodeToSpan(source.ast.child_type), .{ .lowering = if (elem == .noreturn_type) "pointer to noreturn not allowed" else "indexable pointer to opaque type 'anyopaque' not allowed" });
     return error.TypeMismatch;
 }
 

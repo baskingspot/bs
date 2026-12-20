@@ -19,12 +19,21 @@ const LayoutLoop = @This();
 
 path: [64]Edge = undefined,
 remaining: usize = 1024,
+members: ?[]const Inst.Index = null,
 
 const Edge = struct {
-    owner: Inst.Index,
+    kind: enum { layout, value, declared_type } = .layout,
     name: []const u8,
     site: Ast.Node.Index,
-    why: []const u8,
+    why: ?[]const u8 = null,
+
+    fn label(edge: Edge) []const u8 {
+        return switch (edge.kind) {
+            .layout => "type",
+            .value => "value of declaration",
+            .declared_type => "type of declaration",
+        };
+    }
 };
 
 pub fn candidate(err: anyerror) bool {
@@ -61,21 +70,93 @@ pub fn root(p: *const Program, node: Ast.Node.Index) ?[]const u8 {
     return null;
 }
 
+fn lookup(w: *LayoutLoop, p: *const Program, name: []const u8) ?Program.Decl {
+    const members = w.members orelse return p.decls.get(name);
+    if (members.len > w.remaining) return null;
+    w.remaining -= members.len;
+    const i = (names.findMember(&p.zir, .checked, members, name) catch return null) orelse return null;
+    return p.zir.getDeclaration(i);
+}
+
+fn value(w: *LayoutLoop, p: *const Program, name: []const u8, depth: usize) ?[]const Edge {
+    for (w.path[0..depth], 0..) |edge, i| {
+        if (edge.kind == .value and std.mem.eql(u8, edge.name, name)) return w.path[i..depth];
+    }
+    if (depth == w.path.len) return null;
+    const decl = w.lookup(p, name) orelse return null;
+    if (decl.kind != .@"const") return null;
+    const tree = p.tree;
+    const variable = tree.fullVarDecl(decl.src_node) orelse return null;
+    const init = variable.ast.init_node.unwrap() orelse return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    if (variable.ast.type_node.unwrap()) |ty| {
+        if (depth + 2 > w.path.len) return null;
+        const args = tree.builtinCallParams(&buf, ty) orelse return null;
+        if (args.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ty)), "@TypeOf")) return null;
+        w.path[depth] = .{ .kind = .value, .name = name, .site = init };
+        w.path[depth + 1] = .{ .kind = .declared_type, .name = name, .site = args[0] };
+        return w.value(p, identifier(tree, args[0]) orelse return null, depth + 2);
+    }
+    var params: [1]Ast.Node.Index = undefined;
+    if (tree.fullFnProto(&params, init)) |proto| {
+        var node = proto.ast.return_type.unwrap() orelse return null;
+        while (w.remaining > 0) : (w.remaining -= 1) {
+            if (tree.nodeTag(node) == .optional_type) {
+                node = tree.nodeData(node).node;
+            } else if (tree.fullPtrType(node)) |ptr| {
+                node = ptr.ast.child_type;
+            } else break;
+        }
+        w.path[depth] = .{ .kind = .value, .name = name, .site = node };
+        return w.value(p, identifier(tree, node) orelse return null, depth + 1);
+    }
+    // Only unconditional queries in the initializer require layout. A
+    // pointer to an ordinary container needs its identity, not its fields.
+    const body = decl.value_body orelse return null;
+    return w.queries(p, name, depth, decl.src_node, body, .value);
+}
+
 fn visit(w: *LayoutLoop, p: *const Program, name: []const u8, depth: usize) ?[]const Edge {
-    const decl = p.decls.get(name) orelse return null;
+    const decl = w.lookup(p, name) orelse return null;
     const owner = namespace.container(&p.zir, decl) orelse return null;
     for (w.path[0..depth], 0..) |edge, i| {
-        if (edge.owner == owner) return w.path[i..depth];
+        if (edge.kind == .layout and std.mem.eql(u8, edge.name, name)) return w.path[i..depth];
     }
     if (depth == w.path.len) return null;
     return switch (p.data(owner).extended.opcode) {
-        .struct_decl => w.fields(p, name, owner, depth, p.zir.getStructDecl(owner)),
-        .union_decl => w.fields(p, name, owner, depth, p.zir.getUnionDecl(owner)),
+        .struct_decl => w.fields(p, name, depth, p.zir.getStructDecl(owner)),
+        .union_decl => w.fields(p, name, depth, p.zir.getUnionDecl(owner)),
         else => null,
     };
 }
 
-fn fields(w: *LayoutLoop, p: *const Program, name: []const u8, owner: Inst.Index, depth: usize, decl: anytype) ?[]const Edge {
+fn queries(w: *LayoutLoop, p: *const Program, name: []const u8, depth: usize, baseline: Ast.Node.Index, body: []const Inst.Index, kind: @FieldType(Edge, "kind")) ?[]const Edge {
+    if (body.len > w.remaining) {
+        w.remaining = 0;
+        return null;
+    }
+    w.remaining -= body.len;
+    for (body) |inst| {
+        const why = switch (p.tag(inst)) {
+            .size_of => "size query",
+            .type_info => "type information query",
+            .align_of => "alignment query",
+            .has_field => "field query",
+            else => continue,
+        };
+        const node = expression_site.instruction(p.zir, baseline, inst.toRef()) orelse continue;
+        var args_buf: [2]Ast.Node.Index = undefined;
+        const args = p.tree.builtinCallParams(&args_buf, node) orelse continue;
+        if (args.len == 0) continue;
+        const target = identifier(p.tree, args[0]) orelse continue;
+        const site = if (p.tag(inst) == .type_info) node else args[0];
+        w.path[depth] = .{ .kind = kind, .name = name, .site = site, .why = why };
+        if (w.visit(p, target, depth + 1)) |loop| return loop;
+    }
+    return null;
+}
+
+fn fields(w: *LayoutLoop, p: *const Program, name: []const u8, depth: usize, decl: anytype) ?[]const Edge {
     var buf: [2]Ast.Node.Index = undefined;
     const container = p.tree.fullContainerDecl(&buf, decl.src_node) orelse return null;
     var it = decl.iterateFields();
@@ -89,35 +170,26 @@ fn fields(w: *LayoutLoop, p: *const Program, name: []const u8, owner: Inst.Index
         var ty = p.result(body) catch continue;
         if (ty.toIndex()) |i| if (p.tag(i) == .block or p.tag(i) == .block_inline) {
             body = p.blockBody(i);
-            ty = p.result(body) catch continue;
+            // A conditional has no single result, but its condition still runs.
+            ty = p.result(body) catch .none;
         };
-        if (body.len > w.remaining) return null;
-        w.remaining -= body.len;
         // A pointer breaks a storage dependency, but its type can still
         // require a size query, e.g. *[@sizeOf(S)]u8.
-        for (body) |inst| {
-            const why = switch (p.tag(inst)) {
-                .size_of => "size query",
-                .type_info => "type information query",
-                .align_of => "alignment query",
-                .has_field => "field query",
-                else => continue,
-            };
-            const node = expression_site.instruction(p.zir, decl.fields_baseline_src_node, inst.toRef()) orelse continue;
-            var args_buf: [2]Ast.Node.Index = undefined;
-            const args = p.tree.builtinCallParams(&args_buf, node) orelse continue;
-            if (args.len == 0) continue;
-            const target = identifier(p.tree, args[0]) orelse continue;
-            const site = if (p.tag(inst) == .type_info) node else args[0];
-            w.path[depth] = .{ .owner = owner, .name = name, .site = site, .why = why };
-            if (w.visit(p, target, depth + 1)) |loop| return loop;
-        }
+        if (w.queries(p, name, depth, decl.fields_baseline_src_node, body, .layout)) |loop| return loop;
+        if (w.remaining == 0) return null;
         while (ty.toIndex()) |i| {
             if (p.tag(i) != .optional_type) break;
             ty = p.data(i).un_node.operand;
         }
+        const site = field.ast.type_expr.unwrap() orelse continue;
+        if (p.tree.fullPtrType(site)) |ptr| {
+            const target = identifier(p.tree, ptr.ast.child_type) orelse continue;
+            w.path[depth] = .{ .name = name, .site = ptr.ast.child_type };
+            if (w.value(p, target, depth + 1)) |loop| return loop;
+            continue;
+        }
         const target = p.declName(ty) catch continue;
-        w.path[depth] = .{ .owner = owner, .name = name, .site = field.ast.type_expr.unwrap() orelse continue, .why = "field declared" };
+        w.path[depth] = .{ .name = name, .site = site, .why = "field declared" };
         if (w.visit(p, target, depth + 1)) |loop| return loop;
     }
     return null;
@@ -187,18 +259,43 @@ pub fn diagnoseEnum(arena: std.mem.Allocator, file: *const File, owner: Inst.Ind
 pub fn diagnose(arena: std.mem.Allocator, file: *const File, name: []const u8) !?Diagnostic {
     var walk: LayoutLoop = .{};
     const loop = walk.visit(&file.program, name, 0) orelse return null;
-    const prefix = try file.typePrefix(arena);
+    return render(arena, file, try file.typePrefix(arena), loop);
+}
+
+pub fn diagnoseValue(arena: std.mem.Allocator, file: *const File, name: []const u8) !?Diagnostic {
+    var walk: LayoutLoop = .{};
+    const loop = walk.value(&file.program, name, 0) orelse return null;
+    return render(arena, file, try file.typePrefix(arena), loop);
+}
+
+pub fn diagnoseNested(arena: std.mem.Allocator, file: *const File, parent: Inst.Index, owner: Inst.Index) !?Diagnostic {
+    const z = &file.program.zir;
+    const members = z.typeDecls(parent);
+    const name = namespace.declaringName(z, members, owner) orelse return null;
+    var walk: LayoutLoop = .{ .members = members };
+    const loop = walk.visit(&file.program, z.nullTerminatedString(name), 0) orelse return null;
+    const outer = namespace.declaringName(z, z.typeDecls(.main_struct_inst), parent) orelse return null;
+    return render(arena, file, try arena.print("{s}.{s}", .{ try file.typePrefix(arena), z.nullTerminatedString(outer) }), loop);
+}
+
+fn render(arena: std.mem.Allocator, file: *const File, prefix: []const u8, loop: []const Edge) !?Diagnostic {
     const tree = file.program.tree;
     if (loop.len == 1) {
         const edge = loop[0];
-        const message = try arena.print("type '{s}.{s}' depends on itself for {s} here", .{ prefix, edge.name, edge.why });
+        const message = if (edge.why) |why|
+            try arena.print("type '{s}.{s}' depends on itself for {s} here", .{ prefix, edge.name, why })
+        else
+            try arena.print("{s} '{s}.{s}' depends on itself here", .{ edge.label(), prefix, edge.name });
         return Sema.sourceDiagnostic(file, tree.nodeToSpan(edge.site), .{ .lowering = message });
     }
     var d = Diagnostic.forFile(file.path, .{ .lowering = try arena.print("dependency loop with length {d}", .{loop.len}) });
     const notes = try arena.alloc(Diagnostic.Note, loop.len + 1);
     for (loop, 0..) |edge, i| {
         const next = loop[(i + 1) % loop.len];
-        const message = try arena.print("type '{s}.{s}' depends on type '{s}.{s}' for {s} here", .{ prefix, edge.name, prefix, next.name, edge.why });
+        const message = if (edge.why) |why|
+            try arena.print("{s} '{s}.{s}' depends on type '{s}.{s}' for {s} here", .{ edge.label(), prefix, edge.name, prefix, next.name, why })
+        else
+            try arena.print("{s} '{s}.{s}' uses {s} '{s}.{s}' here", .{ edge.label(), prefix, edge.name, next.label(), prefix, next.name });
         notes[i] = Sema.sourceNote(&d, file, tree.nodeToSpan(edge.site), message);
     }
     notes[loop.len] = .{ .file = null, .location = d.location, .span = d.span, .message = "eliminate any one of these dependencies to break the loop" };
@@ -216,6 +313,11 @@ test "layout loop trims the incoming path and stops at pointers and the work bou
         \\const Leaf = struct { back: ?*Head };
         \\const A = struct { next: ?B };
         \\const B = union { previous: A };
+        \\const Start: @TypeOf(x) = 1;
+        \\const x: @TypeOf(y) = 2;
+        \\const y: @TypeOf(x) = 3;
+        \\const Callback = fn () ?*const Callback;
+        \\const Valid = fn () *Leaf;
     , .{ .first = &failure });
     defer p.deinit();
     var walk: LayoutLoop = .{};
@@ -224,6 +326,14 @@ test "layout loop trims the incoming path and stops at pointers and the work bou
     try testing.expectEqual(2, loop.len);
     try testing.expectEqualStrings("A", loop[0].name);
     try testing.expectEqualStrings("B", loop[1].name);
+    const cycle = walk.value(&p, "Start", 0).?;
+    try testing.expectEqual(4, cycle.len);
+    try testing.expectEqualStrings("x", cycle[0].name);
+    try testing.expectEqual(.value, cycle[0].kind);
+    try testing.expectEqual(.declared_type, cycle[1].kind);
+    try testing.expectEqualStrings("y", cycle[2].name);
+    try testing.expectEqual(1, walk.value(&p, "Callback", 0).?.len);
+    try testing.expect(walk.value(&p, "Valid", 0) == null);
     walk.remaining = 1;
     try testing.expect(walk.visit(&p, "Head", 0) == null);
 }
