@@ -36184,7 +36184,7 @@ fn destructureGuard(s: *Sema, sw: Inst.Index, key: Operand, cases: *switch_cases
     for (0..cases.cases.len + 1) |i| {
         const fallback = i == cases.cases.len;
         const arm = if (fallback) cases.fallback else cases.cases[i].arm;
-        if (try armEnd(p, sw, arm) != .repeat) continue;
+        if (switch_cases.armEnd(p.zir, sw, arm.body) != .transfer) continue;
         const scope = label orelse return error.UnsupportedBody;
         const exit = switch_cases.directExit(p.zir, arm.body, .@"break") orelse return error.UnsupportedBody;
         if (try p.voidTarget(exit) != scope.target or scope.continue_block != null or scope.assignment or cases.select(s.knownInt(key)) != null) return error.UnsupportedBody;
@@ -36217,9 +36217,9 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
     const p = &s.file.program;
     for (0..cases.cases.len + 1) |i| {
         const arm = if (i == cases.cases.len) cases.fallback else cases.cases[i].arm;
-        switch (try armEnd(p, sw, arm)) {
+        switch (switch_cases.armEnd(p.zir, sw, arm.body)) {
             .terminal => continue,
-            .repeat => return error.UnsupportedBody,
+            .transfer => return error.UnsupportedBody,
             .live => return .{ .nodes = nodes, .fields = (try s.tupleStores(sw, arm.body, nodes)).fields },
         }
     }
@@ -68938,8 +68938,8 @@ const UnionDispatch = struct {
         // As in dispatchStatements, leave a live arm for the final join.
         if (@TypeOf(d) == UnionSlot) {
             const last = &arms[arms.len - 1];
-            if (try armEnd(p, owner, last.selection) != .live) for (arms[0 .. arms.len - 1]) |*arm| {
-                if (try armEnd(p, owner, arm.selection) != .live) continue;
+            if (switch_cases.armEnd(p.zir, owner, last.selection.body) != .live) for (arms[0 .. arms.len - 1]) |*arm| {
+                if (switch_cases.armEnd(p.zir, owner, arm.selection.body) != .live) continue;
                 std.mem.swap(switch_cases.UnionArm, arm, last);
                 break;
             };
@@ -69135,10 +69135,10 @@ const WideDispatch = struct {
         const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth, .dispatch, false);
         // closedRepeat needs a back edge last, even for `else => unreachable`.
         const fallback = &cases[cases.len - 1];
-        const invert = try armEnd(p, owner, fallback.arm) == .terminal;
+        const invert = switch_cases.armEnd(p.zir, owner, fallback.arm.body) == .terminal;
         if (invert) {
             for (cases[0 .. cases.len - 1]) |*case| {
-                if (try armEnd(p, owner, case.arm) == .terminal) continue;
+                if (switch_cases.armEnd(p.zir, owner, case.arm.body) == .terminal) continue;
                 const last = &cases[cases.len - 2];
                 std.mem.swap(switch_cases.WideCase, case, last);
                 std.mem.swap(switch_cases.Arm, &last.arm, &fallback.arm);
@@ -69470,13 +69470,6 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     return false;
 }
 
-fn armEnd(p: *const Program, block: Inst.Index, arm: anytype) !enum { live, repeat, terminal } {
-    const end = arm.body[arm.body.len - 1];
-    if (p.tag(end) == .switch_continue) return .repeat;
-    if (p.tag(end) != .@"break") return .terminal;
-    return if (try p.breakTarget(end) == block) .live else .repeat;
-}
-
 fn switchPointer(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Switch, depth: u32) !?Local {
     if (sw.fallback.value_block == null) {
         for (sw.cases) |case| {
@@ -69507,15 +69500,16 @@ fn switchPointer(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swi
 
 fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, arm: switch_cases.Arm, result: Program.Result, depth: u32, mode: enum { isolated, continuation }) !?Variables {
     const stmt = dispatch.node;
-    if (dispatch.destination) |dest| switch (try armEnd(&s.file.program, dest.target, arm)) {
+    const zir = s.file.program.zir;
+    if (dispatch.destination) |dest| switch (switch_cases.armEnd(zir, dest.target, arm.body)) {
         .live => return s.lowerArm(block, .{ .destination = dest }, arm.body, result, depth, null),
-        .repeat => return error.UnsupportedBody,
+        .transfer => return error.UnsupportedBody,
         .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
     };
     if (dispatch.pointer) |slot| return s.lowerArm(block, .{ .pointer = .{ .slot = slot, .arm = arm } }, arm.body, result, depth, null);
-    if (dispatch.tuple) |tuple| switch (try armEnd(&s.file.program, block, arm)) {
+    if (dispatch.tuple) |tuple| switch (switch_cases.armEnd(zir, block, arm.body)) {
         .live => return s.lowerArm(block, .{ .tuple = tuple }, arm.body, result, depth, null),
-        .repeat => return error.UnsupportedBody,
+        .transfer => return error.UnsupportedBody,
         .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
     };
     if (arm.forwarded_error != null) {
@@ -69523,7 +69517,7 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
         return null;
     }
     const tree = s.file.program.tree;
-    const node = if (tree.nodeTag(stmt) == .assign and try armEnd(&s.file.program, block, arm) == .live)
+    const node = if (tree.nodeTag(stmt) == .assign and switch_cases.armEnd(zir, block, arm.body) == .live)
         stmt
     else
         try switch_cases.statement(arm.index, tree, if (tree.nodeTag(stmt) == .assign) tree.nodeData(stmt).node_and_node[1] else stmt);
@@ -69578,27 +69572,6 @@ const StatementSwitch = struct {
     }
 };
 
-// AstGen emits a break even for a call that will resolve to noreturn.
-// Prefer a plain fallthrough for the last arm of a statement switch.
-const ArmPriority = enum { terminal, repeat, call, live };
-
-fn armPriority(p: *const Program, block: Inst.Index, arm: switch_cases.Arm) !ArmPriority {
-    switch (try armEnd(p, block, arm)) {
-        .terminal => return .terminal,
-        .repeat => {
-            // Only a repeat to this header can close a switch loop.
-            const end = arm.body[arm.body.len - 1];
-            if (p.tag(end) == .switch_continue and try p.exitTarget(end, .switch_continue) != block) return .terminal;
-            return .repeat;
-        },
-        .live => {
-            const operand = p.data(arm.body[arm.body.len - 1]).@"break".operand;
-            if (operand.toIndex()) |i| if (error_flow.isCall(p.tag(i))) return .call;
-            return .live;
-        },
-    }
-}
-
 fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, result: Program.Result, depth: u32) anyerror!bool {
     const stmt = dispatch.node;
     const operand_key = dispatch.key;
@@ -69626,6 +69599,7 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
         return s.selectedStatements(block, node, arm.body, result, depth);
     }
     const key = operand_key.value;
+    const zir = s.file.program.zir;
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     // A two-way switch with an empty arm is a guard. Use its existing
@@ -69634,8 +69608,10 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
         const case = sw.cases[0];
         for ([_]switch_cases.Arm{ sw.fallback, case.arm }, 0..) |skip, index| {
             const active = if (index == 0) case.arm else sw.fallback;
-            if (skip.body.len != 1 or try armEnd(&s.file.program, block, skip) != .live or try s.file.program.result(skip.body) != .void_value) continue;
-            if (try armEnd(&s.file.program, block, active) != .live) continue;
+            if (skip.body.len != 1) continue;
+            const end = switch_cases.armEnd(zir, block, skip.body);
+            if (end != .live or end.live != .void_value) continue;
+            if (switch_cases.armEnd(zir, block, active.body) != .live) continue;
             const split = try s.switchBranch(key, case.ranges);
             if (index != 0) s.invertBranch(split);
             try dispatch.bind(s, block, active);
@@ -69644,20 +69620,8 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
         }
     }
     const pending = try s.arena.alloc(PendingArm, sw.cases.len);
-    // Leave a live arm last to join earlier assignments. If all paths
-    // exit, prefer the repeat that closes the loop over a return or trap.
-    const p = &s.file.program;
-    var postponed: ?usize = null;
     const target = if (dispatch.destination) |dest| dest.target else block;
-    var priority = try armPriority(p, target, sw.fallback);
-    for (sw.cases, 0..) |case, i| {
-        if (priority == .live) break;
-        const candidate = try armPriority(p, target, case.arm);
-        if (@backingInt(candidate) > @backingInt(priority)) {
-            postponed = i;
-            priority = candidate;
-        }
-    }
+    const postponed = sw.postponed(zir, target);
     var n: usize = 0;
     var carried = false;
     // A return from an expanded call must skip its tail, not the caller's.

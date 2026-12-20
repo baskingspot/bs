@@ -25,6 +25,22 @@ pub const Switch = struct {
         return sw.fallback;
     }
 
+    /// Keep the fallback last on ties, otherwise postpone the first best
+    /// case. Its ranges then test the fallback with the opposite polarity.
+    pub fn postponed(sw: Switch, zir: Zir, target: Inst.Index) ?usize {
+        var best = armEnd(zir, target, sw.fallback.body).priority(zir);
+        var index: ?usize = null;
+        for (sw.cases, 0..) |case, i| {
+            if (best == .live) break;
+            const candidate = armEnd(zir, target, case.arm.body).priority(zir);
+            if (@backingInt(candidate) > @backingInt(best)) {
+                index = i;
+                best = candidate;
+            }
+        }
+        return index;
+    }
+
     /// A void catch can resume on success and on empty handlers. Include
     /// the default in the partition: coverage may have put a return there.
     pub fn forwarding(sw: Switch, arena: Allocator, zir: Zir, owner: Inst.Index) !?[]const Arm {
@@ -130,6 +146,44 @@ pub const Arm = struct {
         return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null, .storage_capture = .none, .capture_by_ref = false };
     }
 };
+
+pub const ArmEnd = union(enum) {
+    live: Inst.Ref,
+    transfer: enum { repeat, outer_break, outer_continue },
+    terminal,
+
+    // A plain fallthrough can join assignments. AstGen also emits a break
+    // for calls that may resolve to noreturn. An enclosing loop can need a
+    // break last, but only a local continue closes this switch header.
+    fn priority(end: ArmEnd, zir: Zir) enum { terminal, outer_break, repeat, call, live } {
+        switch (end) {
+            .terminal => return .terminal,
+            .transfer => |edge| return switch (edge) {
+                .outer_continue => .terminal,
+                .outer_break => .outer_break,
+                .repeat => .repeat,
+            },
+            .live => |operand| {
+                const i = operand.toIndex() orelse return .live;
+                return switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+                    .call, .field_call, .builtin_call => .call,
+                    else => .live,
+                };
+            },
+        }
+    }
+};
+
+/// Decoded bodies include their terminator. The join target may be a
+/// labeled destination rather than the switch that contains the arm.
+pub fn armEnd(zir: Zir, target: Inst.Index, body: []const Inst.Index) ArmEnd {
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .@"break" and end.tag != .switch_continue) return .terminal;
+    const br = end.data.@"break";
+    const local = zir.extraData(Inst.Break, br.payload_index).data.block_inst == target;
+    if (end.tag == .switch_continue) return .{ .transfer = if (local) .repeat else .outer_continue };
+    return if (local) .{ .live = br.operand } else .{ .transfer = .outer_break };
+}
 
 pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
@@ -1541,6 +1595,59 @@ test "a break operand joins only the switch and its immediate destination" {
     const sw = try decodeCases(a, f.zir, f.index, 1, null, .{ .break_operand = dest });
     try testing.expectEqual(2, (try f.expectOp(sw.cases[0].arm.result, .int)).int);
     try testing.expectEqual(3, (try f.expectOp(sw.fallback.result, .int)).int);
+    try testing.expectEqual(0, sw.postponed(f.zir, f.index).?);
+    try testing.expectEqual(null, sw.postponed(f.zir, dest));
+}
+
+test "only the inner continue closes the inner header ahead of an outer break" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.init(a,
+        \\fn run(x: u8, y: u8) void {
+        \\    outer: switch (x) {
+        \\        0 => inner: switch (y) {
+        \\            0 => continue :outer 1,
+        \\            1 => continue :inner 2,
+        \\            else => break :outer,
+        \\        },
+        \\        else => return,
+        \\    }
+        \\}
+    );
+    const inner: Inst.Index = for (f.zir.instructions.items(.tag), 0..) |tag, i| {
+        if (tag == .switch_block and i != @backingInt(f.index)) break @fromBackingInt(@intCast(i));
+    } else return error.MissingSwitch;
+    const sw = try decodeCases(a, f.zir, inner, 2, null, .dispatch);
+    try testing.expectEqual(@as(?usize, 1), sw.postponed(f.zir, inner));
+    try testing.expectEqual(null, sw.postponed(f.zir, f.index));
+}
+
+test "postpone the first plain join before calls and calls before repeats, keeping tied defaults" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.init(a,
+        \\fn run(x: u8) void {
+        \\    again: switch (x) {
+        \\        0 => continue :again 1,
+        \\        1 => run(2),
+        \\        2 => run(3),
+        \\        3 => {},
+        \\        4 => {},
+        \\        else => return,
+        \\    }
+        \\}
+    );
+    var sw = try decodeCases(a, f.zir, f.index, 5, null, .dispatch);
+    const cases = sw.cases;
+    for ([_]usize{ 0, 1, 1, 3, 3 }, 1..) |expected, n| {
+        sw.cases = cases[0..n];
+        try testing.expectEqual(expected, sw.postponed(f.zir, f.index).?);
+    }
+    sw.cases = cases[0..2];
+    sw.fallback = cases[2].arm;
+    try testing.expectEqual(null, sw.postponed(f.zir, f.index));
 }
 
 test "switch loop distinguishes replacement from result and checks the owner" {
