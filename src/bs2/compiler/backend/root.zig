@@ -60,6 +60,7 @@ const Field = union(enum) {
     optimize: std.lang.Optimize,
     object_format: std.Target.ObjectFormat,
     arch: std.Target.Cpu.Arch,
+    family: std.Target.Cpu.Arch.Family,
     abi: std.Target.Abi,
     os: std.Target.Os.Tag,
     endian: std.lang.Endian,
@@ -226,8 +227,10 @@ pub fn readEnum(zir: *const Zir, ref: Inst.Ref, platform: ?Platform) ?Operand {
                 const machine = target(if (platform) |request| request.abi else .none, &baseline);
                 return .{ .namespace = receiver.start, .field = .{ .stack_growth = machine.stackGrowth() } };
             }
-            if (!std.mem.eql(u8, method, "endian") or (platformField(receiver.fields, platform) orelse return null) != .arch) return null;
-            return .{ .namespace = receiver.start, .field = .{ .endian = arch.endian() } };
+            if ((platformField(receiver.fields, platform) orelse return null) != .arch) return null;
+            if (std.mem.eql(u8, method, "family")) return .{ .namespace = receiver.start, .field = .{ .family = arch.family() } };
+            if (std.mem.eql(u8, method, "endian")) return .{ .namespace = receiver.start, .field = .{ .endian = arch.endian() } };
+            return null;
         },
         else => return null,
     };

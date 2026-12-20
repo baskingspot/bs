@@ -28,6 +28,24 @@ test "assignment through a mutable pointer supplies the enum to both branches" {
     , "start", 42);
 }
 
+test "a union method resolves a sibling enum's self-qualified tag alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Version = enum(u32) {
+        \\        first = 17, last = 42, _,
+        \\        const latest = Version.last;
+        \\    };
+        \\    const Item = union {
+        \\        version: Version, empty: void,
+        \\        fn get() u8 { return @intCast(@backingInt(Version.latest)); }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Outer.Item.get(); }
+    , "start", 42);
+}
+
 test "enum methods use sibling namespace constants as switch bounds" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3710,6 +3728,26 @@ test "root unwrap of an architecture switch tracks edits to the selected prong" 
     try tests.checkFiles(&s, &files, "start", 0);
     files[1].bytes = head ++ "null" ++ tail;
     try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
+}
+
+test "the builtin architecture family retains its nested enum identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(f: Family) u8 { return if (f == .x86) 42 else 1; }
+        \\export fn start() u8 {
+        \\    const family = @import("builtin").target.cpu.arch.family();
+        \\    return read(family);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = body ++ "const Family = @import(\"std\").Target.Cpu.Arch.Family;" },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes = "pub const Cpu = struct { pub const Arch = enum { x86_64, pub const Family = enum { arm, x86 }; }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = body ++ "const Family = enum { arm, x86 };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
 test "target byte order arguments retain std.lang.Endian identity" {

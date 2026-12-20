@@ -116,6 +116,8 @@ const RecordValue = struct {
     field_alignment: ?std.mem.Alignment = null,
     // A callee may project any slice or context, even after assignment.
     borrows_local: bool = false,
+    // A frozen array owns its nested string descriptors, even after a row copy.
+    frozen_row: bool = false,
     // Only this address, never a copy, is backed by an incoming field pointer.
     recovered_input: ?ir.Ref = null,
     // Only refine the constructor's own borrows. A later setter may have
@@ -3520,7 +3522,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         if (block_value != null and value == .union_slot) break :blk .{ .union_slot = value.union_slot };
         if (value == .int_vector or value == .float_vector or value == .bool_lanes)
             break :blk .{ .inline_vector = value };
-        if ((initializer or block_value != null) and value == .sequence) {
+        if ((initializer or block_value != null or (in_value and p.tag(root) == .array_init)) and value == .sequence) {
             const seq = value.sequence;
             if (block_value != null and seq.array_ptr and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
                 var view = Program.Result.Single.scalar(seq.elem.scalar, .read_only);
@@ -6924,7 +6926,17 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     }
     const data = if (initializer) |literal| blk: {
         const site = if (p.tree.fullVarDecl(decl.src_node)) |v| v.ast.init_node.unwrap() else null;
-        var array = try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null, site);
+        var array = query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null, site) catch |err| {
+            if (err != error.UnsupportedSignature or decl.kind != .@"const" or literal.pointer or bound.enclosing != null) return err;
+            const root = (try p.result(decl.value_body.?)).toIndex() orelse return err;
+            if (p.tag(root) != .array_init or decl.type_body != null) return err;
+            // Freeze record rows that need the declaring file's field resolver.
+            const ty = p.arrayType(try p.typeOperand(literal.init.ty)) catch return err;
+            const name = p.declName(ty.elem_type) catch return err;
+            const row = namespace.container(&p.zir, p.decls.get(name) orelse return err) orelse return err;
+            if (p.data(row).extended.opcode != .struct_decl) return err;
+            break :blk try s.blockArray(bound, root, query);
+        };
         if (array.elem == .record) if (bound.enclosing) |scope_info| {
             array.owner = scope_info.owner;
         };
@@ -9107,7 +9119,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
                     continue;
                 }
-                if (RecordFieldInit.read(p, inst, node)) |field| {
+                if (RecordFieldInit.read(p, inst, node, null)) |field| {
                     try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
                     continue;
                 }
@@ -25735,7 +25747,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     const name = p.declName(ref) catch return null;
     if (try s.nestedEnum(ref)) |ty| return ty;
     if (s.caller.enclosing) |scope| if (scope.source == null and scope.factory == null and
-        p.tag(scope.owner) == .extended and p.data(scope.owner).extended.opcode == .enum_decl)
+        p.tag(scope.owner) == .extended and (p.data(scope.owner).extended.opcode == .enum_decl or p.data(scope.owner).extended.opcode == .union_decl))
     {
         var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
         if (try params.lexicalType(scope, ref)) |ty| return if (ty == .enum_type) ty.enum_type else null;
@@ -40193,7 +40205,7 @@ const RecordFieldInit = struct {
         }
     };
 
-    fn read(p: *const Program, block: Inst.Index, syntax: Ast.Node.Index) ?RecordFieldInit {
+    fn read(p: *const Program, block: Inst.Index, syntax: Ast.Node.Index, target: ?Inst.Ref) ?RecordFieldInit {
         const node = p.tree.fullIf(syntax) orelse return null;
         if (node.payload_token != null) return null;
         const other = node.ast.else_expr.unwrap() orelse return null;
@@ -40217,7 +40229,9 @@ const RecordFieldInit = struct {
             const validation = arm.payload[arm.payload.len - 1];
             if (p.tag(validation) != .validate_ptr_struct_init) return null;
             const dest = aggregate.Stores.destination(&p.zir, validation);
-            if (p.tag(dest.toIndex() orelse return null) != .struct_init_field_ptr) return null;
+            if (target) |expected| {
+                if (dest != expected) return null;
+            } else if (p.tag(dest.toIndex() orelse return null) != .struct_init_field_ptr) return null;
             if (field.dest != .none and dest != field.dest) return null;
             field.dest = dest;
         }
@@ -41922,6 +41936,11 @@ fn checkMemberType(s: *Sema, ty: *const Enum, ref: Inst.Ref) !void {
     };
     const members = p.zir.typeDecls(ty.key.index);
     if (target.start == .decl and try names.findMember(&p.zir, .file, members, target.start.decl) != null) return error.UnsupportedSignature;
+    if (target.fields.len == 0) if (try namespace.lexicalScope(&p.zir, &p.decls, ty.key.index, target)) |scope| {
+        const member = (try namespace.siblingDecl(&p.zir, scope, target)).?;
+        if (namespace.container(&p.zir, p.zir.getDeclaration(member)) != ty.key.index) return error.TypeMismatch;
+        return s.visit(&.{});
+    };
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const def = try s.typeDefinition(owner, target, &reached);
     if (def.file != owner or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
@@ -43908,7 +43927,7 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
     else
         p.recordFields(.{ .record = record }, operand, fields, null) catch |err| blk: {
-            if (err != error.ExpectedName or p.tag(i) != .struct_init) return err;
+            if ((err != error.ExpectedName and err != error.UnsupportedSignature) or p.tag(i) != .struct_init) return err;
             const literal = try aggregate.structInit(&p.zir, i, fields);
             const actual = try s.literalElement(literal.ty);
             if (actual != .record or !actual.record.sameType(record)) return error.TypeMismatch;
@@ -44916,6 +44935,11 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
     return .{ .scalar = try factoryWordScalar(child) };
 }
 
+pub fn comptimeOptionalRecord(s: *Sema, record: *const Program.Record, index: usize) !*const Program.Record {
+    const field = try PointerLayout.recordMember(s, record, index);
+    return field.optionalLayout(s);
+}
+
 pub fn recordArrayField(s: *Sema, record: *const Program.Record, index: usize) !@FieldType(Program.Record.FieldType, "array") {
     const field = try PointerLayout.recordMember(s, record, index);
     const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
@@ -45768,7 +45792,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .record => |child| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
-                    if (RecordFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |conditional| {
+                    if (RecordFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline), null)) |conditional| {
                         if (try conditional.emit(s, try s.fieldPtr(ptr, offset + field.offset), child, i, depth)) borrows_local = true;
                         continue;
                     }
@@ -47337,7 +47361,12 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
                 tuple.tuple_storage.read_only = !writableElement(seq, target.lhs);
                 break :blk tuple;
             }
-            const record: RecordValue = .{ .ptr = ptr, .ty = r, .borrows_local = seq.local_storage and r.hasBorrow(.any) };
+            var record: RecordValue = .{ .ptr = ptr, .ty = r, .borrows_local = seq.local_storage and r.hasBorrow(.any) };
+            const base = s.values.items[seq.ptr].kind;
+            if (base == .data) {
+                const dep = &s.bindings.items[base.data].dependency.kind;
+                record.frozen_row = dep.* == .data and dep.data.storage == .frozen;
+            }
             break :blk if (projection != null) .{ .record = record } else s.recordCopy(record);
         },
         .extended => |ty| s.loadExtended(ptr, ty),
@@ -61008,7 +61037,7 @@ const LoopValue = struct {
         if (local == .record and v.outer != null) {
             const src = local.record;
             // Only the snapshot address survives the loop, not the source's borrow metadata.
-            if (src.ty.publishesBorrow()) return error.UnsupportedBody;
+            if (src.ty.publishesBorrow() and (!src.ty.readOnlyBytes() or src.borrows_local)) return error.UnsupportedBody;
             if (v.aggregate) |prior| {
                 if (!prior.sameType(src.ty)) return error.TypeMismatch;
             } else {
@@ -64051,6 +64080,12 @@ const SwitchDestination = struct {
             if (payload.len != 1 or p.tag(payload[0]) != .block or try p.result(body) != payload[0].toRef()) return error.UnsupportedBody;
             const label = payload[0];
             const node = p.data(label).pl_node.src_node.toAbsolute(s.baseline);
+            if (d.slot == .record) if (d.slot.record.local_borrow) |borrow| {
+                if (RecordFieldInit.read(p, label, node, d.dest)) |conditional| {
+                    if (try conditional.emit(s, d.slot.record.ptr, d.slot.record.ty, label, depth)) borrow.* = true;
+                    return;
+                }
+            };
             var buf: [2]Ast.Node.Index = undefined;
             const stmts = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
             if (stmts.len == 0) return error.UnsupportedBody;
@@ -72254,6 +72289,7 @@ fn wideResult(s: *Sema, call: Emitted) !Local {
 }
 
 fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) anyerror!Local {
+    if (s.file.program.tag(i) == .field_call) if (try s.platformEnumValue(i, i.toRef())) |value| return value;
     if (s.comptime_argument) return s.comptimeValue(i);
     var local = context;
     local.local_result = true;
@@ -73503,6 +73539,7 @@ fn platformEnumValue(s: *Sema, site: Inst.Index, arg: Inst.Ref) !?Local {
     // The builtin has a nominal type even if another enum has the same tag.
     const path, const name = switch (operand.field) {
         .endian => |order| .{ endian_path, @tagName(order) },
+        .family => |family| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Cpu", "Arch", "Family" }), @tagName(family) },
         .arch => |arch| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Cpu", "Arch" }), @tagName(arch) },
         .os => |os| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Os", "Tag" }), @tagName(os) },
         .abi => |abi| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Abi" }), @tagName(abi) },
@@ -88294,7 +88331,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const child = try info.optionalPayload(s);
             var value = try s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child);
             // A snapshot copies descriptors, not the storage they reference.
-            const incoming = record.borrow == .none and s.values.items[record.ptr].kind == .parameter;
+            const incoming = record.borrow == .none and (s.values.items[record.ptr].kind == .parameter or (record.frozen_row and record.writer == null));
             value.optional_record.borrows_local = child.publishesBorrow() and (!incoming or record.borrows_local or !f.ty.optional_storage.has_slice);
             break :blk value;
         },

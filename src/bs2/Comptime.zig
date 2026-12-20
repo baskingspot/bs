@@ -365,6 +365,16 @@ pub const RecordOutput = struct {
                 }
                 continue;
             }
+            if (graph.outputs.result == .records and ty == .optional_storage)
+                ty = .{ .optional_record = try parent.comptimeOptionalRecord(record, field_index) };
+            if (graph.outputs.result == .records and ty == .optional_record) {
+                const presence = base + ty.optional_record.layout.size;
+                const present = try mem.load(address + presence, 1);
+                try out.words.append(arena, .scalar(presence, .byte, present));
+                if (present == 0) continue;
+                try out.readFields(arena, parent, graph, address, ty.optional_record, base, storage, remaining);
+                continue;
+            }
             if (ty == .record) {
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining);
                 continue;
@@ -456,7 +466,7 @@ pub const RecordOutput = struct {
             const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
             // Mutable receiver snapshots only support whole byte strings,
             // not relocated optional payloads across successive calls.
-            if (ty == .slice and ty.slice.optional and graph.file_initializer == null) return error.UnsupportedBody;
+            if (ty == .slice and ty.slice.optional and graph.file_initializer == null and graph.outputs.result != .records) return error.UnsupportedBody;
             const nullable_slice = if (sentinel) ty.sentinel_slice.optional else ty == .slice and ty.slice.optional;
             if (nullable_slice and try mem.load(address + base, 8) == 0) {
                 // A null slice has no initialized length. Materialize a complete

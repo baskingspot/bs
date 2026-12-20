@@ -813,6 +813,37 @@ test "frozen record arrays relocate reflected names and optional strings after e
     try tests.checkSource(&s, "const E = enum { one, six };" ++ body, "start", 226);
 }
 
+test "a nested loop guard selects a frozen optional record or the switch fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Version = struct { major: u8, suffix: ?[]const u8 = null };
+        \\const Row = struct { version: ?Version = null, label: ?[]const u8 = null };
+        \\const rows = [_]Row{
+        \\    .{},
+        \\    .{ .version = .{ .major = 3, .suffix = "!" }, .label = "ok" },
+        \\    .{ .version = .{ .major = 6 } },
+        \\};
+        \\fn scan(x: u8, b: bool) u8 {
+        \\    const selected = blk: {
+        \\        const fallback: Version = switch (x) {
+        \\            1 => if (b) .{ .major = 2 } else .{ .major = 4 },
+        \\            else => .{ .major = 7 },
+        \\        };
+        \\        for (rows) |row| {
+        \\            if (row.version) |v| {
+        \\                if (v.major > fallback.major) break :blk v;
+        \\            }
+        \\        }
+        \\        break :blk fallback;
+        \\    };
+        \\    if (selected.suffix) |text| return text[0];
+        \\    return selected.major;
+        \\}
+        \\export fn start() u8 { return scan(1, true) + scan(1, false) + scan(0, true); }
+    , "start", 46);
+}
+
 test "frozen record array rejects a const view of mutable comptime storage" {
     var s = Session.init(gpa);
     defer s.deinit();

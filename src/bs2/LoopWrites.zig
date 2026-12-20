@@ -302,7 +302,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 const target = try p.breakTarget(action);
                 // A guarded break can yield a local initializer without exiting the loop.
                 if (target == updates.enclosing_block) continue;
-                if (depth == 0 and target == input.outer_block) {
+                // Branches retain the label. Nested loops clear outer_block.
+                if (target == input.outer_block) {
                     w.outer_break = true;
                     continue;
                 }
