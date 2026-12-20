@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "wide file integers preserve high words across edits and reject overflow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const n: u256 = ";
+    const suffix =
+        \\;
+        \\export fn start() u8 {
+        \\    if (@as(u8, @truncate(n)) != 42) return 1;
+        \\    if (n >> 255 != 1) return 2;
+        \\    return @truncate(n >> 138);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "57896044618658097711785492504343956365778998422107188125197978074871104536618" ++ suffix, "start", 7);
+    try tests.checkSource(&s, prefix ++ "57896044618658097711785492504343957062677285876189161298189174095132401598506" ++ suffix, "start", 9);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "115792089237316195423570985008687907853269984665640564039457584007913129639936" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "(1 << 255) + (11 << 138) + 42" ++ suffix, "start", 11);
+}
+
+test "wide file integers keep signed and non-word widths across imports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const m: u129 = 42;
+        \\export fn start() u8 {
+        \\    if (lib.n >> 192 != -1) return 3;
+        \\    if (@as(i8, @truncate(lib.n)) != 1) return 4;
+        \\    return @truncate(m);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "pub const n: i193 = -6277101735386680763835789423207666416102355444464034512895;" },
+    }, "start", 42);
+}
+
 test "signed initializers evaluate calls inside division and remainder operands" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

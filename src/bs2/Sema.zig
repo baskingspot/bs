@@ -16969,21 +16969,62 @@ fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDec
     return .{ .read = read, .def = def };
 }
 
+// ScalarValue cannot hold spilled limbs. Keep them in the current analysis
+// arena and replay the declaration dependency rather than the number.
+fn fileInteger(s: *Sema, bound: Files.ScalarDecl, ref: Inst.Ref) anyerror!?Local {
+    if (bound.field != null or bound.receiver != null) return null;
+    const p = &bound.file.program;
+    const decl = bound.decl;
+    const target: Program.TypeValue = if (decl.type_body) |body| p.typeValue(try p.result(body)) else .{ .ref = .comptime_int_type };
+    const ty = target.indirectInt();
+    if (ty == null and !target.is(.comptime_int_type)) return null;
+    const n = p.integerLiteral(s.arena, ref) catch |err| blk: {
+        if (err != error.UnsupportedExpression) return err;
+        if (ty == null or s.replaying) return null;
+        const root = ref.toIndex() orelse return null;
+        switch (p.tag(root)) {
+            .add, .sub, .mul, .shl, .shr, .bit_and, .bit_or, .xor => {},
+            else => return null,
+        }
+        const node = expression_site.Scalar.initializer.node(p.tree, decl.src_node) orelse decl.src_node;
+        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
+        defer s.evaluation.budget.restore(saved);
+        const result = try s.evaluate(bound.file.declaration(bound.index.?), root, node);
+        if (result.result != .literal) return error.UnsupportedExpression;
+        break :blk result.result.literal;
+    };
+    if (ty == null and n == .small) return null;
+    if (decl.type_body) |body| _ = try p.scalarBody(body);
+    _ = try p.scalarBody(decl.value_body.?);
+    return s.integerResult(target, null, n) catch |err| {
+        if (err != error.OutOfRange) return err;
+        defer s.conversionFailure(bound.file, expression_site.Scalar.initializer.node(p.tree, decl.src_node) orelse decl.src_node);
+        if (n == .spill) return s.spillRange(numberLocal(n), ty.?, .{ .scalar = ref });
+        s.reason = outOfRange(n.small, ty.?);
+        return err;
+    };
+}
+
 fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Local {
     const index = bound.index orelse return null;
     const decl = bound.decl;
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const p = &bound.file.program;
     const body = decl.value_body orelse return null;
-    const value = (try p.result(body)).toIndex() orelse return null;
-    if (decl.type_body == null and body.len == 2 and p.tag(value) == .error_value) {
+    const ref = try p.result(body);
+    const scalar: ?Local = if (decl.type_body == null and body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .error_value)
+        .{ .error_literal = .{ .name = p.data(body[0]).str_tok.get(p.zir) } }
+    else
+        try s.fileInteger(bound, ref);
+    if (scalar) |local| {
         try p.checkDecl(decl);
         if (bound.file == s.file and reached.len == 0)
             try s.reads.append(s.arena, .declSource(p, index))
         else
             try s.visit(reached);
-        return .{ .error_literal = .{ .name = p.data(value).str_tok.get(p.zir) } };
+        return local;
     }
+    const value = ref.toIndex() orelse return null;
     const ty = if (decl.type_body) |annotation| blk: {
         if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return null;
         break :blk annotation[0];
