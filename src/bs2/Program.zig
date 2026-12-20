@@ -4938,7 +4938,7 @@ pub const IntVector = struct {
     refs: []const ir.Ref,
     undefined_lanes: ?*const Mask = null,
 
-    pub const Mask = std.StaticBitSet(Vector.max_lanes);
+    pub const Mask = std.bit_set.Static(Vector.max_lanes);
 };
 pub const Wide = struct { ty: Int, lo: ir.Ref, hi: ir.Ref };
 // A splat stores one pair so expanding a call or mapping a unary operation

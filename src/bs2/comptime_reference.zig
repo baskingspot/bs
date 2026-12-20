@@ -3,14 +3,17 @@
 //! Follow ZIR operands, not names: an address survives a coercion, while a
 //! load sees only the stored value. Unknown values prove neither an escape
 //! nor a runtime boundary and are left to ordinary lowering.
+
 const std = @import("std");
-const frontend = @import("frontend");
-const Inst = frontend.Zir.Inst;
-const Node = frontend.Ast.Node.Index;
+
 const aggregate = @import("aggregate");
+const Diagnostic = @import("diagnostic").Diagnostic;
+const frontend = @import("frontend");
+const Node = frontend.Ast.Node.Index;
+const Inst = frontend.Zir.Inst;
 const namespace = @import("local_namespace");
 const names = @import("names");
-const Diagnostic = @import("diagnostic").Diagnostic;
+
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");

@@ -19,7 +19,6 @@ const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const LogValue = @import("compile_log").Value;
 const comptime_call = @import("comptime_call");
-const comptime_reference = @import("comptime_reference.zig");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
@@ -57,12 +56,12 @@ const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
 const syscall_asm = @import("syscall_asm");
+const ComparisonKind = @import("types").Comparison;
 const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
 const NumericCast = @import("types").NumericCast;
-const ComparisonKind = @import("types").Comparison;
 const Unary = @import("types").Unary;
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
@@ -72,6 +71,7 @@ const zon = @import("zon_values");
 
 const BitCastType = @import("BitCast.zig").BitCastType;
 const Comptime = @import("Comptime.zig");
+const comptime_reference = @import("comptime_reference.zig");
 const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
@@ -3979,7 +3979,10 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (ref == .undef_bool or ref == .undef_usize or ref == .undef_u1) return error.Uninitialized;
     if (s.locals.get(ref)) |local| {
         if (local == .undef or local == .undef_integer or local == .undef_error or local == .undef_union or local == .undef_function or local == .undef_callback) return error.Uninitialized;
-        if (local == .comptime_slice) return try local.comptime_slice.read();
+        if (local == .comptime_slice) {
+            const value = try local.comptime_slice.read();
+            return value;
+        }
         // A borrowed field or recovered parent may outlive a descriptor write.
         if (local == .record and local.record.borrow != .none) if (local.record.writer) |base| {
             var value = local;
@@ -28945,7 +28948,10 @@ fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     const ptr = try s.dataAddress(s.inlineData(.{ .extern_address = .{ .name = p.decls.keys()[index] } }));
     if (body.len == 1) {
         const scalar = try Program.Scalar.fromElementRef(ty);
-        if (!address) return try s.loadScalar(ptr, scalar);
+        if (!address) {
+            const loaded = try s.loadScalar(ptr, scalar);
+            return loaded;
+        }
         if (scalar == .integer) return .{ .pointer = .{ .ptr = ptr, .ty = scalar.integer, .writable = writable, .local_storage = false } };
         return .{ .scalar_ptr = .{ .ptr = ptr, .ty = scalar, .writable = writable } };
     }
@@ -65075,7 +65081,10 @@ fn conventionLiteral(tree: *const Ast, cc: Ast.Node.Index) ?ConventionLiteral {
 }
 
 fn interruptParameter(scratch: Allocator, name: []const u8, p: *const Program, param: Inst.Index, index: usize) !?[]const u8 {
-    if (index >= 2) return try scratch.print("'{s}' calling convention supports up to 2 parameters, found {d}", .{ name, index + 1 });
+    if (index >= 2) {
+        const message = try scratch.print("'{s}' calling convention supports up to 2 parameters, found {d}", .{ name, index + 1 });
+        return message;
+    }
     const extra = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
     const operand = p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)) catch return null;
     const ty = p.unalias(operand, null) catch return null;
