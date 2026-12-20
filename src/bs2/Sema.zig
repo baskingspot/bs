@@ -60138,7 +60138,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 const ty = try s.optionalRecordPointerType(ns, link);
                 break :blk try s.optionalSingleValue(ty, store.rhs, 0);
             };
-            if (value.local_storage) return error.UnsupportedBody;
+            if (value.local_storage) {
+                // A fallible call can return storage unrelated to its local
+                // arguments. Require the resolved frame to prove the store.
+                if (!direct or s.query_depth != 0 or s.evaluation.depth != 0 or s.values.items[field.ptr].kind != .parameter or
+                    p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody) != .@"try") return error.UnsupportedBody;
+                if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite().?;
+            }
             s.retention.stores_descriptor = true;
             return s.storeOptionalSingle(try s.fieldPtr(field.ptr, field.offset), value);
         }

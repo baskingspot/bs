@@ -182,6 +182,84 @@ test "conditional record defaults resolve the selected declaration literal" {
     try testing.expectError(error.MissingMember, s.compile("const Child = struct { n: u8 };" ++ body, "start"));
 }
 
+test "frame proof distinguishes a fallible pointer result from its stack argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Node = struct { n: u32 };
+        \\const Holder = struct { current: ?*Node = null, bytes: [@sizeOf(Node)]u8 };
+        \\var saved = Node{ .n = 42 };
+        \\fn update(h: *Holder) !void {
+        \\    var key = Node{ .n = 17 };
+        \\    const next = try lookup(&key);
+        \\    h.current = next;
+        \\}
+        \\export fn start() u32 {
+        \\    var h: Holder = undefined;
+        \\    update(&h) catch return 0;
+        \\    return h.current.?.n;
+        \\}
+        \\fn lookup(key: *Node) error{Missing}!*Node {
+        \\    if (key.n == 0) return error.Missing;
+    ;
+    try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(body ++ "return key; }", "start"));
+}
+
+test "borrow a writable slice descriptor without copying its bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn advance(p: *[]u8, n: usize) void { p.* = p.*[n..]; }
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 12, 4, 37, 9, 2 };
+        \\    var view: []u8 = &buf;
+        \\    advance(&view, 2);
+        \\    if (view.len != 3) return 0;
+        \\    view[0] += 5;
+        \\    return buf[2];
+        \\}
+    ;
+    try tests.checkSource(&s, body, "start", 42);
+}
+
+test "borrow a field projected through a caller's tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Leaf = struct { n: u32 };
+        \\const Data = struct { header: u64, leaf: Leaf };
+        \\const U = union(enum) { data: Data, none };
+        \\fn get(u: *U) *Leaf { return &u.data.leaf; }
+        \\export fn start() u32 {
+        \\    var u: U = .{ .data = .{ .header = 17, .leaf = .{ .n = 21 } } };
+        \\    const v = get(&u);
+        \\    v.n *= 2;
+        \\    if (u.data.header != 17) return 0;
+        \\    return u.data.leaf.n;
+        \\}
+    , "start", 42);
+}
+
+test "store a borrowed pointer in a tagged union without discarding const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Leaf = struct { n: u32 };
+        \\const U = union(enum) { data: *Leaf, none };
+        \\var obj = Leaf{ .n = 38 };
+        \\export fn start() u32 {
+        \\    var out: U = .none;
+        \\    set(&out, &obj);
+        \\    const leaf = out.data;
+        \\    leaf.n += 4;
+        \\    return obj.n;
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "fn set(u: *U, p: *Leaf) void { u.* = .{ .data = p }; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(body ++ "fn set(u: *U, p: *const Leaf) void { u.* = .{ .data = p }; }", "start"));
+}
+
 test "conditional scalar defaults select one arm and respect explicit fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
