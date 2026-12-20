@@ -28,6 +28,20 @@ test "a record copies an array of qualified enum tags" {
     , "start", 513);
 }
 
+test "sentinel array pointer parameter tracks a named length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(bytes: *[count:7]u8) usize { return bytes.len + bytes[count]; }
+        \\export fn start() usize {
+        \\    var bytes: [count:7]u8 = @splat(1);
+        \\    return read(&bytes);
+        \\}
+    ;
+    try tests.checkSource(&s, "const count = 3;" ++ body, "start", 10);
+    try tests.checkSource(&s, "const count = 5;" ++ body, "start", 12);
+}
+
 test "shifted array dimensions preserve nested record width and length" {
     var s = Session.init(gpa);
     defer s.deinit();

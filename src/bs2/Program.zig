@@ -11321,10 +11321,18 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
             if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != param_body[param_body.len - 3].toRef()) return error.UnsupportedSignature;
             const a = try p.arrayType(ptr.elem);
+            var prefix = param_body[0 .. param_body.len - 3];
+            const len = len: {
+                if (@TypeOf(resolver) != @TypeOf(null) and prefix.len != 0 and prefix[0].toRef() == a.len and p.tag(prefix[0]) == .decl_val) {
+                    prefix = prefix[1..];
+                    break :len try resolver.namedDimension(a.len);
+                }
+                break :len try p.integer(a.len);
+            };
             const shape: Signature.NestedArray = .{
                 .elem = .{ .scalar = .{ .integer = try intType(a.elem_type) } },
-                .len = std.math.cast(u32, try p.integer(a.len)) orelse return error.UnsupportedSignature,
-                .sentinel = try p.literalSentinel(param_body[0 .. param_body.len - 3], a.elem_type, a.sentinel),
+                .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature,
+                .sentinel = try p.literalSentinel(prefix, a.elem_type, a.sentinel),
             };
             sig.passing[index] = if (ptr.passing == .writable) .mutable_array else .const_array;
             sig.nested_arrays.set(index);

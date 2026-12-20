@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch on a reflected error union payload type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn classify(comptime T: type) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .error_union => |info| {
+        \\            switch (info.payload) {
+        \\                void, noreturn => return 7,
+        \\                u32 => return 35,
+        \\                else => @compileError("unexpected payload"),
+        \\            }
+        \\        },
+        \\        else => @compileError("expected error union"),
+        \\    }
+        \\}
+        \\export fn start() u8 { return classify(error{A}!void) + classify(error{B}!u32); }
+    , "start", 42);
+}
+
 test "runtime switch selects sentinel arrays for a returned record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

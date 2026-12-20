@@ -91173,7 +91173,8 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const lhs = field.lhs.toIndex() orelse return null;
         const ref = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
         if (try s.caughtUnionField(field)) |value| try s.bindConst(block.main_operand, value);
-        if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "layout") and try s.infoOwner(field.lhs) != null) try s.bindLocal(block.main_operand);
+        const name = p.zir.nullTerminatedString(field.field_name_start);
+        if ((std.mem.eql(u8, name, "layout") or std.mem.eql(u8, name, "payload")) and try s.infoOwner(field.lhs) != null) try s.bindLocal(block.main_operand);
         if (try s.findLocal(ref)) |base| {
             if (base == .record and base.record.frozen != null) try s.bindLocal(block.main_operand);
         }
