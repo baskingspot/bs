@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a discarded catch switch can break from a guarded value block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Failed}!usize {
+        \\    if (n == 1) return error.Failed;
+        \\    return n;
+        \\}
+        \\fn close(n: u8) bool {
+        \\    return blk: {
+        \\        if (n == 0) break :blk true;
+        \\        _ = read(n) catch |err| switch (err) { error.Failed => break :blk true };
+        \\        break :blk n == 3;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (!close(0) or !close(1) or close(2) or !close(3)) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a union switch arm yields a record from a catch switch or returns its mapped error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

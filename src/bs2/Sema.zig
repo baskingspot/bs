@@ -9462,7 +9462,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (try s.lowerLoop(node, inst, result, null)) return true;
                 } else if (p.tag(inst) == .switch_block_err_union) {
                     if (!isCapture(p.tree, node)) return unsupported;
-                    if (try s.capturedCatch(node, inst.toRef(), result, depth, .discard)) return true;
+                    const use: CatchUse = use: {
+                        const owner = s.value_block orelse break :use .discard;
+                        if (valueTarget(p, body) != @backingInt(owner) or switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(inst), owner) == null) break :use .discard;
+                        break :use .{ .statement_label = .{ .statements = statements[count + 1 ..], .body = body[index + 1 ..], .discard = true } };
+                    };
+                    if (try s.capturedCatch(node, inst.toRef(), result, depth, use)) return true;
                 } else {
                     const key, const sw = try s.decodeSwitch(inst, depth, .returns);
                     if (try s.statementSwitch(inst, node, key, sw, result, depth)) return true;
@@ -62375,7 +62380,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, attempt: *Attempt };
+const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, attempt: *Attempt };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
@@ -62474,7 +62479,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         if (p.tag(body[0]) == .dbg_var_val) body = body[1..];
         var payload = try p.result(body);
         var location: Inst.Ref = .none;
-        if (use == .discard) {
+        const discard = use == .discard or (use == .statement_label and use.statement_label.discard);
+        if (discard) {
             if (body.len != 2 or p.tag(body[0]) != .ensure_result_non_error or payload != .void_value) return error.UnsupportedBody;
             payload = p.data(body[0]).un_node.operand;
             body = body[1..];
@@ -62520,14 +62526,14 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // execution after the switch, just like a void statement.
         const statement = is_statement or use == .discard or (use == .returned and (result == .error_void or result == .plain_void));
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes }, .call = &call };
-        if (use != .discard and (call.ty == .error_void) != statement) {
+        if (!discard and (call.ty == .error_void) != statement) {
             // Validate the handler before rejecting the unused success value.
             if (is_statement) _ = try decodeLabels(labels, depth, .error_statement);
             return error.TypeMismatch;
         }
         // A known success never enters the handler, even to resolve case labels.
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
-        if (use == .discard and known_success) return false;
+        if (discard and known_success) return false;
         const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and s.recordCatchOperand(try p.result(success.body)) == ref;
         const record_value = record_arg and call.ty.error_record.wrapper == .plain and !success.operand_is_ref;
         const wide = call.ty == .error_wide and call.ty.error_wide.payload.child().wordPair() != null;
