@@ -4006,7 +4006,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .union_fields or local == .union_attrs or local == .union_info or local == .container_layout) return local;
     if (local == .record_pointer_type or local == .optional_pointer_type or local == .indirect_type) return local;
     if (local == .function_type or local == .function_pointer_type or local == .convention or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
-    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_literal) return local;
+    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_union_type or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
@@ -7016,7 +7016,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .vector_array_arg, .captured_enum, .tuple_layout => unreachable, // Only factory captures.
+            .vector_array_arg, .captured_enum, .tuple_layout, .inferred_error_void => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -10864,6 +10864,12 @@ const LayoutQuery = struct {
                 }
                 if (local == .function_pointer_type) return pointerShape(false, false);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
+                if (local == .error_union_type and local.error_union_type.payload.* == .type_value) {
+                    const child = local.error_union_type.payload.type_value;
+                    if (child.is(.void_type)) return .{ .layout = Program.ErrorSet.layout, .bits = null };
+                    const result = try Layout.errorUnion((try child.scalar()).layout(), Program.ErrorSet.layout);
+                    return .{ .layout = result.layout, .bits = null };
+                }
                 if (local == .optional_pointer_type) {
                     const ptr = local.optional_pointer_type;
                     return (try pointerShape(ptr.size == .slice, ptr.attrs.allow_zero or ptr.size == .c)).optional();
@@ -32586,6 +32592,7 @@ const PointerCast = struct {
     fn operand(cast: PointerCast, s: *Sema, depth: u32) !Local {
         var value = try s.infer(cast.source, depth + 1, null);
         if (value == .record) value.record.resolveAddress(cast.source);
+        if (value == .tuple_storage and !isAddress(&s.file.program, cast.source.toIndex() orelse return error.TypeMismatch)) return error.TypeMismatch;
         return value;
     }
 
@@ -32705,6 +32712,16 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
         if (!allowed and !column) return error.TypeMismatch;
     }
     var view: Many = switch (source) {
+        .tuple_storage => |slots| blk: {
+            if (mode != .slice or !elem.same(.byte) or s.evaluation.depth != 0) return error.TypeMismatch;
+            break :blk .{
+                .ptr = slots.ptr,
+                .elem = .byte,
+                .extent = try s.coerce(.{ .literal = slots.layout.size }, usize_type),
+                .writable = false,
+                .local_storage = true,
+            };
+        },
         .incomplete_pointer => |v| blk: {
             // A many-item byte pointer needs neither a source length nor a
             // complete pointee layout. A slice would need both.
@@ -38315,6 +38332,15 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             }
         }
         const p = &s.file.program;
+        if (field.optional and field.local_child != null) {
+            const owner: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
+            const ty = try s.optionalRecordPointerType(owner, field);
+            if (ty.child.isOpaque()) {
+                const v = try s.optionalSingleValue(ty, operand, depth);
+                local = v.local_storage;
+                break :blk v.ptr;
+            }
+        }
         const sibling_address = field.local_child != null and (!field.optional or isAddress(p, operand.toIndex() orelse return error.TypeMismatch));
         if (sibling_address or field.captured != null or (!field.optional and record.factory != null and field.target != null)) {
             const elem: Program.Element = child_type: {
@@ -60471,6 +60497,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .optional_record) return .{ .optional_record_type = local.optional_record.ty };
     if (local == .anonymous) return .{ .struct_type = .{ .anonymous = local.anonymous.ty } };
     if (local == .tuple) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple.values.len, .fields = local.tuple.fields } } };
+    if (local == .tuple_storage) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple_storage.fields.len, .fields = local.tuple_storage.fields } } };
     if (local != .record) return null;
     const record = local.record.ty;
     if (record.reified) |r| return if (local.record.borrow == .none) .{ .struct_type = .{ .reified = r } } else error.UnsupportedExpression;
@@ -69536,6 +69563,12 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
 }
 
 fn factoryUnionArg(local: Local) !Program.Argument {
+    if (local == .error_union_type) {
+        const eu = local.error_union_type;
+        if (eu.set != .inferred or eu.payload.* != .type_value or !eu.payload.type_value.is(.void_type)) return error.UnsupportedSignature;
+        const source = eu.set.inferred;
+        return .{ .inferred_error_void = .{ .file = source.file, .func = source.func } };
+    }
     if (local != .union_type) return error.UnsupportedSignature;
     const u = local.union_type;
     if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
@@ -69549,7 +69582,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
+        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array => {},
@@ -74268,7 +74301,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 .writer = if (field.writable) owner else .none,
                 .local_storage = record.borrows_local,
             } };
-            if (field.optional and record.ty.factory != null and field.target == null) return s.loadOptionalSingle(.{
+            if (field.optional and record.ty.factory != null and field.target == null and field.local_child == null) return s.loadOptionalSingle(.{
                 .ty = .recordPointer(record.ty, field.writable),
                 .ptr = try s.fieldPtr(record.ptr, f.offset),
                 .local_storage = record.borrows_local,

@@ -16,14 +16,17 @@ test "a projected constant capture preserves the local layout through a reflecte
         \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
         \\    return @Tuple(&fields);
         \\}
-        \\fn run(f: anytype, args: Args(@TypeOf(f))) u8 { return args[0].value; }
+        \\fn run(f: anytype, args: Args(@TypeOf(f))) u8 {
+        \\    const T = @TypeOf(args);
+        \\    return args[0].value + @sizeOf(T);
+        \\}
         \\export fn start() u8 {
         \\    const n = Options.number;
         \\    const Context = struct { value: u8 = 42, fn read(_: *@This()) u8 { return n; } };
         \\    var ctx: Context = .{};
         \\    return run(Context.read, .{&ctx});
         \\}
-    , "start", 42);
+    , "start", 50);
 }
 
 test "local field type queries a mutable capture without evaluating arithmetic" {

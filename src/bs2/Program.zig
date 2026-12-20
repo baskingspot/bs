@@ -562,7 +562,13 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
             break :blk path;
         };
         const name = try p.declName(elem);
-        const owner = try p.aggregateDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
+        const decl = p.decls.get(name) orelse return error.UnsupportedSignature;
+        if (len == null) if (try p.opaqueDecl(decl)) |opaque_owner| {
+            if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
+            local_child = opaque_owner;
+            break :blk null;
+        };
+        const owner = try p.aggregateDecl(decl);
         // The file queue checks comptime declarations on a named self-reference.
         const scope: names.Scope = if (owner == container) .file else .local;
         if (container != .main_struct_inst and try names.findMember(&p.zir, scope, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
@@ -591,7 +597,10 @@ pub fn capturedVectorField(p: *const Program, owner: Inst.Index, slot: u16) !?Re
 fn siblingOpaque(p: *const Program, container: Inst.Index, ref: Inst.Ref) !?Inst.Index {
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const index = try names.findMember(&p.zir, if (container == .main_struct_inst) .file else .local, p.zir.typeDecls(container), try p.declName(ref)) orelse return null;
-    const decl = p.zir.getDeclaration(index);
+    return p.opaqueDecl(p.zir.getDeclaration(index));
+}
+
+fn opaqueDecl(p: *const Program, decl: Decl) !?Inst.Index {
     const child = namespace.container(&p.zir, decl) orelse return null;
     if (p.data(child).extended.opcode != .opaque_decl) return null;
     try p.checkDecl(decl);
@@ -1381,6 +1390,17 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const direct_auto = container.layout == .auto and
             (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));
         const padded = if (direct_auto) p.countType(f.ty) else null;
+        // The status slot of !void is independent of the inferred names.
+        // Leave operations unavailable until the function body supplies them.
+        if (context != null and direct_auto and f.type_body.len == 2 and f.default_body == null) {
+            if (generic.captureSlot(p.zir, f.type_body[0])) |slot| inferred: {
+                const arg = context.?.capture(p, slot) catch break :inferred;
+                if (arg != .inferred_error_void) break :inferred;
+                field.* = .{ .name = f.name, .ty = .layout_only, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+                layout.* = ErrorSet.layout;
+                continue;
+            }
+        }
         // Keep padded file structs on PointerLayout's incomplete borrow and alignment path.
         const full_pair = f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type);
         const pair = if (f.default_body == null and (full_pair or (direct_auto and value != .main_struct_inst))) p.typeValue(f.ty).wordPair() else null;
@@ -5003,6 +5023,7 @@ pub const Argument = union(enum) {
     // A factory captures the declaration. Expanded calls forwarding its
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
+    inferred_error_void: struct { file: *const Files.File, func: Inst.Index },
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
@@ -6427,7 +6448,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_error_void => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -8120,7 +8141,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout => false,
+            .vector_array_arg, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

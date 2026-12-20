@@ -125,6 +125,49 @@ test "factory options retain both words of a captured integer" {
     , "start", 10);
 }
 
+test "a tuple parameter exposes its padded storage as a borrowed byte slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: struct { u16, u8 }) u8 {
+        \\    const bytes: []const u8 = @ptrCast(&args);
+        \\    return bytes[1] + @as(u8, @intCast(bytes.len));
+        \\}
+        \\export fn start() u8 { return read(.{ 0x2651, 91 }); }
+    , "start", 42);
+}
+
+test "an optional opaque pointer in a factory is not a self pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = opaque {};
+        \\fn Box(comptime T: type) type { return struct { token: ?*Token, result: T }; }
+        \\fn run(ptr: *Token) u8 {
+        \\    var box: Box(u8) = undefined;
+        \\    box.token = ptr;
+        \\    return if (box.token == null) 1 else 42;
+        \\}
+        \\export fn start() u8 { return run(@ptrFromInt(4096)); }
+    , "start", 42);
+}
+
+test "a factory lays out a reflected inferred error union beside an optional opaque pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = opaque {};
+        \\fn Box(comptime T: type) type { return struct { token: ?*Token, result: T }; }
+        \\fn answer() !void { return error.No; }
+        \\fn units(n: usize) u8 { return @intCast(n); }
+        \\inline fn alignment(comptime T: type) u8 { return comptime units(@alignOf(T)); }
+        \\export fn start() u8 {
+        \\    const T = @typeInfo(@TypeOf(answer)).@"fn".return_type.?;
+        \\    return @sizeOf(Box(T)) + @sizeOf(T) + alignment(T);
+        \\}
+    , "start", 20);
+}
+
 test "a computed factory result reflects the callback parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
