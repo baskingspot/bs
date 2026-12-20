@@ -1181,6 +1181,21 @@ test "nested factory arrays take their length from the parent specialization" {
     , "start", 68);
 }
 
+test "factory fields use the full stride of a captured array row" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Matrix(comptime n: usize) type {
+        \\    return struct {
+        \\        const width = n + 1;
+        \\        const Block = struct { rows: [3][width]u16 };
+        \\        fn size() u8 { return @sizeOf(Block); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Matrix(4).size(); }
+    , "start", 30);
+}
+
 test "factory pointer arrays default every slot to null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
