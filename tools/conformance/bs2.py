@@ -103,11 +103,11 @@ def read_rows(rows, lines, source):
         rows[key] = row, source
 
 
-def supplement(rows, path, *names, std=False):
+def supplement(rows, *args, std=False):
     cmd = ["zig", "build", "coverage-bs2", "--", "--execute", "--jsonl"]
     if std:
         cmd.append("--std")
-    cmd.extend(["--file", path, *names])
+    cmd.extend(args)
     read_rows(rows, subprocess.check_output(cmd, text=True).splitlines(), "supplement")
 
 
@@ -198,10 +198,13 @@ def main():
         with args.isolated.open() as stream:
             read_rows(rows, stream, "isolated")
         if not args.std:
-            supplement(rows, BEHAVIOR.name)
+            supplement(rows, "--file", BEHAVIOR.name)
+        exact = []
         for (path, name), (_, _, nested) in expected.items():
             if nested and (path, name) not in rows:
-                supplement(rows, path if args.std else f"behavior/{path}", name, std=args.std)
+                exact.extend((path if args.std else f"behavior/{path}", name))
+        if exact:
+            supplement(rows, "--exact", *exact, std=args.std)
         if args.std:
             unselected = rows.keys() - expected.keys()
         else:

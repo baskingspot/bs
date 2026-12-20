@@ -2,6 +2,7 @@
 //! zig build coverage-bs2 -- [--individual|--execute [--jsonl]] [directory [subtree]]
 //! Use --std [subtree] instead of directory to keep std-relative imports and names.
 //! --execute --jsonl [--std] --file <path under upstream/test or upstream/lib/std> [exact file-local name]
+//! --execute --jsonl [--std] --exact <path> <exact file-local name> [<path> <name> ...]
 //! tools/conformance/bs2.py compares the sweep and supplemental roots with Zig.
 //! With a subtree, directory is the module directory. Otherwise each file stands alone.
 //! --jsonl replaces the summary with one JSON object per inventoried test.
@@ -659,6 +660,34 @@ fn sweep(io: Io, dir: Dir, suite: Suite, paths: []const []const u8, mode: Mode, 
     for (queue.buffered) |*rows| try out.writeAll(rows.written());
 }
 
+// Share only immutable dependency syntax. Each request gets its own session
+// and image, even when consecutive names belong to the same file.
+fn measureFiles(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const [:0]const u8, out: *Io.Writer) !void {
+    const files = args[1..];
+    if (std.mem.eql(u8, args[0], "--exact")) {
+        if (files.len == 0 or files.len % 2 != 0) return error.ExpectedFileAndName;
+    } else if (files.len == 0 or files.len > 2) return error.ExpectedBehaviorFile;
+
+    var dependencies: DependencySyntax = .{};
+    defer dependencies.deinit(gpa);
+    var i: usize = 0;
+    while (i < files.len) : (i += 2) {
+        const full = files[i];
+        if (!import_path.isMain(full) or !import_path.canonical(full) or !std.mem.endsWith(u8, full, ".zig"))
+            return error.ExpectedBehaviorFile;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var report: Report = .{
+            .dependencies = &dependencies,
+            .mode = .execute,
+            .jsonl = out,
+            .suite = if (standard) .standard else if (std.mem.startsWith(u8, full, "behavior/")) .{ .subtree = "behavior/" } else .standalone,
+            .target = if (files.len == 1) null else files[i + 1],
+        };
+        try report.measure(arena.allocator(), gpa, io, dir, full);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -674,25 +703,12 @@ pub fn main(init: std.process.Init) !void {
     const standard = rest.len != 0 and std.mem.eql(u8, rest[0], "--std");
     if (standard) rest = rest[1..];
     const base = if (standard) "upstream/lib/std" else "upstream/test";
-    if (jsonl and rest.len != 0 and std.mem.eql(u8, rest[0], "--file")) {
-        if (rest.len < 2 or rest.len > 3) return error.ExpectedBehaviorFile;
-        const full = rest[1];
-        if (!import_path.isMain(full) or !import_path.canonical(full) or !std.mem.endsWith(u8, full, ".zig"))
-            return error.ExpectedBehaviorFile;
+    if (jsonl and rest.len != 0 and (std.mem.eql(u8, rest[0], "--file") or std.mem.eql(u8, rest[0], "--exact"))) {
         const dir = try Dir.cwd().openDir(init.io, base, .{});
         defer dir.close(init.io);
         var buf: [4096]u8 = undefined;
         var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
-        var dependencies: DependencySyntax = .{};
-        var report: Report = .{
-            .dependencies = &dependencies,
-            .mode = .execute,
-            .jsonl = &stdout.interface,
-            .suite = if (standard) .standard else if (std.mem.startsWith(u8, full, "behavior/")) .{ .subtree = "behavior/" } else .standalone,
-            .target = if (rest.len == 3) rest[2] else null,
-        };
-        defer report.dependencies.deinit(init.gpa);
-        try report.measure(arena, init.gpa, init.io, dir, full);
+        try measureFiles(std.heap.smp_allocator, init.io, dir, standard, rest, &stdout.interface);
         return stdout.interface.flush();
     }
     if (rest.len > 2 or (standard and rest.len > 1)) return error.ExpectedBehaviorDirectory;
@@ -1046,15 +1062,21 @@ test "std supplements isolate a nested test even when only the suite reaches its
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rows = Io.Writer.Allocating.init(arena.allocator());
-    var dependencies: DependencySyntax = .{};
-    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer, .suite = .standard };
-    defer dependencies.deinit(testing.allocator);
-    for ([_][]const u8{ "model.Outer.Inner.test.same", "model.Outer.Inner.test_0" }) |target| {
-        report.target = target;
-        try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "sub/model.zig");
-    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "other.zig", .data = "test { unreachable; }" });
+    const args = [_][:0]const u8{
+        "--exact",
+        "sub/model.zig",
+        "model.Outer.Inner.test.same",
+        "other.zig",
+        "other.test_0",
+        "sub/model.zig",
+        "model.Outer.Inner.test_0",
+    };
+    try testing.expectError(error.ExpectedFileAndName, measureFiles(testing.allocator, testing.io, tmp.dir, true, args[0..6], &rows.writer));
+    try measureFiles(testing.allocator, testing.io, tmp.dir, true, &args, &rows.writer);
     try testing.expectEqualStrings(
         \\{"path":"sub/model.zig","name":"model.Outer.Inner.test.same","result":"skip","blocker":null}
+        \\{"path":"other.zig","name":"other.test_0","result":"trap","blocker":null}
         \\{"path":"sub/model.zig","name":"model.Outer.Inner.test_0","result":"pass","blocker":null}
         \\
     , rows.written());
