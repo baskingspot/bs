@@ -15970,6 +15970,9 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     const use = s.file.program.addresses.get(ref) orelse return;
     const local = s.locals.getPtr(ref) orelse return;
     if (use == .implicit and (local.* == .tuple or local.* == .anonymous or local.* == .packed_value)) return;
+    // A switch payload projection can share the result ref. Its implicit
+    // borrow does not require stack storage for a folded scalar result.
+    if (use == .implicit and s.folded_return != null and (local.* == .boolean or local.* == .float)) return;
     if (local.* == .tuple or local.* == .anonymous) {
         const fields = (if (local.* == .tuple) local.tuple.fields else local.anonymous.ty.fields) orelse return;
         const slots = try s.arena.create(TupleStorage);
@@ -72727,8 +72730,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (arg != .type_of or instance[arg.type_of] != .inline_mask) return error.UnsupportedSignature;
         break :blk &spec.?;
     } else null;
-    // A computed result can be a vector even when its syntax is just a call.
-    // Resolve it once, before choosing between folded lanes and a runtime ABI.
+    // Resolve a computed result once before choosing a folded value or a runtime ABI.
     if (kind == .emitted and computed == null) if (spec) |g| {
         if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
         if (named.packed_result) |ty| {
@@ -72751,7 +72753,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (err == error.UnsupportedSignature) try s.explainComptimeCall(i, decl, args, g.result.type_call);
                 return s.signatureFailure(decl, .result, err);
             };
-            if (ty == .type_value and ty.type_value == .vector) {
+            if (ty == .type_value and ty.type_value.is(.comptime_int_type)) {
+                kind = .literal;
+            } else if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
                 if (ordinary) inline_only = true;
                 kind = if (s.evaluation.depth == 0 or ty.type_value.vector.indirect()) .inline_vector else .vector;

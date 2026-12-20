@@ -11,6 +11,33 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a computed result type can select comptime_int for dependent parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Count(comptime T: type) type {
+        \\    if (T == comptime_int) return comptime_int;
+        \\    return u8;
+        \\}
+        \\fn count(comptime T: type, base: T, x: T) Count(T) {
+        \\    const valid = switch (@typeInfo(T)) {
+        \\        .comptime_int => true,
+        \\        .int => |info| info.signedness == .unsigned,
+        \\        else => false,
+        \\    };
+        \\    if (!valid) @compileError("expected unsigned");
+        \\    var exponent: Count(T) = 0;
+        \\    var power: T = 1;
+        \\    while (power <= x / base) {
+        \\        power *= base;
+        \\        exponent += 1;
+        \\    }
+        \\    return exponent;
+        \\}
+        \\export fn start() u8 { return count(comptime_int, 9, 59049); }
+    , "start", 5);
+}
+
 test "a comptime integer result evaluates a typed generic call before widening" {
     var s = Session.init(gpa);
     defer s.deinit();
