@@ -111,6 +111,8 @@ pub const Reflection = struct {
                     .{ .incomplete = null }
                 else if (ptr.child == .pointer)
                     .{ .pointer = ptr.child.pointer }
+                else if (ptr.child == .single_pointer)
+                    .{ .address = ptr.child.single_pointer.addressElement() catch return null }
                 else
                     .{ .scalar = ptr.child.scalar() catch return null },
                 .writable = !ptr.attrs.is_const,

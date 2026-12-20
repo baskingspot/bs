@@ -500,6 +500,10 @@ pub const Decl = struct {
         return .{ .record = info.storage.record, .symbol = try name.toOwnedSlice() };
     }
 
+    fn writeAddress(writer: *Io.Writer, a: Program.Element.Address) !void {
+        try writer.print("A{d}:{d}:{d}:{?d}", .{ @backingInt(a.passing), @intFromBool(a.optional), a.layers, if (a.child) |int| @backingInt(int) else null });
+    }
+
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
@@ -509,7 +513,10 @@ pub const Decl = struct {
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
-            .address_array => |a| try writer.print("AP{d}:{d}:{?d}", .{ a.len, @backingInt(a.elem.passing), if (a.elem.child) |int| @backingInt(int) else null }),
+            .address_array => |a| {
+                try writer.print("AP{d}:", .{a.len});
+                try writeAddress(writer, a.elem);
+            },
             .vector_array => |a| {
                 try writer.print("AV{d}:{?d}:", .{ a.len, a.inner });
                 try writeType(writer, .{ .vector = a.vector });
@@ -519,6 +526,7 @@ pub const Decl = struct {
                 switch (ptr.child) {
                     .scalar => |child| try writeScalar(writer, child),
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
+                    .address => |a| try writeAddress(writer, a),
                     .empty_tuple => try writer.writeAll("()"),
                     .incomplete => |identity| if (identity == null) try writer.writeAll("anyopaque") else return error.UnsupportedSignature,
                     .type_value => try writer.writeAll("type"),

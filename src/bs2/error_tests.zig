@@ -5585,6 +5585,47 @@ test "fallible generic pointers retain the pointee across a second dereference" 
     , "start"));
 }
 
+test "generic pointer slots preserve each nested qualifier" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 42;
+        \\var slots: [1]*u8 = undefined;
+        \\fn get(T: type) u8 {
+        \\    const P = @typeInfo(T).pointer;
+        \\    const Q = @typeInfo(P.child).pointer;
+        \\    const R = @typeInfo(Q.child).pointer;
+        \\    if (P.attrs.@"const" or !Q.attrs.@"const" or R.attrs.@"const") return 1;
+        \\    var slot: P.child = undefined;
+        \\    slot = &slots[0];
+        \\    const p = slot.*;
+        \\    return p.*;
+        \\}
+        \\export fn start() u8 { slots[0] = &n; return get(**const *u8); }
+    , "start", 42);
+    inline for (.{ "***u16", "**const *u8", "***const u8", "**?*u8" }) |other| {
+        try testing.expectError(error.TypeMismatch, s.begin(
+            \\fn take(T: type, out: *T) void { _ = out; }
+            \\fn check(T: type) u8 {
+            \\    var slot: T = undefined;
+            \\    take(***u8, &slot);
+            \\    return 0;
+            \\}
+        ++ "export fn start() u8 { return check(" ++ other ++ "); }", "start"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(T: type) error{Bad}!T {
+        \\    var slot: @typeInfo(T).pointer.child = undefined;
+        \\    const alias = &slot;
+        \\    return alias;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = leak(***u8) catch return 1;
+        \\    return p.*.*.*;
+        \\}
+    , "start"));
+}
+
 test "fallible generic tables retain their slice elements" {
     var s = Session.init(gpa);
     defer s.deinit();

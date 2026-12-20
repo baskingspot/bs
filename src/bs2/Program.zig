@@ -2820,12 +2820,31 @@ pub const Element = union(enum) {
         child: ?Int, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
         optional: bool,
+        // Each inner single pointer contributes its own writable and optional
+        // bits, nearest first. The leading 1 distinguishes *const from no layer.
+        layers: u16 = 1,
+
+        pub fn wrap(inner: Address, passing: pointer.Passing, optional: bool) !Address {
+            if (!inner.passing.isSingle() or inner.passing.isVolatile() or inner.passing.allowZero() or inner.layers > 0x3fff) return error.UnsupportedSignature;
+            return .{
+                .child = inner.child,
+                .passing = passing,
+                .optional = optional,
+                .layers = (inner.layers << 2) | (@as(u16, @intFromBool(inner.optional)) << 1) | @intFromBool(inner.passing.writableSingle()),
+            };
+        }
 
         pub fn init(child: ?Int, passing: pointer.Passing) Address {
             return .{ .child = child, .passing = passing, .optional = false };
         }
 
         pub fn pointee(a: Address) Element {
+            if (a.layers != 1) return .{ .address = .{
+                .child = a.child,
+                .passing = .forSingle(a.layers & 1 != 0, false),
+                .optional = a.layers & 2 != 0,
+                .layers = a.layers >> 2,
+            } };
             return if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null };
         }
 
@@ -2836,7 +2855,7 @@ pub const Element = union(enum) {
         }
 
         pub fn peer(a: Address, b: Address) !Address {
-            if (a.optional or b.optional) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
+            if (a.optional or b.optional or a.layers != 1 or b.layers != 1) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
             if (a.child != b.child) return error.TypeMismatch;
             return .init(a.child, try a.passing.addressPeer(b.passing));
         }
@@ -4551,7 +4570,11 @@ pub const Result = union(enum) {
                 .sentinel = ptr.array_sentinel,
             } };
             return .{ .single_pointer = .{
-                .child = if (ptr.child == .incomplete) .{ .incomplete = ptr.child.incomplete } else .{ .scalar = ptr.child.scalar },
+                .child = switch (ptr.child) {
+                    .address => |a| .{ .address = a },
+                    .incomplete => |id| .{ .incomplete = id },
+                    else => .{ .scalar = ptr.child.scalar },
+                },
                 .writable = ptr.writable,
                 .is_volatile = ptr.is_volatile,
                 .allow_zero = ptr.allow_zero,
@@ -4990,7 +5013,7 @@ pub const TypeValue = union(enum) {
     const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: ?*const Inst.Data },
+        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5010,6 +5033,7 @@ pub const TypeValue = union(enum) {
         pub fn addressElement(ptr: SinglePointer) !Element.Address {
             if (ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
             const child: ?Int = switch (ptr.child) {
+                .address => |a| return a.wrap(.forSingle(ptr.writable, false), ptr.optional),
                 .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
                 .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
@@ -7708,7 +7732,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool, layers: u16 }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -9681,7 +9705,7 @@ pub const Signature = struct {
             sig.address_params.set(index);
             if (elem.address.child) |int| sig.scalars[index] = .{ .integer = int } else sig.incomplete.set(index);
             // The outer passing mode describes the table, not its entries.
-            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional } };
+            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers } };
             return;
         }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
@@ -9778,6 +9802,7 @@ pub const Signature = struct {
                 .child = if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer,
                 .passing = @fromBackingInt(@intCast(info.address.passing)),
                 .optional = info.address.optional,
+                .layers = info.address.layers,
             } },
             .passing = sig.passing[index],
             .alignment = sig.alignments[index],
