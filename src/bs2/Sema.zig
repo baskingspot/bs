@@ -2316,6 +2316,7 @@ value_block: ?Inst.Index = null,
 value_base: usize,
 catch_label: ?*CatchLabel = null,
 aggregate_label: ?struct { owner: Inst.Index, tail: []const Inst.Index } = null,
+tuple_label: ?TupleDestinations = null,
 optional_label: ?struct { owner: Inst.Index, ptr: ir.Ref, ty: *const Program.Record } = null,
 pointer_initializer: Inst.Ref,
 inline_loop: ?*InlineLoop = null,
@@ -35769,7 +35770,7 @@ fn tailBreaks(tree: Ast, node: Ast.Node.Index, depth: u32) bool {
     if (arm.len == 0) return false;
     const last = arm[arm.len - 1];
     if (tree.nodeTag(last) == .@"break") return depth != 0;
-    if (arm.len != 1) return false;
+    if (depth == 0 and arm.len != 1) return false;
     const cond = tree.fullIf(last) orelse return false;
     if (depth == 0 and cond.payload_token == null) return false;
     return tailBreaks(tree, cond.ast.then_expr, depth + 1) and tailBreaks(tree, cond.ast.else_expr.unwrap() orelse return false, depth + 1);
@@ -42398,6 +42399,24 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
     if (p.tree.blockStatements(&buf_nodes, ungroup(p.tree, ds.value_expr))) |stmts| {
         if (stmts.len != 0 and p.tree.fullSwitch(stmts[stmts.len - 1]) != null)
             return s.tupleSwitchExits(block, stmts, ds.variables, suffix, result, depth);
+        if (stmts.len == 1 and p.tree.fullIf(stmts[0]) != null and tailBreaks(p.tree, stmts[0], 1)) {
+            // AstGen also emits stores for the implicit void fallthrough.
+            // Every live edge breaks, so only the explicit stores contribute.
+            const body = p.blockBody(block);
+            for (body, 0..) |inst, pos| {
+                if (p.tag(inst) != .ensure_result_used) continue;
+                const owner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                const cond = try p.conditional(owner);
+                const first = try s.breakStores(block, ds.variables, cond.yes);
+                const next = try s.prepareDestructure(ds.variables, suffix, first.fields);
+                const outer = s.tuple_label;
+                defer s.tuple_label = outer;
+                s.tuple_label = .{ .target = block, .nodes = ds.variables, .fields = first.fields };
+                if (try s.lowerStatements(stmts, body[0 .. pos + 1], result, depth + 1)) return error.UnsupportedBody;
+                try s.publishDestructure(first.fields);
+                return next;
+            }
+        }
     }
     var stores = try s.blockStores(block, ds.variables);
     stores.inferred = stores.fallback == null and stores.inferredConstants(p);
@@ -42616,6 +42635,11 @@ fn blockStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index) !Tupl
         }
         return error.UnsupportedBody;
     }
+    return s.breakStores(block, nodes, inner);
+}
+
+fn breakStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, inner: []const Inst.Index) !TupleStores {
+    const p = &s.file.program;
     if (inner.len < nodes.len + 2 or try p.voidTarget(inner[inner.len - 1]) != block) return error.UnsupportedBody;
     var end = inner.len - 2;
     if (p.tag(inner[end]) != .extended or p.data(inner[end]).extended.opcode != .restore_err_ret_index) return error.UnsupportedBody;
@@ -42677,12 +42701,27 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             continue;
         };
         if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
+        if (operand == .none) if (s.locals.get(field.rhs)) |value| switch (value) {
+            .float => |ref| {
+                try s.variables.put(s.arena, field.lhs, .{ .ty = .{ .float = s.values.items[ref].width }, .ref = null });
+                continue;
+            },
+            .extended_pair => |pair| {
+                _ = try s.bindExtended(field.lhs, pair.ty);
+                continue;
+            },
+            else => {},
+        };
         const optional = if (operand == .none) try s.inferredPointerExit(field.rhs) else try s.localOptionalPointer(operand);
         if (optional) |opt| {
             if (opt != .optional_single) return error.UnsupportedBody;
             const slot = try s.arena.create(OptionalSingle);
             slot.* = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
             try s.locals.put(s.arena, field.lhs, .{ .single_slot = slot });
+            continue;
+        }
+        if (try p.optionalPayload(operand)) |payload| {
+            try s.bindWideOptional(field.lhs, payload, .undef);
             continue;
         }
         if (operand != .none) if (try s.localPackedType(operand)) |record| {
@@ -42712,6 +42751,13 @@ fn publishDestructure(s: *Sema, fields: []const Destructure.FieldStore) !void {
         if (s.locals.get(field.lhs)) |dest| if (dest == .single_slot) {
             _ = s.locals.swapRemove(field.lhs);
             try s.bindConst(field.binding, try s.loadOptionalSingle(dest.single_slot.*));
+            continue;
+        };
+        if (s.locals.get(field.lhs)) |dest| if (dest == .optional_slot or dest == .extended_slot) {
+            _ = s.locals.swapRemove(field.lhs);
+            var slot = dest;
+            if (slot == .optional_slot) slot.optional_slot.writable = false else slot.extended_slot.writable = false;
+            try s.bindConst(field.binding, slot);
             continue;
         };
         const v = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
@@ -57185,6 +57231,18 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, target);
+    if (s.tuple_label) |label| if (p.tag(last) == .@"break" and try p.breakTarget(last) == label.target.?) {
+        const arm = statements orelse &.{target};
+        if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") return error.UnsupportedBody;
+        const stores = try s.breakStores(label.target.?, label.nodes, body);
+        for (stores.fields, label.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
+        const base = s.deferred.items.len;
+        defer s.deferred.shrinkRetainingCapacity(base);
+        if (try s.statementsBeforeReturn(arm[0 .. arm.len - 1], stores.prefix, result orelse return error.UnsupportedBody, depth + 1, null)) return true;
+        try s.storeDestructureArm(stores.fields);
+        try s.runActions(base, stores.actions, false);
+        return false;
+    };
     if (s.optional_label) |label| if (p.tag(last) == .@"break" and try p.breakTarget(last) == label.owner) {
         const arm = statements orelse &.{target};
         if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") return error.UnsupportedBody;
@@ -77586,7 +77644,7 @@ fn assemblyInput(s: *Sema, ref: Inst.Ref, depth: u32) !?Typed {
     switch (try s.infer(ref, depth, null)) {
         .integer => |int| return if (int == .value) int.value else error.UnsupportedAssembly,
         .packed_value => |v| return .{ .ty = v.ty.carrier, .ref = v.ref },
-        .float, .wide, .wide_int, .sequence, .record, .union_value => return null,
+        .float, .wide, .wide_int, .sequence, .record, .union_value, .scalar_ptr, .pointer, .extended_slot => return null,
         else => return error.UnsupportedAssembly,
     }
 }
@@ -82835,7 +82893,7 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
     // Lower the typed peer first so a literal can take its type.
     const literal = first_arm.ref == .bool_true or first_arm.ref == .bool_false or first_arm.ref == .zero or first_arm.ref == .one or
         (if (first_arm.ref.toIndex()) |t| switch (p.tag(t)) {
-            .enum_literal, .int, .int_big => true,
+            .enum_literal, .int, .int_big, .float, .float128 => true,
             else => false,
         } else false);
     if (first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or

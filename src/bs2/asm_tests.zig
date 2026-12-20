@@ -53,6 +53,18 @@ test "asm checks each operand before clobbers and only on selected paths" {
     , "probe", 2);
 }
 
+test "empty volatile asm accepts a pointer memory input with a memory clobber" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn keep(ptr: *const f16) void {
+        \\    asm volatile ("" : : [_] "m" (ptr) : .{ .memory = true });
+        \\}
+        \\fn read(x: f16) u8 { keep(&x); return @intFromFloat(x); }
+        \\export fn probe() u8 { return read(13); }
+    , "probe", 13);
+}
+
 test "empty volatile asm evaluates float inputs once and retains safety checks" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -314,7 +314,7 @@ pub fn statement(tree: Ast, node: Ast.full.Asm, register: bool) !Statement {
     const in = if (node.inputs.len == 1) tree.nodeMainToken(node.inputs[0]) else null;
     if (template.len == 0) {
         if (node.volatile_token == null) return error.UnsupportedAssembly;
-        if (node.ast.clobbers != .none) try checkClobbers(tree, node, &.{});
+        if (node.ast.clobbers != .none) checkClobbers(tree, node, &.{}) catch try checkClobbers(tree, node, &.{"memory"});
         try emptyConstraints(if (out) |t| try literal(tree, t + 2) else null, if (in) |t| try literal(tree, t + 2) else null, register);
         return .empty;
     }

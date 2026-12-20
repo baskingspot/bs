@@ -1356,6 +1356,46 @@ test "typed if destructure joins both fields and propagates errors only from the
     , "start", 43);
 }
 
+test "labeled conditional joins a float literal with a runtime call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn half(x: f32) f32 { return x / 2; }
+        \\fn pick(x: f32) f32 {
+        \\    const y = blk: {
+        \\        if (x < 1 and x > -1) { break :blk 0.0; } else { break :blk half(@abs(x)); }
+        \\    };
+        \\    return y;
+        \\}
+        \\export fn start() u8 { return @intFromFloat(pick(0.5) + pick(-8)); }
+    , "start", 4);
+}
+
+test "nested conditional breaks destructure a float and optional index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "f32", "f80", "f128" }) |ty| try tests.checkSource(&s, "fn pick(x: " ++ ty ++ ") u8 {" ++
+        \\    const y, const i: ?usize = pair: {
+        \\        if (x < 4) {
+        \\            if (x < 1) return 31;
+        \\            break :pair .{x, null};
+        \\        } else {
+        \\            const z = x + 2;
+        \\            if (z < 8) {
+        \\                break :pair .{z, 0};
+        \\            } else {
+        \\                break :pair .{z * 2, 3};
+        \\            }
+        \\        }
+        \\    };
+        \\    const n: u8 = @intFromFloat(y);
+        \\    if (i) |idx| return n + @as(u8, @intCast(idx));
+        \\    return n + 10;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(2) + pick(4) + pick(6); }
+    , "start", 68);
+}
+
 test "inferred block destructure snapshots distinct types before cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
