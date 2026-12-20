@@ -22174,6 +22174,11 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             try s.missingEnumValue(site, ty, "member named '{s}'", .{name});
             return error.MissingMember;
         },
+        .signedness => |sign| blk: {
+            if (!std.mem.eql(u8, ty.key.file.path, "std:lang.zig")) return error.TypeMismatch;
+            if (ty != try s.fileNamedEnum(ty.key.file, .decl("Signedness"), false)) return error.TypeMismatch;
+            break :blk ty.fields.get(@tagName(sign)) orelse return error.MissingMember;
+        },
         inline .enum_value, .wide_enum, .indexed_enum => |v| {
             if (v.ty == ty) return value;
             try s.enumDiagnostic(site, "incompatible enum types from distinct declarations", .{});

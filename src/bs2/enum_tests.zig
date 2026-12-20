@@ -2510,6 +2510,25 @@ test "integer type queries follow enum aliases and capture comptime integer swit
     try tests.checkFiles(&s, &files, "widths", 83);
 }
 
+test "reflected signedness passes only to its nominal enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn code(sign: Sign) u8 { return if (sign == .signed) 3 else 7; }
+        \\export fn start() u8 {
+        \\    return 10 * code(@typeInfo(i16).int.signedness) + code(@typeInfo(u16).int.signedness);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Sign = @import(\"std\").lang.Signedness;\n" ++ body },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Signedness = enum(u1) { signed, unsigned };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[0].bytes = "const Sign = enum(u1) { signed, unsigned };\n" ++ body;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "methods replay selected sibling enum constants in their declaring scope" {
     var s = Session.init(gpa);
     defer s.deinit();
