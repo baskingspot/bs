@@ -79245,7 +79245,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .sources = sources,
             .scratch_input = frame.scratch_input,
             .packed_receiver_shift = packed_receiver_shift,
-            .displacement = if (!sig.c_abi and !sig.variadic and sig.result == .single) s.sliceAddressInput(frame.words()) else .unknown,
+            .displacement = if (!sig.c_abi and !sig.variadic and sig.result == .single) s.alignedAddressInput(frame.words()) else .unknown,
             .kind = .{ .call = sig },
         },
         .scratch = if (frame.scratch_input) |slot| @fromBackingInt(@intCast(frame.inputs[slot])) else null,
@@ -80873,13 +80873,18 @@ fn addressShift(p: *const Program, ref: Inst.Ref) Inst.Ref {
 }
 
 // An integer pair alone does not identify a borrow. Recover the original
-// slice parameter and check the displacement separately.
-fn sliceAddressInput(s: *const Sema, args: []const ir.Ref) call_borrow.Displacement {
+// slice or allocation and check the displacement separately.
+fn alignedAddressInput(s: *const Sema, args: []const ir.Ref) call_borrow.Displacement {
     if (args.len != 2) return .unknown;
     const values = s.values.items;
     const base = call_borrow.alignedBase(values, args[0]) orelse args[0];
-    if (values[base].kind != .parameter) return .unknown;
-    return call_borrow.displacement(values, s.blocks.items, args[1], s.sliceInputLength(base) orelse return .unknown);
+    if (values[base].kind == .parameter)
+        return call_borrow.displacement(values, s.blocks.items, args[1], s.sliceInputLength(base) orelse return .unknown);
+    // An allocation has no slice length word. Only a checked table can
+    // supply the displacement from the original allocation address.
+    const prefix: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = .byte };
+    if (!call_borrow.Handles.allocationResult(prefix, s.retention.calls_indirect.items, args[0])) return .unknown;
+    return call_borrow.displacement(values, s.blocks.items, args[1], null);
 }
 
 fn sliceInputLength(s: *const Sema, base: ir.Ref) ?ir.Ref {

@@ -292,16 +292,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     break :check dep.check_retention != null or expanded or dep.expanded_borrow != null;
                 } else indirect[cb - 1].guarded;
                 const method = if (binding == null) indirect[cb - 1].allocator else null;
-                const allocator: ?borrow.Callbacks.AllocatorMethod = check: {
-                    const op = method orelse break :check null;
-                    const m = borrow.Handles.methodCall(f, i) orelse break :check null;
-                    break :check switch (op) {
-                        .alloc => if (m.offset == @offsetOf(Allocator.VTable, "alloc") and c.len == 4) op else null,
-                        .remap => if (m.offset == @offsetOf(Allocator.VTable, "remap") and c.len == 6) op else null,
-                        .free => if (m.offset == @offsetOf(Allocator.VTable, "free") and c.len == 5) op else null,
-                        .resize => if (m.offset == @offsetOf(Allocator.VTable, "resize") and c.len == 6) op else null,
-                    };
-                };
+                const allocator = if (method) |op| borrow.Handles.allocatorMethod(f, i, op) else null;
                 const expanded_end = if (expanded) @max(i + 1, repeat_end) else 0;
                 try calls.append(scratch, .{ .binding = binding, .shape = shape, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded_end = expanded_end, .allocator = allocator });
                 try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);

@@ -16048,6 +16048,54 @@ test "aligned integer results require a slice borrow at every direct call" {
     try tests.checkSource(&s, head ++ tail, "start", 42);
 }
 
+test "aligned offsets into allocator results require the allocation method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const A = @import("std").A;
+        \\const Header = struct { n: usize };
+        \\const sizes = [_]u16{ 9, 3 };
+        \\const Pool = struct { bytes: []u8 };
+        \\fn take(ctx: *anyopaque, _: usize, _: u8, _: usize) ?[*]u8 {
+        \\    const pool: *Pool = @ptrCast(@alignCast(ctx));
+        \\    return pool.bytes.ptr;
+        \\}
+        \\fn at(base: usize, n: usize) *Header {
+        \\    return @ptrFromInt((base +% 24 -% n) & ~@as(usize, 7));
+        \\}
+        \\fn read(a: A, index: usize) usize {
+        \\    const page = a.page() orelse return 0;
+        \\    return at(@intFromPtr(page), sizes[index]).n;
+        \\}
+        \\export fn start() usize {
+        \\    var bytes: [24]u8 align(8) = @splat(0);
+        \\    bytes[8] = 30;
+        \\    bytes[16] = 12;
+        \\    var pool = Pool{ .bytes = &bytes };
+        \\    const a = A{ .ptr = &pool, .vtable = &.{ .alloc = take, .other = take } };
+        \\    return read(a, 0) + read(a, 1);
+        \\}
+    ;
+    const head =
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\const VTable = struct {
+        \\    alloc: *const fn (*anyopaque, usize, u8, usize) ?[*]u8,
+        \\    other: *const fn (*anyopaque, usize, u8, usize) ?[*]u8,
+        \\};
+        \\pub inline fn page(a: @This()) ?[*]u8 { return a.vtable.
+    ;
+    const tail = "(a.ptr, 24, 3, 0); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
+        .{ .path = "std:mem/Allocator.zig", .bytes = head ++ "alloc" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = head ++ "other" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "aligned offsets recheck table storage and transitive arithmetic on edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

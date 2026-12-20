@@ -495,7 +495,7 @@ fn checkedElement(values: []const ir.Value, blocks: []const ir.Block, ref: ir.Re
 // The index picks a value, not an address. Only accept a typed indexed
 // load and integer widening or masking of its value. The final image must
 // still place the table in read-only storage without relocations.
-pub fn displacement(values: []const ir.Value, blocks: []const ir.Block, word: ir.Ref, len: ir.Ref) Displacement {
+pub fn displacement(values: []const ir.Value, blocks: []const ir.Block, word: ir.Ref, len: ?ir.Ref) Displacement {
     if (word == len) return .length;
     var ref = word;
     while (true) switch (values[ref].kind) {
@@ -1199,6 +1199,29 @@ pub const Handles = struct {
         const table = f.values[method.kind.load.ptr];
         if (table.kind != .load or table.width != .qword or table.kind.load.offset != 8 or table.kind.load.ptr != ctx.kind.load.ptr) return null;
         return .{ .handle = ctx.kind.load.ptr, .offset = method.kind.load.offset };
+    }
+
+    pub fn allocatorMethod(f: ir.Function, ref: ir.Ref, op: Callbacks.AllocatorMethod) ?Callbacks.AllocatorMethod {
+        const m = methodCall(f, ref) orelse return null;
+        const c = f.values[ref].kind.call;
+        return switch (op) {
+            .alloc => if (m.offset == @offsetOf(Allocator.VTable, "alloc") and c.len == 4) op else null,
+            .remap => if (m.offset == @offsetOf(Allocator.VTable, "remap") and c.len == 6) op else null,
+            .free => if (m.offset == @offsetOf(Allocator.VTable, "free") and c.len == 5) op else null,
+            .resize => if (m.offset == @offsetOf(Allocator.VTable, "resize") and c.len == 6) op else null,
+        };
+    }
+
+    // Frame and Sema record indirect calls in emission order. Count back
+    // from the end of the prefix, usually just past the allocation.
+    pub fn allocationResult(f: ir.Function, indirect: []const Callbacks.Call, ref: ir.Ref) bool {
+        if (f.values[ref].kind != .call or allocatorMethod(f, ref, .alloc) == null) return false;
+        var index = indirect.len;
+        for (f.values[ref..]) |v| if (v.kind == .call and v.kind.call.target != null) {
+            if (index == 0) return false;
+            index -= 1;
+        };
+        return indirect[index].allocator == .alloc;
     }
 
     pub fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
