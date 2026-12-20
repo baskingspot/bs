@@ -19917,6 +19917,31 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "method takes a sibling factory call alias with specialized fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Row(comptime T: type, comptime n: u8) type {
+        \\    return struct { cells: [n]T };
+        \\}
+        \\fn Page(comptime T: type, comptime width: u8) type {
+        \\    return struct {
+        \\        const Line = Row(T, width);
+        \\        fn read(line: Line) u8 {
+        \\            return @intCast(line.cells[width - 1] + @sizeOf(T) * width);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const line: Row(Item, 3) = .{ .cells = .{ 1, 4, 9 } };
+        \\    return Page(Item, 3).read(line);
+        \\}
+        \\const Item =
+    ;
+    try tests.checkSource(&s, source ++ "u8;", "start", 12);
+    try tests.checkSource(&s, source ++ "u16;", "start", 15);
+}
+
 test "nested method takes a sibling record sized by the outer factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

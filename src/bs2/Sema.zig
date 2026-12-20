@@ -22323,6 +22323,7 @@ pub const NamedParams = struct {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
                 if (!f.selected) if (try f.signatureMember(p, ref)) |member| {
                     if (try s.memberTypeCall(params.file, scope, p.zir.getDeclaration(member))) |ty| {
+                        if (ty == .factory) return .{ .record = try s.factoryLayout(ty.factory) };
                         if (recordIdentity(ty)) |record| return .{ .record = record };
                         if (ty == .enum_type) return .{ .enum_type = ty.enum_type };
                         if (ty == .type_value) return .{ .integer = ty.type_value.wordPair() orelse try ty.type_value.integer() };
