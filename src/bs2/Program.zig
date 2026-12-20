@@ -719,13 +719,7 @@ pub fn namedCallbackField(p: *const Program, f: aggregate.Field) !bool {
     if (ptr.passing != .read_only or p.tag(ptr.elem.toIndex() orelse return false) != .field_ptr_load) return false;
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, ptr.elem, null, &fields) catch return false;
-    if (path.start != .decl) return false;
-    var decl = p.decls.get(path.start.decl) orelse return false;
-    for (path.fields) |name| {
-        const owner = namespace.container(&p.zir, decl) orelse return false;
-        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) orelse return false;
-        decl = p.zir.getDeclaration(member);
-    }
+    const decl = try p.localPathDecl(path, null) orelse return false;
     const body = decl.value_body orelse return false;
     return decl.kind == .@"const" and decl.type_body == null and body.len == 2 and p.isPrototype(try p.result(body));
 }
@@ -4122,7 +4116,7 @@ pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.
         if ((p.result(init_body) catch return null) != call.toRef()) return null;
         const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
         if (callee != init_body[0].toRef()) return null;
-        return if (p.arrayCallee(callee, scope)) call else null;
+        return if (p.arrayCallee(callee, null, scope)) call else null;
     }
     if (init_body.len != 2 or p.tag(init_body[0]) != .block) return null;
     const root = init_body[0];
@@ -4137,7 +4131,11 @@ pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.
     }
     if (p.tag(value) == .call) {
         const callee = p.zir.extraData(Inst.Call, p.data(value).pl_node.payload_index).data.callee;
-        return if (p.arrayCallee(callee, scope)) root else null;
+        return if (p.arrayCallee(callee, null, scope)) root else null;
+    }
+    if (p.tag(value) == .field_call) {
+        const call = p.zir.extraData(Inst.FieldCall, p.data(value).pl_node.payload_index).data;
+        return if (p.arrayCallee(call.obj_ptr, p.zir.nullTerminatedString(call.field_name_start), scope)) root else null;
     }
     if (p.tag(value) != .load) return null;
     const alloc = p.data(value).un_node.operand.toIndex() orelse return null;
@@ -4146,15 +4144,27 @@ pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.
     return if (p.tag(ty) == .array_type) root else null;
 }
 
-fn arrayCallee(p: *const Program, callee: Inst.Ref, scope: ?names.Container) bool {
-    if (p.tag(callee.toIndex() orelse return false) != .decl_val) return false;
-    const name = p.declName(callee) catch return false;
-    const target = switch (names.lookup(&p.zir, &p.decls, scope, name) catch return false) {
+fn arrayCallee(p: *const Program, callee: Inst.Ref, field: ?[]const u8, scope: ?names.Container) bool {
+    if (field == null and p.tag(callee.toIndex() orelse return false) != .decl_val) return false;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&p.zir, callee, field, &fields) catch return false;
+    const target = (p.localPathDecl(path, scope) catch return false) orelse return false;
+    return p.returnsArray(target);
+}
+
+fn localPathDecl(p: *const Program, path: names.Path, scope: ?names.Container) !?Decl {
+    if (path.start != .decl) return null;
+    var target = switch (try names.lookup(&p.zir, &p.decls, scope, path.start.decl)) {
         .file => |index| p.decls.values()[index],
         .sibling => |index| p.zir.getDeclaration(index),
-        .missing => return false,
+        .missing => return null,
     };
-    return p.returnsArray(target);
+    for (path.fields) |name| {
+        const owner = namespace.container(&p.zir, target) orelse return null;
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) orelse return null;
+        target = p.zir.getDeclaration(member);
+    }
+    return target;
 }
 
 pub fn staticArray(p: *const Program, decl: Decl) !bool {

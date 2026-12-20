@@ -778,6 +778,24 @@ test "a labeled constant block passes its record array by address" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " [2]Other" ++ body, "start"));
 }
 
+test "a file array freezes a qualified call after the block's statements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    x: u8,
+        \\    fn make(n: u8) [2]Row { return .{ .{ .x = 11 }, .{ .x = n } }; }
+        \\};
+        \\const rows = blk: {
+        \\    var n: u8 = 30;
+        \\    n += 1;
+        \\    break :blk Row.make(n);
+        \\};
+        \\fn read(p: *const [2]Row) u8 { return p[0].x + p[1].x; }
+        \\export fn start() u8 { return read(&rows); }
+    , "start", 42);
+}
+
 test "constant record arrays track constructor edits and nominal element types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
