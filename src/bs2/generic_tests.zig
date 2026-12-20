@@ -13269,6 +13269,30 @@ test "factory locals bind methods by specialization across imported member edits
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "factory record constants evaluate field calls in each specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Fill = struct {
+        \\    fn row(comptime T: type) T { return @splat(@sizeOf(T)); }
+        \\};
+        \\fn Box(comptime Row: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: Row,
+        \\        pub const defaults: Self = Self{ .data = Fill.row(Row) };
+        \\    };
+        \\}
+        \\const A = Box([2]u8);
+        \\const B = Box([3]u8);
+        \\export fn start() u8 {
+        \\    const a = A.defaults;
+        \\    const b = B.defaults;
+        \\    return a.data[1] * 10 + b.data[2];
+        \\}
+    , "start", 23);
+}
+
 test "factory declaration literals give each variable its own initialized record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

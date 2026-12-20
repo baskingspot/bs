@@ -42902,27 +42902,23 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     const record = try factory.selfType(s.symbols, owner, declared, &params) orelse return error.TypeMismatch;
     // An edit to the initializer need not change the record layout.
     try s.visit(reached.items);
-    const literal = direct orelse {
-        if (owner.tag(init_inst) == .block) {
-            if (body.len != 2 or body[0] != init_inst) return error.UnsupportedExpression;
-        } else _ = try owner.scalarResult(body, init_inst.toRef());
-        // The same initializer can have a different value for each specialization.
-        const value = try s.evaluation.evaluate(s, root, init_inst, .{ .record = .{ .ty = record, .local = false } });
-        return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(value.result.record) } };
-    };
-    // Only replay literal initializers. A call or a block here would need
-    // comptime evaluation, even if its result never reaches a field.
-    for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
+    // Only replay literal initializers. A field call needs the same comptime
+    // evaluation in the declaring specialization as a call returning Self.
+    if (direct) |literal| for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
         .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_ref_ty, .struct_init_empty_ref_result, .int, .int_big, .negate, .float, .float128 => {},
         .splat, .splat_op_result_ty, .as_node, .decl_val, .decl_literal, .bit_not => {},
         .extended => switch (owner.data(inst).extended.opcode) {
             .this, .closure_get => {},
-            else => return error.UnsupportedExpression,
+            else => break,
         },
-        else => return error.UnsupportedExpression,
-    };
-    return s.emitLiteral(root, record, literal, depth, &.{});
+        else => break,
+    } else return s.emitLiteral(root, record, literal, depth, &.{});
+    if (owner.tag(init_inst) == .block) {
+        if (body.len != 2 or body[0] != init_inst) return error.UnsupportedExpression;
+    } else _ = try owner.scalarResult(body, init_inst.toRef());
+    const value = try s.evaluation.evaluate(s, root, init_inst, .{ .record = .{ .ty = record, .local = false } });
+    return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(value.result.record) } };
 }
 
 fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, literal: aggregate.StructInit, depth: u32, calls: []const Inst.Index) !Local {
