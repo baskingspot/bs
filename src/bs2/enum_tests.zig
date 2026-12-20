@@ -1754,6 +1754,9 @@ test "local enum array stores backing values and preserves declaration identity"
         \\    if (@sizeOf([3]Items) != 6) return 1;
         \\    if (@backingInt(array[index]) != 1025) return 2;
         \\    if (@backingInt(array[2]) != -513) return 3;
+        \\    var sum: i16 = 0;
+        \\    for (array) |item| sum += @backingInt(item);
+        \\    if (sum != -1) return 5;
         \\    return if (array[0] == Items.one) 42 else 4;
         \\}
     , "start", 42);

@@ -1604,7 +1604,16 @@ const Local = union(enum) {
     factory: *const Files.Decl.Enclosing,
     queried_factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
-    enum_array: struct { ty: *const Enum, storage: Sequence },
+    enum_array: struct {
+        ty: *const Enum,
+        storage: Sequence,
+
+        fn sequence(array: @FieldType(Local, "enum_array")) Sequence {
+            var seq = array.storage;
+            seq.elem = .{ .enumeration = array.ty };
+            return seq;
+        }
+    },
     frozen_enums: @FieldType(Comptime.Result, "enum_slice"),
     tag_array: []const ?InlineArray.Tag,
     optional_enum_type: *const Enum,
@@ -61168,6 +61177,10 @@ const ForInputs = struct {
                 if (list != .field_names) return error.UnsupportedBody;
                 iterable = .{ .sequence = try s.fieldNameTable(list.field_names) };
             }
+            if (iterable == .enum_array and !elem.by_ref) {
+                const seq = iterable.enum_array.sequence();
+                iterable = .{ .sequence = seq };
+            }
             switch (iterable) {
                 .optional_records => |a| {
                     if (elem.by_ref) return error.TypeMismatch;
@@ -83116,11 +83129,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
     if (target.passing.isSlice()) {
         if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
-        if (value == .enum_array and address) {
-            var seq = value.enum_array.storage;
-            seq.elem = .{ .enumeration = value.enum_array.ty };
-            return arrayAddress(seq);
-        }
+        if (value == .enum_array and address) return arrayAddress(value.enum_array.sequence());
 
         if (value == .union_array) {
             const view = value.union_array;

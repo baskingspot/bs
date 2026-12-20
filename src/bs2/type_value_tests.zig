@@ -101,6 +101,25 @@ test "integer constructor takes the bit width of an inferred parameter" {
     , "start", 0);
 }
 
+test "integer constructor takes a declared limb width for signed packed fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Limb = usize;
+        \\fn extend(comptime T: type, x: Limb, pad: u6) T {
+        \\    return (@as(T, @bitCast(x)) << pad) >> pad;
+        \\}
+        \\export fn start() u8 {
+        \\    const Signed = @Int(.signed, @bitSizeOf(Limb));
+        \\    if (extend(Signed, 1, 63) != -1) return 1;
+        \\    if (extend(Signed, 0xf2, 59) != -14) return 2;
+        \\    if (extend(Signed, 0xe2, 59) != 2) return 3;
+        \\    if (extend(Signed, 0x8000000000000000, 0) != -9223372036854775808) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "integer constructor takes a conditional sign and bounded conditional width" {
     var s = Session.init(gpa);
     defer s.deinit();

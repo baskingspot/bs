@@ -1223,7 +1223,8 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
         },
         .bit_size_of => if (body.len != 2) {
             const data = zir.instructions.items(.data);
-            if (body.len != 3 or (tags[@backingInt(body[0])] != .typeof_builtin and captureSlot(zir, body[0]) == null) or
+            const tag = tags[@backingInt(body[0])];
+            if (body.len != 3 or (tag != .decl_val and tag != .typeof_builtin and captureSlot(zir, body[0]) == null) or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
         .optional_payload_safe => {
