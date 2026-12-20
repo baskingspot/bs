@@ -3524,6 +3524,40 @@ test "factory methods pass pointer array elements to sibling functions" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "a generic call forwards a computed array of optional record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime n: usize) type {
+        \\    return struct {
+        \\        heads: [n]?*Item = @splat(null),
+        \\        const Item = struct { value: u8 };
+        \\    };
+        \\}
+        \\fn visit(value: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(value))) {
+        \\        .array => |a| {
+        \\            if (@typeInfo(a.child) != .optional) return 2;
+        \\            return scan(&value);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\fn scan(ptr: anytype) u8 {
+        \\    for (ptr, 0..) |head, i| if (head) |it| return it.value + @as(u8, @intCast(i));
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const L = List(3);
+        \\    var list = L{};
+        \\    var items: [1]L.Item = undefined;
+        \\    items[0].value = 40;
+        \\    list.heads[2] = &items[0];
+        \\    return visit(@field(list, "heads"));
+        \\}
+    , "start", 42);
+}
+
 test "optional pointer array iteration snapshots slots but not pointees" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

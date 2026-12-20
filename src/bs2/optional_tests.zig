@@ -2597,6 +2597,37 @@ test "nested captures break with optional records or return an error" {
     , "start", 31);
 }
 
+test "record pointer cursors return borrowed links but cannot return a local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var last = Node{ .value = 21 };
+        \\var middle = Node{ .value = 7, .next = &last };
+        \\var first = Node{ .value = 2, .next = &middle };
+        \\fn find(node: *Node) ?*Node {
+        \\    var cur = node;
+        \\    while (true) {
+        \\        if (cur.next) |next| {
+        \\            if (next.value == 21) return next;
+        \\            cur = next;
+        \\        } else return null;
+        \\    }
+        \\}
+        \\fn end(node: *Node) *Node {
+        \\    var cur = node;
+        \\    while (cur.next) |next| cur = next;
+        \\
+    ;
+    const tail =
+        \\    return cur;
+        \\}
+        \\export fn start() u8 { return find(&first).?.value + end(&first).value; }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var local = Node{ .value = 9 }; cur = &local;" ++ tail, "start"));
+}
+
 test "optional while returns the last pointer or continues the outer loop" {
     var s = Session.init(gpa);
     defer s.deinit();

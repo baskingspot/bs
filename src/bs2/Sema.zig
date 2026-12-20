@@ -19306,7 +19306,7 @@ const NamedParams = struct {
         if (elem == .record and elem.record.hasBorrow(.any) and
             (value.sequence.writer != .none or !try value.sequence.knownArrayStores(s))) return error.UnsupportedBody;
         const snapshot = if (value.sequence.writer == .none) value else try s.arrayCopy(value.sequence);
-        if (elem == .address or elem == .slice) try s.includeSequence(frame, arg, snapshot.sequence);
+        if (elem == .address or elem == .optional_record_address or elem == .slice) try s.includeSequence(frame, arg, snapshot.sequence);
         return params.inlineLocal(index, snapshot);
     }
 
@@ -43432,10 +43432,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         const local_address = field.target != null and !field.optional and
             (tag == .make_ptr_const or tag == .ref) and s.locals.contains(referenceBase(p, operand));
         const projection = field.optional and tag == .field_ptr and s.localProjection(operand) != null;
-        if (field.alignment != null or runtime_param or local_address or projection) {
+        const capture = !field.optional and field.target == null and tag == .optional_payload_unsafe;
+        if (field.alignment != null or runtime_param or local_address or projection or capture) {
             const obj = try s.infer(operand, depth + 1, null);
-            if (projection and obj == .incomplete_pointer) {
-                const addr = try s.incompleteRecordAddress(obj.incomplete_pointer, .{ .record = child }, field.writable, true, field.alignment);
+            if ((projection or capture) and obj == .incomplete_pointer) {
+                const addr = try s.incompleteRecordAddress(obj.incomplete_pointer, .{ .record = child }, field.writable, field.optional, field.alignment);
                 local = true;
                 break :blk addr.ptr;
             }
@@ -65016,6 +65017,14 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 break :blk view.ptr;
             }
             if (single.child == .incomplete or single.child == .record) {
+                if (result == .single) if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+                    if (s.locals.get(p.data(i).un_node.operand)) |binding| if (binding == .record_pointer_slot) {
+                        const value = try s.loadRecordSlot(binding.record_pointer_slot);
+                        const addr = try s.borrowedAddress(value, single.child, single.writable, single.alignment);
+                        try s.checkCursorReturn();
+                        break :blk addr.ptr;
+                    };
+                };
                 const addr = try s.recordAddress(ref, single.child, single.writable, false, single.alignment, depth + 1);
                 if (addr.local) return error.UnsupportedBody;
                 break :blk addr.ptr;
@@ -65069,7 +65078,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         const ptr = try s.optionalSingleValue(if (result == .optional_single) result.optional_single else result.error_optional_single.payload, ref, depth);
         if (ptr.local_storage) {
             const receiver = if (result == .optional_single) s.packedLink(ptr.ptr) else null;
-            if (receiver) |shift| try s.requirePackedLink(shift) else try s.requireExternalResult(ptr.ptr);
+            if (receiver) |shift| {
+                try s.requirePackedLink(shift);
+            } else if (s.in_loop and result == .optional_single and (ptr.ty.child == .record or ptr.ty.child == .incomplete)) {
+                try s.checkCursorReturn();
+            } else try s.requireExternalResult(ptr.ptr);
         }
         if (result == .error_optional_single) {
             try s.storeOptionalSingle(s.return_ptr.?, ptr);
@@ -67371,11 +67384,12 @@ const InlineArrayType = struct {
 
     fn accepts(value: Local) bool {
         if (value != .sequence or value.sequence.sentinel != null) return false;
-        if (!value.arrayValue() and !(value.sequence.array_ptr and value.sequence.elem == .row)) return false;
+        if (!value.arrayValue() and !value.sequence.array_ptr) return false;
         return switch (value.sequence.elem) {
-            .record => true,
+            .optional_record_address => true,
+            .record => value.arrayValue(),
             .row => |row| row.rows == null,
-            .slice => |slice| !slice.optional and slice.child == .integer,
+            .slice => |slice| value.arrayValue() and !slice.optional and slice.child == .integer,
             else => false,
         };
     }
@@ -69777,6 +69791,12 @@ fn packedLink(s: *Sema, address: ir.Ref) ?u8 {
 fn requirePackedLink(s: *Sema, shift: u8) !void {
     if (s.retention.packed_link) |prior| if (prior.shift != shift) return error.UnsupportedBody;
     s.retention.packed_link = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .shift = shift };
+}
+
+// Only the completed frame sees every write to the cursor on loop back edges.
+fn checkCursorReturn(s: *Sema) !void {
+    if (s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
+    if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
 }
 
 // Delay the proof until a view actually escapes. Match the loaded pointer
@@ -84163,6 +84183,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return switch (a.elem) {
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
+                .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
                 .slice => |slice| .{ .type_value = .{ .pointer = try slice.info() } },
                 else => unreachable,
