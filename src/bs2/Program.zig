@@ -6544,7 +6544,7 @@ pub const Factory = struct {
         return if (ty == .slice) ty.slice else error.UnsupportedSignature;
     }
 
-    fn resultRecord(arg: Argument, resolver: anytype) !?*const Record {
+    pub fn resultRecord(arg: Argument, resolver: anytype) !?*const Record {
         if (arg == .record_type) return arg.record_type.record;
         if (@TypeOf(resolver) != @TypeOf(null) and arg == .factory_type) {
             const scope = arg.factory_type;

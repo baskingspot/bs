@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested method result uses a sibling record with an aliased type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Point = struct { x: u8, y: u8 };
+        \\fn Store(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Item = T;
+        \\        pub const Entry = struct { data: Item };
+        \\        pub const Pair = struct {
+        \\            entry: Entry,
+        \\            pub fn make(x: u8) Pair {
+        \\                return .{ .entry = .{ .data = .{ .x = x, .y = 7 } } };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = Store(Point);
+        \\    const pair = S.Pair.make(35);
+        \\    return pair.entry.data.x - pair.entry.data.y;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 28);
+}
+
 test "type switch distinguishes factory captures and rejects equivalent labels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

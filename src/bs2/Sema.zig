@@ -21774,6 +21774,12 @@ pub const NamedParams = struct {
     pub fn siblingFieldRecord(params: *NamedParams, outer: *const Program.Factory, name: []const u8) anyerror!?*const Program.Record {
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;
+        if (try Program.Factory.memberInitializer(p, member)) |init_inst| {
+            if (Program.generic.captureSlot(p.zir, init_inst)) |slot| switch (namespace.captures(&p.zir, outer.owner)[slot].tag) {
+                .instruction, .instruction_load, .nested => return Program.Factory.resultRecord(try outer.capture(p, slot), params),
+                else => {},
+            };
+        }
         const decl = p.zir.getDeclaration(member);
         var scope = params.enclosing orelse return null;
         while (scope.factory != outer) scope = (scope.factory_parent orelse return null).*;
