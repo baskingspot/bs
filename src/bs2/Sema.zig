@@ -27893,7 +27893,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                         break :width try s.evaluateDimension(s.caller, root, p.data(call).pl_node.src_node.toAbsolute(s.baseline));
                 };
                 if (operand.toIndex()) |root| if (!s.locals.contains(operand)) {
-                    if (error_flow.isCall(p.tag(root)))
+                    if (error_flow.isCall(p.tag(root)) or p.tag(root) == .@"try")
                         break :width try s.evaluateDimension(s.caller, root, p.data(root).pl_node.src_node.toAbsolute(s.baseline));
                     if (Extrema.read(p, root)) |op| for (op.refs) |arg| {
                         if (arg.toIndex()) |call| if (error_flow.isCall(p.tag(call)) and !s.locals.contains(arg))
@@ -80332,8 +80332,8 @@ const ArgumentBinding = struct {
             return .{ .inferred_pointer = try value.slice_ptr.info() };
         }
         if (!param.is_comptime and value == .integer_slot and value.integer_slot.ty.isWordPair()) {
-            frame.local.data = true;
-            return named.inlineLocal(index, value);
+            const slot = value.integer_slot;
+            value = .{ .pointer = .{ .ptr = slot.ptr, .ty = slot.ty, .writable = true, .local_storage = true } };
         }
         if (value == .optional_single) {
             if (value.optional_single.local_storage) frame.local.data = true;

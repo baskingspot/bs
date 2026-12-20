@@ -1212,6 +1212,16 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     if (inner != last.toRef()) return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
+        .@"try" => {
+            if (body.len < 3) return error.UnsupportedSignature;
+            const call = body[body.len - 3];
+            const unwrap = zir.extraData(Inst.Try, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
+            if (unwrap.operand != call.toRef()) return error.UnsupportedSignature;
+            switch (tags[@backingInt(call)]) {
+                .call, .field_call => try intOperands(zir, body[0 .. body.len - 3]),
+                else => return error.UnsupportedSignature,
+            }
+        },
         .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
         .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .decl_val, .str => {},

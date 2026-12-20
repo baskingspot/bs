@@ -423,6 +423,57 @@ test "generic operands compute an integer cast width from a call and a lower bou
     , "probe", 41);
 }
 
+test "generic operands lend both words to a computed byte view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Bytes(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.one, info.attrs, [@sizeOf(info.child)]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(p); }
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var x: u128 = 0x11000000000000000000000000000003;
+        \\    const b = bytes(&x);
+        \\    b[15] += 22;
+        \\    return @as(u8, @truncate(x >> 120)) + b[0];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn escape() *[16]u8 { var x: u128 = 1; return bytes(&x); }
+        \\export fn start() u8 { return escape()[0]; }
+    , "start"));
+}
+
+test "generic operands compute signed and unsigned widths through try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn checked(n: u16) error{TooWide}!u16 {
+        \\    if (n > 128) return error.TooWide;
+        \\    if (n > 64) return 128;
+        \\    return n;
+        \\}
+        \\fn width(comptime T: type, comptime Expected: type) !u16 {
+        \\    const U = @Int(@typeInfo(T).int.signedness, try checked(@bitSizeOf(T)));
+        \\    return @intFromBool(U == Expected);
+        \\}
+        \\export fn start() u16 { return width(
+    ;
+    const suffix = ") catch 42; }";
+    inline for (.{ "u0, u0", "u1, u1", "i8, i8", "u9, u9", "i64, i64", "u65, u128", "i86, i128", "i128, i128" }) |types| {
+        try tests.checkSource(&s, prefix ++ types ++ suffix, "start", 1);
+    }
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "i129, i128" ++ suffix, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn checked(n: u16) !u16 { return n; }
+        \\fn width(n: u16) !u16 { const U = @Int(.unsigned, try checked(n)); return @bitSizeOf(U); }
+        \\export fn start() u16 { return width(8) catch 42; }
+    , "start"));
+}
+
 test "generic operands cast to an optional sentinel pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
