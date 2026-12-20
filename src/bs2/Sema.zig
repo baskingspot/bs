@@ -16908,7 +16908,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
         // A type-valued call keeps its enclosing specialization when
         // copied into a local, just as for a direct method call.
-        if (bound.index != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
+        if (bound.factory == null and bound.field == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
             switch (owner.tag(result)) {
                 .call, .block, .block_inline, .switch_block, .field_ptr_load => {},
@@ -32396,7 +32396,12 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const tuple = p.tag(root) == .array_init_anon and decl.type_body == null;
     if (found == .sibling and !slice and !tuple) return null;
     if (slice and decl.type_body != null) return null;
-    if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(found.file, depth);
+    const types = p.tag(root) == .array_init and decl.type_body == null and blk: {
+        const literal = p.arrayInit(root) catch break :blk false;
+        const ty = p.arrayType(literal.ty) catch break :blk false;
+        break :blk ty.elem_type == .type_type and ty.sentinel == .none;
+    };
+    if (!types and (p.tag(root) == .array_init or p.tag(root) == .splat)) return s.declaredVector(found.file, depth);
     const dest = if (decl.type_body) |ty| blk: {
         const annotation = p.result(ty) catch return null;
         if (annotation.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
@@ -32418,12 +32423,17 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         if (ptr.elem != .u8_type or !ptr.passing.isMany() or ptr.passing.isC()) return null;
         break :blk ptr.passing;
     } else null;
-    if (!slice and dest == null) switch (p.tag(root)) {
+    if (!slice and !types and dest == null) switch (p.tag(root)) {
         .tag_name, .error_name, .type_name, .array_cat, .array_init_anon => {},
         else => return null,
     };
     const concat = p.tag(root) == .array_cat and dest == null;
-    if (tuple) {
+    if (types) {
+        for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+            .array_type, .array_init, .array_init_elem_type, .validate_array_init_ty, .int, .decl_val, .decl_ref, .field_ptr, .field_ptr_load => {},
+            else => return null,
+        };
+    } else if (tuple) {
         for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
             .str, .int, .float, .float128, .negate, .array_init_anon, .decl_ref, .field_ptr => {},
             else => return null,
@@ -32450,14 +32460,14 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     defer s.baseline = baseline;
     s.baseline = decl.src_node;
     // A file initializer's @This() and unqualified names belong to the
-    // file even when a method reads the resulting string.
+    // file even when a method reads the resulting sequence.
     const enclosing = s.caller.enclosing;
     defer s.caller.enclosing = enclosing;
     if (found == .file) {
         try s.reads.append(s.arena, .declSource(p, found.file));
         s.caller.enclosing = null;
     } else try s.visit(&.{});
-    if (tuple) {
+    if (tuple or types) {
         const result = try s.infer(ref, depth + 1, null);
         return result;
     }

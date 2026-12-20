@@ -1808,6 +1808,28 @@ test "type factory member layout follows namespace and argument edits" {
     try tests.checkSource(&s, source ++ "7 }); }; const T = Large" ++ tail, "start", 77);
 }
 
+test "inline for reads factory aliases from a file array of types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { wide: bool = false, width: u8 };
+        \\fn Box(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const wide = opts.wide;
+        \\        pub const size = opts.width;
+        \\    };
+        \\}
+        \\const Small = struct { pub const Item = Box(.{ .width = 3 }); };
+        \\const Large = struct { pub const Item = Box(.{ .width = 6, .wide = true }); };
+        \\const items = [_]type{ Small.Item, Large.Item };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (items) |T| n = n * 10 + T.size + @intFromBool(T.wide);
+        \\    return n;
+        \\}
+    , "start", 37);
+}
+
 test "type factory members project distinct names and sizes from comptime records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

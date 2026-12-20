@@ -7132,15 +7132,18 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Pr
         else => return err,
     };
     if (literal.ty != call.toRef()) return error.TypeMismatch;
-    if (literal.fields.len != record.fields.len) return error.MissingMember;
     // Serialize in declaration order, independent of initializer order.
     const fields = try arena.alloc(Option, record.fields.len);
+    var initialized: usize = 0;
+    for (record.fields, fields) |field, *dest| {
+        const body = field.default_body orelse continue;
+        if (field.ty != .scalar or body.len != 1) return error.UnsupportedSignature;
+        dest.* = .{ .name = field.name, .value = try callee.scalarOption(field.ty.scalar, try callee.result(body)) };
+        initialized += 1;
+    }
     for (literal.fields, 0..) |item, i| {
         const field = try record.initField(literal.fields, i);
-        if (field.default_body) |body| {
-            if (field.ty != .scalar or body.len != 1) return error.UnsupportedSignature;
-            _ = try callee.scalarOption(field.ty.scalar, try callee.result(body));
-        }
+        if (field.default_body == null) initialized += 1;
         const value: Option.Value = switch (field.ty) {
             .slice => |slice| blk: {
                 if (slice.optional or slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature;
@@ -7158,6 +7161,7 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Pr
         };
         fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = value };
     }
+    if (initialized != fields.len) return error.MissingMember;
     return .{ .options = .{ .schema = schema, .fields = fields } };
 }
 
