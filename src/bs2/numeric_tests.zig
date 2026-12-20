@@ -486,6 +486,27 @@ test "indirect intCast checks sign and every discarded word in Debug" {
     }
 }
 
+test "a mask narrows each spilled comptime integer before the word store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn split(out: []u64, comptime n: comptime_int) void {
+        \\    comptime var left = @abs(n);
+        \\    comptime var i = 0;
+        \\    inline while (true) : (i += 1) {
+        \\        out[i] = left & ((1 << 64) - 1);
+        \\        left >>= 64;
+        \\        if (left == 0) break;
+        \\    }
+        \\}
+        \\export fn entry() u8 {
+        \\    var words: [3]u64 = undefined;
+        \\    split(&words, -0x1234_0000000000000000_fedcba9876543210);
+        \\    return @intFromBool(words[0] == 0xfedcba9876543210 and words[1] == 0 and words[2] == 0x1234);
+        \\}
+    , "entry", 1);
+}
+
 test "generic truncate keeps the low bits of a spilled comptime integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

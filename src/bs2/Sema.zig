@@ -79373,8 +79373,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .abs => return s.integerAbs(try s.expression(d.un_node.operand, depth + 1, null)),
         .negate, .negate_wrap, .bit_not, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         // Keep spilled intermediates until the complete expression narrows.
-        .add, .sub, .mul => return s.integerOperand(ref, try s.infer(ref, depth, null)),
-        .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
+        .add, .sub, .mul, .bit_and, .bit_or, .xor => return s.integerOperand(ref, try s.infer(ref, depth, null)),
+        .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
