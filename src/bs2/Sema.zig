@@ -16806,13 +16806,19 @@ const NamedParams = struct {
         return .{ .tag = .{ .file = def.file.path, .name = try arena.dupe(u8, name), .ty = e.tag, .inst = i } };
     }
 
-    pub fn generatedRecord(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call) anyerror!*const Program.Record {
+    pub fn generatedRecord(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, factory: ?*const Program.Factory) anyerror!*const Program.Record {
         const s = params.sema;
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.replaying) return error.UnsupportedSignature;
         const p = &params.file.program;
         var owner: Files.Decl = .init(params.file, decl, p.zir.nullTerminatedString(decl.name));
         owner.enclosing = params.enclosing;
+        // A field layout may have no method scope yet. Resolve sibling
+        // types in this specialization, not in the file namespace.
+        if (factory) |f| if (owner.enclosing == null and !borrowsScope(f)) {
+            owner.enclosing = try s.factoryScope(params.file, f.*);
+            owner.enclosing.?.factory.?.members = .empty;
+        };
         var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);
         child.baseline = decl.src_node;
         child.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.src_node))).?;
@@ -17075,7 +17081,7 @@ const NamedParams = struct {
             if (p.tag(result) != .call) break :factory;
             try p.checkDecl(decl);
             const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result.toRef(), &.{});
-            return .{ .record = try params.generatedRecord(decl, call) };
+            return .{ .record = try params.generatedRecord(decl, call, null) };
         }
         if (e.source == null and e.factory == null) {
             if (try params.lexicalType(e, ref)) |ty| return ty;
@@ -45650,6 +45656,7 @@ const PointerLayout = struct {
         const options = if (c.data.flags.args_len == 1) blk: {
             const argument = (try names.setCall(&p.zir, i)).argument;
             const initializer = (try Program.generic.operand(p.zir, i, argument[argument.len - 1])).toIndex() orelse return null;
+            if (destination != null and p.tag(initializer) == .ptr_type) break :blk null;
             if (destination == null or namespace.structIndex(&p.zir, initializer.toRef()) != null) {
                 const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
                 const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return null;
@@ -45727,9 +45734,10 @@ const PointerLayout = struct {
             dest.value = .{ .record_storage = copy };
             return record.layout;
         }
-        var args: [2]Program.Argument = undefined;
-        const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = 2, .params = &.{} };
-        for (&args, 0..) |*arg, pos| {
+        var buffer: [2]Program.Argument = undefined;
+        const args = buffer[0..c.data.flags.args_len];
+        const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = args.len, .params = &.{} };
+        for (args, 0..) |*arg, pos| {
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
             if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
@@ -45765,8 +45773,8 @@ const PointerLayout = struct {
         }
         // The returned factory, not the forwarding declaration, owns the methods.
         if (destination == null and output != .local) {
-            try checkFactoryArgs(&args);
-            const instance = try typeInstance(s, target.file, target.index, &args);
+            try checkFactoryArgs(args);
+            const instance = try typeInstance(s, target.file, target.index, args);
             const result = try expandFactory(resolver, target.index, instance, .type_value);
             if (result != .factory) return error.UnsupportedSignature;
             const owner = result.factory.factory_file orelse return error.UnsupportedSignature;
@@ -45778,10 +45786,10 @@ const PointerLayout = struct {
         }
         const factory = try s.arena.create(Program.Factory);
         factory.* = if (resolver.optional_element != null) blk: {
-            const direct = try callee.returnedStruct(target.index, try typeInstance(s, target.file, target.index, &args)) orelse return error.UnsupportedSignature;
+            const direct = try callee.returnedStruct(target.index, try typeInstance(s, target.file, target.index, args)) orelse return error.UnsupportedSignature;
             try checkFactory(&callee.zir, direct.owner);
             break :blk direct;
-        } else try typeFactory(s, target.file, target.index, &args);
+        } else try typeFactory(s, target.file, target.index, args);
         if (resolver.optional_element) |pos| factory.optional_element = .{ .index = pos, .child = resolver.inline_locals[pos].optional_record_type };
         const record = try factory.resolveLayout(s.arena, callee, &resolver);
         if (output == .local) {

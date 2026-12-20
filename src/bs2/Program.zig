@@ -5773,8 +5773,8 @@ pub const Factory = struct {
                 if (try resolver.memberInteger(f, field.ty)) |ty| return .{ .scalar = .{ .integer = ty } };
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
-                const call = try generic.directCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr), &.{});
-                const record = try resolver.generatedRecord(decl, call);
+                const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr));
+                const record = try resolver.generatedRecord(decl, call, f);
                 try f.members.put(arena, key, record);
                 return .{ .record = record };
             }

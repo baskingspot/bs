@@ -2680,6 +2680,49 @@ test "a forwarded layout factory borrows the enum through a conditional return" 
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
+test "a factory field alias calls a qualified factory with a nested type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); const State = struct { data: lib.Table(u32, u8) }; export fn start() usize { return @sizeOf(State); }" },
+        .{ .path = "lib.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        entries: Entries,
+        \\        const Row = struct { key: K, value: V };
+        \\        const Entries = rows.List(Row);
+        \\    };
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes = "pub fn List(comptime T: type) type { return struct { first: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[2].bytes = "pub fn List(comptime T: type) type { return struct { first: T, last: T }; }";
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
+test "a slice type can be forwarded to a factory alongside other arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root = "const lib = @import(\"lib.zig\"); const State = struct { data: lib.List([]const u8) }; export fn start() usize { return @sizeOf(State); }";
+    const head = "pub fn List(comptime T: type) type { return Storage([]const u8, T, ";
+    const tail =
+        \\); }
+        \\fn Storage(comptime K: type, comptime V: type, comptime both: bool) type {
+        \\    if (both) return struct { key: K, value: V };
+        \\    return struct { value: V };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = head ++ "true" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[1].bytes = head ++ "false" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
 test "a captured enum gives factory fields their declared tag width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

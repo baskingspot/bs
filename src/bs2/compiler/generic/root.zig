@@ -544,6 +544,12 @@ pub fn directCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     return namedCall(zir, body, result, params, &.{});
 }
 
+pub fn factoryCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref) Error!Call {
+    if (body.len != 0 and zir.instructions.items(.tag)[@backingInt(body[body.len - 1])] == .field_call)
+        return qualifiedCall(zir, body, result, &.{});
+    return directCall(zir, body, result, &.{});
+}
+
 // Sema evaluates the call, so its receiver must account for every
 // preceding instruction other than the call's debug location.
 fn qualifiedCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
