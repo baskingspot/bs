@@ -143,6 +143,7 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
 frame_errors: std.StringHashMapUnmanaged(Program.ErrorSet),
 frame_parent: ?*Comptime = null,
+retry: ?*Sema.Initializers = null,
 memo: std.array_hash_map.String(Memo) = .empty,
 next_scope: usize = 1,
 depth: usize,

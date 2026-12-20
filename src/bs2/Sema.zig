@@ -6952,6 +6952,61 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     return value;
 }
 
+// Only the current declaration can retry after a missing import. Its completed
+// file initializers had private graphs and quotas. Keep their frozen tables
+// and ordered visits in the queue, never in the next revision.
+pub const Initializers = struct {
+    arena: Allocator = undefined,
+    entries: std.array_hash_map.Auto(Key, Entry) = .empty,
+    ready: usize = 0,
+
+    const Key = struct { file: *const Files.File, root: Inst.Index, depth: usize, kind: std.meta.Tag(Value) };
+    const Value = union(enum) { array: struct { row: Files.Namespace, storage: @FieldType(Program.Array, "storage") }, record: constant_data.Table };
+    const Entry = struct { reached: Target, value: Value };
+
+    fn eligible(s: *Sema) bool {
+        const c = s.evaluation;
+        // Only replay effects represented by the entry. In particular, a
+        // nested receiver must still go through the dependency loop check.
+        return (c.depth == 0 or (c.depth == 1 and c.active_receivers[0] == null)) and
+            c.queries.items.len == 0 and c.templates.items.len == 0 and c.log.text.items.len == 0 and
+            c.checked_namespaces.count() == 0 and c.memo.count() == 0 and c.type_ids.count() == 0 and
+            c.reified_enums.count() == 0 and c.fixed_structs.items.len == 0 and
+            !c.reads_error_codes and !s.files.reads_output_mode and
+            (c.namespace_errors == null or c.namespace_errors.?.first() == null);
+    }
+
+    fn get(s: *Sema, key: Key) ?Entry {
+        const cache = s.evaluation.retry orelse return null;
+        const i = cache.entries.getIndex(key) orelse return null;
+        if (i >= cache.ready or !eligible(s)) return null;
+        return cache.entries.values()[i];
+    }
+
+    fn save(s: *Sema, key: Key, start: usize, value: Value) !void {
+        const cache = s.evaluation.retry orelse return;
+        if (cache.entries.contains(key) or !eligible(s)) return;
+        const a = cache.arena;
+        // Array output resolves its row in the caller before finish records
+        // the graph's visits. Repeat that lookup, never retain its layout.
+        if (s.evaluations.items.len - start != @as(usize, if (value == .array) 2 else 1)) return;
+        const reached = try a.dupe(Files.Namespace, s.evaluations.items[s.evaluations.items.len - 1].reached);
+        for (reached) |*ns| {
+            if (ns.test_scope != null) return;
+            if (ns.name) |name| ns.name = try a.dupe(u8, name);
+        }
+        var stored = value;
+        switch (stored) {
+            .array => |*array| array.row.name = try a.dupe(u8, array.row.name.?),
+            .record => |*table| {
+                table.bytes = try a.dupe(u8, table.bytes);
+                table.slots = try a.dupe(constant_data.Table.Slot, table.slots);
+            },
+        }
+        try cache.entries.put(a, key, .{ .reached = reached, .value = stored });
+    }
+};
+
 fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery) anyerror!Program.Array {
     // Charge the initializer once per caller, even for repeated subscripts.
     // A literal edited into a block needs a new evaluation in source order.
@@ -6959,17 +7014,34 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     const key = .{ bound.file, root };
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
-    const value = blk: {
+    const array: Program.Array = blk: {
         const saved = try s.evaluation.budget.beginInitializer(.array, s.evaluation.depth);
         errdefer s.evaluation.budget.endInitializer(saved, .failure);
+        const id: Initializers.Key = .{ .file = bound.file, .root = root, .depth = s.evaluation.depth, .kind = .array };
+        const reuse = saved.graph != null and bound.enclosing == null;
+        if (reuse) if (Initializers.get(s, id)) |hit| {
+            const rows = hit.value.array;
+            const ty = try s.resolveValueRecord(rows.row);
+            try s.visit(hit.reached);
+            s.evaluation.budget.endInitializer(saved, .success);
+            break :blk .{ .elem = .{ .record = ty }, .storage = rows.storage, .sentinel = null };
+        };
+        const start = s.evaluations.items.len;
         const result = try s.evaluate(bound, root, node);
+        if (reuse and result.result == .records) {
+            const rows = result.result.records;
+            const ty = rows.elem.record;
+            if (ty.fileOwned()) try Initializers.save(s, id, start, .{ .array = .{
+                .row = .init(s.files.by_path.getIndex(ty.file).?, ty.inst, ty.name),
+                .storage = rows.storage,
+            } });
+        }
         s.evaluation.budget.endInitializer(saved, .success);
-        break :blk result;
-    };
-    const array: Program.Array = switch (value.result) {
-        .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
-        .records => |a| a,
-        else => return error.TypeMismatch,
+        break :blk switch (result.result) {
+            .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
+            .records => |a| a,
+            else => return error.TypeMismatch,
+        };
     };
     if (bound.decl.type_body) |annotation| {
         if (bound.enclosing) |scope| {
@@ -16933,35 +17005,50 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     }
     if (symbol != null or (owner.enclosing == null and p.tag(value) == .struct_init and record.hasBorrow(.slice))) {
         const key = symbol orelse owner.symbol;
-        const frozen = blk: {
-            const saved = try s.evaluation.budget.beginInitializer(.named_record, s.evaluation.depth);
-            errdefer s.evaluation.budget.endInitializer(saved, .failure);
-            const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
-            s.evaluation.budget.endInitializer(saved, .success);
-            break :blk result.result.record;
+        const id: Initializers.Key = .{ .file = bound.file, .root = value, .depth = s.evaluation.depth, .kind = .record };
+        const reuse = !s.evaluation.budget.graph.initializer and record.factory == null and
+            (owner.enclosing == null or (owner.enclosing.?.source == null and owner.enclosing.?.factory == null));
+        const start = s.evaluations.items.len;
+        const table: constant_data.Table = init: {
+            const frozen = blk: {
+                const saved = try s.evaluation.budget.beginInitializer(.named_record, s.evaluation.depth);
+                errdefer s.evaluation.budget.endInitializer(saved, .failure);
+                if (reuse) if (Initializers.get(s, id)) |hit| {
+                    try s.visit(hit.reached);
+                    s.evaluation.budget.endInitializer(saved, .success);
+                    break :init hit.value.record;
+                };
+                const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
+                s.evaluation.budget.endInitializer(saved, .success);
+                break :blk result.result.record;
+            };
+            var tree: LiteralTree = .{};
+            _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
+            const backing = if (frozen.storage) |table| blk: {
+                const base = try tree.reserve(s.arena, table.bytes.len, table.alignment);
+                @memcpy(tree.bytes.items[base..], table.bytes);
+                for (table.slots) |slot| try tree.link(s.arena, base + slot.offset, base + slot.target.interior);
+                break :blk base;
+            } else 0;
+            for (frozen.words.items) |word| {
+                if (word.global != null) return error.UnsupportedSignature;
+                if (word.interior) |offset| {
+                    try tree.link(s.arena, word.offset, backing + offset);
+                    continue;
+                }
+                if (word.bytes) |bytes| {
+                    try tree.stringDescriptor(s.arena, word.offset, bytes);
+                    continue;
+                }
+                const dest = tree.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8];
+                if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
+            }
+            const result: constant_data.Table = .{ .bytes = tree.bytes.items, .alignment = tree.alignment, .slots = tree.slots.items };
+            if (reuse) try Initializers.save(s, id, start, .{ .record = result });
+            break :init result;
         };
-        var tree: LiteralTree = .{};
-        _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
-        const backing = if (frozen.storage) |table| blk: {
-            const base = try tree.reserve(s.arena, table.bytes.len, table.alignment);
-            @memcpy(tree.bytes.items[base..], table.bytes);
-            for (table.slots) |slot| try tree.link(s.arena, base + slot.offset, base + slot.target.interior);
-            break :blk base;
-        } else 0;
-        for (frozen.words.items) |word| {
-            if (word.global != null) return error.UnsupportedSignature;
-            if (word.interior) |offset| {
-                try tree.link(s.arena, word.offset, backing + offset);
-                continue;
-            }
-            if (word.bytes) |bytes| {
-                try tree.stringDescriptor(s.arena, word.offset, bytes);
-                continue;
-            }
-            const dest = tree.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8];
-            if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
-        }
-        var binding = s.inlineData(.{ .literal_aggregate = .{ .bytes = tree.bytes.items, .alignment = tree.alignment, .slots = tree.slots.items, .symbol = key } });
+        var binding = s.inlineData(.{ .literal_aggregate = table });
+        binding.dependency.kind.literal_aggregate.symbol = key;
         if (record.factory == null) {
             const file = s.files.by_path.get(record.file).?;
             binding.named_record = &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];

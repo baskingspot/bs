@@ -217,6 +217,7 @@ const Snapshot = struct {
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
         retry: ?usize = null,
+        initializers: Sema.Initializers = .{},
         functions: std.ArrayList(usize) = .empty,
         tests: std.ArrayList(runner.Test) = .empty,
         symbols: std.ArrayList([]const u8) = .empty,
@@ -977,6 +978,8 @@ const Snapshot = struct {
             var lowered: ir.Function = undefined;
             if (!reuse) {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
+                queue.initializers.arena = queue.scratch;
+                evaluation.retry = &queue.initializers;
                 lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
                     .test_root => |root| sema.analyzeTest(decl, root.name),
@@ -984,6 +987,7 @@ const Snapshot = struct {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
                         // resumes this one without repeating earlier units.
+                        queue.initializers.ready = queue.initializers.entries.count();
                         queue.retry = i;
                         return s.files.missing.?;
                     }
@@ -995,6 +999,8 @@ const Snapshot = struct {
                         try s.remainingFunctions(session, queue, i + 1, temporary);
                     return err;
                 };
+                queue.initializers = .{};
+                evaluation.retry = null;
                 if (queue.namespace_errors.first()) |err| {
                     try queue.logs.collect(queue.scratch, evaluation.log);
                     try s.remainingFunctions(session, queue, i + 1, temporary);

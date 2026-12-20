@@ -104,6 +104,41 @@ test "reflected pointer slices freeze named records and their interior strings a
     try testing.expectError(error.RuntimeArgument, s.compile(prefix ++ suffix ++ " \"abc\" }; };", "start"));
 }
 
+test "a late import retries frozen rows and named records only within this revision" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Row = struct { n: u8, name: []const u8 };
+        \\const rows = blk: {
+        \\    var a: [1]Row = undefined;
+        \\    a[0] = .{ .n = @import("input.zig").n, .name = "ab" };
+        \\    break :blk a;
+        \\};
+        \\const Items = struct { pub const item: Row = .{ .n = 0, .name = "xyz" }; };
+        \\export fn start() u8 {
+        \\    const a: []const Row = &rows;
+        \\    const b = &Items.item;
+        \\    return a[0].n + a[0].name[1] + b.name[0] - @import("std").n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "input.zig", .bytes = "pub const n = 0;" },
+        .{ .path = "std:std.zig", .bytes = "pub const n = 176;" },
+    };
+    _ = try s.request("root.zig", "start");
+    try testing.expectEqualStrings("input.zig", (try s.supply(root)).?);
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(files[1].bytes)).?);
+    try testing.expectEqual(2, s.state.discovering.queue.?.initializers.ready);
+    try testing.expectEqual(null, try s.supply(files[2].bytes));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    try helpers.checkImage(&files, "start", 42, image);
+    files[1].bytes = "pub const n = 2;";
+    try helpers.checkFiles(&s, &files, "start", 44);
+}
+
 test "empty imported arrays retain nominal record identity after alias edits" {
     var s = Session.init(gpa);
     defer s.deinit();
