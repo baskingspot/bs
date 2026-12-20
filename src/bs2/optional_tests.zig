@@ -1246,6 +1246,31 @@ test "a conditional optional union initializer copies the captured table only wh
     , "start", 42);
 }
 
+test "direct slice projection through an optional union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Piece = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\const Item = struct { part: ?Piece = null };
+        \\fn make(input: []const u8) Item {
+        \\    var it: Item = .{};
+        \\    if (input.len != 0) it.part = .{ .decoded = input };
+        \\    return it;
+        \\}
+        \\fn last(text: []const u8) u8 { return text[text.len - 1]; }
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, head ++ "const item = make(\"abc\"); return last(item.part.?.decoded); }", "start", 'c');
+    try tests.checkSource(&s, head ++ "const item = make(\"abc\"); return last(item.part.?.raw); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "const item = make(\"\"); return last(item.part.?.decoded); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++
+        \\    const item = make("xyz");
+        \\    if (item.part) |*piece| return last(piece.decoded);
+        \\    return 0;
+        \\}
+    , "start", 'z');
+}
+
 test "an optional union field snapshots the active payload and checks presence before unwrap" {
     var s = Session.init(gpa);
     defer s.deinit();

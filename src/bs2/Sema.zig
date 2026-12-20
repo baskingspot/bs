@@ -23140,7 +23140,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .optional_payload_unsafe_ptr => {
             const operand = p.data(i).un_node.operand;
             if (s.pointerLocal(i.toRef())) |payload| if (payload == .descriptor) return payload;
-            if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalRecordBorrow(source, false)) |value| return value;
+            if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateBorrow(source, false)) |value| return value;
             const slot = s.locals.get(referenceBase(p, operand)) orelse return error.UnsupportedExpression;
             // AstGen asks for a reference when slicing an orelse expression.
             // Its many pointer already addresses the elements, unlike |*p|.
@@ -23167,7 +23167,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             var payload_slot: ?*OptionalSingle = null;
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 if (try s.comptimeAddress(d.un_node.operand)) |addr| if (addr == .link) break :blk try addr.load(s);
-                if (d.un_node.operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalRecordBorrow(source, true)) |borrow| return borrow;
+                if (d.un_node.operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateBorrow(source, true)) |borrow| return borrow;
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
                     const source = d.un_node.operand.toIndex() orelse return error.UnsupportedExpression;
                     if (p.tag(source) != .block) return s.unwrapStaticReceiver(i, depth + 1);
@@ -28488,7 +28488,7 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     const ptr: @FieldType(Local, "incomplete_pointer") = switch (base) {
         .incomplete_pointer => |ptr| ptr,
         .record => |r| blk: {
-            if (r.borrow == .none or r.field_alignment != null or !r.ty.fileOwned()) return null;
+            if (r.field_alignment != null or !r.ty.fileOwned()) return null;
             const member = r.ty.fields[try r.ty.fieldIndex(name)];
             if (member.ty != .optional_storage or member.fixed) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(r.ty.file).?, r.ty.inst, r.ty.name);
@@ -28506,15 +28506,26 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     if (try s.pointedUnion(ptr) != null or try s.pointedPacked(ptr) != null) return null;
     const f = try s.pointerField(ptr.identity, name);
     if (f.value != .optional_storage or f.field.underaligned) return null;
-    if (f.field.optional_child == null and f.field.tagged_union == null) return null;
+    if (f.field.tagged_union == null) {
+        if (f.field.optional_child == null) return null;
+        // Owned records already project optional record fields as optional_record_storage.
+        if (base == .record and base.record.borrow == .none) return null;
+    }
     return .{ .base = ptr, .field = f };
 }
 
-fn optionalRecordBorrow(s: *Sema, source: Inst.Index, checked: bool) !?Local {
-    const projection = try s.optionalRecordField(source) orelse return null;
+fn optionalAggregateBorrow(s: *Sema, source: Inst.Index, checked: bool) !?Local {
+    const projection = try s.optionalAggregateField(source) orelse return null;
     const f = projection.field;
     const ptr = try s.fieldPtr(projection.base.ptr, f.offset);
     if (checked) try s.checkOptionalPayload(ptr, f.value.optional_storage.presence.?);
+    if (f.field.tagged_union) |u| return .{ .union_slot = .{
+        .ty = try s.namedUnion(u.file, u.owner),
+        .storage = u.storage,
+        .ptr = ptr,
+        .writable = projection.base.writable,
+        .borrows_local = projection.base.local,
+    } };
     var params: NamedParams = .{ .sema = s, .file = f.file, .enclosing = null };
     return recordBorrow(try params.incompleteType(f.field.optional_child.?.*), ptr, projection.base.writable, projection.base.local);
 }
@@ -54779,7 +54790,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = descriptor.ptr, .offset = 0 } } });
                 return s.runtimeCompare(.neq, address, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
             };
-            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalRecordField(source)) |projection| {
+            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateField(source)) |projection| {
                 const f = projection.field;
                 return s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);
             };
@@ -55017,7 +55028,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     if ((op == .eq or op == .neq) and (bin.lhs == .null_value or bin.rhs == .null_value)) {
         const ref = if (bin.lhs == .null_value) bin.rhs else bin.lhs;
         if (try s.stringTable(ref, .decl_val)) |table| return .{ .scalar = .{ .known = (table.elements == null) == (op == .eq) } };
-        if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) if (try s.optionalRecordField(i)) |projection| {
+        if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) if (try s.optionalAggregateField(i)) |projection| {
             const f = projection.field;
             const edge = try s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);
             if (op == .eq) s.invertBranch(edge.runtime);
