@@ -76291,7 +76291,7 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
-    fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion) enum { none, bytes, frame, records } {
+    fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion, tuple: bool) enum { none, bytes, frame, records } {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
         if (proof.required.count() != 1) return .none;
@@ -76309,13 +76309,15 @@ const CallArguments = struct {
                 for (a.records.items) |r| if (r.temporary_slot != null or (r.value_slot == null and r.address_slot == null)) return .frame;
                 return .records;
             }
-            // An expanded tuple pointer shares storage without taking a word.
-            // Check it alongside the copied context, even for incoming handles.
-            if (a.records.items.len == 1 and !arg.writable and a.local.data and
-                !a.local.table and !a.local.writable_table and !a.local_scalar and
+            if (!arg.writable and !a.local.table and !a.local.writable_table and !a.local_scalar and
                 proof.required.isSet(source) and s.values.items[a.inputs[source]].kind == .alloc and
                 arg.ty != null and arg.ty.?.hasBorrow(.context))
             {
+                // A spread tuple copies the handle but only loads its sibling
+                // pointers. Check both the copies and incoming tuple on replay.
+                if (tuple and arg.local and !a.local.data and a.records.items.len == a.layout.count) return .frame;
+                // An unexpanded tuple pointer shares storage without taking a word.
+                if (a.records.items.len != 1 or !a.local.data) continue;
                 for (pending.instance, 0..) |param, index| {
                     if (param == .inline_local and pending.named.inline_locals[index].* == .tuple_storage) return .frame;
                 }
@@ -78073,7 +78075,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
         } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) loan: {
-            const context = frame.contextLoan(s, proof, pending);
+            const context = frame.contextLoan(s, proof, pending, args.tuple != null);
             switch (context) {
                 .none => {},
                 .bytes => break :loan,

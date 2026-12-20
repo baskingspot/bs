@@ -5011,6 +5011,32 @@ test "reflected argument tuples preserve integer and local record pointers throu
     ;
     try tests.checkSource(&s, tagged ++ "Input" ++ send, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(tagged ++ "Other" ++ send, "start"));
+    const loan = head ++ erased ++
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Box = struct { n: usize };
+        \\const Options = struct { bias: usize };
+        \\var saved: usize = 0;
+        \\fn read(h: Handle) usize {
+        \\    const n: *usize = @ptrCast(@alignCast(h.ctx));
+        \\    return n.*;
+        \\}
+        \\export fn start() usize {
+        \\    var n: usize = 30;
+        \\    var box = Box{ .n = 5 };
+        \\    const h = Handle{ .ctx = &n };
+        \\    const opts = Options{ .bias = 7 };
+        \\    run(update, .{ h, &box, opts });
+        \\    return box.n;
+        \\}
+        \\inline fn update(h: Handle, box: *Box, opts: Options) void {
+        \\    box.n += read(h) + opts.bias;
+    ;
+    try tests.checkSource(&s, loan ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(loan ++ "saved = @intFromPtr(box); }", "start"));
+    try tests.checkSource(&s, loan ++ "}", "start", 42);
+    const leak = try std.mem.replaceOwned(u8, testing.allocator, loan ++ "}\x00", "return n.*;", "saved = @intFromPtr(h.ctx); return n.*;");
+    defer testing.allocator.free(leak);
+    try testing.expectError(error.UnsupportedBody, s.compile(leak[0 .. leak.len - 1 :0], "start"));
     try tests.checkSource(&s, head ++ erased ++ start ++
         \\    const Context = struct {
         \\        value: usize,
