@@ -55562,7 +55562,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return peer;
         };
-        const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
+        const is_type = local == .factory or local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == singletons and nulls == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -61969,6 +61969,11 @@ const ArgumentBinding = struct {
             }
             break :blk .fixed;
         } else if (sig.typeArgument(param)) blk: {
+            // When T is type, a forwarded value of T needs its factory identity,
+            // not a record layout (which may contain zero-bit fields).
+            if (param.ty == .parameter) if (try s.findLocal(try Program.generic.castTarget(p.zir, arg))) |value| {
+                if (value == .factory) break :blk try named.inlineLocal(index, value);
+            };
             if (call_context.field_owner) |owner| {
                 // The default runs in a separate evaluator. Borrow the declaring
                 // analysis's record so the result retains its local identity.
@@ -62339,6 +62344,7 @@ const ArgumentBinding = struct {
         if (value == .null_value) return .{ .singleton = .null };
         if (value == .undefined_value) return .{ .singleton = .undefined };
         if (value == .type_value) return .{ .type_arg = value.type_value };
+        if (value == .factory) return named.inlineLocal(index, value);
         if (value == .enum_type) return .{ .inline_enum = value.enum_type };
         if (value == .type_address) return .{ .type_address = value.type_address };
         if (!param.is_comptime) s.resolveSelfLink(&value);

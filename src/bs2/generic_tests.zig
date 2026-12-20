@@ -29,6 +29,27 @@ test "runtime argument identifies the comptime parameter after anytype" {
     , writer.buffered());
 }
 
+test "anytype forwards generated types through a common type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime n: u16) type {
+        \\    return packed struct(Mask) { const Mask = @Int(.unsigned, n); bits: Mask };
+        \\}
+        \\fn Alias(comptime n: usize) type { return Box(n); }
+        \\inline fn same(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return equal(T, a, b);
+        \\}
+        \\fn equal(comptime T: type, a: T, b: T) bool { return a == b; }
+        \\export fn start() u8 {
+        \\    if (!same(Box(0), Alias(0))) return 1;
+        \\    if (same(Box(0), Alias(5))) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "anytype pointers distinguish imported file structs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
