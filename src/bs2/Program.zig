@@ -1599,10 +1599,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
             if (array.mode != .value) {
                 if (f.fixed or f.default_body != null) return null;
+                const len = try p.fieldDimension(value, array.len, resolver) orelse return null;
+                const fixed = Signature.fixedArrayLen(&.{}, p, array, len, null) catch return null;
                 break :blk .{ .record_pointer = .{
                     .target = null,
-                    .array_len = try p.fieldDimension(value, array.len, resolver) orelse return null,
-                    .array_scalar = .{ .integer = intType(array.elem) catch return null },
+                    .array_len = fixed.len,
+                    .array_scalar = fixed.elem,
                     .writable = array.mode == .writable,
                 } };
             }
@@ -10553,23 +10555,24 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (p.typeValue(ty.payload).extendedFloat()) break :blk .{ .error_wide = .{ .payload = .{ .extended = ty.payload }, .errors = set } };
         const payload_type = p.typeValue(ty.payload);
         if (payload_type == .layout_int and payload_type.layout_int.bits() > 64) break :blk .{ .error_wide = .{ .payload = .{ .integer = payload_type.layout_int }, .errors = set } };
-        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
-            .tuple_decl => {
-                const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node);
-                break :blk .{ .error_record = .{ .payload = tuple, .errors = set } };
-            },
-            .struct_decl => if (@TypeOf(resolver) != @TypeOf(null)) {
-                break :blk .{ .error_record = .{ .payload = try resolver.signatureRecord(decl, i, &.{}), .errors = set } };
-            },
-            else => {},
-        };
-        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl) {
-            const record = try p.namedRecord("", i) orelse return error.UnsupportedSignature;
-            break :blk .{ .error_record = .{ .payload = record, .errors = set } };
-        };
         if (ty.nested_payload) |inner| {
             const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
             break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };
+        }
+        if (ty.payload.toIndex()) |outer| {
+            const optional = p.tag(outer) == .optional_type;
+            const bare = if (optional) p.data(outer).un_node.operand else ty.payload;
+            if (bare.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
+                .tuple_decl => if (!optional) {
+                    const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node);
+                    break :blk .{ .error_record = .{ .payload = tuple, .errors = set } };
+                },
+                .struct_decl => {
+                    const record = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.signatureRecord(decl, i, &.{}) else try p.namedRecord("", i) orelse return error.UnsupportedSignature;
+                    break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = if (optional) .optional else .plain } };
+                },
+                else => {},
+            };
         }
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = p.data(i).un_node.operand;

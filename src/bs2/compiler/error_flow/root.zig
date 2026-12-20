@@ -230,6 +230,10 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
         .optional_type => {
             const child = ty.data.un_node.operand;
             const prefix = body[0 .. body.len - 1];
+            if (prefix.len == 1 and prefix[0].toRef() == child) {
+                const inner = zir.instructions.get(@backingInt(prefix[0]));
+                if (inner.tag == .extended and inner.data.extended.opcode == .struct_decl) return result;
+            }
             if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .error_union_type) {
                 if (prefix.len != 2 or prefix[1] != i) return error.UnsupportedSignature;
                 const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;

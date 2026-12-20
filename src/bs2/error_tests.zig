@@ -97,6 +97,27 @@ test "mutable record catch block forwards residual errors before initialization"
     , "start", 42);
 }
 
+test "fallible optional anonymous records return fixed array views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buf = struct { codes: [4]u16, bits: [4]u4 };
+        \\fn view(buf: *Buf, n: u8) error{Bad}!?struct { codes: *const [3]u16, bits: *const [3]u4 } {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .codes = buf.codes[0..3], .bits = buf.bits[0..3] };
+        \\}
+        \\fn run() !u16 {
+        \\    var buf = Buf{ .codes = .{ 513, 33, 14, 22 }, .bits = .{ 1, 2, 9, 4 } };
+        \\    if (try view(&buf, 0)) |_| return 1;
+        \\    if (view(&buf, 1) != error.Bad) return 2;
+        \\    if (try view(&buf, 2)) |a| return a.codes[0] + a.bits[2];
+        \\    return 3;
+        \\}
+        \\export fn start() u16 { return run() catch 4; }
+    , "start", 522);
+}
+
 test "forwarded fallible optional records run the presence branch" {
     var s = Session.init(gpa);
     defer s.deinit();
