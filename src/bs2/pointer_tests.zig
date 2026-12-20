@@ -789,7 +789,7 @@ test "field coercion preserves the constness of a record address" {
 test "imported record array pointer uses the declaring field scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const files = [_]Session.Source{
+    var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const api = @import("api.zig");
         \\export fn start() u8 {
@@ -806,6 +806,23 @@ test "imported record array pointer uses the declaring field scope" {
         },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    var buf: [3]u8 = .{ 1, 2, 41 };
+        \\    return api.read(.{ .label = .none, .bytes = &buf });
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\fn escape() api.View {
+        \\    var buf: [3]u8 = .{ 1, 2, 41 };
+        \\    return .{ .label = .none, .bytes = &buf };
+        \\}
+        \\export fn start() u8 { return api.read(escape()); }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "record with a sibling length constant bounds an array pointer" {

@@ -56904,6 +56904,15 @@ const PointerLayout = struct {
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
                     ty = try f.singleInteger(p) orelse named: {
                         const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
+                        // Keep the array address visible to the frame borrow checks.
+                        if (!f.underaligned and layout.factory == null and ptr.passing == .read_only) {
+                            const array = s.constArrayField(file, ns.container, f.raw.ty) catch |err| switch (err) {
+                                error.OutOfMemory, error.MissingFile => return err,
+                                else => null,
+                            };
+                            if (array) |a| if ((try p.arrayType(ptr.elem)).sentinel == .none)
+                                break :named .{ .record_pointer = .{ .target = null, .array_len = a.len, .array_scalar = a.elem, .writable = false } };
+                        }
                         const resolved = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
                             error.OutOfMemory => return err,
                             else => .layout_only,
