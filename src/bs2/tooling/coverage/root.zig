@@ -130,7 +130,7 @@ const DependencySyntax = struct {
     }
 
     // Publish a complete entry once, even on simultaneous first requests.
-    // Borrowers need no lock after lookup. Only dependencies get admitted.
+    // Borrowers need no lock after lookup.
     fn lookup(cache: *DependencySyntax, io: Io, admit: ?Allocator, source: [:0]const u8) !?*const Session.Syntax {
         try cache.mutex.lock(io);
         defer cache.mutex.unlock(io);
@@ -389,6 +389,7 @@ const Suite = union(enum) { standalone, subtree: []const u8, standard };
 
 const Report = struct {
     dependencies: *DependencySyntax,
+    repeat_root: bool = false,
     suite: Suite = .standalone,
     target: ?[]const u8 = null,
     mode: Mode = .files,
@@ -417,8 +418,8 @@ const Report = struct {
         const path = if (r.suite == .subtree) full[r.suite.subtree.len..] else full;
         const bytes = try dir.readFileAllocOptions(io, full, gpa, .limited(1 << 28), .of(u8), 0);
         defer gpa.free(bytes);
-        // An earlier root may have imported this file. Only admit dependencies.
-        const cached = try r.dependencies.lookup(io, null, bytes);
+        // Even a one-off root may already be present as a dependency.
+        const cached = try r.dependencies.lookup(io, if (r.repeat_root) gpa else null, bytes);
         // Session may reject declarations and imports before discovery.
         var tree = if (cached) |p| p.tree else try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
         defer if (cached == null) tree.deinit(gpa);
@@ -448,7 +449,7 @@ const Report = struct {
                 .subtree => full,
                 .standard => try arena.print(import_path.std_prefix ++ "{s}", .{full}),
             },
-            .syntax = &.{ .tree = tree, .zir = zir },
+            .syntax = cached orelse &.{ .tree = tree, .zir = zir },
             .dependencies = r.dependencies,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
             .jsonl = r.jsonl,
@@ -662,7 +663,7 @@ fn sweep(io: Io, dir: Dir, suite: Suite, paths: []const []const u8, mode: Mode, 
     for (queue.buffered) |*rows| try out.writeAll(rows.written());
 }
 
-// Share only immutable dependency syntax. Each request gets its own session
+// Share only immutable syntax. Each request gets its own session
 // and image, even when consecutive names belong to the same file.
 fn measureFiles(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const [:0]const u8, out: *Io.Writer) !void {
     const files = args[1..];
@@ -678,14 +679,15 @@ fn measureFiles(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const 
     const count: usize = @min(files.len / 2, std.Thread.getCpuCount() catch 1, max_workers);
     dependencies.limit *= count;
     dependencies.remaining *= count;
-    var batches = std.mem.window([:0]const u8, files, 2 * count, 2 * count);
-    while (batches.next()) |batch| {
+    var remaining = files;
+    while (remaining.len != 0) {
         var rows: [max_workers]Io.Writer.Allocating = undefined;
         var workers: [max_workers]Io.Future(anyerror!void) = undefined;
-        const n = batch.len / 2;
+        const n = @min(count, remaining.len / 2);
         for (0..n) |i| {
             rows[i] = .init(gpa);
-            workers[i] = io.async(measureFile, .{ gpa, io, dir, standard, batch[2 * i ..][0..2], &dependencies, &rows[i].writer });
+            workers[i] = io.async(measureFile, .{ gpa, io, dir, standard, remaining, &dependencies, &rows[i].writer });
+            remaining = remaining[2..];
         }
         defer for (rows[0..n]) |*row| row.deinit();
         errdefer for (workers[0..n]) |*worker| worker.cancel(io) catch continue;
@@ -704,6 +706,11 @@ fn measureFile(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const [
     defer arena.deinit();
     var report: Report = .{
         .dependencies = dependencies,
+        // Look ahead one worker window. Don't serialize parsing unrelated
+        // roots under the cache lock or spend its budget on one-offs.
+        .repeat_root = for (1..@min(max_workers + 1, (args.len + 1) / 2)) |i| {
+            if (std.mem.eql(u8, full, args[2 * i])) break true;
+        } else false,
         .mode = .execute,
         .jsonl = out,
         .suite = if (standard) .standard else if (std.mem.startsWith(u8, full, "behavior/")) .{ .subtree = "behavior/" } else .standalone,
@@ -1040,6 +1047,30 @@ test "exact root selection excludes unnamed siblings" {
     try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig");
     try testing.expectEqualStrings(
         \\{"path":"model.zig","name":"model.test.selected","result":"pass","blocker":null}
+        \\
+    , rows.written());
+}
+
+test "exact lookahead admits repeated roots but rereads even same-size edits" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: DependencySyntax = .{};
+    defer cache.deinit(testing.allocator);
+    var rows = Io.Writer.Allocating.init(testing.allocator);
+    defer rows.deinit();
+    const args = [_][:0]const u8{ "a.zig", "a.test_0", "b.zig", "b.test_0", "a.zig", "a.test_0" };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "test { if (1 == 0) unreachable; }" });
+    try measureFile(testing.allocator, testing.io, tmp.dir, false, args[0..4], &cache, &rows.writer);
+    try testing.expectEqual(0, cache.len);
+    try measureFile(testing.allocator, testing.io, tmp.dir, false, &args, &cache, &rows.writer);
+    try testing.expectEqual(1, cache.len);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "test { if (1 == 1) unreachable; }" });
+    try measureFile(testing.allocator, testing.io, tmp.dir, false, args[4..], &cache, &rows.writer);
+    try testing.expectEqualStrings(
+        \\{"path":"a.zig","name":"a.test_0","result":"pass","blocker":null}
+        \\{"path":"a.zig","name":"a.test_0","result":"pass","blocker":null}
+        \\{"path":"a.zig","name":"a.test_0","result":"trap","blocker":null}
         \\
     , rows.written());
 }
