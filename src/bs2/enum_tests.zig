@@ -9,6 +9,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum methods use sibling namespace constants as switch bounds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Code = enum(u16) {
+        \\        other = 0, _,
+        \\        fn matches(c: Code) bool {
+        \\            return switch (@backingInt(c)) {
+        \\                @backingInt(Range.first)...@backingInt(Range.last) => true,
+        \\                else => false,
+        \\            };
+        \\        }
+        \\    };
+        \\    const Range = struct {
+        \\        const first: Code = @fromBackingInt(@intCast(300));
+        \\        const last: Code = @fromBackingInt(@intCast(304));
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    if (!Outer.Code.matches(@fromBackingInt(300))) return 1;
+        \\    if (!Outer.Code.matches(@fromBackingInt(304))) return 2;
+        \\    if (Outer.Code.matches(@fromBackingInt(305))) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a nested method resolves qualified enum and error types through its parent namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

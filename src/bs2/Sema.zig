@@ -10302,6 +10302,12 @@ const ScalarWalk = struct {
         return .scoped(s.file, s.caller.enclosing);
     }
 
+    fn projectionScope(walk: *const ScalarWalk, p: *const Program, path: names.Path) !?names.Container {
+        const ns = walk.container orelse return null;
+        if (ns.scope != .file or path.explicit_container or path.fields.len == 0) return ns;
+        return try namespace.lexicalScope(&p.zir, &p.decls, ns.owner, path) orelse ns;
+    }
+
     fn scoped(file: *const Files.File, enclosing: ?Program.Enclosing) ScalarWalk {
         const e = enclosing orelse return .{};
         if (e.factory) |f| return .specialization(file, f);
@@ -10512,10 +10518,7 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             const path = names.readLexical(&p.zir, child, null, &fields) catch return null;
             walk.named_type = true;
             var origin: Files.Origin = .empty;
-            var scope = walk.container;
-            if (scope) |ns| if (ns.scope == .file and !path.explicit_container and path.fields.len != 0) {
-                scope = try namespace.lexicalScope(&p.zir, &p.decls, ns.owner, path) orelse ns;
-            };
+            const scope = try walk.projectionScope(p, path);
             break :blk s.files.memberType(s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
                 error.UnsupportedDeclaration, error.OutOfRange => {
                     try s.checkFailedDecl(origin);
@@ -13048,8 +13051,7 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
             .sibling => |index| .{ .file = file, .decl = p.zir.getDeclaration(index), .index = null, .owner = walk.owner() },
             .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
             .missing => outer: {
-                // Only bare names inherit outer declarations. Their initializers
-                // see the declaring container, not the method's @This().
+                // Initializers see the declaring container, not the method's @This().
                 const parent = if (!path.explicit_container and path.fields.len == 0 and walk.container != null)
                     try namespace.lexicalScope(&p.zir, &p.decls, walk.container.?.owner, path)
                 else
@@ -13064,7 +13066,8 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
         return bound;
     }
     var origin: Files.Origin = .empty;
-    return s.files.bindScoped(.projection, s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
+    const scope = try walk.projectionScope(p, path);
+    return s.files.bindScoped(.projection, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
         error.MissingMember => return if (origin.missing_builtin != null) s.missingBuiltin(file, expr, origin) else s.pathFailure(error.MissingMember, file, expr, origin),
         error.PrivateFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
@@ -15353,6 +15356,32 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
+fn nestedBackingConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local {
+    const owner = bound.owner orelse return null;
+    const decl = bound.decl;
+    if (bound.file != s.file or bound.field != null or bound.receiver != null or decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const p = &bound.file.program;
+    const annotation = decl.type_body orelse return null;
+    const body = decl.value_body orelse return null;
+    const value = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(value) != .from_backing_int) return null;
+    const index = p.storeOperands(value).lhs.toIndex() orelse return null;
+    if (p.tag(index) != .declaration or p.zir.getDeclaration(index).src_node != decl.src_node) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const name = names.read(&p.zir, try p.scalarBody(annotation), null, &fields) catch return null;
+    const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, name) orelse return null;
+    var origin: Files.Origin = .empty;
+    const member = try s.files.memberType(s.arena, bound.file, scope, name, &walk.reached, &origin);
+    if (member.file != bound.file) return null;
+    const enum_index = namespace.containerIndex(&p.zir, member.ref) orelse return null;
+    const ty = try s.fileEnum(bound.file, enum_index, try PointerLayout.siblingEnumName(s, bound.file, scope, member, enum_index));
+    walk.container = .{ .owner = owner, .scope = .file };
+    const tag = try s.backingConstant(ty, index, try p.scalarBody(body), walk, 0);
+    try s.visit(walk.reached.items);
+    const result = try s.enumConstantValue(ty, tag);
+    return result;
+}
+
 // A selected tag alone cannot validate a switch or comparison. Borrow the
 // defining declaration (including its name) and file from this revision.
 fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: *std.ArrayList(Files.Namespace)) !?struct { read: ImportRead.EnumConstant, def: TypeDefinition } {
@@ -16260,6 +16289,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         s.next_order += 1;
         return s.enumValue(i, try s.fileEnum(value.def.file, value.def.extended().?, value.def.enum_name), .{ .enum_literal = value.read.member });
     }
+    if (try s.nestedBackingConstant(bound, &walk)) |value| return value;
     if (target.fields.len != 0) {
         if (try s.qualifiedData(target, s.next_order, bound, walk.reached)) |binding| return s.dataLocal(binding);
     }
@@ -40969,27 +40999,34 @@ fn tagDeclaration(s: *Sema, file: *const Files.File, ty: *const Enum, index: Ins
         const n: Number = .{ .small = input.integer.number };
         return (try n.truncated(s.arena, ty.tag)).small;
     };
-    if (value.toIndex()) |i| if (p.tag(i) == .from_backing_int) {
-        // The backing expression may read sibling declarations or imports
-        // the tag list doesn't observe. Replay cannot add a new visit.
-        if (s.replaying) return error.UnsupportedExpression;
-        const cast = p.storeOperands(i);
-        if (cast.lhs != index.toRef() or ty.tag.bits() > 128) return error.UnsupportedEnum;
-        var input = cast.rhs;
-        if (input.toIndex()) |arg| if (p.tag(arg) == .int_cast) {
-            const inner = p.storeOperands(arg);
-            const dest = inner.lhs.toIndex() orelse return error.TypeMismatch;
-            if (p.tag(dest) != .from_backing_int_arg_ty or p.data(dest).un_node.operand != cast.lhs) return error.TypeMismatch;
-            input = inner.rhs;
-        };
-        const number = try s.scalarExpr(owner, input, walk, depth, decl.src_node);
-        if (number != .integer) return error.TypeMismatch;
-        const tag = number.integer.number;
-        try s.checkRange(tag, ty.tag);
-        if (!ty.nonexhaustive and std.mem.findScalar(Literal, ty.fields.values(), tag) == null) return error.InvalidEnumTag;
-        return tag;
-    };
+    if (value.toIndex()) |i| if (p.tag(i) == .from_backing_int) return s.backingConstant(ty, index, value, walk, depth);
     return ty.fields.get(try literalName(p, value)) orelse error.MissingMember;
+}
+
+fn backingConstant(s: *Sema, ty: *const Enum, index: Inst.Index, value: Inst.Ref, walk: *ScalarWalk, depth: u32) !Literal {
+    const owner = ty.key.file;
+    const p = &owner.program;
+    const decl = p.zir.getDeclaration(index);
+    const i = value.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .from_backing_int) return error.TypeMismatch;
+    // The backing expression may read sibling declarations or imports
+    // the tag list doesn't observe. Replay cannot add a new visit.
+    if (s.replaying) return error.UnsupportedExpression;
+    const cast = p.storeOperands(i);
+    if (cast.lhs != index.toRef() or ty.tag.bits() > 128) return error.UnsupportedEnum;
+    var input = cast.rhs;
+    if (input.toIndex()) |arg| if (p.tag(arg) == .int_cast) {
+        const inner = p.storeOperands(arg);
+        const dest = inner.lhs.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(dest) != .from_backing_int_arg_ty or p.data(dest).un_node.operand != cast.lhs) return error.TypeMismatch;
+        input = inner.rhs;
+    };
+    const number = try s.scalarExpr(owner, input, walk, depth, decl.src_node);
+    if (number != .integer) return error.TypeMismatch;
+    const tag = number.integer.number;
+    try s.checkRange(tag, ty.tag);
+    if (!ty.nonexhaustive and std.mem.findScalar(Literal, ty.fields.values(), tag) == null) return error.InvalidEnumTag;
+    return tag;
 }
 
 fn checkTagOwner(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !void {
@@ -91904,7 +91941,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             const arm = p.tree.blockStatements(&arm_buf, then) orelse &.{then};
             break :guard arm.len != 0 and p.tree.nodeTag(arm[arm.len - 1]) == .@"return";
         };
-        const binding = arg_type == null and (p.tree.fullVarDecl(effect) != null or p.tree.nodeTag(effect) == .assign_destructure);
+        const binding = p.tree.fullVarDecl(effect) != null or p.tree.nodeTag(effect) == .assign_destructure;
         // A deferred action runs after the break operand. Lower the whole
         // scope, keeping arm-local definitions off the other edge.
         if (arg_type == null and slice == null and fallback.toIndex() != null and error_flow.isCall(p.tag(fallback.toIndex().?))) for (stmts) |stmt| {

@@ -13599,6 +13599,27 @@ test "callback binding checks nested array contexts" {
     }
 }
 
+test "a local comparator captures an array context type and forwards records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { index: u8 };
+        \\fn less(weights: [3]u4, a: Item, b: Item) bool { return weights[a.index] < weights[b.index]; }
+        \\fn invoke(pair: anytype) bool { return pair.testOrder(); }
+        \\fn compare(comptime T: type, ctx: anytype, comptime cb: fn (@TypeOf(ctx), T, T) bool, a: T, b: T) bool {
+        \\    const Pair = struct {
+        \\        weights: @TypeOf(ctx), left: T, right: T,
+        \\        fn call(c: @TypeOf(ctx), x: T, y: T) bool { return cb(c, x, y) and !cb(c, y, x); }
+        \\        fn testOrder(self: @This()) bool { return call(self.weights, self.left, self.right); }
+        \\    };
+        \\    return invoke(Pair{ .weights = ctx, .left = a, .right = b });
+        \\}
+        \\export fn start() u8 {
+        \\    return @intFromBool(compare(Item, [3]u4{ 12, 5, 9 }, less, .{ .index = 2 }, .{ .index = 0 }));
+        \\}
+    , "start", 1);
+}
+
 test "callback binding checks inferred array contexts by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -27,6 +27,30 @@ test "a deferred scalar write reaches the loop step and the next iteration" {
     , "start", 69);
 }
 
+test "optional scalar arms scope bindings before a fallible break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Bad}!u32 {
+        \\    if (n == 2) return error.Bad;
+        \\    return n * 10;
+        \\}
+        \\fn decode(flag: u8) error{Bad}!u32 {
+        \\    const value: ?u32 = if (flag > 0) b: {
+        \\        const size = flag + 1;
+        \\        break :b try read(size);
+        \\    } else null;
+        \\    return value orelse 2;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = decode(0) catch return 1;
+        \\    const b = decode(3) catch return 3;
+        \\    _ = decode(1) catch return a + b;
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "both record arms of an indexed assignment use the element result location" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

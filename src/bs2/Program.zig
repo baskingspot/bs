@@ -4175,6 +4175,10 @@ pub const ArrayType = struct {
     ty: FixedArray,
     sentinel: ?u64,
 
+    fn asField(a: ArrayType) Record.FieldType {
+        return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+    }
+
     fn asRow(a: ArrayType) Element {
         return .{ .row = .{ .leaf = a.ty, .rows = null, .sentinel = a.sentinel } };
     }
@@ -6227,10 +6231,7 @@ pub const Factory = struct {
                 }
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
-                    if (arg.type_arg == .array) {
-                        const a = arg.type_arg.array;
-                        return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
-                    }
+                    if (arg.type_arg == .array) return arg.type_arg.array.asField();
                     if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .many) {
                         const ptr = arg.type_arg.pointer;
                         return .{ .many = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
@@ -6402,6 +6403,7 @@ pub const Factory = struct {
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
             .void_value => .void_value,
             .inferred => |ty| .{ .scalar = ty },
+            .type_arg => |ty| if (ty == .array and field.default_body == null) ty.array.asField() else error.UnsupportedSignature,
             .record_type => |ty| .{ .record = ty.record },
             .inferred_pointer => |ptr| blk: {
                 const slice = try Element.Slice.fromInfo(ptr);
@@ -6677,6 +6679,7 @@ pub const Factory = struct {
         const arg = try f.capture(p, slot);
         return switch (arg) {
             .void_value, .inferred, .inferred_pointer => arg,
+            .inferred_array => |a| if (a.mode == .value and a.sentinel == null) .{ .type_arg = .{ .array = .{ .ty = a.ty, .sentinel = null } } } else error.UnsupportedSignature,
             .inferred_record => |r| if (r.passing == .value) .{ .record_type = r.ty } else error.UnsupportedSignature,
             .value_arg => |v| .{ .inferred = v.ty },
             else => error.UnsupportedSignature,
