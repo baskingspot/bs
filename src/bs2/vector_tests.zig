@@ -11,11 +11,11 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-test "a folded vector result can select a block with a local array" {
+test "a folded array or vector result can select a block with a local array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\fn make(comptime T: type, n: u32) T {
+        \\fn make(comptime T: type, n: anytype) T {
         \\    return switch (@typeInfo(T)) {
         \\        inline .array, .vector => |a| arr: {
         \\            var values: [a.len]a.child = undefined;
@@ -26,9 +26,29 @@ test "a folded vector result can select a block with a local array" {
         \\    };
         \\}
         \\export fn start() u32 {
-        \\    return make(@Vector(3, u32), 42)[2];
+        \\    if (make([3]u32, @as(u32, 65537))[2] != 65537) return 1;
+        \\    if (make([4]u8, @as(u8, 19))[3] != 19) return 2;
+        \\    if (make(@Vector(4, u8), @as(u8, 31))[3] != 31) return 3;
+        \\    return make(@Vector(3, u32), @as(u32, 42))[2];
         \\}
     , "start", 42);
+
+    const mismatch =
+        \\fn make(comptime T: type, n: u32) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        inline .array, .vector => arr: {
+        \\            var values: [3]u32 = undefined;
+        \\            for (&values) |*v| v.* = n;
+        \\            break :arr values;
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 { _ = make(
+    ;
+    inline for (.{ "[4]u32", "[3]i32", "@Vector(4, u32)", "@Vector(3, i32)" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(mismatch ++ ty ++ ", 1); return 0; }", "start"));
+    }
 }
 
 test "bitwise vector results replace an entire array field of matching length" {
