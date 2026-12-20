@@ -80674,13 +80674,15 @@ const CallArguments = struct {
         return .records;
     }
 
-    fn copiedSliceFrame(a: *const CallArguments, s: *const Sema) bool {
+    fn copiedRecordFrame(a: *const CallArguments, s: *const Sema, result: Program.Result) bool {
+        if (result != .error_slice and result != .error_scalar and result != .error_record) return false;
         if (!a.local.data or a.local.table or a.local.writable_table) return false;
-        if (a.records.items.len + 1 != a.layout.count) return false;
+        const indirect = result.indirectLayout() != null;
+        if (a.records.items.len + @as(usize, @intFromBool(indirect)) != a.layout.count) return false;
         for (a.records.items, 0..) |arg, index| {
             if (arg.local or arg.address_slot != null or (arg.value_slot orelse return false) != index) return false;
         }
-        return s.values.items[a.inputs[a.records.items.len]].kind == .alloc;
+        return !indirect or s.values.items[a.inputs[a.records.items.len]].kind == .alloc;
     }
 
     // By-value records and any result slot account for the whole call.
@@ -82600,8 +82602,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.lendStorage(.{ .storage = frame.inputs[0] });
                 scope = .receiver;
                 s.retention.lent_inputs = .full;
-            } else if (sig.result == .error_slice and frame.copiedSliceFrame(s)) {
-                // Only copied records and the result slot travel as words.
+            } else if (frame.copiedRecordFrame(s, sig.result)) {
+                // Only copied records and any result slot travel as words.
                 // Check expanded loans across loop back edges as well.
                 s.retention.lent_inputs = .full;
                 checked_storage = true;

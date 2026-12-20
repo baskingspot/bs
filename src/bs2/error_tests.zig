@@ -10871,6 +10871,35 @@ test "if captures the imported record or its error across layout and body edits"
     try testing.expect(s.committed.?.reused > 0);
 }
 
+test "nested fallible scalar and record calls share an expanded union loan in a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u8, text: []const u8 };
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Input = union(enum) { data: []const u8, done };
+        \\export fn start() u8 {
+        \\    var x: u8 = 3;
+        \\    return run(.{ .ptr = &x }) catch 0;
+        \\}
+        \\fn run(h: Handle) !u8 {
+        \\    var buf = [_]u8{18};
+        \\    var n: u8 = 0;
+        \\    for (0..2) |_| n += (try read(h, .{ .data = &buf })).n;
+        \\    return n;
+        \\}
+        \\fn read(h: Handle, input: Input) error{Bad}!R {
+        \\    return .{ .n = try number(h, input), .text = "ok" };
+        \\}
+        \\var saved: []const u8 = undefined;
+        \\fn number(h: Handle, input: Input) error{Bad}!u8 {
+        \\    const p: *u8 = @ptrCast(h.ptr);
+    ;
+    const end = "return input.data[0] + p.*; }";
+    try tests.checkSource(&s, source ++ end, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = input.data; " ++ end, "start"));
+}
+
 test "a fallible slice follows an expanded union loan in a loop" {
     var s = Session.init(gpa);
     defer s.deinit();
