@@ -817,6 +817,14 @@ test "a comptime result loop reads each new typed local value" {
         \\}
         \\export fn start() u8 { return digits(); }
     , "start", 5);
+    try tests.checkSource(&s,
+        \\fn square(comptime n: comptime_int) comptime_int {
+        \\    var result = 3;
+        \\    for (0..n) |_| { result *= result; }
+        \\    return result;
+        \\}
+        \\export fn start() u16 { return square(0) + square(3); }
+    , "start", 6564);
 }
 
 test "folded loops carry wrapped pairs and count bits across the word boundary" {
