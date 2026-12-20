@@ -7574,10 +7574,13 @@ pub const Signature = struct {
             };
             sig.scalars[index] = .{ .integer = try intType(child) };
             if (ptr.many_sentinel) |source| {
-                if (source == .parameter) {
+                const bits = if (source == .parameter) blk: {
                     const end = sig.instance[source.parameter];
-                    if (end != .value_arg or !std.meta.eql(end.value_arg.ty, sig.scalars[index]) or try end.value_arg.integerBits() != 0) return error.UnsupportedSignature;
-                }
+                    if (end != .value_arg or !std.meta.eql(end.value_arg.ty, sig.scalars[index])) return error.TypeMismatch;
+                    break :blk try end.value_arg.integerBits();
+                } else 0;
+                sig.sentinel_slices.set(index);
+                sig.aggregate_info[index] = .{ .sentinel = bits };
             }
             return;
         }

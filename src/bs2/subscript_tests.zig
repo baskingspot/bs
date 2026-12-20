@@ -1500,6 +1500,21 @@ test "nested union slice field follows enclosing payload declarations across edi
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "generic many pointers retain nonzero sentinel arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(comptime T: type, comptime end: T, p: [*:end]const T) usize {
+        \\    var i: usize = 0;
+        \\    while (p[i] != end) i += 1;
+        \\    return i;
+        \\}
+        \\export fn start() usize {
+        \\    return scan(u16, 513, &[_:513]u16{ 0, 1, 2 });
+        \\}
+    , "start", 3);
+}
+
 test "many pointers preserve typed sentinels past the last element" {
     var s = Session.init(gpa);
     defer s.deinit();
