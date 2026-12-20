@@ -1305,6 +1305,116 @@ test "bitCast checks the nominal destination and lowers the same operand once" {
     , "start", 72);
 }
 
+test "bit cast in a labeled switch arm uses the generic result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn convert(T: type, x: u1) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .bool, .int => result: {
+        \\            var int: u1 = 0;
+        \\            int |= x;
+        \\            break :result @bitCast(int);
+        \\        },
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return if (convert(bool, 1) and !convert(bool, 0)) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "array field defaults evaluate each element before storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { a: [2]u32 = .{ 1 << 29, 6 * 7 } };
+        \\    const s: S = .{};
+        \\    return if (s.a[0] == 0x20000000) @intCast(s.a[1]) else 0;
+        \\}
+    , "start", 42);
+}
+
+test "enum field defaults check the backing integer against the field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const S = struct { tag: enum(u16) { a";
+    const suffix =
+        \\ } = @fromBackingInt(@intCast(999)) };
+        \\    const s: S = .{};
+        \\    return if (@backingInt(s.tag) == 999) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ ", _" ++ suffix, "start", 42);
+    try testing.expectError(error.InvalidEnumTag, s.begin(prefix ++ suffix, "start"));
+}
+
+test "inline union defaults with a byte-sized backing and uninhabited arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { u: union(enum(u1)) { a: noreturn, b: void } = .{ .b = {} } };
+        \\    const s: S = .{};
+        \\    return @backingInt(s.u);
+        \\}
+    , "start", 1);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { u: union(enum(u2)) { a: u64, b: u64, c: noreturn } = .{ .b = 42 } };
+        \\    const s: S = .{};
+        \\    if (@backingInt(s.u) != 1) return 0;
+        \\    return @intCast(s.u.b);
+        \\}
+    , "start", 42);
+}
+
+test "packed field defaults use the declared backing layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        flags: packed struct(u8) { n: u5, kind: enum(u3) { a, b } } = .{ .n = 10, .kind = .b },
+        \\        bits: packed union { n: u16, x: f16 } = .{ .x = 1.5 },
+        \\    };
+        \\    const s: S = .{};
+        \\    if (@as(u16, @bitCast(s.bits)) != 0x3e00) return 0;
+        \\    return @bitCast(s.flags);
+        \\}
+    , "start", 42);
+}
+
+test "wide field defaults preserve both words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { tag: enum(u128) { a, b = 1 << 90, _ } = .b };
+        \\    var s: S = .{};
+        \\    if (@backingInt(s.tag) != 1 << 90) return 0;
+        \\    s.tag = .a;
+        \\    return if (@backingInt(s.tag) == 0) 42 else 1;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { x: f80 = -1.5 };
+        \\    const s: S = .{};
+        \\    return if (@as(u80, @bitCast(s.x)) == 0xbfffc000000000000000) 42 else 0;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { n: u128 = (1 << 80) | 23 };
+        \\    const s: S = .{};
+        \\    return if (s.n == 0x100000000000000000017) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "integer bit casts require equal logical widths and abs returns unsigned" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

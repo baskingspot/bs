@@ -16038,6 +16038,7 @@ fn zonRecord(s: *Sema, doc: ZonImport, node: Zoir.Node, ptr: ir.Ref, offset: u32
                 const e = try s.fieldEnum(record, field.ty);
                 const number = e.fields.get(child.enum_literal.get(z)) orelse return error.MissingMember;
                 if (tag.ty.bits() == 0) continue;
+                if (tag.ty.isWordPair()) return error.UnsupportedZonValue;
                 const value = try s.coerce(.{ .literal = number }, tag.ty);
                 _ = try s.add(.{ .width = Program.storageWidth(tag.ty), .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = value } } });
             },
@@ -16134,8 +16135,11 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const ty = if (owner_file.program.data(tag.inst).extended.opcode == .union_decl)
                 (try s.namedUnion(owner_file, tag.inst)).tag.?
             else
-                try s.fileEnum(owner_file, tag.inst, tag.name);
-            const n = try s.tagInitializer(file, ty, initializer, &walk, null);
+                try s.fileEnum(owner_file, tag.inst, if (tag.name.len == 0) null else tag.name);
+            const n = if (initializer.toIndex() != null and p.tag(initializer.toIndex().?) == .from_backing_int)
+                try s.backingConstant(ty, file, record.inst, record.baseline, initializer, &walk, 0)
+            else
+                try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
         .tagged => |tagged| blk: {
@@ -16144,8 +16148,13 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
                 if (literal.ty != record.inst.toRef() or literal.fields.len != 1) return error.TypeMismatch;
                 const item = literal.fields[0];
                 const index = try tagged.index(item.name);
-                // For a null payload the tag alone identifies the default.
-                if (item.operand != .null_value or try tagged.payload(index) != .optional_record) return error.TypeMismatch;
+                // A null or void payload needs only the tag on replay.
+                const payload = try tagged.payload(index);
+                switch (item.operand) {
+                    .null_value => if (payload != .optional_record) return error.TypeMismatch,
+                    .void_value => if (payload != .void_value) return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                }
                 break :blk .{ .integer = .{ .number = index, .ty = byte } };
             };
             const index = try tagged.index(try literalName(p, initializer));
@@ -16157,7 +16166,13 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .extended, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .error_void_storage, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
+        .wide => |ty| try s.scalarInitializer(file, initializer, .{ .integer = ty }, &walk, 0, record.baseline),
+        .extended => |ty| blk: {
+            const input = try s.scalarExpr(file, initializer, &walk, 0, record.baseline);
+            const x = try s.extendedCast(ty, .{ .float_literal = try input.asQuad(false) }, false);
+            break :blk .{ .integer = .{ .number = x.bits(), .ty = extendedCarrier(ty) } };
+        },
+        .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .error_void_storage, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .record_many, .sentinel_slice, .void_value, .callback, .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -16183,7 +16198,7 @@ fn nestedBackingConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !
     const enum_index = namespace.containerIndex(&p.zir, member.ref) orelse return null;
     const ty = try s.fileEnum(bound.file, enum_index, try PointerLayout.siblingEnumName(s, bound.file, scope, member, enum_index));
     walk.container = .{ .owner = owner, .scope = .file };
-    const tag = try s.backingConstant(ty, index, try p.scalarBody(body), walk, 0);
+    const tag = try s.backingConstant(ty, bound.file, index, decl.src_node, try p.scalarBody(body), walk, 0);
     try s.visit(walk.reached.items);
     const result = try s.enumConstantValue(ty, tag);
     return result;
@@ -21086,6 +21101,13 @@ pub const NamedParams = struct {
         const ty = try query.resolveType(ref, 0);
         try params.sema.visit(walk.reached.items);
         return ty.scalar();
+    }
+
+    pub fn packedFieldLayout(params: *NamedParams, inst: Inst.Index) anyerror!Program.Record.FieldType {
+        var walk: ScalarWalk = .{};
+        const ty = try params.sema.packedType(.{ .file = params.file, .ref = inst.toRef() }, &walk);
+        if (ty.carrier.bits() == 0 or ty.carrier.bits() > 64) return error.UnsupportedSignature;
+        return .{ .packed_record = .{ .file = params.file.program.file_path, .inst = inst, .int = ty.carrier } };
     }
 
     pub fn factoryPacked(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
@@ -30995,6 +31017,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 return s.singleConversion(i, cast.operand, depth, .scalar(try Program.singleChild(ty.elem, ty.passing), ty.passing));
             }
+            if (expected != null and expected.? == .boolean and returnOperand(p, ref) != ref)
+                return .{ .boolean = try s.boolValue(cast.operand, depth + 1) };
             break :blk s.boolType(dest);
         },
         else => unreachable,
@@ -43160,14 +43184,12 @@ fn tagDeclaration(s: *Sema, file: *const Files.File, ty: *const Enum, index: Ins
         const n: Number = .{ .small = input.integer.number };
         return (try n.truncated(s.arena, ty.tag)).small;
     };
-    if (value.toIndex()) |i| if (p.tag(i) == .from_backing_int) return s.backingConstant(ty, index, value, walk, depth);
+    if (value.toIndex()) |i| if (p.tag(i) == .from_backing_int) return s.backingConstant(ty, owner, index, decl.src_node, value, walk, depth);
     return ty.fields.get(try literalName(p, value)) orelse error.MissingMember;
 }
 
-fn backingConstant(s: *Sema, ty: *const Enum, index: Inst.Index, value: Inst.Ref, walk: *ScalarWalk, depth: u32) !Literal {
-    const owner = ty.key.file;
+fn backingConstant(s: *Sema, ty: *const Enum, owner: *const Files.File, index: Inst.Index, baseline: Ast.Node.Index, value: Inst.Ref, walk: *ScalarWalk, depth: u32) !Literal {
     const p = &owner.program;
-    const decl = p.zir.getDeclaration(index);
     const i = value.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) != .from_backing_int) return error.TypeMismatch;
     // The backing expression may read sibling declarations or imports
@@ -43182,7 +43204,7 @@ fn backingConstant(s: *Sema, ty: *const Enum, index: Inst.Index, value: Inst.Ref
         if (p.tag(dest) != .from_backing_int_arg_ty or p.data(dest).un_node.operand != cast.lhs) return error.TypeMismatch;
         input = inner.rhs;
     };
-    const number = try s.scalarExpr(owner, input, walk, depth, decl.src_node);
+    const number = try s.scalarExpr(owner, input, walk, depth, baseline);
     if (number != .integer) return error.TypeMismatch;
     const tag = number.integer.number;
     try s.checkRange(tag, ty.tag);
@@ -44593,6 +44615,7 @@ pub fn globalTagBits(s: *Sema, record: *const Program.Record, source: *const Fil
     var local: ScalarWalk = .{};
     const walk = if (scope == .root) scope.root else &local;
     const tag = field.ty.tag;
+    if (tag.ty.isWordPair()) return error.UnsupportedSignature;
     const ty = try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name);
     var number: ?Literal = null;
     if (field.default_body) |body| {
@@ -44905,7 +44928,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
             word_count += 1;
             continue;
         }
-        if (field.ty == .tag) continue;
+        if (field.ty == .tag and !field.ty.tag.ty.isWordPair()) continue;
         if (field.ty != .scalar or field.ty.scalar.zeroBit()) return .{ .record = record };
     }
     // Reuse the checked, coerced stores rather than evaluating any input twice.
@@ -45626,12 +45649,17 @@ fn loadTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum) !Local {
 }
 
 fn readTag(s: *Sema, e: *const Enum, access: ir.Load) !Local {
+    if (e.tag.isWordPair()) {
+        const bits = (try s.loadWide(try s.fieldPtr(access.ptr, access.offset), e.tag)).wide;
+        return .{ .wide_enum = .{ .ty = e, .bits = try s.maskPair(e.tag, bits.lo, bits.hi) } };
+    }
     if (e.tag.bits() == 0) return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(0, e.tag)) } };
     const width = Program.storageWidth(try e.runtimeTag());
     return .{ .enum_value = .{ .ty = e, .ref = try s.add(.{ .width = width, .kind = .{ .load = access } }) } };
 }
 
 fn storeTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, operand: Inst.Ref, depth: u32) !void {
+    if (e.tag.isWordPair()) return s.storeWideEnum(try s.fieldPtr(ptr, offset), e, operand);
     if (operand == .undef) return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .enumeration = e });
     const bits = try s.enumFieldValue(e, operand, depth);
     if (e.tag.bits() == 0) return;
@@ -47493,13 +47521,21 @@ fn omittedComponent(s: *Sema, child: *const Program.Record, index: usize) !ir.Va
 }
 
 fn fixedComponents(s: *Sema, record: *const Program.Record, field: Program.Record.Field) ![]const ir.Value {
-    const p = &s.files.by_path.get(record.file).?.program;
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
     const refs = try s.fixedParts(p, field.ty, try p.result(field.default_body.?), record.inst, null);
     const values = try s.arena.alloc(ir.Value, refs.len);
+    var walk: ScalarWalk = .{ .container = .{ .owner = record.inst, .scope = .file }, .default_record = record };
     for (refs, values, 0..) |ref, *v, i| {
+        if (ref == .none) {
+            v.* = try s.omittedComponent(field.ty.record, i);
+            continue;
+        }
         const ty = if (field.ty == .array) field.ty.array.elem.scalar else field.ty.record.fields[i].ty.scalar;
-        v.* = if (ref == .none) try s.omittedComponent(field.ty.record, i) else try s.constant(try p.integer(ref), ty.integer);
+        const value = try s.scalarInitializer(file, ref, ty, &walk, 0, record.baseline);
+        v.* = try s.constant(value.integer.number, ty.integer);
     }
+    try s.visit(walk.reached.items);
     return values;
 }
 
@@ -48309,6 +48345,11 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (overridden) continue;
         initialized += 1;
         if (field.fixed) continue;
+        if (field.ty == .wide or field.ty == .extended or (field.ty == .tag and field.ty.tag.ty.isWordPair())) {
+            const pair = try s.wideOperand(try default.number(), default.integer.ty.?);
+            try s.storePair(ptr, offset + field.offset, pair.lo, pair.hi);
+            continue;
+        }
         if (default == .undefined_default) {
             try s.storeScalar(ptr, offset + field.offset, field.ty.scalar, .undef, depth);
             continue;

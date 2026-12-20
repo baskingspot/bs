@@ -912,6 +912,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .tuple_decl, .reify_tuple => return .{ .record = try p.tupleRecord(inst, container) },
         .enum_decl => return p.enumField("", inst),
         .struct_decl => {
+            if (@TypeOf(resolver) != @TypeOf(null) and f.default_body != null and p.zir.getStructDecl(inst).layout == .@"packed")
+                return resolver.packedFieldLayout(inst);
             if (try p.packedRecordField(f, inst)) |ty| return ty;
             if (@TypeOf(resolver) != @TypeOf(null) and p.zir.getStructDecl(inst).captures.len != 0) {
                 var nested = resolver.*;
@@ -926,7 +928,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         },
         .union_decl => {
             const decl = p.zir.getUnionDecl(inst);
-            if (decl.kind == .tagged_enum or decl.kind == .@"extern") return .{ .tagged = try p.unionField("", inst) };
+            if (@TypeOf(resolver) != @TypeOf(null) and decl.kind.layout() == .@"packed") return resolver.packedFieldLayout(inst);
+            if (decl.kind == .tagged_enum or decl.kind == .tagged_enum_explicit or decl.kind == .@"extern") return .{ .tagged = try p.unionField("", inst) };
             if (decl.kind != .auto or decl.field_names.len != 1) return error.UnsupportedSignature;
             var it = decl.iterateFields();
             const field = it.next().?;
@@ -1098,7 +1101,13 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
     var decl = try union_decl.read(&p.zir, inst);
     const count = p.zir.getUnionDecl(inst).field_names.len;
     const external = @TypeOf(resolver) == @TypeOf(null) and decl.tag == .@"extern";
-    if ((!external and (decl.tag != .inferred or count == 0)) or count > 256) return error.UnsupportedSignature;
+    if ((!external and count == 0) or count > 256) return error.UnsupportedSignature;
+    // The record stores the variant index in one byte. Explicit values
+    // are rejected below, so only the backing width and range can differ.
+    if (decl.tag == .backing) {
+        const int = p.countType(decl.tag.backing) orelse try intType(decl.tag.backing);
+        if (count == 1 or int.bits() > 8 or !int.fits(count - 1)) return error.UnsupportedSignature;
+    } else if (!external and decl.tag != .inferred) return error.UnsupportedSignature;
     const variants = try arena.alloc(Record.Tagged.Variant, count);
     var has_pointer = false;
     for (variants, 0..) |*variant, i| {
@@ -1211,7 +1220,10 @@ fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.Fiel
     const e = try enum_decl.read(&p.zir, inst);
     if (e.has_checks) return error.UnsupportedEnum;
     if (e.fields.names.len == 0 and e.tag_body == null) return error.UnsupportedSignature;
-    const backing = if (e.tag_body) |body| try intType(try enum_decl.result(&p.zir, body)) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
+    const backing = if (e.tag_body) |body| blk: {
+        const ref = try enum_decl.result(&p.zir, body);
+        break :blk p.typeValue(ref).wordPair() orelse try intType(ref);
+    } else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
     return .{ .tag = .{ .file = p.file_path, .name = name, .ty = backing, .inst = inst } };
 }
 
@@ -1605,7 +1617,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         // Keep padded file structs on PointerLayout's incomplete borrow and alignment path.
         const full_pair = f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type);
-        const pair = if (f.default_body == null and (full_pair or (direct_auto and value != .main_struct_inst))) p.typeValue(f.ty).wordPair() else null;
+        const pair = if (full_pair or (direct_auto and value != .main_struct_inst)) p.typeValue(f.ty).wordPair() else null;
         const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and context != null and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
         else if (@TypeOf(resolver) != @TypeOf(null) and query_fields and direct_auto and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .typeof_builtin)
@@ -1614,7 +1626,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .integer = int } }
         else if (pair) |int|
             .{ .wide = int }
-        else if (direct_auto and f.default_body == null and p.typeValue(f.ty).extendedFloat())
+        else if (direct_auto and p.typeValue(f.ty).extendedFloat())
             .{ .extended = f.ty }
         else if (try p.capturedPointerField(value, f, resolver)) |ptr|
             ptr
@@ -2432,7 +2444,7 @@ pub const Record = struct {
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
                 .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_void_storage => .word,
-                .tag => |backing| storageWidth(backing.ty),
+                .tag => |backing| ir.Width.forBits(backing.ty.bits()) orelse error.UnsupportedBody,
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
                 .wide, .extended, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
