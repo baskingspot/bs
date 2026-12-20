@@ -43427,20 +43427,22 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         return false;
     }
     if (s.locals.contains(source) or p.tag(i) == .field_ptr_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .@"try") {
-        // The load copies the union. Inferring its source would take the slot's address.
-        if (source != operand) if (s.locals.get(source)) |local| if (local == .union_slot) {
-            const slot = local.union_slot;
+        const value = blk: {
+            // The load copies the union. Inferring its source would take the slot's address.
+            if (source != operand) if (s.locals.get(source)) |local| if (local == .union_slot) break :blk local;
+            if (p.tag(i) == .call and !s.locals.contains(source) and tagged.factory == null)
+                break :blk try s.contextualCall(i, depth + 1, .{ .container_type = .{
+                    .file = s.files.by_path.get(tagged.file).?,
+                    .ref = tagged.inst.toRef(),
+                } });
+            break :blk try s.infer(source, depth + 1, null);
+        };
+        if (value == .union_slot) {
+            const slot = value.union_slot;
             try slot.checkTagged(tagged);
             try s.copyVariant(try s.fieldPtr(ptr, offset), slot.ptr, tagged.layout);
             return slot.borrows_local;
-        };
-        const value = if (p.tag(i) == .call and !s.locals.contains(source) and tagged.factory == null)
-            try s.contextualCall(i, depth + 1, .{ .container_type = .{
-                .file = s.files.by_path.get(tagged.file).?,
-                .ref = tagged.inst.toRef(),
-            } })
-        else
-            try s.infer(source, depth + 1, null);
+        }
         if (value == .union_value and value.union_value.payload.* == .sequence) {
             const u = value.union_value;
             const seq = u.payload.sequence;
@@ -43469,11 +43471,6 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             try s.copyRecordFields(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), src);
             try s.storeUnionTag(slot, u.active);
             return src.borrows_local;
-        }
-        if (tagged.bare and value == .union_slot) {
-            try value.union_slot.checkTagged(tagged);
-            try s.storeUnion(try s.unionSlot(value.union_slot.ty, try s.fieldPtr(ptr, offset)), value);
-            return false;
         }
         if (value != .tagged_field or !value.tagged_field.ty.sameType(tagged)) return error.TypeMismatch;
         const src = value.tagged_field;

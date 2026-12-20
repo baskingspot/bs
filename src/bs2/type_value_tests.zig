@@ -5993,6 +5993,30 @@ test "a generic union method takes its value receiver through a pointer" {
     , "start", 91);
 }
 
+test "a union receiver copied into a nested record keeps its tag and payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union(enum) {
+        \\    off, on: u32,
+        \\    fn save(self: @This()) Box {
+        \\        return .{ .data = .{ .state = self } };
+        \\    }
+        \\};
+        \\const Data = struct { state: U };
+        \\const Box = struct { data: Data };
+        \\export fn start() u32 {
+        \\    var u: U = undefined;
+        \\    u = .{ .on = 703 };
+        \\    const saved = u.save();
+        \\    u = .off;
+        \\    const next = u.save();
+        \\    if (next.data.state != .off) return 0;
+        \\    return saved.data.state.on;
+        \\}
+    , "start", 703);
+}
+
 test "a union method snapshots its value receiver before evaluating later arguments" {
     var session = Session.init(gpa);
     defer session.deinit();
