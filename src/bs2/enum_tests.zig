@@ -2760,6 +2760,23 @@ test "a switch with a local label returns an enum into a mutable binding" {
     , "start", 42);
 }
 
+test "typed enum constants resolve contextual calls and check result identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum(u8) {
+        \\    low = 5, high = 42,
+        \\    fn choose(n: usize) E { return if (n > 4) .high else .low; }
+        \\};
+        \\const Other = enum(u8) { low = 5, high = 42 };
+        \\const selected:
+    ;
+    const tail = "export fn start() u8 { return @backingInt(selected); }";
+    try tests.checkSource(&s, head ++ " E = .choose(9);" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other = E.choose(9);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " E = .choose(4);" ++ tail, "start", 5);
+}
+
 test "typed enum variables retain declaration identity across edits and stores" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -12478,10 +12478,10 @@ fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             }
         }
     };
-    return .{ .scalar = try s.unprojectedScalar(bound, walk, depth, unwrap) };
+    return s.unprojectedConstant(bound, walk, depth, unwrap);
 }
 
-fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
+fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!Projection {
     const p = &bound.file.program;
     var site: expression_site.Scalar = .declaration;
     // Only an orelse consumes the payload. Ordinary scalar reads must still
@@ -12491,10 +12491,11 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
         const ty = try optionalInteger(p, try p.scalarBody(decl.type_body orelse return error.UnsupportedExpression));
         const body = try s.files.selectedBody(s.arena, p, decl.value_body orelse return error.UnsupportedExpression, &walk.reached);
-        return s.scalarInitializer(bound.file, try p.scalarBody(body), ty, walk, depth, decl.src_node);
+        return .{ .scalar = try s.scalarInitializer(bound.file, try p.scalarBody(body), ty, walk, depth, decl.src_node) };
     }
-    if (bound.isTypeInfo()) return .info_type;
-    if (bound.isTypeId()) return .info_tag;
+    if (bound.isTypeInfo()) return .{ .scalar = .info_type };
+    if (bound.isTypeId()) return .{ .scalar = .info_tag };
+    var enum_ty: ?*const Enum = null;
     const init_value: Program.ScalarInit = p.scalarInit(bound.decl, &site) catch |err| init: {
         if (site == .annotation) named: {
             const body = bound.decl.type_body.?;
@@ -12511,6 +12512,12 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             };
             const named = try s.namedType(bound.file, ref, &walk.reached);
             const ty: Program.Scalar = switch (named) {
+                .enum_type => |e| {
+                    const operand = try p.scalarBody(bound.decl.value_body orelse return err);
+                    if (!error_flow.isCall(p.tag(operand.toIndex() orelse return err))) return err;
+                    enum_ty = e;
+                    break :init .{ .ty = null, .operand = operand };
+                },
                 .integer => |int| .{ .integer = int },
                 .parameter_scalar => |scalar| if (scalar == .void_value) scalar else return err,
                 else => return err,
@@ -12569,7 +12576,7 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             if (((local or p.tag(root) == .reify_int) and p.lengthCall(operand, root, &bound.decl) != null) or
                 call_query or
                 (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
-                needs_evaluation or
+                enum_ty != null or needs_evaluation or
                 p.tag(root) == .backing_int or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
                 (p.tag(root) == .switch_block and p.zir.getSwitchBlock(root).prong_infos.len == 0))
@@ -12588,7 +12595,7 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 };
                 // Distinct call arguments can lower the same body repeatedly.
                 // A nonlocal namespace constant belongs to its declaration.
-                const key = if (s.factory_constants != null and owner.enclosing != null and (!local or owner.enclosing.?.factory != null))
+                const key = if (enum_ty == null and s.factory_constants != null and owner.enclosing != null and (!local or owner.enclosing.?.factory != null))
                     try owner.enclosing.?.memberSymbol(s.arena, p.zir.nullTerminatedString(bound.decl.name))
                 else
                     null;
@@ -12600,6 +12607,17 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                     else => return err,
                 };
                 s.evaluation.restore(saved);
+                if (enum_ty) |ty| {
+                    if (evaluated.result != .enumeration or evaluated.result.enumeration.optional or !ty.sameType(evaluated.result.enumeration.ty)) {
+                        const expected = try s.containerName(ty.key.file, ty.key.index);
+                        const span = p.tree.nodeToSpan(node);
+                        if (evaluated.result != .enumeration) return s.typeDiagnosticAt(bound.file, span, "expected type '{s}'", .{expected}, &.{});
+                        const actual = evaluated.result.enumeration;
+                        const found = try s.containerName(actual.ty.key.file, actual.ty.key.index);
+                        return s.typeDiagnosticAt(bound.file, span, "expected type '{s}', found '{s}{s}'", .{ expected, if (actual.optional) "?" else "", found }, &.{});
+                    }
+                    return .{ .tag = .{ .ty = ty, .number = decode(try ty.runtimeTag(), evaluated.bits) } };
+                }
                 const scalar = try evaluatedScalar(evaluated);
                 if (key) |name| try s.factory_constants.?.put(s.arena, name, scalar);
                 break :blk scalar;
@@ -12607,7 +12625,7 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
         }
         break :blk try s.scalarExpr(bound.file, operand, walk, depth, bound.decl.src_node);
     };
-    return s.coerceScalarType(value, init_value.ty orelse return value);
+    return .{ .scalar = if (init_value.ty) |ty| try s.coerceScalarType(value, ty) else value };
 }
 
 fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
@@ -14647,7 +14665,7 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     };
     const ty = type_ref.toIndex() orelse return null;
     if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
-    // A packed sibling's integer alias belongs to unprojectedScalar, even
+    // A packed sibling's integer alias belongs to unprojectedConstant, even
     // when the file also declares a record with that name.
     if (bound.owner) |container| if (isPacked(p, container.toRef()) and p.tag(ty) == .decl_val) {
         const decls = p.zir.typeDecls(container);
@@ -23144,6 +23162,10 @@ fn localReifiedEnum(s: *Sema, owner: Inst.Index, name: []const u8) !?*const Enum
 fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, target) catch return null;
+    if (ref.toIndex()) |i| if (p.tag(i) == .declaration) {
+        const body = p.zir.getDeclaration(i).type_body orelse return null;
+        return s.enumTarget(try p.result(body));
+    };
     if (names.isThis(&p.zir, ref)) {
         const scope = s.caller.enclosing orelse return null;
         if (p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return null;
