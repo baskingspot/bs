@@ -43610,15 +43610,12 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 try s.copyRecordFields(try s.fieldPtr(ptr, base), value);
                 return value.borrows_local;
             };
-            if (tagged.variants[index].resolved == null and r.publishesBorrow()) {
+            if (tagged.variants[index].resolved == null and r.publishesBorrow()) direct: {
                 if (!tagged.has_slice or s.locals.contains(item.operand)) return error.UnsupportedUnionType;
                 const i = item.operand.toIndex() orelse return error.UnsupportedUnionType;
-                // A literal exposes each store, so the owner can reject a local
-                // borrow even when the destination belongs to the caller.
-                if (p.tag(i) == .validate_ptr_struct_init) {
-                    const fields = try (stores orelse return error.UnsupportedBody).record(&p.zir, i, try s.arena.alloc(aggregate.InitField, r.fields.len));
-                    return s.initRecord(ptr, base, r, fields, stores, depth + 1);
-                }
+                // initRecordElement tracks each literal field's borrow even
+                // when the destination belongs to the caller.
+                if (p.tag(i) == .validate_ptr_struct_init) break :direct;
                 // Only a fresh result slot can receive a storage-only call directly.
                 if (ptr != s.return_ptr or !error_flow.isCall(p.tag(i))) return error.UnsupportedUnionType;
                 const dest = try s.fieldPtr(ptr, base);

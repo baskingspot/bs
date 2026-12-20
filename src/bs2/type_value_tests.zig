@@ -6153,6 +6153,31 @@ test "a union record store into a caller lends static bytes but rejects a local 
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf = [_]u8{42}; const bytes: []const u8 = &buf;" ++ tail, "start"));
 }
 
+test "a tagged result initializes a borrowed record in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "payload.zig", .bytes =
+        \\pub const Payload = struct { words: []const u32, valid: bool };
+    };
+    const head =
+        \\const api = @import("payload.zig");
+        \\const U = union(enum) { data: api.Payload, empty };
+        \\fn wrap(words: []const u32) U {
+        \\    return .{ .data = .{ .words = words, .valid = true } };
+        \\}
+        \\fn read(u: U) u32 {
+        \\    switch (u) { .data => |v| return if (v.valid) v.words[1] else 0, .empty => return 1 }
+        \\}
+    ;
+    const local = "var buf = [_]u32{11, 731}; ";
+    const ok = head ++ "export fn start() u32 { " ++ local ++ "return read(wrap(&buf)); }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = ok }, api }, "start", 731);
+    inline for (.{ "wrap(&buf)", ".{ .data = .{ .words = &buf, .valid = true } }" }) |result| {
+        const bad = head ++ "fn escape() U { " ++ local ++ "return " ++ result ++ "; } export fn start() u32 { return read(escape()); }";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = bad }, api }, "start"));
+    }
+}
+
 test "a tagged result forwards nested record calls without publishing local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
