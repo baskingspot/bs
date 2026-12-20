@@ -250,6 +250,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .switch_block, .switch_block_ref, .switch_block_err_union => {
             if (p.tag(inst) == .switch_block_err_union) w.has_return = true;
+            // switchBlocks joins up to two words (slice pointer and length)
+            // in the variable table that owns the loop's carried references.
+            if (p.tag(inst) == .switch_block) w.locals += 2;
             var arms = updates;
             arms.ends_break = false;
             const sw = p.zir.getSwitchBlock(inst);

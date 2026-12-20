@@ -1136,6 +1136,27 @@ test "a type switch selects imported function aliases with different signatures"
     }, "start", 46);
 }
 
+test "switch slice join inside a loop keeps a prong-local offset scoped" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(data: []const u8) usize {
+        \\    var total: usize = 0;
+        \\    for (data) |k| {
+        \\        const chosen = out: switch (k) {
+        \\            0 => { const offset: usize = 1; break :out data[offset..]; },
+        \\            1 => { break :out data[2..]; },
+        \\            2 => data[1..],
+        \\            else => data[1..],
+        \\        };
+        \\        total += chosen.len + chosen[0];
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize { return pick(&.{ 0, 2, 1, 3, 0 }); }
+    , "start", 28);
+}
+
 test "break to a switch label joins both slice words and outer writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
