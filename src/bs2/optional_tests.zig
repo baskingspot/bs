@@ -91,6 +91,56 @@ test "chained orelse on methods skips later calls and preserves enum identity" {
     , "start"));
 }
 
+test "generic optional result wraps an optional integer argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, value: T, present: bool) ?T {
+        \\    if (!present) return null;
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(?u32, null, false) != null) return 1;
+        \\    if (pick(?u32, null, true).? != null) return 2;
+        \\    if (pick(?u32, 0, true).?.? != 0) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "generic slice pop distinguishes empty from a null element and zero" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\const Mode = enum { special };
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        fn init() @This() { return .{ .items = &[_]T{} }; }
+        \\        fn pop(self: *@This()) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const value = self.items[self.items.len - 1];
+        \\            self.items[self.items.len - 1] = undefined;
+        \\            self.items.len -= 1;
+        \\            return value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]?u32{ null, 0, 0xffffffff };
+        \\    var list = List(?u32).init();
+        \\    list.items = &data;
+        \\    if (list.pop().? != @as(u32, 0xffffffff)) return 1;
+        \\    if (list.pop().? != @as(u32, 0)) return 2;
+        \\    if (list.pop().? != null) return 3;
+        \\    if (list.pop() != null) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a statement switch captures payloads from an optional union field" {
     var s = Session.init(gpa);
     defer s.deinit();

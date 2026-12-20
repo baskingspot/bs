@@ -4592,6 +4592,15 @@ pub const Result = union(enum) {
         return .{ .optional_single = .{ .child = .{ .slice = child }, .passing = .writable, .nested = false } };
     }
 
+    fn optionalScalar(child: Scalar) !Result {
+        // The result carries the outer status separately from the packed inner optional.
+        if (child == .optional and child.optional == .integer) {
+            _ = try optionalScalarElement(child.optional);
+            return .{ .scalar = .{ .optional = .{ .optional_integer = child.optional.integer } } };
+        }
+        return .{ .scalar = .{ .optional = try Payload.fromScalar(child) } };
+    }
+
     pub fn fromSlice(ptr: pointer.Info) Result {
         assert(ptr.size == .slice or ptr.size == .c);
         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
@@ -9254,7 +9263,7 @@ pub const Signature = struct {
                 .optional => switch (payload) {
                     .slice => .{ .optional_slice = payload.slice },
                     .record => .{ .optional_record = payload.record },
-                    .scalar => .{ .scalar = .{ .optional = try Payload.fromScalar(payload.scalar) } },
+                    .scalar => try Result.optionalScalar(payload.scalar),
                     else => return error.UnsupportedSignature,
                 },
             };
@@ -9410,7 +9419,7 @@ pub const Signature = struct {
         sig.result = switch (spec.wrapper) {
             .plain => .{ .scalar = ty },
             .fallible => .{ .error_scalar = .{ .payload = ty, .errors = set } },
-            .optional => .{ .scalar = .{ .optional = try Payload.fromScalar(ty) } },
+            .optional => try Result.optionalScalar(ty),
         };
     }
 
@@ -10186,9 +10195,9 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 }
 
 fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
-    if (arg == .type_arg and arg.type_arg == .optional and arg.type_arg.optional == .integer) {
-        _ = try optionalScalarElement(arg.type_arg.optional);
-        return .{ .scalar = .{ .optional = .{ .optional_integer = arg.type_arg.optional.integer } } };
+    if (arg == .type_arg and arg.type_arg == .optional) {
+        const optional_scalar = try Result.optionalScalar(try arg.type_arg.scalar());
+        return optional_scalar;
     }
     if (arg == .type_arg and arg.type_arg == .single_pointer) {
         const ptr = arg.type_arg.single_pointer;
