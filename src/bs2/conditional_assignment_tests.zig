@@ -34,6 +34,36 @@ test "conditional record array selects a constant or a labeled local" {
     , "start", 1);
 }
 
+test "conditional record array pointer selects a prefix or an assigned local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { n: u32 };
+        \\const table = [3]Item{ .{ .n = 7 }, .{ .n = 35 }, .{ .n = 111 } };
+        \\fn make(n: u32) [2]Item { return .{ .{ .n = 7 }, .{ .n = n } }; }
+        \\fn sum(a: *const [2]Item) u32 { return a[0].n + a[1].n; }
+        \\fn pick(use_table: bool, n: u32)
+    ;
+    const body =
+        \\{
+        \\    var local: [2]Item = undefined;
+        \\    const selected = if (use_table) table[0..2] else build: {
+        \\        local = make(n);
+        \\        break :build &local;
+        \\    };
+    ;
+    try tests.checkSource(&s, source ++ " u32 " ++ body ++
+        \\    return sum(selected);
+        \\}
+        \\export fn start() u32 { return pick(true, 1) - pick(false, 9); }
+    , "start", 26);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " *const [2]Item " ++ body ++
+        \\    return selected;
+        \\}
+        \\export fn start() u32 { return sum(pick(false, 9)); }
+    , "start"));
+}
+
 test "conditional record arrays require matching declarations and lengths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

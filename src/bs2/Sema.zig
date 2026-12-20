@@ -61682,7 +61682,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest.arrayValue() and dest.sequence.writer == store.lhs) {
         const seq = dest.sequence;
         if (store.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
-        if (seq.elem == .vector or seq.elem == .wide_integer) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
+        if (seq.elem == .record or seq.elem == .vector or seq.elem == .wide_integer) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| {
             const tag = s.file.program.tag(rhs);
