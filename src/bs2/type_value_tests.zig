@@ -5242,6 +5242,31 @@ test "a method on a tagged record payload updates its owner, not a snapshot" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
 }
 
+test "an imported forwarded union factory keeps its namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    const B = Box;
+        \\    return if (B.active) 42 else 1;
+        \\}
+        },
+        .{ .path = "box.zig", .bytes =
+        \\const Value = union(enum) { item: u8, empty };
+        \\pub const Box = Wrap(Value);
+        \\fn Wrap(comptime T: type) type { return Storage(T, true); }
+        \\fn Storage(comptime T: type, comptime enabled: bool) type {
+        \\    return struct {
+        \\        pub const Element = T;
+        \\        pub const active = enabled;
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a checked union factory keeps its scalar argument" {
     var s = Session.init(gpa);
     defer s.deinit();

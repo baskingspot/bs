@@ -16371,14 +16371,27 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 error.OutOfMemory, error.MissingFile => return err,
                 else => break :probe,
             };
-            const factory = s.files.bindFactoryAlias(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
+            const alias = s.files.factoryAliasTarget(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
                 error.OutOfMemory, error.MissingFile => return err,
                 else => break :probe,
             } orelse break :probe;
+            const factory = switch (alias) {
+                .bound => |f| try s.boundFactoryScope(f),
+                .unresolved => |call| blk: {
+                    // Resolve the forwarded union in the file that made the call.
+                    const forwarded = PointerLayout.forwardedUnionScope(s, call.file, call.inst, &reached) catch |err| switch (err) {
+                        error.OutOfMemory, error.MissingFile => return err,
+                        else => break :probe,
+                    };
+                    const e = try s.arena.create(Program.Enclosing);
+                    e.* = forwarded;
+                    break :blk e;
+                },
+            };
             try owner.checkDecl(bound.decl);
             try s.visit(walk.reached.items);
             try s.visit(reached.items);
-            return .{ .factory = try s.boundFactoryScope(factory) };
+            return .{ .factory = factory };
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {

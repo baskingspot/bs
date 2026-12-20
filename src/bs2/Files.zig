@@ -877,24 +877,42 @@ pub const BoundFactory = struct {
 };
 
 pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
+    const alias = try files.factoryAliasTarget(scratch, caller, body, reached) orelse return null;
+    return if (alias == .bound) alias.bound else null;
+}
+
+const FactoryAliasTarget = union(enum) {
+    bound: BoundFactory,
+    unresolved: struct { file: *const File, inst: Inst.Index },
+
+    fn direct(files: *Files, scratch: Allocator, file: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?FactoryAliasTarget {
+        if (body.len != 4) return null;
+        const p = &file.program;
+        const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
+        if (try files.resolveFactory(scratch, file, .decl(call.name), call, reached)) |bound| return .{ .bound = bound };
+        return .{ .unresolved = .{ .file = file, .inst = call.inst } };
+    }
+};
+
+pub fn factoryAliasTarget(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?FactoryAliasTarget {
     const p = &caller.program;
     const ref = try p.result(body);
     const i = ref.toIndex() orelse return null;
-    if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_val) return files.bindFactory(scratch, caller, body, reached);
+    if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_val) return FactoryAliasTarget.direct(files, scratch, caller, body, reached);
     checkAlias(p, body[0 .. body.len - 1], ref) catch return null;
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, ref, null, &fields) catch return null;
     var origin: Origin = .empty;
     const target = files.bind(.scalar, scratch, caller, path, reached, &origin) catch |err| switch (err) {
         error.MissingFile, error.OutOfMemory => return err,
-        error.ExpectedNamespace => return files.factoryMember(scratch, caller, path, reached),
+        error.ExpectedNamespace => return .{ .bound = try files.factoryMember(scratch, caller, path, reached) orelse return null },
         else => return null,
     };
     if (target.index == null or target.field != null or target.receiver != null) return null;
     const decl = target.decl;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const selected = try files.selectedBody(scratch, &target.file.program, decl.value_body orelse return null, reached);
-    return files.bindFactory(scratch, target.file, selected, reached);
+    return FactoryAliasTarget.direct(files, scratch, target.file, selected, reached);
 }
 
 pub fn factoryMember(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, reached: *std.ArrayList(Namespace)) !?BoundFactory {
@@ -914,10 +932,8 @@ pub fn factoryMember(files: *Files, scratch: Allocator, caller: *const File, pat
 }
 
 pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
-    if (body.len != 4) return null;
-    const p = &caller.program;
-    const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
-    return files.resolveFactory(scratch, caller, .decl(call.name), call, reached);
+    const target = try FactoryAliasTarget.direct(files, scratch, caller, body, reached) orelse return null;
+    return if (target == .bound) target.bound else null;
 }
 
 fn resolveFactory(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, call: Program.generic.Call, reached: *std.ArrayList(Namespace)) !?BoundFactory {
