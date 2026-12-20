@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method returns a captured wide integer through a sibling alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Words(comptime T: type) type {
+        \\    return struct {
+        \\        const Word = T;
+        \\        fn bit(n: u7) Word { return @as(Word, 1) << n; }
+        \\        pub fn high(n: u7) u8 { return @intCast(bit(n) >> 64); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Words(u128).high(69); }
+    , "start", 32);
+}
+
 test "factory scalar members follow the type parameter specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -6031,6 +6031,9 @@ pub const Factory = struct {
         const arg = try f.capture(p, slot);
         if (arg == .value_arg) return null;
         if (arg == .type_arg and (arg.type_arg == .pointer or f.pointee != null)) return null;
+        // These pairs have builtin ZIR references independent of the caller's file.
+        if (arg == .type_arg and arg.type_arg == .layout_int and arg.type_arg.layout_int.bits() == 128)
+            return if (arg.type_arg.layout_int.signedness() == .signed) .i128_type else .u128_type;
         if (arg != .type_arg or arg.type_arg != .ref) return error.UnsupportedSignature;
         return arg.type_arg.ref;
     }
