@@ -87,6 +87,23 @@ test "forwarded slices of const pointers preserve the qualified pointee even whe
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "answer"));
 }
 
+test "a local array of const pointers checks its nominal pointee on store and read" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Cpu = struct { const Model = struct { n: u8 }; };
+        \\const Other = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var array: [2]*const Cpu.Model = undefined;
+        \\    const item:
+    ;
+    const store = " = .{ .n = 42 }; array[1] = &item;";
+    const tail = "return array[1].n; }";
+    try tests.checkSource(&s, head ++ " Cpu.Model" ++ store ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ store ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Cpu.Model" ++ store ++ "array[1].n = 3;" ++ tail, "start"));
+}
+
 test "returning a record after a helper call rechecks which local address the helper saves" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

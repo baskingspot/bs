@@ -10229,6 +10229,15 @@ const LayoutQuery = struct {
         }
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
+            if (q.scalar == null and q.file == q.sema.file and ptr.passing == .read_only) {
+                const target = try p.typeOperand(ptr.elem);
+                if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
+                    var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
+                    const elem = try params.nestedSelfPointer(target) orelse try params.pointerIdentity(target);
+                    if (elem == .incomplete) if (elem.incomplete) |id|
+                        return .{ .named_address = .{ .identity = id, .writable = false } };
+                };
+            }
             if (!ptr.passing.isSlice()) return .{ .address = try .decode(ptr) };
             if (q.scalar == null and q.file == q.sema.file and (ptr.passing == .slice or ptr.passing == .mutable_slice) and
                 ptr.elem.toIndex() != null and try pointer.decode(&p.zir, ptr.elem) == null)
@@ -52377,12 +52386,19 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
         if (s.locals.get(target.lhs)) |base| if (base.arrayValue() and base.sequence.writer == target.lhs and
-            (base.sequence.elem == .extended or base.sequence.elem == .wide_integer or (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float)))
+            (base.sequence.elem == .named_address or base.sequence.elem == .extended or base.sequence.elem == .wide_integer or (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float)))
         {
             const seq = base.sequence;
             const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);
             try s.checkBound(index, .lt, seq.len);
             const ptr = try s.elementPtr(seq, index);
+            if (seq.elem == .named_address) {
+                if (!seq.local_storage) return error.UnsupportedBody;
+                const child: Program.Element = .{ .incomplete = seq.elem.named_address.identity };
+                const addr = try s.recordAddress(store.rhs, child, seq.elem.named_address.writable, false, null, 0);
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = addr.ptr } } });
+                return;
+            }
             if (seq.elem == .extended) return s.storeExtended(ptr, seq.elem.extended, try s.infer(store.rhs, 0, null));
             if (seq.elem == .wide_integer) return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
             return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
