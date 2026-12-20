@@ -1237,8 +1237,7 @@ const Bs2Domains = struct {
             .root_module = module,
             .test_runner = if (sharded) .{ .path = d.b.path("tools/session_runner.zig"), .mode = .server } else null,
         });
-        // Maker defaults to three async workers on a four-core orb.
-        const count: usize = if (sharded) 3 else 1;
+        const count: usize = if (sharded) 4 else 1;
         for (0..count) |i| {
             const run = d.b.addRunArtifact(tests);
             if (sharded) {
