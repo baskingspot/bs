@@ -8403,3 +8403,115 @@ test "aliases keep usize distinct from u64 across revisions" {
         if (tests.native) try tests.execute(image, .{ .exited = 42 });
     }
 }
+
+test "imported tagged results retain nested payload layouts and borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Code = enum(u32) { ok, bad };
+        \\pub const Node = union(enum) {
+        \\    empty, code: Code, real: f128,
+        \\    number: union(enum) { small: i32, bytes: []const u8 },
+        \\    count:
+    ;
+    const tail =
+        \\, };
+        \\pub fn get(n: u8) Node {
+        \\    if (n == 0) return .{ .code = .ok };
+        \\    return .{ .count = 42 };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    if (api.get(0).code != .ok) return 1;
+        \\    return @intCast(api.get(1).count);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = head ++ "u21" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "u5" ++ tail;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++
+        \\u21, };
+        \\pub fn get(n: u8) Node {
+        \\    const local = [_]u8{n};
+        \\    return .{ .number = .{ .bytes = &local } };
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "extended float union results widen values and preserve array bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Value = union(enum) { empty, real: f128 };
+        \\fn make(n: f32) Value { return .{ .real = n }; }
+        \\fn decode(words: []const u32) Value { return .{ .real = @bitCast(words[0..
+    ;
+    const tail =
+        \\].*) }; }
+        \\export fn start() u8 {
+        \\    const value = make(-2.5);
+        \\    if (value.real != -2.5) return 1;
+        \\    const words = [_]u32{ 1, 2, 3, 0x3fff0000 };
+        \\    const bits: u128 = @bitCast(decode(&words).real);
+        \\    return if (bits == 0x3fff0000000000030000000200000001) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 42);
+    try testing.expectError(error.InvalidBitCast, s.begin(head ++ "3" ++ tail, "start"));
+}
+
+test "tagged payloads borrow a non-exhaustive enum view of backing integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Key = enum(u32) { _ };
+        \\const Value = union(enum) { empty, data: struct { keys: []const Key, bias: u32 } };
+        \\fn make(words: []const u32) Value {
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    const data = make(&.{ 7, 39 }).data;
+        \\    if (data.keys.len != 2) return 1;
+        \\    return @intCast(@backingInt(data.keys[1]) + data.bias);
+        \\}
+    ;
+    var files = [_]Session.Source{.{ .path = "root.zig", .bytes = head ++ "return .{ .data = .{ .keys = @ptrCast(words), .bias = 3 } };" ++ tail }};
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "return .{ .data = .{ .keys = words, .bias = 3 } };" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "const local = [_]u32{words[0]}; return .{ .data = .{ .keys = @ptrCast(local[0..]), .bias = 3 } };" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "qualified union annotations check the producer's declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    const result: api.
+    ;
+    const tail =
+        \\ = api.read(42);
+        \\    return result.number;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Value" ++ tail },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Value = union(enum) { empty, number: u8 };
+        \\pub const Other = union(enum) { empty, number: u8 };
+        \\pub fn read(n: u8) Value { return .{ .number = n }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}

@@ -17452,7 +17452,7 @@ fn pairLocal(extended: Inst.Ref, ty: Int, lo: ir.Ref, hi: ir.Ref) Local {
 
 fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Local {
     const ty = extendedCarrier(target);
-    if (input.hasLanes()) return s.extendedBits(target, .{ .wide = try s.castVectorPair(input, ty) });
+    if (input.hasLanes() or input.arrayValue()) return s.extendedBits(target, .{ .wide = try s.castVectorPair(input, ty) });
     const src = switch (input) {
         inline .wide, .wide_int => |v| v.ty,
         else => return error.InvalidBitCast,
@@ -27174,6 +27174,12 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             }
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .type_info) return error.TypeMismatch;
             if (try s.optionalAggregateValue(binding, cast.operand, null)) |value| return value;
+            if (binding == .union_type) {
+                const dest = s.nominalIdentity(binding) orelse return error.TypeMismatch;
+                const value = try s.infer(cast.operand, depth + 1, null);
+                if (value != .tagged_field or !value.tagged_field.ty.declaredBy(dest.file.path, dest.index)) return error.TypeMismatch;
+                return value;
+            }
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
             if (target.singleton()) |kind| {
@@ -34863,7 +34869,8 @@ const PointerCast = struct {
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
-            .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC()) {
+            .struct_init_field_type => if (target.elem != .enumeration) return error.UnsupportedExpression,
+            .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC() and target.elem != .enumeration) {
                 if (!target.passing.isMany()) return error.UnsupportedExpression;
                 const dest = try s.resultLocationPtr(cast.dest.toIndex().?);
                 if (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression) != .field_ptr) return error.UnsupportedExpression;
@@ -41490,6 +41497,21 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
         } else try s.recordAddress(item.operand, one.child, one.writable(), false, null, depth + 1);
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = base, .value = address.ptr } } });
         return address.local;
+    }
+    const target: Program.TypeValue = .{ .ref = tagged.variants[index].ty };
+    if (target.extendedFloat()) {
+        const value = value: {
+            if (item.operand.toIndex()) |i| if (p.tag(i) == .bitcast and !s.locals.contains(item.operand)) {
+                const dest = p.storeOperands(i).lhs;
+                if (isUnionFieldType(p, item, dest) or (dest.toIndex() != null and p.tag(dest.toIndex().?) == .elem_type)) {
+                    const input = try s.bitCastOperand(i, depth + 1, .{ .extended = target.ref });
+                    break :value try s.extendedBits(target.ref, input);
+                }
+            };
+            break :value try s.infer(item.operand, depth + 1, null);
+        };
+        try s.storeExtended(try s.fieldPtr(ptr, base), target.ref, value);
+        return false;
     }
     const ty = try s.variantType(tagged, index);
     switch (ty) {
@@ -49426,6 +49448,18 @@ const PointerLayout = struct {
                 payload.add(.{ .size = 0, .alignment = 1 }, null);
                 continue;
             }
+            if (ref.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .union_decl) {
+                var child: Program.Record.FieldType = .layout_only;
+                const nested = try taggedStorage(s, file, inst, "", &child, depth + 1, reached);
+                if (child != .tagged) return error.UnsupportedSignature;
+                borrowed_record = borrowed_record or child.tagged.has_slice;
+                record_pointer = record_pointer or child.tagged.mayBorrowPointer();
+                only_byte_views = false;
+                only_const_views = false;
+                if (variants) |items| try items[seen.count() - 1].resolve(arena, child);
+                payload.add(nested.shape.layout, null);
+                continue;
+            };
             if (namespace.structIndex(&p.zir, ref)) |inst| {
                 record = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
             } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) {
@@ -49453,6 +49487,13 @@ const PointerLayout = struct {
                 only_const_views = false;
                 if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
                 break :blk storage_layout;
+            } else if (p.typeValue(ref).extendedFloat()) blk: {
+                const storage_layout = integerLayout(s, extendedCarrier(ref));
+                if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                break :blk storage_layout;
+            } else if (p.countType(ref)) |int| blk: {
+                if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .scalar = .{ .integer = int } });
+                break :blk integerLayout(s, int);
             } else if (ref == .anyerror_type or (ref.toIndex() != null and p.tag(ref.toIndex().?) == .error_set_decl)) blk: {
                 // An inactive error set needs the error slot, not a scalar code.
                 if (variants) |items| items[seen.count() - 1].layout_only = Program.ErrorSet.layout;
@@ -49462,19 +49503,26 @@ const PointerLayout = struct {
                 if (array.elem_type != .u8_type) return error.UnsupportedSignature;
                 const len = try fieldDimension(s, file, walk.container, array.len, depth, reached);
                 const bytes = try Program.Element.byte.layout().array(len);
-                if (variants) |items| {
-                    const ty = try arena.create(Program.Record.FieldType);
-                    ty.* = .{ .array = .{ .elem = .byte, .len = bytes.size } };
-                    items[seen.count() - 1].resolved = ty;
-                }
+                if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .array = .{ .elem = .byte, .len = bytes.size } });
                 break :blk bytes;
             } else if (record) |ns| blk: {
+                const source_file = s.files.by_path.values()[ns.file];
+                if (source_file.program.data(ns.container).extended.opcode == .enum_decl) {
+                    const e = try s.fileEnum(source_file, ns.container, null);
+                    if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .tag = .{
+                        .file = source_file.path,
+                        .inst = ns.container,
+                        .name = try fileContainerName(source_file, ns.container),
+                        .ty = try e.runtimeTag(),
+                    } });
+                    break :blk integerLayout(s, e.tag);
+                }
                 // Copy the whole union without exposing the record as a scalar payload.
                 only_const_views = false;
                 const storage_layout = try recordStorage(s, ns, null, depth, reached);
                 if (variants) |items| {
                     items[seen.count() - 1].layout_only = storage_layout;
-                    const source = &s.files.by_path.values()[ns.file].program;
+                    const source = &source_file.program;
                     if (namespace.structIndex(&source.zir, ns.container.toRef()) != null and !isPacked(source, ns.container.toRef())) {
                         const value = try source.recordType(ns.container) orelse try valueRecord(s, ns, reached);
                         if (value) |r| {
@@ -49511,11 +49559,7 @@ const PointerLayout = struct {
                 }
                 break :blk storage_layout;
             } else if (try p.optionalPayload(ref)) |opt| blk: {
-                if (variants) |items| {
-                    const ty = try arena.create(Program.Record.FieldType);
-                    ty.* = .{ .optional = opt };
-                    items[seen.count() - 1].resolved = ty;
-                }
+                if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .optional = opt });
                 break :blk try opt.optionalLayout();
             } else (try Program.Scalar.fromElementRef(ref)).layout();
             payload.add(layout, null);
@@ -79544,6 +79588,11 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         const one: OptionalSingle = .{ .ty = variant.ty, .ptr = addr, .local_storage = field.borrows_local };
         return if (variant.optional) .{ .optional_single = one } else one.payload();
     }
+    const target: Program.TypeValue = .{ .ref = tagged.variants[index].ty };
+    if (target.extendedFloat()) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.loadExtended(try s.fieldPtr(field.ptr, pos), target.ref);
+    }
     const payload = try s.variantType(tagged, index);
     if (payload == .vector) {
         if (field.frozen != null) return error.UnsupportedBody;
@@ -85631,7 +85680,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
         }
         const return_guard = p.tree.nodeTag(effect) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(effect).ast.then_expr) == .@"return";
-        const binding = arg_type == null and p.tree.fullVarDecl(effect) != null;
+        const binding = arg_type == null and (p.tree.fullVarDecl(effect) != null or p.tree.nodeTag(effect) == .assign_destructure);
         // A deferred action runs after the break operand. Lower the whole
         // scope, keeping arm-local definitions off the other edge.
         if (arg_type == null and slice == null and fallback.toIndex() != null and error_flow.isCall(p.tag(fallback.toIndex().?))) for (stmts) |stmt| {

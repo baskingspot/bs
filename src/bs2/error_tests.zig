@@ -10404,3 +10404,25 @@ test "local record literals use the same @This alias as the error payload" {
         \\}
     , "run", 42);
 }
+
+test "generic bare error results preserve the declared set when forwarded" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn failure(T: type, n: T) error{Busy, Lost} {
+        \\    if (n == 0) return error.Lost;
+        \\    return error.Busy;
+        \\}
+        \\fn run(n: u8) error{Abort, Busy
+    ;
+    const tail =
+        \\}!void { return failure(u8, n); }
+        \\export fn start() u8 {
+        \\    if (run(0)) return 1 else |e| if (e != error.Lost) return 2;
+        \\    if (run(1)) return 3 else |e| if (e != error.Busy) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ", Lost" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
+}

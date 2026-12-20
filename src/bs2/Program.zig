@@ -1933,6 +1933,12 @@ pub const Record = struct {
             // Sema resolved the storage in the payload's lexical scope.
             // The calling convention can forward it, but has no value codec.
             layout_only: ?Layout = null,
+
+            pub fn resolve(v: *Variant, arena: Allocator, value: FieldType) !void {
+                const ty = try arena.create(FieldType);
+                ty.* = value;
+                v.resolved = ty;
+            }
         };
         captured: bool,
         file: []const u8,
@@ -8422,6 +8428,10 @@ pub const Signature = struct {
             return;
         };
         if (spec.result == .ref) {
+            if (spec.wrapper == .plain) if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl) {
+                sig.result = .{ .bare_error = try ErrorSet.literal(p, i) };
+                return;
+            };
             if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper != .fallible) if (spec.result.ref.toIndex()) |i| if (p.isTupleDecl(i)) {
                 const tuple = try resolver.tupleResult(i, spec.params, sig.instance);
                 sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
@@ -9344,7 +9354,13 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
     }
     if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-    const resolved = try resolver.resolveResult(ref, wrapper);
+    const resolved = resolver.resolveResult(ref, wrapper) catch |err| {
+        // A result slot can use the producer's variant layouts even when a
+        // payload's type expression cannot be interpreted in the caller.
+        if (err == error.UnsupportedUnionType and wrapper == .plain and p.tag(i) == .decl_val)
+            if (try p.taggedResult(ref, resolver)) |tagged| return .{ .tagged = tagged };
+        return err;
+    };
     return resolved;
 }
 

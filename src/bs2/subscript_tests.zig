@@ -7920,3 +7920,24 @@ test "element stores enforce bounds, integer range and ownership" {
     try run(&s, "export fn main() u8 { var x: u8 = 7; const a = [_]u8{x, 5}; x += 1; var b = a; b[1] = 1; return b[0] + a[1]; }", .{ .exited = 12 });
     try run(&s, prefix ++ "var i: usize = 0; i += 4294967296; a[i] = 1; return 0; }", .{ .signal = .ILL });
 }
+
+test "a labeled slice initializer scopes destructured bounds and retains the borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Value = union(enum) { empty, text: []const u8 };
+        \\fn get(input: []const u8, meta: []const u32) Value {
+        \\    return .{ .text = b: {
+        \\        const off, const len = meta[0..2].*;
+    ;
+    const tail =
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const v = get("x(abc", &.{1, 2});
+        \\    return v.text[0] + @as(u8, @intCast(v.text.len));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "break :b input[off..][0..len];" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const local = [_]u8{input[off], 0}; break :b local[0..len];" ++ tail, "start"));
+}
