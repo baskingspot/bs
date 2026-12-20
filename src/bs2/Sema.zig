@@ -1660,7 +1660,7 @@ const Local = union(enum) {
     union_info: Program.UnionInfo,
     enum_info: *const Enum,
     opaque_info: NominalType,
-    enum_values: *const Enum,
+    enum_values: union(enum) { known: *const Enum, runtime_len: usize },
     reflected_ptr: *const ReflectedList,
     enum_mode: std.lang.Type.Enum.Mode,
     field_names: Program.StructFields,
@@ -13059,14 +13059,17 @@ const LayoutQuery = struct {
             }
         };
         if (q.scalar == null and p.tag(i) == .align_of) {
-            if (ref.toIndex()) |idx| if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
-            if (ref.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load) {
-                const field = p.zir.extraData(Inst.Field, p.data(idx).pl_node.payload_index).data;
-                if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child")) {
-                    if (try q.sema.infoOwner(field.lhs)) |info| if (info == .inline_array_type and info.inline_array_type.attrs != null)
-                        return info.inline_array_type.elem.layout().alignment;
+            if (ref.toIndex()) |idx| {
+                if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
+                if (p.tag(idx) == .field_ptr_load) {
+                    const field = p.zir.extraData(Inst.Field, p.data(idx).pl_node.payload_index).data;
+                    if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child")) {
+                        if (try q.sema.infoOwner(field.lhs)) |info| if (info == .inline_array_type and info.inline_array_type.attrs != null)
+                            return info.inline_array_type.elem.layout().alignment;
+                    }
+                    if (q.sema.locals.contains(referenceBase(p, field.lhs))) try q.sema.bindLocal(ref);
                 }
-            };
+            }
             if (try q.sema.findLocal(ref)) |local| {
                 if (local == .function_type) return 1;
                 if (local == .inline_array_type and local.inline_array_type.attrs == null) return local.inline_array_type.elem.layout().alignment;
@@ -25561,8 +25564,19 @@ fn enumDeclarationNote(s: *Sema, ty: *const Enum, message: []const u8) !void {
     }
 }
 
+fn reflectedEnumValue(s: *Sema, value: Local, expected: ?*const Enum) !Local {
+    const path: []const []const u8 = if (value == .enum_mode) &.{ "lang", "Type", "Enum", "Mode" } else &.{ "lang", "Type", "ContainerLayout" };
+    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, path), null);
+    if (ty != .enum_type) return error.TypeMismatch;
+    if (expected) |dest| if (!dest.sameType(ty.enum_type)) return error.TypeMismatch;
+    const tag = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout);
+    const result = expected orelse ty.enum_type;
+    return s.enumConstantValue(result, result.fields.get(tag) orelse return error.MissingMember);
+}
+
 fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
     const n = switch (value) {
+        .enum_mode, .container_layout => return s.reflectedEnumValue(value, ty),
         .tagged_field => return s.enumValue(site, ty, try s.fieldDiscriminant(value)),
         .union_slot, .union_value => blk: {
             const tag = knownTag(value) orelse {
@@ -48224,7 +48238,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .{ .comptime_array = view };
     }
     if (base == .enum_values and (op == .slice_end or op == .slice_length)) {
-        const e = base.enum_values;
+        if (base.enum_values == .runtime_len) return error.RuntimeArgument;
+        const e = base.enum_values.known;
         const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, e.fields.count());
         const values = try s.arena.alloc(Number, end - start);
         for (values, start..) |*value, index| value.* = e.number(index);
@@ -77429,6 +77444,18 @@ const ArgumentBinding = struct {
     generic: *const Program.generic.Signature,
     ordinary: bool,
 
+    fn reflectedArgument(ctx: ArgumentBinding, index: usize, param: Program.generic.Parameter, value: Local) !Program.Argument {
+        // Runtime []const comptime_int carries only its length, even when
+        // bs expands the callee internally.
+        if (value == .enum_values and value.enum_values == .known and ctx.ordinary and !param.is_comptime) {
+            const result = ctx.generic.result;
+            if (result != .ref or !Program.generic.comptimeOnly(ctx.decl.file.program.zir, result.ref)) {
+                return ctx.named.inlineLocal(index, .{ .enum_values = .{ .runtime_len = value.enum_values.known.fields.count() } });
+            }
+        }
+        return ctx.named.inlineLocal(index, value);
+    }
+
     fn typed(ctx: ArgumentBinding, op: *const CallOperand, param: Program.generic.Parameter, depth: u32, call_context: CallContext, returns_names: bool) anyerror!?Program.Argument {
         const s = ctx.named.sema;
         const p = &s.file.program;
@@ -77451,7 +77478,8 @@ const ArgumentBinding = struct {
                 const value = if (op.value) |v| v.* else s.locals.get(try Program.generic.castTarget(p.zir, arg)) orelse return null;
                 const slice = reflectedSlice(value) orelse return null;
                 if (!std.meta.eql(slice, ty.reflected_pointer)) return error.TypeMismatch;
-                return try named.inlineLocal(index, value);
+                const argument = try ctx.reflectedArgument(index, param, value);
+                return argument;
             }
         }
         return if (param.ty == .anyerror_payload) blk: {
@@ -77987,11 +78015,7 @@ const ArgumentBinding = struct {
         const input_value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
         var value = input_value.tableSequence();
         if (value == .enum_mode or value == .container_layout) {
-            const path: []const []const u8 = if (value == .enum_mode) &.{ "lang", "Type", "Enum", "Mode" } else &.{ "lang", "Type", "ContainerLayout" };
-            const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, path), null);
-            if (ty != .enum_type) return error.TypeMismatch;
-            const tag = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout);
-            value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = tag });
+            value = try s.reflectedEnumValue(value, null);
         }
         if (param.ty == .type_of) {
             const slot = param.ty.type_of;
@@ -78008,7 +78032,8 @@ const ArgumentBinding = struct {
             if (ordinary) value.tagged_field.frozen = null;
             return named.inlineLocal(index, value);
         }
-        if (value == .enum_literal or value == .type_info or value == .enum_info or reflectedSlice(value) != null) return named.inlineLocal(index, value);
+        if (reflectedSlice(value) != null) return ctx.reflectedArgument(index, param, value);
+        if (value == .enum_literal or value == .type_info or value == .enum_info) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
         if (value == .anonymous) {
             if (param.is_comptime and value.anonymous.types_only) return named.inlineLocal(index, value);
@@ -84153,7 +84178,7 @@ fn errorNames(s: *Sema, info: Local) !Local {
 const ReflectedList = union(enum) {
     field_names: Program.StructFields,
     name_rows: []const Program.StructFields,
-    enum_values: *const Enum,
+    enum_values: @FieldType(Local, "enum_values"),
     frozen_enums: @FieldType(Local, "frozen_enums"),
     record_fields: @FieldType(Local, "record_fields"),
     reified_fields: @FieldType(Local, "reified_fields"),
@@ -84172,10 +84197,12 @@ const ReflectedList = union(enum) {
     // the nominal types whose metadata produced them.
     fn sameStorage(a: ReflectedList, s: *Sema, b: ReflectedList) !bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return error.TypeMismatch;
+        // A runtime comparison of zero-bit pointers has no address bits.
+        if (a == .enum_values and (a.enum_values == .runtime_len or b.enum_values == .runtime_len)) return true;
         if (a.len() != b.len()) return false;
         for (0..a.len()) |i| switch (a) {
             .field_names => |fields| if (!std.mem.eql(u8, try s.fieldName(fields, i), try s.fieldName(b.field_names, i))) return false,
-            .enum_values => |e| if (e.number(i).order(b.enum_values.number(i)) != .eq) return false,
+            .enum_values => |e| if (e.known.number(i).order(b.enum_values.known.number(i)) != .eq) return false,
             else => unreachable,
         };
         return true;
@@ -84185,7 +84212,7 @@ const ReflectedList = union(enum) {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
             .name_rows => |rows| rows.len,
-            .enum_values => |e| e.fields.count(),
+            .enum_values => |e| if (e == .known) e.known.fields.count() else e.runtime_len,
             .frozen_enums => |e| e.len,
             .record_fields => |r| r.owner.schema().field_names.len,
             .union_fields => |u| u.info.names.len,
@@ -84198,7 +84225,7 @@ const ReflectedList = union(enum) {
         switch (list) {
             .field_names => |fields| return s.fieldNameValue(fields, index),
             .name_rows => |rows| return .{ .field_names = rows[index] },
-            .enum_values => |e| return numberLocal(e.number(index)),
+            .enum_values => |e| return if (e == .known) numberLocal(e.known.number(index)) else error.RuntimeArgument,
             .frozen_enums => |e| {
                 const stride = (Program.Element{ .enumeration = e.ty }).layout().size;
                 var bytes: [8]u8 = @splat(0);
@@ -84327,7 +84354,7 @@ fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
     }
     if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = .{ .labels = ty.fields.keys() } } };
-    if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty };
+    if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = .{ .known = ty } };
     return s.declNames(.{ .file = ty.key.file, .index = ty.key.index }, name);
 }
 

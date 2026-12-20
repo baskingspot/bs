@@ -1167,8 +1167,10 @@ test "generic calls retain the reflected layout enum declaration" {
         \\    if (@TypeOf(x) != std.lang.Type.ContainerLayout) return 1;
         \\    return if (x == .@"extern") 42 else 2;
         \\}
+        \\fn layoutOf(comptime T: type) std.lang.Type.ContainerLayout { return @typeInfo(T).@"struct".layout; }
         \\export fn start() u8 {
         \\    const S = @Struct(.@"extern", null, &.{"n"}, &.{u8}, &.{.{}});
+        \\    if (layoutOf(S) != .@"extern") return 3;
         \\    return layout(@typeInfo(S).@"struct".layout);
         \\}
         },
@@ -9628,7 +9630,28 @@ test "reflected array sentinel survives optional pointer cast and slice reificat
     , "start", 42);
 }
 
-test "reflected enum slices retain their interned pointers through generic calls" {
+test "reflected function child alignment resolves through a field load" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn alignOf(comptime T: type) comptime_int {
+        \\    const p = @typeInfo(T).pointer;
+        \\    return p.attrs.@"align" orelse @alignOf(p.child);
+        \\}
+        \\export fn start() u8 { return alignOf(*const fn() void); }
+    , "start", 1);
+}
+
+test "reflected enum slices cannot load comptime integers at runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.compile(
+        \\fn read(a: anytype) u8 { return a[1]; }
+        \\export fn start() u8 { return read(@typeInfo(enum(u8) { a,b = 7 }).@"enum".field_values); }
+    , "start"));
+}
+
+test "reflected enum slices distinguish runtime pointers from interned constants" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -9638,6 +9661,9 @@ test "reflected enum slices retain their interned pointers through generic calls
         \\fn equal(comptime T: type, a: T, b: T) bool {
         \\    return @typeInfo(@TypeOf(a)).pointer.size == .slice and a.ptr == b.ptr and a.len == b.len;
         \\}
+        \\inline fn ptrEqual(a: anytype, b: anytype) bool { return a.ptr == b.ptr; }
+        \\fn forward(a: anytype, b: anytype) bool { return ptrEqual(a, b); }
+        \\fn known(comptime a: anytype, comptime b: anytype) bool { return a.ptr == b.ptr; }
         \\export fn start() u8 {
         \\    const x = @typeInfo(enum(u8) { a, b = 7 }).@"enum";
         \\    const y = @typeInfo(enum(u8) { a, c = 7 }).@"enum";
@@ -9646,6 +9672,12 @@ test "reflected enum slices retain their interned pointers through generic calls
         \\    if (same(x.field_names, y.field_names)) return 2;
         \\    if (!same(x.field_values, y.field_values)) return 3;
         \\    if (comptime same(x.field_values, z.field_values)) return 4;
+        \\    if (!same(x.field_values, z.field_values)) return 5;
+        \\    if (ptrEqual(x.field_values, z.field_values)) return 6;
+        \\    if (known(x.field_values, z.field_values)) return 7;
+        \\    const one = @typeInfo(enum { only }).@"enum".field_values;
+        \\    if (!forward(x.field_values, one)) return 8;
+        \\    if (same(x.field_values, one)) return 9;
         \\    return 42;
         \\}
     , "start", 42);
