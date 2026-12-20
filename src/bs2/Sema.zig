@@ -11766,7 +11766,13 @@ const LayoutQuery = struct {
             }
             if (alignedSlice(p, i)) return true;
             if (mode == .global) continue;
-            const elem = if (p.tag(i) == .array_type) (try p.arrayType(i.toRef())).elem_type else i.toRef();
+            const elem = if (p.tag(i) == .array_type) blk: {
+                const ty = try p.arrayType(i.toRef());
+                if ((try p.typeOperand(ty.len)).toIndex()) |len| {
+                    if (p.tag(len) == .decl_val or p.tag(len) == .field_ptr_load) return true;
+                }
+                break :blk ty.elem_type;
+            } else i.toRef();
             if (try PointerLayout.siblingCall(p, container, elem) != null) return true;
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl and p.zir.getUnionDecl(i).kind == .auto) return true;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;

@@ -5,6 +5,32 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "sizeOf resolves a computed array bound in the field's namespace across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const config = @import("config.zig");
+        \\const Scale = struct {
+        \\    factor: usize,
+        \\    fn size(self: *const Scale, n: usize) usize { return self.factor * n; }
+        \\};
+        \\const Options = struct { scale: Scale };
+        \\const options = Options{ .scale = .{ .factor = 4 } };
+        \\const Packet = struct {
+        \\    bytes: [len]u8,
+        \\    const count = config.count;
+        \\    const len = options.scale.size(count);
+        \\};
+        \\fn other() usize { return 3; }
+        \\export fn start() usize { return @sizeOf(Packet) + other(); }
+    };
+    var config: Session.Source = .{ .path = "config.zig", .bytes = "pub const count = 4;" };
+    try tests.checkFiles(&s, &.{ root, config }, "start", 19);
+    config.bytes = "pub const count = 7;";
+    try tests.checkFiles(&s, &.{ root, config }, "start", 31);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "a nested record queries its own specialized alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
