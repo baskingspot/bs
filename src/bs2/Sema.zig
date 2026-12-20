@@ -386,8 +386,12 @@ const ScalarPointer = struct {
     }
 
     fn coerce(value: Local, dest: Program.Result.Single) !ScalarPointer {
-        if (value != .scalar_ptr or !std.meta.eql(value.scalar_ptr.ty, dest.child.scalar)) return error.TypeMismatch;
-        var addr = value.scalar_ptr;
+        var addr = switch (value) {
+            .scalar_ptr => value.scalar_ptr,
+            .field_address => value.field_address.voidPointer() orelse return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        };
+        if (!std.meta.eql(addr.ty, dest.child.scalar)) return error.TypeMismatch;
         if (dest.writable and !addr.writable) return error.TypeMismatch;
         if (dest.is_volatile or dest.allow_zero) return error.UnsupportedSignature;
         try checkAlignment(dest.child, addr.alignment, dest.alignment);
@@ -32679,7 +32683,11 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
     const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
-            if (ptr.elem != .address and ptr.elem != .row and ptr.elem != .record and ptr.elem != .packed_record and ptr.elem != .slice and ptr.elem != .enumeration and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            switch (ptr.elem) {
+                .address, .row, .record, .packed_record, .slice, .enumeration => {},
+                .scalar => |ty| if (ty != .integer and (ty != .void_value or ptr.allow_zero)) return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            }
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
@@ -66185,6 +66193,11 @@ const FieldAddress = struct {
         return elem == .scalar and std.meta.eql(a.elem.scalar, elem.scalar);
     }
 
+    fn voidPointer(a: FieldAddress) ?ScalarPointer {
+        if (a.elem != .scalar or a.elem.scalar != .void_value or a.is_volatile or a.allow_zero or a.writer != null) return null;
+        return .{ .ptr = a.ptr, .ty = .void_value, .writable = a.writable, .alignment = a.alignment, .local_storage = a.local or a.borrows_local };
+    }
+
     fn storeVoid(a: FieldAddress, s: *Sema, rhs: Inst.Ref) !void {
         if (!a.writable) return error.TypeMismatch;
         try s.storeScalar(a.ptr, 0, .void_value, rhs, 0);
@@ -70482,6 +70495,9 @@ const ArgumentBinding = struct {
             frame.local.data = true;
             return named.inlineLocal(index, value);
         }
+        if (!param.is_comptime and value == .field_address) if (value.field_address.voidPointer()) |ptr| {
+            value = .{ .scalar_ptr = ptr };
+        };
         if (value == .scalar_ptr or value == .wide_constant_ptr) {
             var borrowed = value;
             if (value == .scalar_ptr and value.scalar_ptr.local_storage) {

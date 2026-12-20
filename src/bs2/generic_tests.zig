@@ -6718,6 +6718,26 @@ test "a factory many-pointer result indexes captured rows by their stride" {
     , "start", 42);
 }
 
+test "a returned many pointer to captured void has zero stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { data: *T };
+        \\        fn base() [*]T { return @ptrFromInt(42); }
+        \\        fn entry() Entry { return .{ .data = &base()[7] }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const p = Table(void).base();
+        \\    const v = Table(void).entry();
+        \\    if (@intFromPtr(v.data) != 42) return 1;
+        \\    return @intFromPtr(p + 3);
+        \\}
+    , "start", 42);
+}
+
 test "a factory field pointing to void occupies an address but stores no payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6728,6 +6748,10 @@ test "a factory field pointing to void occupies an address but stores no payload
         \\        fn entry(p: *void) Entry { return .{ .data = p, .tag = 42 }; }
         \\    };
         \\}
+        \\fn address(p: anytype) usize {
+        \\    if (@typeInfo(@TypeOf(p)).pointer.child != void) return 0;
+        \\    return @intFromPtr(p);
+        \\}
         \\export fn start() u8 {
         \\    var byte: u8 = 7;
         \\    const p: *void = @ptrCast(&byte);
@@ -6735,6 +6759,7 @@ test "a factory field pointing to void occupies an address but stores no payload
         \\    if (@sizeOf(@TypeOf(v)) != 16) return 1;
         \\    v.data.* = {};
         \\    if (byte != 7) return 2;
+        \\    if (address(v.data) != @intFromPtr(p)) return 3;
         \\    return v.tag;
         \\}
     , "start", 42);

@@ -5763,7 +5763,7 @@ pub const Factory = struct {
             .type_arg => |ty| switch (ty) {
                 .pointer => |ptr| .{ .slice = try .fromInfo(ptr) },
                 .array => |array| array.asRow(),
-                else => .{ .scalar = try ty.scalar() },
+                else => .{ .scalar = if (ty.is(.void_type)) .void_value else try ty.scalar() },
             },
             else => error.UnsupportedSignature,
         };
