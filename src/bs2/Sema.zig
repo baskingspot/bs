@@ -39954,6 +39954,10 @@ const PointerLayout = struct {
                 const nested = try PointerLayout.resolve(s, child, 0);
                 ty = .{ .record = try nested.materialize(s, child, mode) };
             }
+            // Anonymous enums need their tag type even when a literal overrides the default.
+            if (mode == .value and ty == .layout_only) if (f.enumeration) |e| {
+                if (e.tag.bits() <= 64) ty = .{ .tag = .{ .file = e.key.file.path, .inst = e.key.index, .ty = e.tag, .name = "" } };
+            };
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
                 if (ty == .optional_error or ty == .optional_storage) if (f.raw.default_body) |body| {
@@ -40012,9 +40016,6 @@ const PointerLayout = struct {
             } else if (f.aligned_bytes) |bytes| {
                 ty = bytes.fieldType();
             } else if (ty == .layout_only) {
-                if (f.enumeration) |e| if (e.tag.bits() <= 64) {
-                    ty = .{ .tag = .{ .file = e.key.file.path, .inst = e.key.index, .ty = e.tag, .name = "" } };
-                };
                 if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {

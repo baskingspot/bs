@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous enum defaults and overrides beside an optional enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { hot, cold };
+        \\const Config = struct {
+        \\    policy: enum { first, middle, last } = .middle,
+        \\    mode: ?Mode = null,
+        \\};
+        \\fn read(c: Config) u8 {
+        \\    if (c.mode != null) return 9;
+        \\    return @backingInt(c.policy);
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .policy = .last }) * 10 + read(.{});
+        \\}
+    , "start", 21);
+}
+
 test "an initially undefined enum field can be assigned later" {
     var s = Session.init(gpa);
     defer s.deinit();
