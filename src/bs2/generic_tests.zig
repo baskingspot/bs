@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method parameter resolves a reified sibling block in its specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Values = blk: {
+        \\            break :blk @Struct(.auto, null, &.{"x"}, &.{T}, &.{.{}});
+        \\        };
+        \\        pub fn read(v: Values) u16 { return v.x; }
+        \\    };
+        \\}
+        \\export fn probe() u16 {
+        \\    const A = Box(u8);
+        \\    const B = Box(u16);
+        \\    return A.read(.{ .x =
+    ;
+    const tail = " }) + B.read(.{ .x = 300 }); }";
+    try tests.checkSource(&s, source ++ "2" ++ tail, "probe", 302);
+    try testing.expectError(error.OutOfRange, s.compile(source ++ "300" ++ tail, "probe"));
+}
+
 test "computed pointer result keeps the selected field type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

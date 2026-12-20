@@ -6422,6 +6422,10 @@ fn memberTypeCall(s: *Sema, file: *const Files.File, scope: Program.Enclosing, d
     const p = &file.program;
     const body = decl.value_body orelse return null;
     const root = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(root) == .block and body.len == 2 and body[0] == root) {
+        try p.checkDecl(decl);
+        return s.computedContainer(.{ .file = file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, root);
+    }
     if (p.tag(root) != .call and p.tag(root) != .field_call) return null;
     try p.checkDecl(decl);
     _ = try p.scalarBody(body);
