@@ -6371,6 +6371,39 @@ test "slice value capture snapshots ordinary union storage" {
     try tests.checkSource(&session, head ++ "Token.Tag" ++ tail, "start", 42);
 }
 
+test "a named tagged union default is checked even when overridden" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Other = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\const Piece = union(enum) {
+        \\    raw: []const u8,
+        \\    decoded: []const u8,
+        \\    pub const fallback:
+    ;
+    const tail =
+        \\};
+        \\const Item = struct { part: Piece = Piece.fallback };
+        \\export fn start() u8 {
+    ;
+    const override =
+        \\    const it: Item = .{ .part = .{ .raw = "abc" } };
+        \\    return it.part.raw[1];
+        \\}
+    ;
+    const omitted =
+        \\    const it: Item = .{};
+        \\    return it.part.decoded[1];
+        \\}
+    ;
+    const valid = head ++ "Piece = .{ .decoded = \"xyz\" };" ++ tail;
+    try tests.checkSource(&session, valid ++ override, "start", 'b');
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "Piece = .{ .decoded = 42 };" ++ tail ++ override, "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "Other = .{ .decoded = \"xyz\" };" ++ tail ++ override, "start"));
+    try tests.checkSource(&session, valid ++ omitted, "start", 'y');
+    try tests.checkSource(&session, head ++ "Piece = .{ .decoded = \"123\" };" ++ tail ++ omitted, "start", '2');
+}
+
 test "inline union field keeps its tag beside a defaulted record field" {
     var session = Session.init(gpa);
     defer session.deinit();

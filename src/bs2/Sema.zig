@@ -37569,6 +37569,34 @@ fn manyDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Fi
     return ptr;
 }
 
+fn namedSliceVariantDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !?struct { index: usize, bytes: []const u8 } {
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
+    const ref = try p.scalarBody(try p.invariantBody(field.default_body.?));
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_val) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file } };
+    const bound = try s.bindConstant(file, try names.readLexical(&p.zir, ref, null, &fields), &walk, null);
+    if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal or bound.field != null or bound.receiver != null) return error.TypeMismatch;
+    const tagged = field.ty.tagged;
+    // A different union can have identical variants and storage.
+    const def = try s.projectionType(bound, &walk);
+    if (!tagged.declaredBy(def.file.path, def.extended() orelse return error.TypeMismatch)) return error.TypeMismatch;
+    var depth: u32 = 0;
+    const initializer = try s.selectedInitializer(bound, &walk, &depth);
+    const owner = &bound.file.program;
+    const literal = try s.readStruct(owner, initializer.toIndex() orelse return error.TypeMismatch);
+    if (literal.fields.len != 1 or owner.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) return error.TypeMismatch;
+    const item = literal.fields[0];
+    const index = try tagged.index(item.name);
+    const str = item.operand.toIndex() orelse return error.TypeMismatch;
+    if (tagged.variants[index].ty != .slice_const_u8_type or owner.tag(str) != .str) return error.TypeMismatch;
+    // Layout replay alone cannot detect edits to the constant's payload.
+    try s.visit(walk.reached.items);
+    return .{ .index = index, .bytes = owner.data(str).str.get(owner.zir) };
+}
+
 fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32) !bool {
     var borrows_local = false;
     var initialized = fields.len;
@@ -37913,6 +37941,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) initialized += 1;
             continue;
         }
+        if (field.default_body != null and !field.fixed and field.ty == .tagged and field.ty.tagged.has_slice) if (try s.namedSliceVariantDefault(record, field)) |value| {
+            if (overridden) continue;
+            const tagged = field.ty.tagged;
+            try s.storeVariantTag(ptr, offset + field.offset, tagged, try s.coerce(.{ .literal = value.index }, byte));
+            try s.writeSliceField(ptr, offset + field.offset + tagged.payloadOffset(), (try s.comptimeBytes(value.bytes)).sequence);
+            initialized += 1;
+            continue;
+        };
         const default = try s.scalarDefault(.{ .layout = layout, .index = @intCast(index), .overridden = overridden });
         if (overridden) continue;
         initialized += 1;
