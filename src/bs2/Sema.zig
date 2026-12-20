@@ -56106,7 +56106,14 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             // A partially filled array can be copied without reading its tail.
             const layout = switch (field.ty) {
                 .optional_records => |a| a.layout,
-                .array_storage => |a| if (a.copy == .unsupported) return error.UnsupportedBody else a.layout,
+                .array_storage => |a| blk: {
+                    if (a.copy == .unsupported) {
+                        // The layout alone cannot exclude borrowed pointers.
+                        try s.requireFrameCheck();
+                        s.retention.stores_descriptor = true;
+                    }
+                    break :blk a.layout;
+                },
                 .array => |a| try a.elem.layout().array(try Program.Array.storageCount(a.len, a.sentinel)),
                 else => unreachable,
             };

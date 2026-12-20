@@ -7646,7 +7646,7 @@ test "array splats resolve a local method's captured record parameter" {
 test "returned array fields splat aligned records with nullable links" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Entry = struct {
         \\    _: void align(64) = {},
         \\    next: ?*Entry,
@@ -7656,12 +7656,45 @@ test "returned array fields splat aligned records with nullable links" {
         \\fn make(n: usize) Pool {
         \\    return .{ .entries = @splat(.{ .next = null, .count = n }), .len = n };
         \\}
+    ;
+    try tests.checkSource(&s, head ++
         \\export fn start() u8 {
         \\    const p = make(14);
         \\    if (p.entries[1].next != null) return 1;
         \\    return @intCast(p.entries[0].count + p.entries[2].count + p.len);
         \\}
     , "start", 42);
+    try tests.checkSource(&s, head ++
+        \\const State = struct { marker: usize, pool: Pool };
+        \\const Context = struct { state: *State };
+        \\fn install(ctx: Context) void { ctx.state.pool = make(14); }
+        \\export fn start() u8 {
+        \\    var state: State = undefined;
+        \\    state.marker = 3;
+        \\    install(.{ .state = &state });
+        \\    if (state.pool.entries[1].next != null) return 1;
+        \\    return @intCast(state.pool.entries[0].count + state.pool.entries[2].count + state.pool.len + state.marker);
+        \\}
+    , "start", 45);
+    const store = head ++
+        \\const Context = struct { state: *State };
+        \\const State = struct { pool: Pool };
+        \\export fn start() usize {
+        \\    var state: State = undefined;
+        \\    install(.{ .state = &state });
+        \\    return state.pool.len;
+        \\}
+        \\fn install(ctx: Context) void {
+        \\    var entry = Entry{ .next = null, .count = 2 };
+        \\    ctx.state.pool = borrow(&entry);
+        \\}
+        \\fn borrow(p: *Entry) Pool {
+    ;
+    try tests.checkSource(&s, store ++ "return make(p.count); }", "start", 2);
+    try testing.expectError(error.UnsupportedBody, s.begin(store ++
+        \\    return .{ .entries = @splat(.{ .next = p, .count = 1 }), .len = p.count };
+        \\}
+    , "start"));
 }
 
 test "record splats copy empty descriptors without reading undefined slices or packed fields" {
