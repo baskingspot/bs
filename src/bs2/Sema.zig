@@ -37921,6 +37921,17 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
     return s.dataAddress(try s.recordTable(p, child, literal, null));
 }
 
+pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usize) !Program.Record.FieldType {
+    if (record.factory != null or record.reified != null) return error.UnsupportedBody;
+    const field = try PointerLayout.recordMember(s, record, index);
+    const child = field.factory orelse return error.UnsupportedBody;
+    // A captured type keeps its nominal identity in the factory. Only the
+    // frozen bytes use the same integer carrier as storeFactoryWord.
+    const factory = child.factory orelse return error.UnsupportedBody;
+    if (factory.nominal == null or child.fields.len != 1 or child.fields[0].ty != .layout_only) return error.UnsupportedBody;
+    return .{ .scalar = try factoryWordScalar(child) };
+}
+
 pub fn comptimeArrayField(s: *Sema, record: *const Program.Record, index: usize) !@FieldType(Program.Record.FieldType, "array") {
     const field = try PointerLayout.recordMember(s, record, index);
     const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
@@ -47663,7 +47674,7 @@ const CapturedRecord = struct {
     }
 };
 
-fn storeFactoryWord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, name: []const u8, call: Inst.Index, argument: []const Inst.Index) !void {
+fn factoryWordScalar(record: *const Program.Record) !Program.Scalar {
     const ty = record.factory.?.args[0].type_arg;
     // The constant writer verifies the constructor and requires null for a captured pointer.
     const scalar: Program.Scalar = if (ty == .single_pointer and ty.single_pointer.optional and !ty.single_pointer.allow_zero)
@@ -47672,6 +47683,11 @@ fn storeFactoryWord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.R
         try ty.scalar();
     if (scalar != .integer or scalar.integer.bits() == 0 or scalar.integer.bits() > 64) return error.UnsupportedBody;
     if (record.fields.len != 1 or record.fields[0].offset != 0 or record.layout.size != scalar.layout().size) return error.UnsupportedBody;
+    return scalar;
+}
+
+fn storeFactoryWord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, name: []const u8, call: Inst.Index, argument: []const Inst.Index) !void {
+    const scalar = try factoryWordScalar(record);
     const bits = try constant_data.factoryWord(s, record, name, call, argument);
     const value = try s.coerce(.{ .literal = bits }, scalar.integer.magnitude());
     _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });

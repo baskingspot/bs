@@ -1192,6 +1192,42 @@ test "factory slice fields accept reflected array elements from another file" {
     }, "start", 42);
 }
 
+test "frozen record fields preserve a specialized enum wrapper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const box = @import("box.zig");
+        \\const Lock = extern struct {
+        \\    state: box.Value(State),
+        \\    const State = enum(u32) { locked, ready = 73 };
+        \\    const init: Lock = .{ .state = .init(.
+    ;
+    const end =
+        \\) };
+        \\};
+        \\export fn start() u8 {
+        \\    const lock = Lock.init;
+        \\    const ptr: *const u32 = @ptrCast(&lock);
+        \\    return @intCast(ptr.*);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "ready" ++ end },
+        .{ .path = "box.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 73);
+    files[0].bytes = root ++ "absent" ++ end;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "factory @TypeOf selects a record constant without losing nominal identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
