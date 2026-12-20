@@ -1713,7 +1713,7 @@ const Snapshot = struct {
         }
     }
 
-    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: enum { resolved, unknown }) ![]const call_borrow.Frame.Summary {
+    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: enum { resolved, methods_only }) ![]const call_borrow.Frame.Summary {
         const Frame = call_borrow.Frame;
         const units = s.units.values();
         const nodes = try scratch.alloc(Frame.Node, units.len);
@@ -1761,7 +1761,7 @@ const Snapshot = struct {
                     const reloc = u.relocations[binding];
                     const target = s.units.getIndex(reloc.target) orelse continue;
                     targets.* = try scratch.dupe(usize, &.{target});
-                } else if ((indirect == .resolved or call.allocator != null) and !uncertain and !callbacks.erased(call.shape)) {
+                } else if ((indirect == .resolved or call.allocator != null or call.receiver_method) and !uncertain and !callbacks.erased(call.shape)) {
                     var choices: std.ArrayList(usize) = .empty;
                     for (taken.keys()) |target| {
                         if (!units[target].retention.auto_callback) continue;
@@ -2032,11 +2032,10 @@ const Snapshot = struct {
             const site = expanded.site;
             if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                 if (!graph.retains(target)) continue;
-                // A helper can reach a callback without passing it the loan.
-                // Assume arbitrary callbacks save all reachable arguments.
-                // A verified Allocator method keeps its contract, including
-                // the effects of every compatible non-library target.
-                if (erased == null) erased = try s.frameProofs(scratch, .unknown);
+                // Recheck every compatible target of a typed receiver or a
+                // verified allocator method. Assume arbitrary callbacks save
+                // every reachable argument.
+                if (erased == null) erased = try s.frameProofs(scratch, .methods_only);
                 const frame = erased.?[i];
                 if (expanded.receiver_only and !frame.unknown and !frame.loan_escapes) continue;
                 if (frame.closed() and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(u.retention.lent_inputs).count() == 0) continue;

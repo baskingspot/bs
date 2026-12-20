@@ -25,6 +25,7 @@ calls: []const Call,
 const Call = struct {
     binding: ?u32,
     shape: ?borrow.Callbacks.Shape,
+    receiver_method: bool,
     start: u32,
     len: u8,
     requires: ?Guard,
@@ -294,7 +295,14 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 const method = if (binding == null) indirect[cb - 1].allocator else null;
                 const allocator = if (method) |op| borrow.Handles.allocatorMethod(f, i, op) else null;
                 const expanded_end = if (expanded) @max(i + 1, repeat_end) else 0;
-                try calls.append(scratch, .{ .binding = binding, .shape = shape, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded_end = expanded_end, .allocator = allocator });
+                const receiver_method = method: {
+                    if (binding != null or !indirect[cb - 1].record_receiver or c.len == 0) break :method false;
+                    const target = f.values[c.target.?].kind;
+                    if (target != .load) break :method false;
+                    const table = f.values[target.load.ptr].kind;
+                    break :method table == .load and table.load.ptr == f.arguments[c.start];
+                };
+                try calls.append(scratch, .{ .binding = binding, .shape = shape, .receiver_method = receiver_method, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded_end = expanded_end, .allocator = allocator });
                 try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);
                 break :blk .{ .op = .call, .dst = i, .src = @intCast(calls.items.len - 1) };
             },

@@ -2388,7 +2388,7 @@ pub const Retention = struct {
 pub const Callbacks = struct {
     pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8, pointers: Inputs, optional_pointers: Inputs = .empty };
     pub const AllocatorMethod = enum { alloc, resize, remap, free };
-    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool, auto: bool, allocator: ?AllocatorMethod };
+    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool, auto: bool, allocator: ?AllocatorMethod, record_receiver: bool = false };
     // A cast can supply any target, but only through the destination
     // prototype. Its word count is not available until call lowering.
     pub const Cast = struct { params: u8, shape: ?Callbacks.Shape, direct: bool };

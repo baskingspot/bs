@@ -75324,6 +75324,11 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (s.query_depth == 0) {
         try s.retention.calls_indirect.append(s.symbols, .{
             .shape = s.callbackShape(sig, frame.layout.count),
+            .record_receiver = blk: {
+                if (sig.count == 0 or !sig.runtime(0) or sig.callbacks.isSet(0) or sig.named_params.isSet(0) or !sig.passing[0].isSingle()) break :blk false;
+                const elem = sig.parameter(0).elem;
+                break :blk elem == .record or (elem == .incomplete and !elem.isOpaque());
+            },
             .guarded = output.borrow.check != null,
             .auto = !sig.c_abi,
             .allocator = callee.allocator,

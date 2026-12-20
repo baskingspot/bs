@@ -12155,6 +12155,47 @@ test "an expanded constructor reads a record borrowing local storage" {
     try tests.checkSource(&s, source ++ "return &reader.prefix; }", "start", 39);
 }
 
+test "an expanded loan rechecks a typed reader callback on replay" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Reader = struct { ops: *const Ops, bytes: [2]u8 };
+        \\const Result = struct { n: u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var reader = Reader{ .ops = &.{ .read = read }, .bytes = .{ 7, 42 } };
+        \\    const result = parse(.{ .ptr = null }, &reader) catch return 1;
+        \\    return result.n;
+        \\}
+        \\inline fn parse(h: Handle, reader: *Reader) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .n = relay(reader) };
+        \\}
+        \\fn relay(r: *Reader) u8 { return r.ops.read(r); }
+    ;
+    const source = head ++
+        \\const Ops = struct { read: *const fn (*Reader) u8 };
+        \\fn read(r: *Reader) u8 { return leaf(r); }
+        \\fn leaf(r: *Reader) u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "return r.bytes[1]; }", "start", 42);
+    const escape = source ++ "saved = @intFromPtr(r); return r.bytes[1]; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "return r.bytes[0]; }", "start", 7);
+    // The expansion reads a body. Only relay and read can be reused.
+    try testing.expectEqual(2, s.committed.?.reused);
+    const erased = head ++
+        \\const Ops = struct { read: *const fn (*anyopaque) u8 };
+        \\fn read(ptr: *anyopaque) u8 { _ = ptr; return 7; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(erased, "start"));
+}
+
 test "an expanded receiver loan distinguishes the callback context from inline storage" {
     const common =
         \\var saved: usize = 0;
