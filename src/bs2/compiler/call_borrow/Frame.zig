@@ -355,7 +355,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         const i: Ref = @intCast(index);
         const next: Step = switch (v.kind) {
             .parameter => |slot| .{ .op = .argument, .dst = i, .src = slot },
-            .alloc => .{ .op = .stack, .dst = i, .src = i },
+            .alloc => |alloc| .{ .op = .stack, .dst = i, .src = i, .bytes = alloc.size },
             .data => .{ .op = .external, .dst = i, .src = 0, .refinement = .data },
             .tls_address, .return_address, .thread_pointer, .error_trace, .syscall => .{ .op = .external, .dst = i, .src = 0 },
             .register_stores => |r| .{ .op = .move, .dst = i, .src = r.ptr },
@@ -1015,6 +1015,7 @@ const Scan = struct {
     copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
 
     const Allocation = struct {
+        size: u32 = 0,
         lent: bool = false,
         scoped_buffer: bool = false,
         arena_use: ?ArenaUse = null,
@@ -1335,6 +1336,13 @@ const Scan = struct {
         var from = source;
         if (from.allocator == .handle) from.allocator = .none;
         if (to.base >= local) {
+            // A matching callback may expect a larger enclosing record.
+            // Don't invent a trailing field that another call can reload.
+            // Zero leaves synthetic allocations unbounded.
+            if (s.current.op == .call and @backingInt(to.offset) < 0x10000) {
+                const size = s.allocations[to.allocation()].size;
+                if (size != 0 and to.offset.residue() >= size) return;
+            }
             if (s.current.refinement == .allocator_handle) from.allocator = .handle;
             const header = if (s.current.refinement == .interior) to.relative else .any;
             if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant, header)) {
@@ -1479,7 +1487,10 @@ const Scan = struct {
             for (f.steps) |step| {
                 s.current = step;
                 switch (step.op) {
-                    .stack => try s.add(step.dst, .{ .base = local + step.src }),
+                    .stack => {
+                        s.allocations[step.src].size = step.bytes;
+                        try s.add(step.dst, .{ .base = local + step.src });
+                    },
                     .external => try s.add(step.dst, .{ .base = outside, .data = step.refinement == .data }),
                     .argument => try s.add(step.dst, .{ .base = step.src }),
                     .move => for (0..s.values[step.src].items.len) |idx| {

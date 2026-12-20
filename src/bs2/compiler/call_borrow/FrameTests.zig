@@ -292,6 +292,32 @@ test "extended arithmetic carries borrowed bits to either result word" {
     }
 }
 
+test "a callback can publish through a trailing field only when the receiver has room" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const noop = try analyze(a, &.{.{ .width = .qword, .kind = .{ .constant = 0 } }}, &.{}, 0);
+    // A callback for a larger owner saves the argument in its trailing
+    // field and publishes that field. Both callbacks have the same ABI.
+    const save = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 8, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 3 } } },
+    }, &.{}, 4);
+    for ([_]u32{ 8, 16 }) |size| {
+        const root = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = size, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 0, 1 }, 2);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{ 1, 2 }}), .init(noop, &.{}), .init(save, &.{}) });
+        try testing.expectEqual(size == 8, summaries[0].closed());
+    }
+}
+
 test "a nested receiver returns only the selected word of the borrowed record" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
