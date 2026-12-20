@@ -30754,6 +30754,8 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     const ns: Files.Namespace = .init(file, ty.inst, ty.name);
                     if (f.value == .array_storage and p.tag(inst) == .field_ptr and obj.record.field_alignment == null)
                         return f.namedArrayField(s, ns, obj.record.ptr, member.offset, obj.record.borrow == .none or obj.record.local_projection, if (obj.record.writable(field.lhs)) base else .none);
+                    if (member.ty == .layout_only and f.raw.type_body.len != 0 and try Program.generic.Callback.factoryPointer(&owner.program.zir, f.raw.type_body[0 .. f.raw.type_body.len - 1], f.raw.ty))
+                        return try s.recordField(obj.record, member, field.lhs, base);
                     if (try s.loadRecordPointer(ns, f.raw.ty, obj.record.ptr, member.offset, obj.record.borrows_local, base)) |value| return value;
                     if (obj.record.field_alignment != null) return null;
                     const elem = try f.embeddedElement(s, owner) orelse return null;
@@ -41402,9 +41404,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     if ((try s.initRecordElement(ptr, offset + field.offset, view, init_field.operand, try s.arena.alloc(aggregate.InitField, view.fields.len), stores, depth + 1)).local) return error.UnsupportedBody;
                     continue;
                 }
-                if (info.factory == null and !info.underaligned and s.namedRecordLocal(init_field.operand)) {
-                    const addr = try s.factoryFieldAddress(record, member_index, init_field.operand);
-                    borrows_local = true;
+                if (info.factory == null and !info.underaligned) {
+                    const addr = if (s.namedRecordLocal(init_field.operand)) blk: {
+                        borrows_local = true;
+                        break :blk try s.factoryFieldAddress(record, member_index, init_field.operand);
+                    } else if (p.tag(initializer) == .field_ptr_load) blk: {
+                        const ty = try s.factoryFieldPointer(record, member_index, .layout);
+                        break :blk try s.borrowedAddress(try s.infer(init_field.operand, depth + 1, null), ty.elem, ty.writable, null);
+                    } else return error.UnsupportedBody;
+                    borrows_local = borrows_local or addr.local;
                     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = addr.ptr } } });
                     continue;
                 }

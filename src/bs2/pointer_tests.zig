@@ -7600,6 +7600,7 @@ test "factory pointer loads and stores check specialization, const and local lif
     const source =
         \\const cells = @import("cell.zig");
         \\const M = struct {{ guard: usize, slot: *cells.Cell({s}) }};
+        \\const N = struct {{ slot: *cells.Cell(u32) }};
         \\fn set(ctx: *anyopaque, value: *{s}cells.Cell(u32)) void {{
         \\    const m: *M = @ptrCast(@alignCast(ctx));
         \\    {s}
@@ -7628,6 +7629,7 @@ test "factory pointer loads and stores check specialization, const and local lif
     defer s.deinit();
     inline for (.{
         .{ "i32", "", "m.slot = value;", error.TypeMismatch },
+        .{ "i32", "", "_ = value; const n: N = .{ .slot = m.slot }; _ = n;", error.TypeMismatch },
         .{ "u32", "const ", "m.slot = value;", error.TypeMismatch },
         .{ "i32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", error.TypeMismatch },
         .{ "u32", "", "m.slot = &cells.Cell(u32){ .raw = value.raw };", error.TypeMismatch },
@@ -7664,12 +7666,25 @@ test "factory pointer loads and stores check specialization, const and local lif
         \\export fn start() u8 {
         \\    var x: cells.Cell(u32) = .init(35);
         \\    const m: M = .{ .guard = 4, .slot = &x };
-        \\    const slot = m.slot;
-        \\    _ = slot.bump(3);
+        \\    const other: M = .{ .slot = m.slot, .guard = 9 };
+        \\    const slot = other.slot;
+        \\    _ = slot.bump(2);
+        \\    _ = m.slot.bump(1);
         \\    return @intCast(x.raw + m.guard);
         \\}
     ;
     try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const cells = @import("cell.zig");
+        \\const M = struct { slot: *cells.Cell(u32) };
+        \\fn leak() M {
+        \\    var x: cells.Cell(u32) = .init(35);
+        \\    const m: M = .{ .slot = &x };
+        \\    return .{ .slot = m.slot };
+        \\}
+        \\export fn start() u8 { _ = leak(); return 0; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "atomic loads of optional pointers rebind named and opaque children across edits" {
