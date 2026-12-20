@@ -12546,7 +12546,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();
         },
-        .error_value, .embed_file, .ptr_cast, .deref, .elem_type, .struct_init_ref, .array_init, .validate_array_init_ty, .coerce_ptr_elem_ty, .splat_op_result_ty, .splat => {
+        .error_value, .embed_file, .ptr_cast, .deref, .elem_type, .struct_init_ref, .array_init, .validate_array_init_ty, .validate_array_init_result_ty, .coerce_ptr_elem_ty, .splat_op_result_ty, .splat => {
             const init = result_ref.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(init) != .struct_init) return error.UnsupportedExpression;
         },

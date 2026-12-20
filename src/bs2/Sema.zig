@@ -16714,7 +16714,9 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 return local;
             }
         };
-        if (s.localOwner() == null) return err;
+        // A sibling other than @This() can alias an imported namespace.
+        // Leave the whole path to bindConstant, as for longer selectors.
+        if (s.localOwner() == null) return null;
         if (p.zir.getDeclaration(member).type_body != null) {
             var target = path;
             target.fields = try s.arena.dupe([]const u8, path.fields);
@@ -16909,8 +16911,12 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             };
             return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
         };
-        if (bound.index == null or (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty)) return null;
+        if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty) return null;
         const literal = try s.readStruct(p, initializer);
+        // Resolve a member's literal type in its declaring scope below,
+        // just like an explicit annotation. Keep its namespace last on the walk.
+        if (bound.owner != null) break :inferred literal.ty;
+        if (bound.index == null) return null;
         const def = try s.packedDefinition(bound.file, literal.ty, walk);
         if (!isPacked(&def.file.program, def.ref)) {
             const inst = def.extended() orelse return null;

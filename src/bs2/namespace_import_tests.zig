@@ -307,6 +307,29 @@ test "reflect a constructor through a record type parameter" {
     , "start", 1);
 }
 
+test "methods read record constants through imported type aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const Counter = struct {
+        \\    const T = @import("units.zig").Unit;
+        \\    fn next(comptime delta: u8) u8 {
+        \\        var value = T.one;
+        \\        value.n[0] += delta;
+        \\        return value.n[0];
+        \\    }
+        \\};
+        \\export fn start() u8 { return Counter.next(1); }
+    ;
+    const head = "pub const Unit = struct { n: [2]u8, pub const one = Unit{ .n = .{ ";
+    inline for (.{ .{ "1", 2 }, .{ "41", 42 } }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "units.zig", .bytes = head ++ edit[0] ++ ", 7 } }; };" },
+        }, "start", edit[1]);
+    }
+}
+
 test "nested methods read lexical constants across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
