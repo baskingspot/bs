@@ -56618,6 +56618,11 @@ const PointerLayout = struct {
             var ref = try s.selectedTypeOperand(file, variant.payload, &walk, depth + 1, p.zir.getUnionDecl(owner).fields_baseline_src_node);
             var record: ?Files.Namespace = null;
             var factory_layout: ?Layout = null;
+            if (ref.toIndex()) |i| if (p.tag(i) == .call) {
+                const body = variant.type_body.?;
+                const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{});
+                factory_layout = try unionFactoryLayout(s, file, owner, call, reached);
+            };
             if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
                 if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref))) |member| {
                     const alias = p.zir.getDeclaration(member);
@@ -56840,6 +56845,35 @@ const PointerLayout = struct {
             field.?.* = .{ .tagged = tagged };
         }
         return .{ .shape = shape, .read_only_bytes = read_only_bytes };
+    }
+
+    fn unionFactoryLayout(s: *Sema, file: *const Files.File, owner: Inst.Index, call: Program.generic.Call, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const p = &file.program;
+        const scope: names.Container = .{ .owner = owner, .scope = .file };
+        const binding = try names.lookup(&p.zir, &p.decls, scope, call.name);
+        if (binding != .file) return error.UnsupportedSignature;
+        const target = file.declaration(binding.file);
+        try p.checkDecl(target.decl);
+        if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
+        const args = try mixedArguments(s, file, scope, p.zir.getUnionDecl(owner).fields_baseline_src_node, call, target, null, null, reached);
+        const info = p.zir.getFnInfo((try p.result(target.decl.value_body.?)).toIndex().?);
+        const index = p.returnedContainer(info, .union_decl) orelse return error.UnsupportedSignature;
+        try checkFactory(&p.zir, index);
+        const factory: Program.Factory = .init(.{ .file = binding.file }, index, info.param_body[0..args.len], args);
+        var decl = try union_decl.read(&p.zir, index);
+        if (decl.tag != .ordinary and decl.tag != .inferred) return error.UnsupportedUnionTag;
+        var payload: Layout.UnionPayload = .{};
+        while (try decl.next()) |variant| {
+            if (variant.value != null) return error.UnsupportedUnionTag;
+            const child = try factory.memberStruct(p, try p.declName(variant.payload)) orelse return error.UnsupportedSignature;
+            try checkFactory(&p.zir, child);
+            var nested: Program.Factory = .init(factory.origin, child, &.{}, &.{});
+            nested.parent = &factory;
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, child, null);
+            payload.add((try factoryFields(s, ns, &nested, reached)).layout, null);
+        }
+        const abi = backend.target(s.files.abi, s.files.cpu);
+        return (try payload.finish(&abi, true, payload.inhabited, null)).layout;
     }
 
     const BoundFactory = struct {
@@ -57334,6 +57368,10 @@ const PointerLayout = struct {
             }
             if (!param.isTypeArgument()) {
                 if (param.ty != .ref) return error.UnsupportedSignature;
+                if (param.ty.ref == .comptime_int_type) {
+                    arg.* = .{ .literal = try p.integer(try p.scalarResult(argument, ref)) };
+                    continue;
+                }
                 const ty = try callee.typeValue(param.ty.ref).scalar();
                 if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
                 var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };

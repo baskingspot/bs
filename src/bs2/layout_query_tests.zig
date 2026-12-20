@@ -5,6 +5,36 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fieldParentPtr accounts for nested union factory captures and checks the child identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const A = struct { pub const width = 11; };
+        \\const B = struct { pub const width = 7; };
+        \\fn Storage(comptime T: type, comptime U: type, comptime skip: comptime_int) type {
+        \\    return union {
+        \\        wide: Wide, narrow: Narrow,
+        \\        const Wide = extern struct { bytes: [T.width - skip]u8 };
+        \\        const Narrow = struct { bytes: [U.width]u8 };
+        \\    };
+        \\}
+        \\const Choice = union(enum) { a: Storage(B, B, 5), b: Storage(A, B, 2) };
+        \\const Leaf = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Parent = struct { choice: Choice, child: Leaf };
+        \\fn offset(child: *Child) usize {
+        \\    const parent: *Parent = @alignCast(@fieldParentPtr("child", child));
+        \\    return @intFromPtr(child) - @intFromPtr(parent);
+        \\}
+        \\export fn start() usize {
+        \\    var storage: [64]u8 = undefined;
+        \\    return offset(@ptrCast(&storage[32]));
+        \\}
+    ;
+    try tests.checkSource(&s, "const Child = Leaf;" ++ body, "start", 11);
+    try testing.expectError(error.TypeMismatch, s.begin("const Child = Other;" ++ body, "start"));
+}
+
 test "an array pointer dimension reads a forwarded factory constant" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -82,6 +82,7 @@ pub const Declaration = struct {
     pub const Field = struct {
         name: []const u8,
         payload: Inst.Ref,
+        type_body: ?[]const Inst.Index,
         value: ?Inst.Ref,
         align_body: ?[]const Inst.Index,
     };
@@ -92,6 +93,7 @@ pub const Declaration = struct {
         return .{
             .name = d.zir.nullTerminatedString(f.name),
             .payload = if (f.type_body) |body| try payloadType(d.zir, d.owner, body) else .void_type,
+            .type_body = f.type_body,
             .value = if (f.value_body) |body| try result(d.zir, d.owner, body, .value) else null,
             .align_body = f.align_body,
         };

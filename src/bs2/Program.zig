@@ -7590,11 +7590,15 @@ pub fn returnedStruct(p: *const Program, index: usize, args: []const Argument) !
 }
 
 pub fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
+    return p.returnedContainer(info, .struct_decl);
+}
+
+pub fn returnedContainer(p: *const Program, info: Zir.FnInfo, comptime kind: Inst.Extended) ?Inst.Index {
     const b = info.body;
     if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 5 or p.tag(b[0]) != .dbg_stmt or
         p.tag(b[2]) != .restore_err_ret_index_unconditional or p.tag(b[3]) != .dbg_stmt or
         p.tag(b[4]) != .ret_node or p.data(b[4]).un_node.operand != b[1].toRef() or
-        p.tag(b[1]) != .extended or p.data(b[1]).extended.opcode != .struct_decl) return null;
+        p.tag(b[1]) != .extended or p.data(b[1]).extended.opcode != kind) return null;
     return b[1];
 }
 
