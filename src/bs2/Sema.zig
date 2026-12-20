@@ -13657,7 +13657,8 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
             const ty = try p.typeOperand(cast.dest_type);
             if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
                 if (s.caller.context(s.symbols)) |c| {
-                    if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), null) != null) return;
+                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                    if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), &params) != null) return;
                 } else if (try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty)) |owner| {
                     try s.validateExternFields(s.file, owner);
                 }
@@ -42833,6 +42834,13 @@ const PointerLayout = struct {
             return .init(.{ .file = target.index }, target.owner, target.params, try s.evaluation.symbols.dupe(Program.Argument, &.{ arg, .null_enum }));
         }
 
+        fn sliceArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Program.Argument {
+            if (body.len != 2 or body[0].toRef() != ref or p.tag(body[0]) != .ptr_type) return null;
+            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+            if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
+            return .{ .type_arg = .{ .pointer = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) } };
+        }
+
         fn elementType(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Files.MemberType {
             const p = &file.program;
             const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
@@ -42980,7 +42988,8 @@ const PointerLayout = struct {
     fn layoutFactory(named: NamedParams, index: usize, instance: []const Program.Argument) anyerror!Program.Factory {
         const callee = &named.file.program;
         const factory = try callee.returnedStruct(index, instance) orelse (try expandFactory(named, index, instance, .layout_factory)).layout_factory.*;
-        try checkFactory(&callee.zir, factory.owner);
+        // A forwarded call may already have run the returned namespace's comptime blocks.
+        if (factory.scope != .checked) try checkFactory(&callee.zir, factory.owner);
         return factory;
     }
 
@@ -43161,10 +43170,8 @@ const PointerLayout = struct {
                 arg.* = binding.value;
                 continue;
             };
-            if (argument.len == 2 and argument[0].toRef() == ref and p.tag(argument[0]) == .ptr_type) {
-                const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
-                if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
-                arg.* = .{ .type_arg = .{ .pointer = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) } };
+            if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
+                arg.* = slice;
                 continue;
             }
             const ty = try BoundFactory.elementType(argument, s, file, scope, call.inst, reached);
@@ -43305,6 +43312,10 @@ const PointerLayout = struct {
         for (&args, 0..) |*arg, pos| {
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
+            if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
+                arg.* = slice;
+                continue;
+            }
             if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
                 if ((destination == null and output != .local) or argument.len < 3 or argument[argument.len - 2] != idx) return error.UnsupportedSignature;
                 const child = p.data(idx).un_node.operand;
@@ -64542,6 +64553,11 @@ fn factoryUnionArg(local: Local) !Program.Argument {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
+        // File and instruction identify a declaration only if it closes over no locals.
+        .inline_struct => |fields| {
+            if (fields != .declared) return error.UnsupportedSignature;
+            if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
+        },
         .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
@@ -65064,7 +65080,8 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 try parent.instantiate(s.symbols, factory.args);
                 factory.origin.local.prefix = parent.symbol;
             }
-            e.* = try s.factoryScope(decl.file, factory);
+            // Namespace checks append dependencies to the active expansion's output.
+            e.* = try child.factoryScope(decl.file, factory);
             break :blk .{ .factory = e };
         };
         // Resolve the pointee while the callee's type parameters are bound.

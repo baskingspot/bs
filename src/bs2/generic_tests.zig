@@ -1513,12 +1513,11 @@ test "factory specializations distinguish nested records with the same leaf name
     try tests.checkSource(&s, source ++ "u32 }; };", "start", 20);
 }
 
-test "a direct table field keeps a named struct argument and its checks" {
+test "a direct table field keeps forwarded type arguments and their checks" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const root =
+    const probe =
         \\const tables = @import("tables.zig");
-        \\const Cache = struct { table: tables.auto(u64, Entry), version: u16 };
         \\fn offset(bytes: []u8) usize {
         \\    const p: *Cache = @ptrCast(@alignCast(bytes));
         \\    return @intFromPtr(&p.version) - @intFromPtr(p);
@@ -1528,6 +1527,7 @@ test "a direct table field keeps a named struct argument and its checks" {
         \\    return offset(&buf);
         \\}
     ;
+    const root = probe ++ "const Cache = struct { table: tables.auto(u64, Entry), version: u16 };";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = root ++ "const Entry = struct { line: u32 };" },
         .{ .path = "tables.zig", .bytes =
@@ -1537,6 +1537,24 @@ test "a direct table field keeps a named struct argument and its checks" {
         },
     };
     try tests.checkFiles(&s, &files, "start", 16);
+    files[1].bytes =
+        \\pub fn auto(comptime K: type, comptime V: type) type {
+        \\    return custom(K, V, 80);
+        \\}
+        \\fn custom(comptime K: type, comptime V: type, comptime limit: u64) type {
+        \\    if (limit >= 100) @compileError("bad limit");
+        \\    return struct {
+        \\        key: K, value: V,
+        \\        const Pair = struct { k: K, v: V };
+        \\        comptime { _ = @as(Pair, undefined); }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[0].bytes = probe ++ "const Cache = struct { table: tables.auto(u32, []const u8), version: u16 };";
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[0].bytes = root ++ "const Entry = struct { line: u64, column: u64 };";
+    try tests.checkFiles(&s, &files, "start", 24);
     files[0].bytes = root ++ "const Entry = struct { line: u32, comptime { @compileError(\"bad entry\"); } };";
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
