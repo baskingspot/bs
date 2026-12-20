@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "target builtins are checked only in reached bodies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const helper = "fn grow() void { _ = @wasmMemoryGrow(0, 1); }\n";
+    const start = "export fn start() u8 { return 42; }";
+    try tests.checkSource(&s, helper ++ start, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(helper ++ "export fn start() u8 { grow(); return 42; }", "start"));
+    try testing.expectEqualStrings("builtin @wasmMemoryGrow is available when targeting WebAssembly; targeted CPU architecture is x86_64", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(22, s.diagnostic.?.location.column);
+
+    const branch = "export fn start() usize { return if (enabled) @wasmMemorySize(0) else 42; }";
+    try tests.checkSource(&s, "const enabled = false;" ++ branch, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const enabled = true;" ++ branch, "start"));
+    try testing.expectEqualStrings("builtin @wasmMemorySize is available when targeting WebAssembly; targeted CPU architecture is x86_64", s.diagnostic.?.reason.lowering);
+
+    try testing.expectError(error.TypeMismatch, s.begin("comptime { _ = @SpirvType(.{ .runtime_array = u32 }); }\n" ++ start, "start"));
+    try testing.expectEqualStrings("builtin @SpirvType is only available when targeting SPIR-V; targeted CPU architecture is x86_64", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(16, s.diagnostic.?.location.column);
+}
+
 test "subset diagnostics keep declaration order and distinguish anyerror from inferred sets" {
     var s = Session.init(gpa);
     defer s.deinit();

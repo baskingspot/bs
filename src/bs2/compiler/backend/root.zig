@@ -16,6 +16,24 @@ const os: std.Target.Os.Tag = .linux;
 pub const baseline = std.Target.x86.cpu.x86_64.toCpu(arch);
 pub const v2 = std.Target.x86.cpu.x86_64_v2.toCpu(arch);
 
+pub fn builtinRestriction(cpu_arch: std.Target.Cpu.Arch, opcode: Inst.Extended) ?[]const u8 {
+    return switch (opcode) {
+        .reify_spirv_type => if (cpu_arch.isSpirv()) null else "builtin @SpirvType is only available when targeting SPIR-V",
+        .wasm_memory_size => if (cpu_arch.isWasm()) null else "builtin @wasmMemorySize is available when targeting WebAssembly",
+        .wasm_memory_grow => if (cpu_arch.isWasm()) null else "builtin @wasmMemoryGrow is available when targeting WebAssembly",
+        else => null,
+    };
+}
+
+test "target builtin restrictions follow the architecture family" {
+    for (std.enums.values(std.Target.Cpu.Arch)) |a| {
+        try testing.expectEqual(a == .spirv32 or a == .spirv64, builtinRestriction(a, .reify_spirv_type) == null);
+        try testing.expectEqual(a == .wasm32 or a == .wasm64, builtinRestriction(a, .wasm_memory_size) == null);
+        try testing.expectEqual(a == .wasm32 or a == .wasm64, builtinRestriction(a, .wasm_memory_grow) == null);
+        try testing.expect(builtinRestriction(a, .breakpoint) == null);
+    }
+}
+
 pub fn target(abi: std.Target.Abi, cpu: *const std.Target.Cpu) std.Target {
     const system = os.defaultVersionRange(arch, abi);
     return .{ .cpu = cpu.*, .os = system, .abi = abi, .ofmt = .default(os, arch) };

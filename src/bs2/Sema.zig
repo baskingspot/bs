@@ -3217,6 +3217,19 @@ fn flattenBlocks(s: *Sema, nodes: []const Ast.Node.Index, flat: *std.ArrayList(A
     return true;
 }
 
+fn checkTargetBuiltin(s: *Sema, ext: Inst.Extended.InstData) !void {
+    const arch = s.files.cpu.arch;
+    const restriction = backend.builtinRestriction(arch, ext.opcode) orelse return;
+    const zir = &s.file.program.zir;
+    const node = switch (ext.opcode) {
+        .reify_spirv_type => zir.extraData(Inst.ReifySpirvType, ext.operand).data.node,
+        .wasm_memory_size => zir.extraData(Inst.UnNode, ext.operand).data.node.toAbsolute(s.baseline),
+        .wasm_memory_grow => zir.extraData(Inst.BinNode, ext.operand).data.node.toAbsolute(s.baseline),
+        else => unreachable,
+    };
+    return s.typeDiagnostic(node, "{s}; targeted CPU architecture is {t}", .{ restriction, arch }, &.{});
+}
+
 fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
     var flat: std.ArrayList(Ast.Node.Index) = .empty;
     const statements = if (try s.flattenBlocks(nodes, &flat, depth)) flat.items else nodes;
@@ -3255,7 +3268,11 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 return true;
             },
             .call, .field_call, .builtin_call => if (!p.callStatement(i)) continue,
-            .extended => if (p.data(i).extended.opcode != .breakpoint) continue,
+            .extended => {
+                const ext = p.data(i).extended;
+                try s.checkTargetBuiltin(ext);
+                if (ext.opcode != .breakpoint) continue;
+            },
             .validate_destructure, .@"export", .trap, .panic => {},
             .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove, .atomic_store => {},
             else => continue,
@@ -7326,6 +7343,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .extended => {
                 const ext = p.data(inst).extended;
+                try s.checkTargetBuiltin(ext);
                 if (ext.opcode == .breakpoint and s.evaluation.depth != 0) {
                     try s.blockFailure(inst);
                     return true;
@@ -72762,6 +72780,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .extended => {
             const ext = d.extended;
+            try s.checkTargetBuiltin(ext);
             if (ext.opcode == .c_va_arg) return s.integerOperand(ref, try s.vaArg(i));
             if (ext.opcode == .field_parent_ptr) return s.integerOperand(ref, try s.fieldParentPtr(i, depth));
             if (ext.opcode == .int_from_error) {
