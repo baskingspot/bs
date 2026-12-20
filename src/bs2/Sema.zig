@@ -86433,6 +86433,14 @@ fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.Unio
         const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
         const field = fields.get(name).?;
         if (field == initial) continue;
+        // Each spelling of a slice can have its own ptr_type instruction.
+        if (try pointer.decode(&owner.zir, initial)) |ptr| {
+            if (ptr.passing.isSlice()) {
+                const other = try pointer.decode(&owner.zir, field) orelse return error.TypeMismatch;
+                if (!std.meta.eql(ptr, other)) return error.TypeMismatch;
+                continue;
+            }
+        }
         if (value != .integer and value != .pointer) return error.UnsupportedUnionType;
         // Equally wide C and Zig integers keep the first label's identity.
         const current = peer orelse try owner.typeValue(initial).integer();

@@ -2940,6 +2940,26 @@ test "returned switch on an imported union pointer binds value and const pointer
     try tests.checkFiles(&s, &files, "start", 20318);
 }
 
+test "grouped union switch captures a common slice payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn empty(u: U) bool {
+        \\    return switch (u) { .raw, .encoded => |bytes| bytes.len == 0 };
+        \\}
+    ;
+    try tests.checkSource(&s, "const U = union(enum) { raw: []const u8, encoded: []const u8 };" ++ body ++
+        \\export fn start() u8 {
+        \\    if (empty(.{ .raw = "a" })) return 1;
+        \\    if (!empty(.{ .encoded = "" })) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const U = union(enum) { raw: []const u8, encoded: []const u16 };" ++ body ++
+        \\export fn start() u8 { return @intFromBool(empty(.{ .raw = "a" })); }
+    , "start"));
+}
+
 test "a union pointer switch preserves the captured byte slice's sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
