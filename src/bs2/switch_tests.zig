@@ -8,6 +8,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union switch arm yields a record from a catch switch or returns its mapped error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = union(enum) { file: File, dir: File };
+        \\const Stat = struct { x: u8, y: u32 };
+        \\const File = struct {
+        \\    n: u8,
+        \\    fn stat(f: File) error{Canceled, Bad}!Stat {
+        \\        if (f.n == 0) return error.Bad;
+        \\        if (f.n == 1) return error.Canceled;
+        \\        return .{ .x = f.n, .y = 20 };
+        \\    }
+        \\};
+        \\fn check(h: Handle) error{Canceled, Fail}!u8 {
+        \\    const v = switch (h) {
+        \\        .file => |f| f.stat() catch |err| switch (err) { error.Canceled => |e| return e, else => return error.Fail },
+        \\        .dir => |d| d.stat() catch |err| switch (err) { error.Canceled => |e| return e, else => return error.Fail },
+        \\    };
+        \\    return v.x + @as(u8, @intCast(v.y));
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    return check(h) catch |err| switch (err) { error.Canceled => 4, error.Fail => 6 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.{ .file = .{ .n = 0 } }) != 6) return 1;
+        \\    if (run(.{ .dir = .{ .n = 1 } }) != 4) return 2;
+        \\    return run(.{ .file = .{ .n = 22 } });
+        \\}
+    , "start", 42);
+}
+
 test "switch captures an inferred optional record pointer from calls and null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
