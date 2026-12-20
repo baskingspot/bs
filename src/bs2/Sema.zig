@@ -70739,8 +70739,8 @@ const ArgumentBinding = struct {
                 // reconstruct elements from untyped storage.
                 if (seq.elem == .record and seq.elem.record.hasBorrow(.any) and seq.local_storage) return error.UnsupportedBody;
                 if (seq.elem == .union_storage) {
-                    const tagged = seq.elem.union_storage.tagged orelse return error.UnsupportedSignature;
-                    if (tagged.mayBorrowPointer() or seq.local_storage) return error.UnsupportedBody;
+                    if (seq.elem.union_storage.tagged == null) return error.UnsupportedSignature;
+                    if (seq.local_storage) return error.UnsupportedBody;
                 }
                 const slice = try s.arena.create(Program.Result.Slice);
                 slice.* = try seq.sliceType(s);

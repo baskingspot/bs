@@ -2730,9 +2730,11 @@ test "a recursive tagged union follows its list factory's layout across edits" {
     files[0].bytes =
         \\const Value = @import("tree.zig").Value;
         \\var words = [_]u64{ 17, 0, 0, 0, 0, 0, 0, 1 };
+        \\fn stride(items: anytype) usize { return @sizeOf(@TypeOf(items[0])); }
         \\export fn start() u64 {
         \\    const bytes: []u8 = @ptrCast(&words);
         \\    const ptr: []Value = @ptrCast(@alignCast(bytes));
+        \\    if (stride(ptr) != 32) return 1;
         \\    @memcpy(ptr[1..2], ptr[0..1]);
         \\    return ptr[1].number;
         \\}
