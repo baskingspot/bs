@@ -335,7 +335,7 @@ fn checkAttributes(p: *const Program, decl: Decl) !void {
     if (decl.align_body == null and decl.linksection_body == null) return;
     if (decl.linkage == .@"extern" or (decl.is_threadlocal and decl.linksection_body != null)) return error.UnsupportedDeclaration;
     // Sema evaluates the alignment in the array's declaring namespace.
-    if (decl.linksection_body == null and try p.splatArray(decl)) return;
+    if (decl.linksection_body == null and try p.staticArray(decl)) return;
     if (!p.isFunctionDecl(decl) and !(decl.kind == .@"const" and decl.linksection_body == null and p.selfInitializer(decl))) {
         const ty = decl.type_body orelse return error.UnsupportedDeclaration;
         if (ty.len == 1) {
@@ -4152,12 +4152,12 @@ fn arrayCallee(p: *const Program, callee: Inst.Ref, scope: ?names.Container) boo
     return p.returnsArray(target);
 }
 
-pub fn splatArray(p: *const Program, decl: Decl) !bool {
+pub fn staticArray(p: *const Program, decl: Decl) !bool {
     if (decl.kind != .@"var" or decl.linkage != .normal) return false;
     const ty = (try p.result(decl.type_body orelse return false)).toIndex() orelse return false;
     if (p.tag(ty) != .array_type) return false;
-    const value = (try p.result(decl.value_body orelse return false)).toIndex() orelse return false;
-    return p.tag(value) == .splat;
+    const value = try p.result(decl.value_body orelse return false);
+    return value == .undef or p.tag(value.toIndex() orelse return false) == .splat;
 }
 
 pub fn constantArray(p: *const Program, decl: Decl) !?struct { init: aggregate.ArrayInit, pointer: bool } {

@@ -7154,7 +7154,7 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
             const array = try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
             return array;
         }
-        if (scope != .local and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.splatArray(decl))) return null;
+        if (scope != .local and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.staticArray(decl))) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
         const int = spec.elem.scalar.integer;
         const value = try p.integer(p.splatOperand(p.storeOperands(splat).rhs));
@@ -7413,7 +7413,25 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         }
         const spec = try query.arraySpec(ty);
         if (spec.sentinel != null) return error.UnsupportedSignature;
-        const array: Program.Array = .{ .elem = spec.elem, .storage = .{ .uninitialized = std.math.cast(u32, spec.len) orelse return error.Overflow }, .sentinel = null };
+        const alignment = if (decl.align_body) |steps| explicit: {
+            const a = try p.closedAlignment(steps) orelse resolve: {
+                const ref = try p.typeOperand(try p.scalarBody(steps));
+                const value = try s.scalarExpr(bound.file, ref, &walk, 0, decl.src_node);
+                break :resolve switch (value) {
+                    .integer => |n| Program.Alignment.resolve(n.number),
+                    .boolean => Program.Alignment{ .invalid = .{ .found_bool = .{ .bits = 29 } } },
+                    else => return error.TypeMismatch,
+                };
+            };
+            if (a == .invalid) return s.alignmentFailure(bound.file, p.tree.fullVarDecl(decl.src_node).?.ast.align_node.unwrap().?, a.invalid);
+            break :explicit a.valid;
+        } else null;
+        const array: Program.Array = .{
+            .elem = spec.elem,
+            .storage = .{ .uninitialized = std.math.cast(u32, spec.len) orelse return error.Overflow },
+            .sentinel = null,
+            .alignment = alignment,
+        };
         if (s.evaluations.items.len != before) try s.arrays.put(s.arena, key, array);
         break :blk array;
     } else if (scope == .lexical and owner == null) try s.projectedArray(bound) else null;

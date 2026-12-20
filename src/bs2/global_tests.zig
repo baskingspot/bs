@@ -2475,6 +2475,40 @@ test "nested functions check the whole address space before runtime and comptime
     }
 }
 
+test "undefined global arrays retain storage and follow imported alignment edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("cfg.zig");
+        \\var data: [7]u8 align(cfg.unit) = undefined;
+        \\fn get() []align(32) u8 { return &data; }
+        \\fn put(n: u8) void { get()[1] = n; }
+        \\export fn start() u8 {
+        \\    put(42);
+        \\    const buf = get();
+        \\    if (@intFromPtr(buf.ptr) % 32 != 0) return 1;
+        \\    return buf[1];
+        \\}
+        },
+        .{ .path = "cfg.zig", .bytes = "pub const unit: usize = 64;" },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&files, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectEqual(64, s.committed.?.data.get("root.zig:data").?.alignment);
+    files[1].bytes = "pub const unit: usize = 16;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    inline for (.{ "0", "3", "-1", "536870912", "true" }) |invalid| {
+        files[1].bytes = "pub const unit = " ++ invalid ++ ";";
+        try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    }
+    files[1].bytes = "pub const unit: usize = 32;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(32, s.committed.?.data.get("root.zig:data").?.alignment);
+}
+
 test "a global array length follows edits to the recursive comptime callee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
