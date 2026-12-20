@@ -1305,9 +1305,9 @@ const Reader = struct {
                 };
             }
         }
-        // AstGen appends a coerced void break even when a final if returns
-        // on both edges. Sema must lower the statements and prove no fallthrough.
-        if (r.mode == .catch_return and source == .void_value and body.len >= 4) {
+        // AstGen appends a coerced void break even when every branch of a
+        // final if or switch returns or continues. Sema proves no fallthrough.
+        if ((r.mode == .catch_return or r.mode == .catch_loop) and source == .void_value and body.len >= 4) {
             const check = body[body.len - 4];
             const restore = r.zir.instructions.get(@backingInt(body[body.len - 2]));
             if (r.zir.instructions.items(.tag)[@backingInt(check)] == .ensure_result_used and
@@ -1981,6 +1981,28 @@ test "catch switch partitions private codes before choosing a default" {
     try testing.expect(plan.select(2).?.terminal_statements);
     try testing.expectEqualStrings("C", plan.select(1).?.forwarded_error.?);
     try testing.expectError(error.UnsupportedExpression, decodeCases(a, retry.zir, retry.index, 3, labels, .{ .catch_record = null }));
+
+    const nested = try Fixture.init(a,
+        \\fn get() error{A,B,C}!u8 { return error.B; }
+        \\fn log() void {}
+        \\fn f(n: u8) !u8 {
+        \\    while (true) {
+        \\        return get() catch |e| switch (e) {
+        \\            error.A => continue,
+        \\            error.B => { log(); switch (n) { 0 => return 1, else => continue } },
+        \\            error.C => 9,
+        \\        };
+        \\    }
+        \\}
+    );
+    const loop = nested.zir.getSwitchBlock(nested.index);
+    const again = nested.zir.bodySlice(loop.end, loop.prong_infos[0].body_len);
+    const jump = try nested.expectOp(again[again.len - 1].toRef(), .@"break");
+    const target = nested.zir.extraData(Inst.Break, jump.@"break".payload_index).data.block_inst;
+    const handler = try decodeCases(a, nested.zir, nested.index, 3, labels, .{ .catch_loop = .{ .exit = null, .step = target } });
+    try testing.expect(handler.select(3).?.terminal_statements);
+    _ = try nested.expectOp(handler.select(3).?.result, .ensure_result_used);
+    try testing.expect(!handler.select(1).?.terminal_statements);
 
     const grouped = try Fixture.init(a,
         \\fn f(e: error{C,A,B,D}) void {
