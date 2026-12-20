@@ -2416,6 +2416,22 @@ test "array element initialization writes an empty slice default and rechecks it
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a slice of named records gets an empty slice default at the call site" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u64 };
+        \\const Options = struct { items: []const Item = &.{}, code: u8 };
+        \\fn read(options: Options) u8 {
+        \\    if (@intFromPtr(options.items.ptr) == 0) return 1;
+        \\    return options.code + @as(u8, @intCast(options.items.len));
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .code = 42 });
+        \\}
+    , "start", 42);
+}
+
 test "borrowed slice projections read the live descriptor even with a default" {
     const head =
         \\const U = union(enum) { a: u8, b: u8 };

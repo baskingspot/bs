@@ -43027,6 +43027,15 @@ fn writeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, seq: Sequence) !void {
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + 8, .value = seq.len } } });
 }
 
+fn writeEmptySliceField(s: *Sema, ptr: ir.Ref, offset: u32, slice: @FieldType(Program.Record.FieldType, "slice")) !void {
+    try s.writeSliceField(ptr, offset, .{
+        .elem = slice.elem,
+        .array = false,
+        .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(slice.elem, slice.alignment)) }),
+        .len = try s.coerce(.{ .literal = 0 }, usize_type),
+    });
+}
+
 fn callbackDefault(s: *Sema, layout: u32, field: Program.Record.Field) !Binding {
     const record = s.reads.items[layout].fact.record;
     const cb = field.ty.callback.known;
@@ -44808,6 +44817,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden and info.value == .slice) continue;
             const owner = &s.files.by_path.get(record.file).?.program;
             const body = field.default_body orelse return error.UnsupportedBody;
+            // Resolve the element only at construction. A signature can name
+            // a slice of the record currently being laid out.
+            if (try owner.emptyReference(body)) if (try info.recordSlice(s, record)) |ty| {
+                if (overridden) continue;
+                try s.writeEmptySliceField(ptr, offset + field.offset, ty.slice);
+                initialized += 1;
+                continue;
+            };
             if (info.tagged_union) |u| {
                 if (body.len != 4 or owner.tag(body[0]) != .validate_struct_init_result_ty or owner.tag(body[1]) != .struct_init_field_type or
                     owner.tag(body[2]) != .struct_init or try owner.result(body) != body[2].toRef()) return error.UnsupportedBody;
@@ -45198,13 +45215,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         }
         if (field.empty_slice_default) {
             if (overridden) continue;
-            const slice = field.ty.slice;
-            try s.writeSliceField(ptr, offset + field.offset, .{
-                .elem = slice.elem,
-                .array = false,
-                .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(alignmentBytes(slice.elem, slice.alignment)) }),
-                .len = try s.coerce(.{ .literal = 0 }, usize_type),
-            });
+            const ty = try s.fieldValueType(record, field.ty, .init);
+            if (ty != .slice) return error.UnsupportedBody;
+            try s.writeEmptySliceField(ptr, offset + field.offset, ty.slice);
             initialized += 1;
             continue;
         }
@@ -51343,6 +51356,9 @@ const PointerLayout = struct {
                     .slice => |slice| if (slice.optional and !try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
+                    .record_slice => if (!try p.emptyReference(body)) {
+                        ty = .layout_only;
+                    },
                     .sentinel_slice => if (!optionalSentinelBytes(ty) or !try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
@@ -51413,8 +51429,7 @@ const PointerLayout = struct {
             // A union payload can be initialized through the global layout
             // and copied into a slot through the value layout.
             const empty_slice_default = if (f.raw.default_body) |body|
-                ty == .slice and !ty.slice.optional and body.len == 3 and p.tag(body[0]) == .validate_ref_ty and
-                    p.tag(body[1]) == .struct_init_empty_ref_result and try p.result(body) == body[1].toRef()
+                (ty == .record_slice or (ty == .slice and !ty.slice.optional)) and try p.emptyReference(body)
             else
                 false;
             field.* = .{
