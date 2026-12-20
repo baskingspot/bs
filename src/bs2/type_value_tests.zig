@@ -11,6 +11,22 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method indexes a captured integer array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Shelf(comptime n: u8) type {
+        \\    const labels = [_]u5{ 3, 2, 1, 4 };
+        \\    return struct {
+        \\        pub const length = n;
+        \\        pub fn label(index: usize) u5 { return labels[index]; }
+        \\    };
+        \\}
+        \\const A = Shelf(12);
+        \\export fn start() u8 { return A.length + A.label(3); }
+    , "start", 16);
+}
+
 test "factory record field captures a locally specialized type" {
     var s = Session.init(gpa);
     defer s.deinit();

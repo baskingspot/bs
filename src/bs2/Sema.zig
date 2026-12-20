@@ -43037,6 +43037,8 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
     };
     const array = try query.array(literal, declared, node);
     if (referenced or array.elem == .address) return s.immutableArray(array, depth);
+    if (s.type_result and array.elem == .scalar and array.elem.scalar == .integer and array.sentinel == null)
+        return s.immutableArray(array, depth);
     var value = try s.initArray(array, null, depth);
     if (array.elem == .scalar and (array.elem.scalar == .integer or array.elem.scalar == .boolean) and array.elem.layout().size != 0 and array.elem.layout().size <= 8)
         value.sequence.initializer = i;
