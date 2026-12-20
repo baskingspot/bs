@@ -24475,7 +24475,7 @@ const SetWalk = struct {
                 var fields: [names.max_fields][]const u8 = undefined;
                 if (steps.len == 1 and ref == params[0].inst.toRef()) {
                     if (arg != .named) return error.TypeMismatch;
-                    try w.visit(builder, &owner.program, arg.named);
+                    try w.visit(builder, &owner.program, null, arg.named);
                 } else if (steps.len == 2 and p.tag(steps[0]) == .field_ptr_load and ref == steps[0].toRef()) {
                     const field = p.zir.extraData(Inst.Field, p.data(steps[0]).pl_node.payload_index).data;
                     const base = field.lhs.toIndex() orelse return error.UnsupportedSignature;
@@ -24501,18 +24501,18 @@ const SetWalk = struct {
                     if (member.file != bound.file and !member.decl.is_pub) return error.PrivateFunction;
                     try builder.visit(&member.file.program, member.decl, member.owner, w);
                 } else {
-                    try w.visit(builder, p, try path(p, steps[0 .. steps.len - 1], ref, &fields));
+                    try w.visit(builder, p, null, try path(p, steps[0 .. steps.len - 1], ref, &fields));
                 }
             },
             else => return error.UnsupportedSignature,
         };
     }
 
-    pub fn visit(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, target: names.Path) !void {
+    pub fn visit(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, scope: ?names.Container, target: names.Path) !void {
         const s = w.sema;
         const file = s.files.by_path.get(p.file_path).?;
         var origin: Files.Origin = .empty;
-        const bound = try s.files.bind(.scalar, s.arena, file, target, &w.reached, &origin);
+        const bound = try s.files.bindScoped(.scalar, s.arena, file, scope, target, &w.reached, &origin);
         try builder.visit(&bound.file.program, bound.decl, bound.owner, w);
     }
 };
@@ -24522,7 +24522,7 @@ const SetWalk = struct {
 fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, order: u32, call: ?*std.ArrayList(Files.Namespace)) !error_sets.Set {
     var walk: SetWalk = .{ .sema = s };
     var builder: Program.SetBuilder = .empty;
-    if (argument) |arg| try walk.apply(&builder, owner, target, .{ .named = arg }) else try walk.visit(&builder, &owner.program, target);
+    if (argument) |arg| try walk.apply(&builder, owner, target, .{ .named = arg }) else try walk.visit(&builder, &owner.program, null, target);
     const set: error_sets.Set = if (builder.open) .all else (try builder.finish(s.symbols)).explicit();
     if (call) |reached| {
         try reached.appendSlice(s.arena, walk.reached.items);
@@ -56493,7 +56493,7 @@ const PointerLayout = struct {
         if (try namespace.siblingDecl(&p.zir, scope, path)) |idx| {
             if (path.fields.len != 0) return error.UnsupportedSignature;
             try builder.visit(p, p.zir.getDeclaration(idx), scope.?.owner, &walk);
-        } else try walk.visit(&builder, p, path);
+        } else try walk.visit(&builder, p, null, path);
         try reached.appendSlice(s.arena, walk.reached.items);
         return builder.finish(s.arena);
     }

@@ -4432,11 +4432,11 @@ pub const SetBuilder = struct {
         // Path setup instructions cannot themselves be sets. Check the root
         // and both operands so a bare import never becomes an empty set.
         try b.operand(p, root);
+        const ns: ?names.Container = if (scope) |owner| .{ .owner = owner, .scope = .local } else null;
         for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
             .error_set_decl => try b.merge.add((try ErrorSet.literal(p, i)).members),
             .decl_val => {
                 const name = p.data(i).str_tok.get(p.zir);
-                const ns: ?names.Container = if (scope) |owner| .{ .owner = owner, .scope = .local } else null;
                 switch (try names.lookup(&p.zir, &p.decls, ns, name)) {
                     .sibling => |member| try b.visit(p, p.zir.getDeclaration(member), scope, resolver),
                     .file => |index| try b.visit(p, p.decls.values()[index], null, resolver),
@@ -4447,7 +4447,7 @@ pub const SetBuilder = struct {
             .field_ptr_load => {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.QualifiedSet;
                 var fields: [names.max_fields][]const u8 = undefined;
-                try resolver.visit(b, p, try names.read(&p.zir, i.toRef(), null, &fields));
+                try resolver.visit(b, p, ns, try names.read(&p.zir, i.toRef(), null, &fields));
             },
             .merge_error_sets => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;

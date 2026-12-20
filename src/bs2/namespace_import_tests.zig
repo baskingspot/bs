@@ -2176,6 +2176,27 @@ test "discarding a namespace alias to an imported generic checks only its protot
     try testing.expectEqualStrings("lib.test.selected", selected[1].name);
 }
 
+test "discarding a merged error set follows a sibling import" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("set.zig", &.{});
+    try testing.expectEqualStrings("source.zig", (try s.supply(
+        \\const api = struct {
+        \\    pub const Error = Base || error{Extra};
+        \\    const Base = source.Error || error{Local};
+        \\    const source = @import("source.zig");
+        \\};
+        \\test { _ = api.Error; }
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub const Error = error{Remote};
+        \\test "selected" {}
+    ));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("source.test.selected", selected[1].name);
+}
+
 test "discarding a public alias discovers the defining struct's tests on replay" {
     const owners =
         \\const A = struct { test {} };
