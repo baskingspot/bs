@@ -1402,7 +1402,7 @@ const Local = union(enum) {
     function: Callback,
     function_ref: Inst.Ref,
     namespace_ref: Inst.Ref,
-    function_array: []const Callback,
+    function_array: struct { values: []const Callback, bare: ?*const FunctionType },
     function_records: []const FunctionRecord,
     function_record: FunctionRecord,
     factory: *const Files.Decl.Enclosing,
@@ -1620,8 +1620,8 @@ const Local = union(enum) {
     tuple: TupleValue,
     tuple_ref: []const Local,
     tuple_pointer: Sequence,
-    type_list: struct { values: []const Local, kind: enum { array, pointer, slice } },
-    record_list: struct { values: []const Local },
+    type_list: struct { values: []const Local, kind: enum { array, pointer, slice, many } },
+    record_list: struct { values: []const Local, owner: ?NominalType = null },
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     extern_snapshot: *ComptimeArray,
     empty_tuple_ptr: ir.Ref,
@@ -26102,9 +26102,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     .signature = sig,
                     .ptr = try s.callbackArgument(cast.operand, sig, depth),
                 } };
-                if (ty.passing == .slice and ty.elem == .type_type) {
-                    if (s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
-                    return s.typeSlice(cast.operand, depth + 1);
+                if ((ty.passing == .many or ty.passing == .slice) and ty.elem == .type_type) {
+                    if (ty.passing == .slice and s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
+                    return s.typeView(cast.operand, ty.passing, depth + 1);
                 }
                 if (ty.passing == .c or ty.passing == .read_only) if (ty.elem.toIndex()) |child| {
                     if (p.tag(child) == .optional_type or (ty.passing == .c and p.tag(child) == .ptr_type)) {
@@ -29378,7 +29378,15 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
     }
     // AstGen borrows the left operand for indexing, even for a value read.
     const source = if (indexing) referenceBase(p, ref) else ref;
-    const ty = (s.projectionOperand(source, s.locals.get(source) orelse value) catch return err) orelse return err;
+    const operand = s.locals.get(source) orelse value;
+    if (indexing) if (operand) |v| if (v == .record and v.record.borrow == .none) {
+        const owner = s.recordOwner(v.record.ty) orelse return err;
+        const name = try s.containerName(owner.file, owner.index);
+        const failure = s.typeDiagnostic(node, "type '{s}' does not support indexing", .{name}, &.{"operand must be an array, slice, tuple, or vector"});
+        if (s.diagnostic != null) try s.structNote(owner);
+        return failure;
+    };
+    const ty = (s.projectionOperand(source, operand) catch return err) orelse return err;
     if (!indexing and ty == .single_pointer) return err;
     const name = s.typeSpelling(ty) catch return err;
     if (indexing) return s.typeDiagnostic(node, "type '{s}' does not support indexing", .{name}, &.{"operand must be an array, slice, tuple, or vector"});
@@ -32019,7 +32027,13 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     }
     if (base == .function_array) {
         if (use == .store) return error.UnsupportedBody;
-        return .{ .function = base.function_array[try s.tupleIndex(target.rhs, depth, base.function_array.len)] };
+        const values = base.function_array.values;
+        return .{ .function = values[try s.tupleIndex(target.rhs, depth, values.len)] };
+    }
+    if (use == .borrow and (base == .type_list or base == .record_list)) {
+        const len = if (base == .type_list) base.type_list.values.len else base.record_list.values.len;
+        _ = try s.tupleIndex(target.rhs, depth, len);
+        return error.UnsupportedExpression;
     }
     if (base == .mutable_overflow) {
         const ptr = base.mutable_overflow[try s.tupleIndex(target.rhs, depth, 2)];
@@ -35622,8 +35636,11 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 return try s.vectorLiteral(v, operands, 0);
             }
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
-            const array = try query.arrayValue(ty, operands, node);
             const dest = aggregate.Stores.destination(&p.zir, i);
+            if (p.tag(dest.toIndex().?) == .alloc) {
+                if (try s.comptimeRows(type_ref, operands, stores)) |rows| return rows;
+            }
+            const array = try query.arrayValue(ty, operands, node);
             if (array.elem.rowInfo() != null or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
             if (p.tag(dest.toIndex().?) == .alloc) {
                 if (array.elem == .scalar or array.elem == .slice) try s.const_arrays.put(s.arena, dest, operands);
@@ -36222,13 +36239,41 @@ fn functionPointerArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
     return functionPrototype(p, try pointer.plainChild(&p.zir, ptr));
 }
 
+fn comptimeRows(s: *Sema, ty: Inst.Ref, operands: []const Inst.Ref, stores: *aggregate.Stores) !?Local {
+    const p = &s.file.program;
+    if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
+    const array = try p.arrayType(ty);
+    const elem = try p.typeOperand(array.elem_type);
+    if (p.tag(elem.toIndex() orelse return null) != .decl_val) return null;
+    const index = p.decls.getIndex(try p.declName(elem)) orelse return null;
+    const decl = p.decls.values()[index];
+    const owner = namespace.container(&p.zir, decl) orelse return null;
+    if (p.data(owner).extended.opcode != .struct_decl or !comptimeField(p, owner.toRef())) return null;
+    if (try p.integer(array.len) != operands.len) return error.ArrayLengthMismatch;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(owner).field_names.len);
+    const rows = try s.arena.alloc(Local, operands.len);
+    for (rows, operands) |*row, operand| {
+        const i = operand.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(i) != .validate_ptr_struct_init) return error.UnsupportedExpression;
+        row.* = try s.typeRecord(p, owner, try stores.record(&p.zir, i, fields), 0);
+    }
+    return .{ .record_list = .{ .values = rows, .owner = .{ .file = s.file, .index = owner } } };
+}
+
 fn functionArray(s: *Sema, literal: aggregate.ArrayInit) anyerror!?Local {
     const p = &s.file.program;
     const ty = try p.typeOperand(literal.ty);
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
     const array = try p.arrayType(ty);
     if (p.tag(array.elem_type.toIndex() orelse return null) == .decl_val) return s.functionRecords(array, literal.operands);
-    const elements = try s.functionElements(literal, try functionPrototype(p, array.elem_type) orelse return null);
+    const elem = try p.typeOperand(array.elem_type);
+    const proto = if (s.locals.get(elem)) |local| blk: {
+        if (local != .function_type) return null;
+        break :blk elem.toIndex().?;
+    } else try functionPrototype(p, elem) orelse return null;
+    const elements = try s.functionElements(literal, proto);
     return elements;
 }
 
@@ -36238,12 +36283,13 @@ fn functionElements(s: *Sema, literal: aggregate.ArrayInit, proto: Inst.Index) a
     const p = &s.file.program;
     const array = try p.arrayType(try p.typeOperand(literal.ty));
     if (try p.integer(array.len) != literal.operands.len) return error.ArrayLengthMismatch;
-    const expected = try s.prototype(proto);
+    const bare = p.tag(array.elem_type.toIndex().?) != .ptr_type;
+    const expected = if (p.tag(proto) == .func) try s.prototype(proto) else s.locals.get(proto.toRef()).?.function_type;
     const functions = try s.arena.alloc(Callback, literal.operands.len);
     for (literal.operands, functions) |operand, *value| {
         value.* = try s.functionElement(operand, expected, proto);
     }
-    return .{ .function_array = functions };
+    return .{ .function_array = .{ .values = functions, .bare = if (bare) expected else null } };
 }
 
 fn functionElement(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, proto: Inst.Index) !Callback {
@@ -38433,10 +38479,23 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
     return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true, .sentinel = array.sentinel } };
 }
 
-fn typeSlice(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
-    const value = try s.infer(operand, depth, null);
-    if (value != .type_list or value.type_list.kind == .array) return error.TypeMismatch;
-    return .{ .type_list = .{ .values = value.type_list.values, .kind = .slice } };
+fn typeView(s: *Sema, operand: Inst.Ref, passing: pointer.Passing, depth: u32) !Local {
+    const values = values: {
+        if (operand.toIndex()) |literal| if (!s.locals.contains(operand)) {
+            if (try aggregate.referenceOperands(&s.file.program.zir, literal)) |ops|
+                break :values (try s.typeList(ops, depth + 1)).type_list.values;
+        };
+        const value = try s.infer(operand, depth, null);
+        if (value != .type_list) return error.TypeMismatch;
+        switch (value.type_list.kind) {
+            .array => return error.TypeMismatch,
+            .slice => if (passing != .slice) return error.TypeMismatch,
+            .many => if (passing != .many) return error.TypeMismatch,
+            .pointer => {},
+        }
+        break :values value.type_list.values;
+    };
+    return .{ .type_list = .{ .values = values, .kind = if (passing == .many) .many else .slice } };
 }
 
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !struct { local: bool, literal: ?[]const aggregate.InitField } {
@@ -41575,9 +41634,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 }
 
 fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
-    const index = s.knownInt(try s.expression(ref, depth + 1, usize_type)) orelse return error.RuntimeArgument;
-    if (index < 0 or index >= len) return error.IndexOutOfBounds;
-    return @intCast(index);
+    return subscript.knownIndex(s.knownInt(try s.expression(ref, depth + 1, usize_type)), len);
 }
 
 fn overflowField(s: *Sema, base: Local, index: Literal) !Local {
@@ -42553,11 +42610,66 @@ fn undefinedMany(s: *Sema, i: Inst.Index, slice: Inst.SliceEnd, depth: u32) !?Un
     return .{ .elem = .{ .scalar = .{ .integer = ty.pointer.child } }, .attrs = ty.pointer.attrs };
 }
 
+const ComptimeElement = union(enum) {
+    types,
+    function: *const FunctionType,
+    record: NominalType,
+
+    fn of(base: Local) ?ComptimeElement {
+        return switch (base) {
+            .type_list => .types,
+            .function_array => |a| .{ .function = a.bare orelse return null },
+            .record_list => |a| .{ .record = a.owner orelse return null },
+            inline .tuple_fields, .record_fields, .reified_fields, .union_fields => |fields| if (fields.attrs) null else .types,
+            else => null,
+        };
+    }
+
+    fn reject(elem: ComptimeElement, s: *Sema, site: Ast.Node.Index, index: Ast.Node.Index) anyerror {
+        const arena = s.evaluation.scratch;
+        const name = switch (elem) {
+            .types => "type",
+            .function => |ty| s.functionName(ty) catch |err| return if (err == error.OutOfMemory) err else error.RuntimeArgument,
+            .record => |t| try s.containerName(t.file, t.index),
+        };
+        var d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(index), .{ .lowering = try arena.print("values of type '{s}' must be comptime-known, but index value is runtime-known", .{name}) });
+        if (elem == .record) {
+            const t = elem.record;
+            const p = &t.file.program;
+            const decl = p.zir.getStructDecl(t.index);
+            var it = decl.iterateFields();
+            while (it.next()) |field| {
+                if (field.is_comptime or field.type_body.len == 0) continue;
+                const ty = try p.result(field.type_body);
+                if (!comptimeField(p, ty)) continue;
+                const span = p.tree.nodeToSpan(packedFieldNode(&p.tree, decl.src_node, field.idx));
+                try s.addNote(&d, t.file, span, "struct requires comptime because of this field");
+                if (ty == .type_type) try s.addNote(&d, t.file, span, "types are not available at runtime");
+            }
+        } else {
+            const why = if (elem == .types) "types are not available at runtime" else try arena.print("use '*const {s}' for a function pointer type", .{name});
+            try s.addNote(&d, s.file, s.file.program.tree.nodeToSpan(site), why);
+        }
+        s.diagnostic = d;
+        return error.RuntimeArgument;
+    }
+};
+
+fn selectionFailure(s: *Sema, i: Inst.Index, base: Local, err: anyerror) anyerror {
+    if (err != error.RuntimeArgument or s.diagnostic != null or s.failed_expr != null) return err;
+    const elem = ComptimeElement.of(base) orelse return err;
+    const p = &s.file.program;
+    const node = expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return err;
+    if (p.tree.nodeTag(node) != .array_access) return err;
+    return elem.reject(s, node, p.tree.nodeData(node).node_and_node[1]);
+}
+
 fn elementFailure(s: *Sema, i: Inst.Index, element: Inst.Bin, err: anyerror) anyerror {
     if (err == error.Uninitialized and s.diagnostic == null and s.failed_expr == null) {
         if (s.locals.get(element.lhs)) |base| if (base == .undef and base.undef == .pointer and base.undef.pointer.size == .slice)
             return s.undefinedRead(s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline), "use of undefined value here causes illegal behavior");
     }
+    if (err == error.RuntimeArgument) if (s.locals.get(referenceBase(&s.file.program, element.lhs))) |base| return s.selectionFailure(i, base, err);
     if (err == error.TypeMismatch or err == error.UnsupportedExpression or err == error.UnsupportedBody) {
         const failure = s.invalidProjection(i, element.lhs, null, err);
         if (s.diagnostic != null or failure != err) return failure;
@@ -42850,9 +42962,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         view.view = true;
         return .{ .union_array = view };
     }
+    if (base == .record_list and op == .elem_ptr_load) {
+        const rows = base.record_list.values;
+        return rows[s.tupleIndex(start_ref, depth, rows.len) catch |err| return s.selectionFailure(i, base, err)];
+    }
     if (base == .function_array and op == .elem_ptr_load) {
-        const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
-        return .{ .function = base.function_array[index] };
+        const index = s.tupleIndex(start_ref, depth, base.function_array.values.len) catch |err| return s.selectionFailure(i, base, err);
+        return .{ .function = base.function_array.values[index] };
     }
     if (base == .function_records and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.function_records.len);
@@ -42913,7 +43029,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (base == .type_list) {
         const values = base.type_list.values;
-        if (op == .elem_ptr_load) return values[try s.tupleIndex(start_ref, depth, values.len)];
+        if (op == .elem_ptr_load) return values[s.tupleIndex(start_ref, depth, values.len) catch |err| return s.selectionFailure(i, base, err)];
         const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, values.len);
         return .{ .type_list = .{ .values = values[start..end], .kind = .pointer } };
     }
@@ -42970,7 +43086,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
         if (base == .name_rows) return .{ .field_names = base.name_rows[try s.tupleIndex(start_ref, depth, base.name_rows.len)] };
-        if (ReflectedList.from(base)) |list| return list.at(s, try s.tupleIndex(start_ref, depth, list.len()));
+        if (ReflectedList.from(base)) |list| return list.at(s, s.tupleIndex(start_ref, depth, list.len()) catch |err| return s.selectionFailure(i, base, err));
     }
     if (base == .indirect_vector_slot and op == .elem_ptr_node) return .{ .lane_ptr = try base.indirect_vector_slot.borrow(s, start_ref, depth) };
     if ((base == .indirect_vector or base == .indirect_vector_slot) and op == .elem_ptr_load) {
@@ -53060,6 +53176,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
             };
         };
     }
+    if (s.locals.get(ref)) |local| if (local == .record_list) return local;
     if (unroll) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
@@ -53271,6 +53388,24 @@ const ForInputs = struct {
                 return err;
             };
             if (elem.by_ref) item.borrow = elem.iterable;
+            if (ComptimeElement.of(iterable)) |element| {
+                const len = switch (iterable) {
+                    .type_list => |list| if (list.kind == .many) return error.UnsupportedBody else list.values.len,
+                    .record_list => |list| list.values.len,
+                    .function_array => |list| list.values.len,
+                    else => ReflectedList.from(iterable).?.len(),
+                };
+                const known = f.unroll or s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument;
+                switch (subscript.Capture.decide(len, item.capture != .none, known)) {
+                    .length_only => {
+                        item.len = try s.coerce(.{ .literal = len }, usize_type);
+                        item.value = .{ .counter = null };
+                        continue;
+                    },
+                    .runtime_index => return element.reject(s, node, node),
+                    .expand => f.unroll = true,
+                }
+            }
             if (ReflectedList.from(iterable)) |list| {
                 if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument) f.unroll = true;
                 if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
@@ -53362,6 +53497,13 @@ const ForInputs = struct {
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = values.len }, usize_type);
                     item.value = .{ .union_slice = values };
+                },
+                .function_array => |functions| {
+                    if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
+                    const values = try s.arena.alloc(Local, functions.values.len);
+                    for (values, functions.values) |*v, function| v.* = .{ .function = function };
+                    item.len = try s.coerce(.{ .literal = values.len }, usize_type);
+                    item.value = .{ .tuple = values };
                 },
                 inline .tuple, .type_list, .record_list => |tuple| {
                     if (s.evaluation.depth != 0) f.unroll = true;
@@ -68325,7 +68467,7 @@ const ArgumentBinding = struct {
             if (!try s.targetCpu(arg, .value)) return error.TypeMismatch;
             break :blk .target_cpu;
         } else if (param.is_comptime and param.ty == .slice and param.ty.slice.elem == .type_type and !param.ty.slice.writable) blk: {
-            const slice = try s.typeSlice(arg, depth + 1);
+            const slice = try s.typeView(arg, .slice, depth + 1);
             tuples[index] = .{ .values = slice.type_list.values };
             sig.type_slices.set(index);
             ctx.inline_only.* = true;
@@ -73196,11 +73338,12 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         if (field.type_body.len == 2 and field.ty == field.type_body[0].toRef() and p.tag(field.type_body[0]) == .ptr_type) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedDeclaration;
-            if (ptr.passing != .slice_z or ptr.elem != .u8_type) return error.UnsupportedDeclaration;
+            if ((ptr.passing != .slice_z and ptr.passing != .slice) or ptr.elem != .u8_type) return error.UnsupportedDeclaration;
             value.* = try s.infer(ref, depth + 1, null);
             if (value.* != .sequence or value.sequence.sentinel != 0 or !value.sequence.elem.same(.byte)) return error.TypeMismatch;
             _ = try s.storageView(value.sequence);
             value.sequence.array_ptr = false;
+            if (ptr.passing == .slice) value.sequence.sentinel = null;
             continue;
         }
         if (!optional and field.ty != .type_type and field.ty != .comptime_int_type) {
@@ -74873,7 +75016,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (obj == .enum_array) return .typed(.{ .integer = usize_type }, obj.enum_array.storage.len);
         if (obj == .union_array) return .{ .integer = .typed(usize_type, obj.union_array.len) };
         if (obj == .union_slice) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.union_slice.len, usize_type)));
-        if (obj == .function_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_array.len, usize_type)));
+        if (obj == .function_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_array.values.len, usize_type)));
         if (obj == .function_records) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_records.len, usize_type)));
         if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
     }
@@ -74909,7 +75052,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
     if (obj == .function_attrs and std.mem.eql(u8, name, "varargs")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.function_attrs.varargs), byte)) };
     if (obj == .param_attrs and std.mem.eql(u8, name, "noalias")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.param_attrs), byte)) };
-    if (obj == .type_list and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.type_list.values.len, usize_type)));
+    if (obj == .type_list and obj.type_list.kind != .many and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.type_list.values.len, usize_type)));
     if (obj == .comptime_array and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.comptime_array.len(), usize_type)));
     if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };

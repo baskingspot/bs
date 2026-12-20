@@ -89,6 +89,56 @@ test "imported extern record array literals initialize packed fields and default
     }, "start"));
 }
 
+test "runtime selection of comptime elements blames the index or loop input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn f() void {}\nexport fn start(i: usize) void {\n";
+    inline for (.{
+        .{ "const xs: [*]const type = &.{u8, bool};\n_ = xs[i];", "type", 8 },
+        .{ "const xs: []const type = &.{u8, bool};\n_ = xs[i];", "type", 8 },
+        .{ "const F = fn () void; const xs = [_]F{f, f};\n_ = &xs[i];", "fn () void", 9 },
+        .{ "const xs = [_]type{u8, bool}; _ = i;\nfor (xs) |v| { _ = v; }", "type", 6 },
+    }) |case| {
+        _ = try s.request("obj.zig", null);
+        try testing.expectError(error.RuntimeArgument, s.supply(prefix ++ case[0] ++ "\n}"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("values of type '" ++ case[1] ++ "' must be comptime-known, but index value is runtime-known", d.reason.lowering);
+        try testing.expectEqual(4, d.location.line);
+        try testing.expectEqual(case[2], d.location.column);
+        try testing.expectEqual(1, d.notes.len);
+    }
+    try tests.checkSource(&s,
+        \\const Row = struct { T: type };
+        \\export fn start() u8 {
+        \\    const xs: [*]const type = &.{u8, u32};
+        \\    const rows: [2]Row = .{.{.T=u8}, .{.T=u16}};
+        \\    var n: u8 = @sizeOf(xs[1]);
+        \\    inline for (rows) |r| { n += @sizeOf(r.T); }
+        \\    for (rows) |_| { n += 1; }
+        \\    return n;
+        \\}
+    , "start", 9);
+}
+
+test "indexing a named struct reports its declaration and leaves tuple indexing valid" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn start() void {
+        \\    const Pair = struct { a: u8, b: u8 };
+        \\    var p: Pair = undefined;
+        \\    p[1] = 7;
+        \\}
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("type 'obj.start.Pair' does not support indexing", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("struct declared here", d.notes[1].message);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    try tests.checkSource(&s, "export fn start() u8 { const p = .{@as(u8,1), @as(u8,7)}; return p[1]; }", "start", 7);
+}
+
 test "for diagnostics distinguish operands, discarded bodies and exhaustion" {
     var s = Session.init(gpa);
     defer s.deinit();

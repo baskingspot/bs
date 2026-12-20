@@ -7,6 +7,44 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+pub fn knownIndex(value: ?i130, len: usize) error{ RuntimeArgument, IndexOutOfBounds }!usize {
+    const index = value orelse return error.RuntimeArgument;
+    if (index < 0 or index >= len) return error.IndexOutOfBounds;
+    return @intCast(index);
+}
+
+test "runtime indices are distinct from known indices outside the stored values" {
+    try testing.expectError(error.RuntimeArgument, knownIndex(null, 2));
+    try testing.expectError(error.IndexOutOfBounds, knownIndex(0, 0));
+    try testing.expectError(error.IndexOutOfBounds, knownIndex(-1, 2));
+    try testing.expectEqual(1, try knownIndex(1, 2));
+    try testing.expectError(error.IndexOutOfBounds, knownIndex(2, 2));
+    try testing.expectError(error.IndexOutOfBounds, knownIndex(1 << 100, 2));
+}
+
+/// A discarded capture needs only the length. An empty input never reaches
+/// the implicit subscript, even when the body would read the capture.
+pub const Capture = enum {
+    length_only,
+    expand,
+    runtime_index,
+
+    pub fn decide(len: usize, captured: bool, known: bool) Capture {
+        if (len == 0 or !captured) return .length_only;
+        return if (known) .expand else .runtime_index;
+    }
+};
+
+test "comptime elements require a known loop index only when selected" {
+    for ([_]usize{ 0, 1, 2, 1024 }) |len| {
+        for ([_]bool{ false, true }) |known| {
+            try testing.expectEqual(Capture.length_only, Capture.decide(len, false, known));
+            const expected: Capture = if (len == 0) .length_only else if (known) .expand else .runtime_index;
+            try testing.expectEqual(expected, Capture.decide(len, true, known));
+        }
+    }
+}
+
 /// The range may consume the terminator. An explicit sentinel then needs
 /// another readable element, even when the resulting range is empty.
 pub const Extent = struct {
