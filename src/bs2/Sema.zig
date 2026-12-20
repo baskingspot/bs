@@ -32871,13 +32871,18 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
         else => return error.TypeMismatch,
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
-    if (use == .switch_capture) {
+    if (use == .switch_capture or (use == .borrow and seq.elem == .union_storage and seq.elem.union_storage.tagged != null)) {
         const elem = if (seq.elem == .incomplete) try s.sliceUnionElement(seq.elem.incomplete) orelse return error.TypeMismatch else seq.elem;
         if (elem != .union_storage or underaligned(elem, seq.alignment)) return error.TypeMismatch;
         const tagged = elem.union_storage.tagged orelse return error.UnsupportedUnionType;
         if (tagged.captured or tagged.factory != null) return error.UnsupportedUnionType;
         const file = s.files.by_path.get(tagged.file).?;
         const ptr = try s.indexPtr(seq.ptr, index, elem.layout().size);
+        if (use == .borrow) {
+            var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+            const ns = Files.Namespace.init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, try fileContainerName(file, tagged.inst));
+            return .{ .field = .{ .ptr = ptr, .elem = try params.incompleteType(ns), .writable = writableElement(seq, target.lhs), .local = seq.local_storage } };
+        }
         var slot = try s.taggedSlot(try s.namedUnion(file, elem.union_storage.inst), .{ .ptr = ptr, .ty = tagged, .borrows_local = seq.local_storage });
         slot.writable = writableElement(seq, target.lhs);
         return .{ .union_slot = slot };
@@ -74398,8 +74403,7 @@ fn rejectAddressAt(s: *Sema, op: std.math.CompareOperator, bits: ir.Ref, slice: 
 fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writable: bool) !void {
     // Substituting the same declaration in two methods can allocate two layouts.
     if (src == .record and elem == .record and (!writable or mutable) and src.record.sameType(elem.record)) return;
-    if (src == .union_storage and (!writable or (mutable and src.union_storage.ordinary_file != null)) and src.same(elem)) return;
-    if (src == .packed_record and (!writable or mutable) and src.same(elem)) return;
+    if ((src == .union_storage or src == .packed_record) and (!writable or mutable) and src.same(elem)) return;
     // Only a read-only outer view can add const or drop a child sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and

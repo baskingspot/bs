@@ -3732,6 +3732,26 @@ test "field type follows a factory's captured type through a type argument" {
     try tests.checkSource(&s, "const Value = union(enum) { none, n: u64 };" ++ head ++ "Value))); }", "start", 16);
 }
 
+test "a computed mutable slice checks the identity of a tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Value = union(enum) { n: u64, none };
+        \\const Other = union(enum) { n: u64, none };
+        \\var words = [_]u64{ 9, 0, 42, 0 };
+        \\fn Child(comptime T: type) type { return @FieldType(T, "key"); }
+        \\fn read(comptime T: type) []Child(T) {
+        \\    const bytes: [*]u8 = @ptrCast(&words);
+        \\    const ptr: [*]Value = @ptrCast(@alignCast(bytes));
+        \\    return ptr[0..2];
+        \\}
+        \\export fn start() u64 { const ptr = &read(struct { key:
+    ;
+    const tail = " })[1]; return ptr.n; }";
+    try tests.checkSource(&s, head ++ "Value" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "a factory method's comptime enum follows the captured struct's field order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
