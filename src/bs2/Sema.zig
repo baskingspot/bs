@@ -36916,7 +36916,6 @@ fn storePresence(s: *Sema, ptr: ir.Ref, layout: Layout, present: Edge) !void {
 
 fn optionalRecordValue(s: *Sema, ty: *const Program.Record, rhs: Inst.Ref, stores: ?*aggregate.Stores) !RecordValue {
     const p = &s.file.program;
-    if (rhs == .null_value) return .{ .ty = ty, .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     if (rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result and !s.locals.contains(rhs))
         return (try s.recordInit(.{ .record = ty }, &.{}, stores, 0)).record;
     if (rhs.toIndex()) |i| if (p.tag(i) == .struct_init or p.tag(i) == .struct_init_empty) {
@@ -36931,6 +36930,7 @@ fn optionalRecordValue(s: *Sema, ty: *const Program.Record, rhs: Inst.Ref, store
     };
     const value = try s.infer(rhs, 0, null);
     const r = switch (value) {
+        .null_value => return .{ .ty = ty, .ptr = try s.coerce(.{ .literal = 0 }, usize_type) },
         .record => |r| r,
         .optional_record => |r| r,
         else => return error.TypeMismatch,
@@ -64005,17 +64005,24 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = (try s.aggregateLoadType(local)).? };
         }
-        if (args.len > 1 and index == 0) if (try s.queryAggregatePeer(local)) |lhs| {
+        if (args.len > 1 and index == singletons) if (try s.queryAggregatePeer(local)) |lhs| {
+            if (index != 0 and lhs != .record) return error.TypeMismatch;
             var pair: [2]Program.AggregatePeer = undefined;
-            const operands = if (args.len == 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len);
+            const operands = if (args.len - index <= 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len - index);
             operands[0] = lhs;
-            var nullable = local == .optional_record or optionalVector(local) != null;
-            for (args[1..], operands[1..]) |other, *operand| {
+            var count: usize = 1;
+            var nullable = nulls != 0 or local == .optional_record or optionalVector(local) != null;
+            for (args[index + 1 ..]) |other| {
                 const next = try s.queryOperand(other);
+                if (lhs == .record and (next == .null_value or next == .undefined_value)) {
+                    nullable = nullable or next == .null_value;
+                    continue;
+                }
                 nullable = nullable or next == .optional_record or optionalVector(next) != null;
-                operand.* = try s.queryAggregatePeer(next) orelse return error.TypeMismatch;
+                operands[count] = try s.queryAggregatePeer(next) orelse return error.TypeMismatch;
+                count += 1;
             }
-            const result = try Program.AggregatePeer.resolve(operands, s.evaluation.scratch);
+            const result = try Program.AggregatePeer.resolve(operands[0..count], s.evaluation.scratch);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             if (nullable and result == .record) return .{ .optional_record_type = result.record };
             if (nullable) return .{ .type_value = (try optionalScalarType(try vectorTypeValue(result.vector.len, result.vector.elem))).? };

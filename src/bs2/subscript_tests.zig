@@ -5232,6 +5232,17 @@ test "generic optional tuples preserve both slice bounds and element widths" {
         \\}
     , "start", 1);
     try tests.checkSource(&s, split ++
+        \\inline fn missing(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return both(T, a, b);
+        \\}
+        \\fn both(comptime T: type, a: T, b: T) bool { return a == null and b == null; }
+        \\export fn start() u8 {
+        \\    if (missing(null, split(u8, "abc", 1))) return 2;
+        \\    return @intFromBool(missing(split(u8, "abc", 3), null));
+        \\}
+    , "start", 1);
+    try tests.checkSource(&s, split ++
         \\fn read(at: usize) usize {
         \\    const data = [_]u16{ 300, 12, 7, 501 };
         \\    const a, const b = split(u16, &data, at) orelse return 9;
