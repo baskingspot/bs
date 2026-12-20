@@ -6733,13 +6733,17 @@ fn namespaceOwner(s: *const Sema, ptr: Inst.Ref) ?Inst.Index {
     return namespace.structIndex(&p.zir, local.type_value.ref);
 }
 
-fn capturedParameter(s: *Sema, owner: Inst.Index, body: []const Inst.Index) !?Local {
-    const p = &s.file.program;
+fn capturedParamInst(p: *const Program, owner: Inst.Index, body: []const Inst.Index) !?Inst.Index {
     if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
     const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
     const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
     if (capture != .instruction or p.tag(capture.instruction) != .param_comptime) return null;
-    return s.locals.get(capture.instruction.toRef());
+    return capture.instruction;
+}
+
+fn capturedParameter(s: *Sema, owner: Inst.Index, body: []const Inst.Index) !?Local {
+    const param = try capturedParamInst(&s.file.program, owner, body) orelse return null;
+    return s.locals.get(param.toRef());
 }
 
 // A direct read of the sole member of an anonymous namespace cannot
@@ -86791,6 +86795,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
         if (g.result == .ref and g.result.ref == .type_type) break :result .type_value;
         if (g.result == .type_of and instance[g.result.type_of] == .type_arg) break :result .type_value;
+        if (g.result == .struct_decl) {
+            // A captured type may make the result comptime-only after specialization.
+            const record = callee.zir.getStructDecl(g.result.struct_decl);
+            var fields = record.iterateFields();
+            while (fields.next()) |field| {
+                if (field.is_comptime) continue;
+                if (try callee.result(field.type_body) == .comptime_int_type) break :result .comptime_record;
+                const capture = try capturedParamInst(callee, g.result.struct_decl, field.type_body) orelse continue;
+                for (g.params, instance) |param, arg| {
+                    if (param.inst == capture and arg == .type_arg and arg.type_arg.is(.comptime_int_type)) break :result .comptime_record;
+                }
+            }
+        }
         if (g.result == .ref and callee.comptimeRecord(g.result.ref, decl.enclosing)) break :result .comptime_record;
         if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (callee.tag(v) == .switch_block) {
             const key = callee.zir.getSwitchBlock(v).main_operand.toIndex() orelse return error.UnsupportedSignature;
@@ -88441,6 +88458,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     if (kind == .inline_tuple) child.return_aggregate = try p.result(info.ret_ty_body);
     if (kind == .comptime_record) {
         const ref = try p.result(info.ret_ty_body);
+        child.folded_record_owner = namespace.structIndex(&p.zir, ref) orelse p.comptimeRecordOwner(ref, decl.enclosing);
         if (ref.toIndex()) |sw| if (p.tag(sw) == .switch_block) {
             const sel = try child.typeSwitch(sw) orelse return error.UnsupportedSignature;
             defer child.endSelection(sw, sel);
@@ -88469,7 +88487,6 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     }
     var returned: ?Inst.Ref = null;
     child.folded_return = &returned;
-    if (kind == .comptime_record) child.folded_record_owner = p.comptimeRecordOwner(try p.result(info.ret_ty_body), decl.enclosing);
     const fallible_number = (kind == .literal or kind == .float_literal) and payload != null and payload.?.wrapper == .fallible;
     // A selected switch arm may lower a block after the outer return is folded.
     child.body_result = if (fallible_number) sig.result else .plain_void;
@@ -88628,6 +88645,13 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 for (record.anonymous.values) |v| if (v == .integer and v.integer == .value) return error.UnsupportedSignature;
                 break :blk record;
             };
+            // A mixed result can still refer to typed constants in the caller's IR.
+            if (namespace.structIndex(&p.zir, ret) != null and value == .anonymous) {
+                for (value.anonymous.values) |v| if (v == .integer and v.integer == .value) {
+                    try child.checkFold(s, body_start);
+                    return .{ .comptime_record = value };
+                };
+            }
             try child.finishFold(s, body_start);
             return .{ .comptime_record = value };
         }
@@ -90822,15 +90846,23 @@ fn foldedRecordCall(s: *Sema, i: Inst.Index, owner: Inst.Index, depth: u32) !Loc
 fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto) return error.UnsupportedDeclaration;
-    const scope: ?*Program.Enclosing = if (s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
+    const folded = p == &s.file.program and s.folded_record_owner == owner and decl.captures.len != 0;
+    const scope: ?*Program.Enclosing = if (folded or s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
         if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
         e.* = try s.localScope(s.localOrdinal(owner) catch return error.UnsupportedDeclaration);
         if (e.factory == null) return error.UnsupportedDeclaration;
         break :blk e;
     };
-    const schema = try aggregate.structFields(&p.zir, owner, try s.arena.alloc(aggregate.Field, decl.field_names.len), scope != null);
-    for (schema) |field| if (field.fixed) return error.UnsupportedDeclaration;
+    const schema = try s.arena.alloc(aggregate.Field, decl.field_names.len);
+    _ = try aggregate.structFields(&p.zir, owner, schema, scope != null or folded);
+    for (schema) |*field| {
+        if (field.fixed) return error.UnsupportedDeclaration;
+        if (folded) if (try s.capturedParameter(owner, field.type_body)) |arg| {
+            if (arg != .type_value or arg.type_value != .ref) return error.UnsupportedDeclaration;
+            field.ty = arg.type_value.ref;
+        };
+    }
     const labels = try s.arena.alloc([]const u8, schema.len);
     const values = try s.arena.alloc(Local, schema.len);
     var supplied: usize = 0;

@@ -34,6 +34,32 @@ test "tagged parameter carries a slice of records" {
     try testing.expectError(error.TypeMismatch, s.begin(other ++ source ++ "Other" ++ tail, "start"));
 }
 
+test "generic return fields preserve signed comptime integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(comptime T: type, comptime a: T, comptime b: T) struct { delta: T, total: T } {
+        \\    var n = a;
+        \\    n -= b;
+        \\    return .{ .total = a + b, .delta = n };
+        \\}
+        \\fn sample(comptime T: type, comptime n: T) struct { count: T, limit: comptime_int } {
+        \\    return .{ .count = n, .limit = 1 << 80 };
+        \\}
+        \\export fn start() u8 {
+        \\    const down = change(comptime_int, 3, 10);
+        \\    const up = change(comptime_int, 19, 4);
+        \\    const mixed = sample(i16, -23);
+        \\    const fixed = change(i32, 6, 8);
+        \\    if (down.delta != -7 or down.total != 13) return 1;
+        \\    if (up.delta != 15 or up.total != 23) return 2;
+        \\    if (mixed.count != -23 or mixed.limit != 1208925819614629174706176) return 3;
+        \\    if (fixed.delta != -2 or fixed.total != 14) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "captured nominal type selects inferred arithmetic after a sibling edit" {
     var s = Session.init(gpa);
     defer s.deinit();
