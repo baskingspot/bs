@@ -78580,10 +78580,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // Only a declared inline function shares its caller's frame. A
         // forwarded result slot can outlive that frame, unlike a fresh one.
         if (expanded.emitted.borrows_local) {
-            if (call_context.payload != null or s.in_loop) return error.UnsupportedBody;
+            if (call_context.payload != null or (s.in_loop and pending.declared_inline)) return error.UnsupportedBody;
             if (!pending.declared_inline) {
                 // A callback given scratch bytes may return an unrelated handle.
-                // Check the fresh slot against every resolved target on replay.
+                // Frame checks the fresh slot after following loop back edges
+                // and rechecks every resolved target on replay.
                 if ((sig.result != .record and sig.result != .error_record) or s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
                 const slot = expanded.emitted.result_ptr orelse return error.UnsupportedBody;
                 if (s.values.items[slot].kind != .alloc) return error.UnsupportedBody;

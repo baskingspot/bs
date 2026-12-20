@@ -267,11 +267,13 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 if (returnsFromArm(p, body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
-            if (sw.else_case) |other| {
-                arms.parts = .{ other.body, &.{} };
-                if (returnsFromArm(p, other.body)) w.switch_return = true;
+            // A fused error switch stores its success body separately from
+            // both the named error cases and the default error arm.
+            inline for (.{ sw.non_err_case, sw.else_case }) |extra| if (extra) |arm| {
+                arms.parts = .{ arm.body, &.{} };
+                if (returnsFromArm(p, arm.body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
-            }
+            };
         },
         .block => {
             if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;

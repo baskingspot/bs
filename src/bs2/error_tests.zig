@@ -5830,6 +5830,39 @@ test "error switch statements skip labels only for an empty inferred set" {
     try tests.checkSource(&s, caller ++ "fn read() error{Missing,Other}!u8 { return error.Missing; }", "start", 17);
 }
 
+test "a loop rechecks the slice returned by an expanded fallible record call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { text: []const u8 };
+        \\fn make(n: u8) !Item {
+        \\    if (n == 0) return error.Skip;
+        \\    if (n == 3) return error.Bad;
+        \\    var buf = [_]u8{ n, 4 };
+        \\    const item = read(&buf);
+        \\    return item;
+        \\}
+        \\export fn start() u32 {
+        \\    var sum: u32 = 0;
+        \\    var n: u8 = 0;
+        \\    while (n < 4) : (n += 1) {
+        \\        if (make(n)) |item| {
+        \\            sum += item.text[0];
+        \\        } else |err| switch (err) {
+        \\            error.Skip => continue,
+        \\            else => return sum + 1,
+        \\        }
+        \\    }
+        \\    return 99;
+        \\}
+        \\fn read(bytes: []const u8) Item {
+    ;
+    const safe = source ++ "return .{ .text = if (bytes[0] == 1) \"A\" else \"B\" }; }";
+    try tests.checkSource(&s, safe, "start", 132);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return .{ .text = bytes }; }", "start"));
+    try tests.checkSource(&s, safe, "start", 132);
+}
+
 test "error switch statements bind the call payload only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
