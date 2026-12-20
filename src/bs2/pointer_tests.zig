@@ -102,7 +102,7 @@ test "a local array of const pointers checks its nominal pointee on store and re
         \\    const item:
     ;
     const store = " = .{ .n = 42 }; array[1] = &item;";
-    const tail = "return array[1].n; }";
+    const tail = "const copy = array; const other: Cpu.Model = .{ .n = 9 }; array[1] = &other; return copy[1].n; }";
     try tests.checkSource(&s, head ++ " Cpu.Model" ++ store ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ store ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Cpu.Model" ++ store ++ "array[1].n = 3;" ++ tail, "start"));
