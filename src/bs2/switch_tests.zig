@@ -4525,6 +4525,55 @@ test "loop initializes a nested field through a writable parameter or local" {
     , "probe", 42);
 }
 
+test "loop stores a record through a reflected address or a switch capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Pair = struct { x: u8, y: u8 };
+        \\const Row = struct { data: Pair, keep: u8 };
+    ;
+    const table = types ++
+        \\const Table = struct { left: Row, right: Row };
+        \\fn fill(t: *
+    ;
+    const body =
+        \\Table, n: u8) void {
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const p = &@field(t.*, "right");
+        \\        p.data = .{ .x = i + 1, .y = i + 5 };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var t = Table{
+        \\        .left = .{ .data = .{ .x = 1, .y = 2 }, .keep = 9 },
+        \\        .right = .{ .data = .{ .x = 4, .y = 6 }, .keep = 8 },
+        \\    };
+        \\    fill(&t, 3);
+        \\    if (t.left.data.x != 1 or t.left.data.y != 2 or t.left.keep != 9) return 1;
+        \\    if (t.right.keep != 8) return 2;
+        \\    return t.right.data.x * 10 + t.right.data.y;
+        \\}
+    ;
+    try tests.checkSource(&s, table ++ body, "start", 37);
+    try testing.expectError(error.TypeMismatch, s.compile(table ++ "const " ++ body, "start"));
+    try tests.checkSource(&s, types ++
+        \\const Choice = union(enum) { a: Row, b: Row };
+        \\export fn start() u8 {
+        \\    var choice: Choice = .{ .b = .{ .data = .{ .x = 4, .y = 6 }, .keep = 8 } };
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        switch (choice) {
+        \\            .a => return 1,
+        \\            .b => |*p| { p.data = .{ .x = i + 1, .y = i + 5 }; },
+        \\        }
+        \\    }
+        \\    if (choice.b.keep != 8) return 2;
+        \\    return choice.b.data.x * 10 + choice.b.data.y;
+        \\}
+    , "start", 37);
+}
+
 test "loop writes a reflected field through a nested borrow only on a match" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

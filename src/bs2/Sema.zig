@@ -68799,11 +68799,14 @@ pub fn loopBorrowedField(s: *const Sema, ref: Inst.Ref) bool {
     const root = s.fieldRoot(ref);
     if (root == ref) return false;
     const obj = s.addressLocal(root) orelse {
-        // A try result defined inside the loop has no incoming binding.
-        // The store still checks its type and writability during lowering.
+        // Addresses formed in the body have no incoming binding. The store
+        // still checks the selected field or capture for writability.
         const p = &s.file.program;
         const source = referenceBase(p, root).toIndex() orelse return false;
-        return p.tag(source) == .@"try";
+        return switch (p.tag(source)) {
+            .@"try", .field_ptr_named, .switch_block_ref => true,
+            else => false,
+        };
     };
     return switch (obj) {
         .record => |r| r.writable(root),
