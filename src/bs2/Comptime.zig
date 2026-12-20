@@ -680,21 +680,26 @@ fn returnArena(ctx: *Comptime, arena: *std.heap.ArenaAllocator, local: *std.heap
 
 // Layout queries and loops over comptime-only storage can need a word
 // before the wrapper returns. Only a closed prefix has a unique execution.
-pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
+pub fn closedPrefix(s: *const Sema) bool {
     for (s.blocks.items) |block| switch (block.exit) {
-        .branch => |b| if (b.no == 0) return error.RuntimeArgument,
-        .jump => |j| if (j.target == 0) return error.RuntimeArgument,
+        .branch => |b| if (b.no == 0) return false,
+        .jump => |j| if (j.target == 0) return false,
         .trap, .enter, .repeat => {},
-        .ret => return error.RuntimeArgument,
+        .ret => return false,
     };
-    const values = s.values.items;
-    if (values.len > max_values) return error.BudgetExceeded;
-    try ctx.budget.chargeLowering();
-    for (values) |v| switch (v.kind) {
-        .parameter => return error.RuntimeArgument,
-        .loop_param => |p| if (p.back == 0) return error.RuntimeArgument,
+    for (s.values.items) |v| switch (v.kind) {
+        .parameter => return false,
+        .loop_param => |p| if (p.back == 0) return false,
         else => {},
     };
+    return true;
+}
+
+pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
+    const values = s.values.items;
+    if (values.len > max_values) return error.BudgetExceeded;
+    if (!closedPrefix(s)) return error.RuntimeArgument;
+    try ctx.budget.chargeLowering();
     var local: std.heap.ArenaAllocator = undefined;
     const arena = ctx.takeArena(&local);
     defer ctx.returnArena(arena, &local);

@@ -24,6 +24,25 @@ test "truncate takes the payload type of an optional field" {
     , "start", 42);
 }
 
+test "optional record copies the tail of an array field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = struct { bytes: [6]u8, port: u16 };
+        \\const Output = struct { bytes: [4]u8, port: u16 };
+        \\fn tail(x: Input) ?Output {
+        \\    return if (x.bytes[0] == 7) .{ .bytes = x.bytes[2..].*, .port = x.port } else null;
+        \\}
+        \\fn read(n: u8) u16 {
+        \\    const y = tail(.{ .bytes = .{ n, 6, 5, 4, 3, 2 }, .port = 300 }) orelse return 1;
+        \\    return y.port + y.bytes[0] + y.bytes[3];
+        \\}
+        \\export fn start() u16 {
+        \\    return read(7) + read(0) + (comptime read(7));
+        \\}
+    , "start", 615);
+}
+
 test "nested entry in a fallible iterator" {
     var s = Session.init(gpa);
     defer s.deinit();

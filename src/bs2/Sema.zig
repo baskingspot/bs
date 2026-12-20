@@ -5105,8 +5105,8 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
             field.enum_value.ref = try s.captureWord(outer.values.items[field.enum_value.ref]);
             continue;
         }
-        if (field.* == .record) {
-            field.* = try s.captureFrozen(field.*) orelse return error.RuntimeArgument;
+        if (try s.captureFrozen(field.*)) |captured| {
+            field.* = captured;
             continue;
         }
         if (field.* == .sequence and field.sequence.writer == .none and field.sequence.sentinel == null and !field.sequence.array and !field.sequence.array_ptr) {
@@ -9740,8 +9740,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (store == null and !components.values.contains(ret.operand)) {
                     if (p.tree.nodeTag(node) != .@"return") return unsupported;
                     const expr = ungroup(p.tree, p.tree.nodeData(node).opt_node.unwrap() orelse return unsupported);
-                    // Each conditional arm validates its own variant through ret_ptr.
-                    if (result.taggedPayload() != null and components.values.count() == 0 and p.tree.fullIf(expr) != null) {
+                    // Each conditional arm initializes its own payload through ret_ptr.
+                    if (s.return_ptr != null and (result.taggedPayload() != null or result.recordPayload() != null) and components.values.count() == 0 and p.tree.fullIf(expr) != null) {
                         for (body[0..index]) |b| if (p.tag(b) == .block and p.data(b).pl_node.src_node.toAbsolute(s.baseline) == expr) {
                             try s.returnExpr(b.toRef(), result, expr, depth + 1);
                             return true;
@@ -11478,6 +11478,13 @@ const LayoutQuery = struct {
             const owner = if (q.scalar) |ctx| ctx.owner orelse break :calls else &q.sema.caller;
             const call = p.lengthCall(operand, root, if (q.scalar != null) &owner.decl else null) orelse break :calls;
             if (q.sema.replaying) return error.UnsupportedExpression;
+            // A call can read aggregates produced by the current comptime
+            // prefix. Evaluate it there, with the rest of the dimension.
+            if (q.scalar == null and q.sema.evaluation.depth != 0 and q.sema.query_depth == 0 and Comptime.closedPrefix(q.sema)) {
+                const s = q.sema;
+                const value = try s.expression(ref, depth, usize_type);
+                return s.evaluation.prefixWord(s, try s.coerce(value, usize_type));
+            }
             const baseline = if (q.scalar) |ctx| ctx.baseline else q.sema.baseline;
             const node = p.data(call).pl_node.src_node.toAbsolute(baseline);
             return q.sema.evaluateDimension(owner.*, root, node);
@@ -68353,25 +68360,27 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     }
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (ref == .void_value and body.len >= 2) if (result.taggedPayload()) |tagged| {
+    if (ref == .void_value and body.len >= 2 and s.return_ptr != null and (result.taggedPayload() != null or result.recordPayload() != null)) {
         const validation = body[body.len - 2];
+        if (p.tag(validation) == .block) return s.returnExpr(validation.toRef(), result, node, depth);
         if (p.tag(validation) == .store_node) {
             const store = p.storeOperands(validation);
             if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) != .ret_ptr) return error.UnsupportedBody;
-            const tag = p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody);
-            if (tag != .decl_literal and tag != .enum_literal) return error.UnsupportedBody;
             return s.returnExpr(store.rhs, result, node, depth);
         }
-        if (p.tag(validation) == .block) return s.returnExpr(validation.toRef(), result, node, depth);
         if (p.tag(validation) != .validate_ptr_struct_init) return error.UnsupportedBody;
         const dest = aggregate.Stores.destination(&p.zir, validation);
         if (p.tag(dest.toIndex() orelse return error.UnsupportedBody) != .ret_ptr) return error.UnsupportedBody;
         var stores: aggregate.Stores = .empty;
         try s.collectComponents(&stores, body[0 .. body.len - 2]);
-        if (try s.initVariant(s.return_ptr.?, 0, tagged, validation.toRef(), &stores, depth, null)) return error.UnsupportedBody;
+        if (result.taggedPayload()) |tagged| {
+            if (try s.initVariant(s.return_ptr.?, 0, tagged, validation.toRef(), &stores, depth, null)) return error.UnsupportedBody;
+        } else {
+            try s.initRecordAt(.{ .ptr = s.return_ptr.?, .ty = result.recordPayload().? }, validation, &stores);
+        }
         if (stores.values.count() != 0) return error.UnsupportedBody;
         return s.endAggregateReturn(result);
-    };
+    }
     if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         ref = returnOperand(p, ref);
     }

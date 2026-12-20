@@ -45,6 +45,33 @@ test "comptime record array from calls feeds an inline loop" {
     , "start", 42);
 }
 
+test "array length captures a frozen union inside a tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { empty, count: u16 };
+        \\const Pair = struct { prefix: usize, item: U };
+        \\fn make() Pair { return .{ .prefix = 3, .item = .{ .count = 17 } }; }
+        \\fn size(args: anytype) usize { return args[0].count; }
+        \\fn measure(args: anytype) usize {
+        \\    const bytes: [size(args)]u8 = undefined;
+        \\    return bytes.len;
+        \\}
+        \\fn run() usize {
+        \\    const p = make();
+        \\    return measure(.{p.item});
+        \\}
+        \\fn independent(n: usize) usize {
+        \\    const p = comptime make();
+        \\    return n + measure(.{p.item});
+        \\}
+        \\export fn start() usize {
+        \\    const p = comptime make();
+        \\    return measure(.{p.item}) + (comptime run()) + (comptime independent(2));
+        \\}
+    , "start", 53);
+}
+
 test "comptime scalar arithmetic evaluates a labeled block operand" {
     var s = Session.init(gpa);
     defer s.deinit();
