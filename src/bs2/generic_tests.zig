@@ -5074,6 +5074,25 @@ test "a generic byte view borrows the enum parameter's tag storage" {
     , "start", 42);
 }
 
+test "a factory field unwraps a nullable many pointer to its packed member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = packed struct { const Bits = u7; key: Bits, used: u1 };
+        \\        items: ?[*]Entry = null,
+        \\        size: T = 42,
+        \\        fn read(self: @This()) T {
+        \\            if (self.items == null) return self.size;
+        \\            return if (@intFromPtr(self.items.? + 2) != 0) 1 else 2;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { const t: Table(u8) = .{}; return t.read(); }
+    , "start", 42);
+}
+
 test "a bound record local uses its specialization's storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

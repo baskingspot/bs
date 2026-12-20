@@ -33118,6 +33118,15 @@ fn ordinaryUnionElement(s: *Sema, file: *const Files.File, owner: Inst.Index) !P
 }
 
 fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType, use: enum { init, access }) !Program.Record.FieldType {
+    if (ty == .optional_many and use == .access) {
+        const ptr = ty.optional_many;
+        const file = s.files.by_path.get(record.file).?;
+        if (!isPacked(&file.program, ptr.child.toRef())) return error.UnsupportedBody;
+        var walk: ScalarWalk = .{};
+        const child = try s.packedType(.{ .file = file, .ref = ptr.child.toRef() }, &walk);
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        return .{ .optional_single = .{ .child = try params.packedStorage(child), .passing = ptr.passing, .nested = false } };
+    }
     if (ty == .slice and ty.slice.optional and ty.slice.elem == .incomplete) {
         // Runtime operations such as indexing need a real stride. Never
         // publish the frozen descriptor's incomplete element as a sequence.

@@ -1972,7 +1972,7 @@ pub const Record = struct {
             has_slice: bool = false,
             view: enum { none, read_only_bytes, opaque_error } = .none,
         },
-        optional_many,
+        optional_many: struct { child: Inst.Index, passing: pointer.Passing },
         many: Result.Slice,
         record_many: struct { target: names.Path, passing: pointer.Passing },
         bare_error: *error_flow.Capture,
@@ -5843,8 +5843,8 @@ pub const Factory = struct {
                 return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
             if (try p.optionalRecordPointer(arena, field, f.owner, resolver)) |ty| return ty;
             if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
-            _ = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
-            return .optional_many;
+            const child = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
+            return .{ .optional_many = .{ .child = child, .passing = ptr.passing } };
         }
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
