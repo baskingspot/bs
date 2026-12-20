@@ -4055,7 +4055,8 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         captured.union_value.payload = payload;
         captured.union_value.address = null;
     }
-    if (s.query_depth == 0) try s.locals.put(s.arena, ref, captured);
+    // discardComptimeArgument frees the new word's IR slot for reuse.
+    if (s.query_depth == 0 and !s.comptime_argument) try s.locals.put(s.arena, ref, captured);
     return captured;
 }
 

@@ -212,6 +212,22 @@ test "a computed array pointer checks length and preserves the sentinel" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "\"\"" ++ suffix, "start"));
 }
 
+test "a comptime block forwards the same captured enum twice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum(u8) { a = 3, b = 7 };
+        \\fn pick(comptime m: Mode) u8 { return @intFromEnum(m); }
+        \\fn twice(comptime m: Mode) u8 {
+        \\    return comptime blk: {
+        \\        const first = pick(m);
+        \\        break :blk first + pick(m);
+        \\    };
+        \\}
+        \\export fn start() u8 { return twice(.a) + twice(.b); }
+    , "start", 20);
+}
+
 test "a computed array pointer borrows the frozen copy from a comptime block" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
