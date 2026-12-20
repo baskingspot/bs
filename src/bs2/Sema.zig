@@ -21026,12 +21026,14 @@ pub const NamedParams = struct {
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
         const member = try s.capturedTypeMember(params.file, arg, &.{}, name, &walk.reached);
         const value = try s.resolveScalar(member, &walk, 0);
-        return params.finishDimension(value, &walk);
+        return params.finishDimension(value, &walk, null);
     }
 
     pub fn namedDimension(params: *NamedParams, ref: Inst.Ref) !u64 {
         const s = params.sema;
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
+        var fields: [names.max_fields][]const u8 = undefined;
+        var target: ?names.Path = null;
         const value = value: {
             if (ref.toIndex()) |i| {
                 const tag = params.file.program.tag(i);
@@ -21041,7 +21043,6 @@ pub const NamedParams = struct {
                     if (try s.factoryProjection(params.file, i, &walk, 0)) |projected| break :value projected;
                 }
             }
-            var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
             const bound = s.bindConstant(params.file, path, &walk, null) catch |err| {
                 if (err != error.ExpectedNamespace or path.explicit_container or path.start != .decl or path.fields.len != 1) return err;
@@ -21055,15 +21056,25 @@ pub const NamedParams = struct {
                 if (file != params.file and !decl.is_pub) return error.PrivateFunction;
                 break :value try s.factoryScalar(file, factory, decl, &walk, 0);
             };
+            target = path;
             break :value try s.resolveScalar(bound, &walk, 0);
         };
-        return params.finishDimension(value, &walk);
+        return params.finishDimension(value, &walk, target);
     }
 
-    fn finishDimension(params: *NamedParams, value: ScalarValue, walk: *ScalarWalk) !u64 {
+    fn finishDimension(params: *NamedParams, value: ScalarValue, walk: *ScalarWalk, target: ?names.Path) !u64 {
         const s = params.sema;
         if (value != .integer) return error.TypeMismatch;
-        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        if (params.call) |call| {
+            try call.appendSlice(s.arena, walk.reached.items);
+        } else if (target != null and params.file == s.file and params.enclosing == null and s.caller.enclosing == null) {
+            // A caller rebinds the signature. The body replays the constant in its own scope.
+            try s.scalars.append(s.arena, .{
+                .read = .{ .target = try target.?.clone(s.arena), .source = .constant, .order = s.next_order, .value = value },
+                .reached = walk.reached.items,
+            });
+            s.next_order += 1;
+        } else try s.visit(walk.reached.items);
         return std.math.cast(u64, value.integer.number) orelse error.OutOfRange;
     }
 

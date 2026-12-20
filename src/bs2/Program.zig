@@ -8827,7 +8827,9 @@ pub const Signature = struct {
                 const alignment = try p.parameterAlignment(decl, inst, ptr.alignment, sig.instance[0..index], resolver);
                 if (param.ty.slice.parameter) |i| {
                     const ty = sig.instance[i];
-                    if (ty != .record_type or ptr.size != .slice or ptr.allow_zero) return error.UnsupportedSignature;
+                    if (ptr.size != .slice or ptr.allow_zero) return error.UnsupportedSignature;
+                    if (ty == .type_arg) return sig.pointerParameter(index, try ptr.resolve(try ty.type_arg.integer(), alignment));
+                    if (ty != .record_type) return error.UnsupportedSignature;
                     sig.alignments[index] = alignment;
                     sig.passing[index] = ptr.passing();
                     return sig.setElement(index, .{ .record = ty.record_type.record });

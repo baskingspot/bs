@@ -8189,6 +8189,35 @@ test "dispatch pointers bind imported records independently of layout availabili
     try tests.checkFiles(&s, &files, "start", 37);
 }
 
+test "imported slice alignment tracks edits through a namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const cfg = @import("cfg.zig");
+        \\fn view(comptime T: type, buf: []align(cfg.layout.unit) const T) []align(cfg.layout.unit) const T { return buf; }
+        \\fn read(buf: []align(cfg.layout.unit) const u8) u8 { return buf[1]; }
+        \\export fn start() u8 {
+        \\    const data align(8) = [_]u8{ 3, 42 };
+        \\    return read(view(u8, &data));
+        \\}
+        },
+        .{ .path = "cfg.zig", .bytes = "pub const layout = @import(\"layout.zig\");" },
+        .{ .path = "layout.zig", .bytes = "pub const unit: usize = 8;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "const other = 5; pub const unit: usize = 8;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+    files[2].bytes = "pub const unit: usize = 16;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = "pub const unit: usize = 3;";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[2].bytes = "pub const unit: usize = 4;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "aligned slice pointee alignment does not change the following field offset" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

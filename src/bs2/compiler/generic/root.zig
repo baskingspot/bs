@@ -1111,7 +1111,9 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                     if (!capturedAlignment(zir, body[0 .. body.len - 1], a)) return error.UnsupportedSignature;
                 } else if (a.toIndex()) |i| {
                     if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
-                    if (body.len > 2) {
+                    if (ptr.size == .slice and zir.instructions.items(.tag)[@backingInt(i)] == .field_ptr_load) {
+                        _ = try typeExpr(zir, body[0 .. body.len - 1], a, params);
+                    } else if (body.len > 2) {
                         if (zir.instructions.items(.tag)[@backingInt(i)] != .field_call) return error.UnsupportedSignature;
                         for (body[0 .. body.len - 2]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
                             .ref, .dbg_stmt => {},
