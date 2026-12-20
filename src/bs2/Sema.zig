@@ -2551,7 +2551,7 @@ imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
 inputs: ?Comptime.Inputs = null,
 factory_constants: ?*FactoryConstants = null,
-projected_factories: std.AutoHashMapUnmanaged(usize, *const Files.Decl.Enclosing) = .empty,
+projected_methods: std.AutoHashMapUnmanaged(*const Program.Decl, *const Files.Decl) = .empty,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput),
 incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
 factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
@@ -5451,11 +5451,11 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => {
-            if (!s.replaying and target.fields.len == 0 and target.start == .decl and !target.explicit_container) {
-                const binding = try s.caller.lookup(target.start.decl);
-                if (binding == .file) if (try s.projectedFactoryMethod(binding.file, reached)) |method| return method;
+            if (s.replaying) return err;
+            if (origin.failed_decl) |alias| {
+                if (try s.projectedFactoryMethod(alias.file, alias.index, reached)) |method| return method;
             }
-            if (target.fields.len == 0 or s.replaying) return err;
+            if (target.fields.len == 0) return err;
             // A sibling constant may hold a constructed receiver, not a namespace.
             if (receiver) |out| if (target.start == .decl and !target.explicit_container and target.fields.len == 1) {
                 const name = target.start.decl;
@@ -74337,9 +74337,9 @@ fn borrowedMethod(s: *Sema, file: *const Files.File, factory: *Program.Factory, 
     return .{ .factory = scope };
 }
 
-fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.Namespace)) !?Files.Decl {
-    const p = &s.file.program;
-    const alias = s.file.declaration(index);
+fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !?Files.Decl {
+    const p = &file.program;
+    const alias = file.declaration(index);
     if (alias.decl.type_body != null or alias.decl.kind != .@"const" or alias.decl.linkage != .normal) return null;
     const body = alias.decl.value_body orelse return null;
     if (body.len < 6) return null;
@@ -74349,28 +74349,29 @@ fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.
     if (p.tag(load) != .field_ptr_load or p.tag(ptr) != .ref or (p.tag(call) != .field_call and p.tag(call) != .call)) return null;
     const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
     if (field.lhs != ptr.toRef() or p.data(ptr).un_tok.operand != call.toRef() or try p.scalarBody(body) != load.toRef()) return null;
-    const scope = s.projected_factories.get(index) orelse blk: {
-        if (s.inline_depth >= 16) return error.DepthExceeded;
-        try p.checkDecl(alias.decl);
-        try s.reads.append(s.arena, .declSource(p, index));
-        var child = init(s.arena, s.symbols, s.files, alias, s.evaluation);
-        child.baseline = alias.decl.src_node;
-        child.inline_depth = s.inline_depth + 1;
-        child.resumeOutput(s);
-        defer s.resumeOutput(&child);
-        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-        const value = child.lowerCall(call, 0) catch |err| {
-            s.diagnostic = child.diagnostic;
-            return err;
-        };
-        s.evaluation.budget.restore(saved);
-        if (value != .factory) return error.ExpectedNamespace;
-        try s.projected_factories.put(s.arena, index, value.factory);
-        break :blk value.factory;
+    const key = &p.decls.values()[index];
+    if (s.projected_methods.get(key)) |method| return method.*;
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    // Declaration reads replay against the caller's file. Re-evaluate an
+    // imported initializer with its own imports and captures on each edit.
+    if (file == s.file) try s.reads.append(s.arena, .declSource(p, index)) else try s.visit(reached.items);
+    var child = init(s.arena, s.symbols, s.files, alias, s.evaluation);
+    child.baseline = alias.decl.src_node;
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
+    const value = child.lowerCall(call, 0) catch |err| {
+        s.diagnostic = child.diagnostic;
+        return err;
     };
+    s.evaluation.budget.restore(saved);
+    if (value != .factory) return error.ExpectedNamespace;
     var origin: Files.Origin = .empty;
-    const method = try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = scope }, reached, &origin, null);
-    return method;
+    const method = try s.arena.create(Files.Decl);
+    method.* = try child.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
+    try s.projected_methods.put(s.arena, key, method);
+    return method.*;
 }
 
 fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {

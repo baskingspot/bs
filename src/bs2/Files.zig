@@ -1433,7 +1433,11 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             }
             // A final name alone cannot prove that discarding the initializer preserves its effects.
             if (type_end != null or kind == .alias or kind == .factory) try checkAlias(p, selected.steps, ref);
-            const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;
+            const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch {
+                // Sema can evaluate Factory(T).method in the alias's own file.
+                if (kind == .call and rest == fields.len) origin.failed_decl = .{ .file = file, .index = index };
+                return error.ExpectedNamespace;
+            };
             start = alias.start;
             // Calling a file alias as a function fails at the alias use,
             // not at the @import that successfully initialized it.

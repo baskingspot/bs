@@ -16228,6 +16228,39 @@ test "generic method alias checks the namespace and retains its enclosing result
     try testing.expectError(error.ComptimeError, s.begin(head ++ "comptime { @compileError(\"invalid specialization\"); }" ++ valid, "start"));
 }
 
+test "imported generic method aliases follow the declaring file across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const other = @import("other.zig");
+        \\export fn start() u8 { return api.read(@as(u8, 3)) + other.read(@as(u8, 1)); }
+    ;
+    const lib =
+        \\pub const Owner = struct {
+        \\    pub fn Methods(comptime F: type) type {
+        \\        return struct {
+        \\            pub fn add(n: anytype) u8 { return n + @backingInt(F.fast); }
+        \\            pub fn sub(n: anytype) u8 { return @backingInt(F.fast) - n; }
+        \\        };
+        \\    }
+        \\};
+    ;
+    const api =
+        \\const Owner = @import("lib.zig").Owner;
+        \\const Flag = enum(u8) { fast = 39 };
+        \\pub const read = Owner.Methods(Flag).
+    ;
+    inline for (.{ "add;", "sub;", "add;" }, .{ 82, 76, 82 }) |method, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api ++ method },
+            .{ .path = "other.zig", .bytes = api ++ "add;" },
+            .{ .path = "lib.zig", .bytes = lib },
+        }, "start", expected);
+    }
+}
+
 test "generic enum parameters keep the declaration selected by a comptime tag" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
