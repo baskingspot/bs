@@ -1567,6 +1567,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
                     if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
                     if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
+                    observe_source = true;
                 } else if (slice == .slice and !slice.slice.writable and slice.slice.elem == .slice and context == null) {
                     if (!p.directAddressBody(body, try p.result(body))) return null;
                 } else if (context == null or slice != .many) return null;

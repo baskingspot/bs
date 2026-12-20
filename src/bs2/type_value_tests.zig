@@ -219,6 +219,60 @@ test "reflected dispatch on a forwarded tuple with a slice" {
     , "start", 42);
 }
 
+test "reflected nested record default follows field names rather than initializer order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { pair: struct { a: u8, b: u16 } = .{ .b = 513, .a = 3 } };
+        \\export fn start() u16 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    if (info.field_attrs[0].default_value_ptr) |ptr| {
+        \\        const default: *const info.field_types[0] = @ptrCast(@alignCast(ptr));
+        \\        return default.*.b - default.*.a;
+        \\    }
+        \\    return 1;
+        \\}
+    , "start", 510);
+}
+
+test "reflected nested tuple field retains its schema and default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { pair: struct { u8, u16 } = .{ 3, 513 } };
+        \\export fn start() u16 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    const Pair = info.field_types[0];
+        \\    const fields = @typeInfo(Pair).@"struct";
+        \\    if (!fields.is_tuple or fields.field_types[1] != u16) return 0;
+        \\    if (info.field_attrs[0].default_value_ptr) |ptr| {
+        \\        const default: *const Pair = @ptrCast(@alignCast(ptr));
+        \\        return default.*[1] + default.*[0];
+        \\    }
+        \\    return 1;
+        \\}
+    , "start", 516);
+}
+
+test "reflected string slice default keeps its length when the field is overridden" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(val: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(val)).@"struct";
+        \\    if (info.field_attrs[0].default_value_ptr) |ptr| {
+        \\        const default: *const info.field_types[0] = @ptrCast(@alignCast(ptr));
+        \\        return default.*.len * 10 + val.text.len;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() usize {
+        \\    const S = struct { text: []const u8 = "abc" };
+        \\    return read(S{ .text = "hello" }) + read(S{});
+        \\}
+    , "start", 68);
+}
+
 test "optional type names retain wide integer widths and signedness" {
     var s = Session.init(gpa);
     defer s.deinit();

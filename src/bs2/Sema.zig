@@ -28805,7 +28805,8 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (value == .optional_present) return value.optional_present.*;
             if (value == .default_ptr) {
                 const ty = value.default_ptr.ty;
-                if (ty == .nested_struct or ty == .array_pointer or ty.extendedFloat() or (ty == .ref and Program.generic.comptimeOnly(p.zir, ty.ref)))
+                if (ty == .nested_struct or ty == .array_pointer or (ty == .tuple_record and value.default_ptr.fixed.? == .record) or
+                    (ty == .pointer and ty.pointer.size == .slice) or ty.extendedFloat() or (ty == .ref and Program.generic.comptimeOnly(p.zir, ty.ref)))
                     return .{ .comptime_default_payload = value.default_ptr };
                 return .{ .incomplete_pointer = .{ .identity = null, .ptr = try s.defaultAddress(value.default_ptr), .writable = false } };
             }
@@ -86238,11 +86239,26 @@ fn constantOptionalAddress(s: *Sema, ref: Inst.Ref) !?Local {
     return .{ .default_ptr = .{ .ty = .{ .optional = value.optional.ty }, .fixed = .{ .bits = word.constant } } };
 }
 
+fn defaultRecord(ty: Local) !*const Program.Record {
+    if (recordIdentity(ty)) |record| return record;
+    if (ty != .nominal_type or ty.nominal_type.pointer_mutable != null) return error.TypeMismatch;
+    return try ty.nominal_type.file.program.recordType(ty.nominal_type.index) orelse error.UnsupportedSignature;
+}
+
 // A fixed field need not have a runtime address. Recover its value only
 // after the erased pointer has been cast back to the original type.
 fn defaultPointer(s: *Sema, field: TupleField, child: Local) !Local {
     const payload = try s.arena.create(Local);
-    if (field.ty == .nested_struct) {
+    if (field.ty == .tuple_record) {
+        const record = try defaultRecord(child);
+        if (!std.meta.eql(field.ty, Program.TypeValue.tupleRecord(record))) return error.TypeMismatch;
+        if (record.kind == .tuple) {
+            const fields = try s.parameterFields(record);
+            const values = try s.arena.alloc(Local, fields.len);
+            for (fields, field.fixed.?.record, values) |item, bits, *v| v.* = try s.tupleDefault(.{ .ty = item.ty, .fixed = .{ .bits = bits } });
+            payload.* = .{ .tuple = .{ .fields = fields, .values = values } };
+        } else payload.* = try s.tupleDefault(field);
+    } else if (field.ty == .nested_struct) {
         const shape = field.ty.nested_struct.*;
         if (child != .struct_type or !std.meta.eql(shape, child.struct_type)) return error.TypeMismatch;
         const fields = if (shape == .tuple) shape.tuple.fields.? else shape.anonymous.fields.?;
@@ -86346,6 +86362,10 @@ const RecordAttributes = struct {
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
+        if (ref.toIndex()) |i| if (isTupleDecl(p, i)) {
+            const record = try p.tupleRecord(i, a.owner.inst);
+            return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = record } } };
+        };
         if (try optionalSchema(a.owner.file, a.owner.inst, ref)) |schema| return .{ .type_value = schema };
         if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) {
             const ptr = p.data(i).ptr_type;
@@ -87288,7 +87308,33 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if ((obj == .reified_attrs or obj == .tuple_attrs or obj == .record_attrs) and std.mem.eql(u8, name, "default_value_ptr")) {
         if (obj == .record_attrs) if (obj.record_attrs.field().default_body) |body| {
             const ty = try obj.record_attrs.fieldType(s);
+            if (ty == .nominal_type or ty == .struct_type) {
+                const owner = &obj.record_attrs.owner.file.program;
+                const record = try defaultRecord(ty);
+                const initializer = (try owner.result(body)).toIndex() orelse return error.UnsupportedExpression;
+                const fields = if (record.kind == .tuple) try s.tupleFields(owner, record, initializer, null) else (try s.readStruct(owner, initializer)).fields;
+                if (fields.len != record.fields.len) return error.UnsupportedExpression;
+                const words = try s.arena.alloc(u64, fields.len);
+                // Tuple constants store words in declaration order, even for named initializers.
+                for (fields, 0..) |entry, n| {
+                    const member = try record.initField(fields, n);
+                    if (member.fixed or member.ty != .scalar or member.ty.scalar != .integer or member.ty.scalar.zeroBit()) return error.UnsupportedExpression;
+                    const value = try s.constant(try owner.integer(entry.operand), member.ty.scalar.integer);
+                    words[try record.fieldIndex(entry.name)] = value.kind.constant;
+                }
+                try s.visit(&.{});
+                return .{ .default_ptr = .{ .ty = .tupleRecord(record), .fixed = .{ .record = words } } };
+            }
             if (ty != .type_value) return error.UnsupportedSignature;
+            if (ty.type_value == .pointer and ty.type_value.pointer.size == .slice) {
+                const owner = &obj.record_attrs.owner.file.program;
+                const literal = (try owner.scalarBody(body)).toIndex() orelse return error.TypeMismatch;
+                if (owner.tag(literal) != .str) return error.UnsupportedExpression;
+                const view = Program.Result.fromSlice(ty.type_value.pointer).slice;
+                if (view.passing != .slice or !view.elem.same(.byte)) return error.TypeMismatch;
+                try s.visit(&.{});
+                return .{ .default_ptr = .{ .ty = ty.type_value, .fixed = .{ .bytes = owner.data(literal).str.get(owner.zir) } } };
+            }
             const scalar = try ty.type_value.scalar();
             _ = try Program.Payload.fromScalar(scalar);
             const bits = try obj.record_attrs.defaultBits(s, scalar, body);
