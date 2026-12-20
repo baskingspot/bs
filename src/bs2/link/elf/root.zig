@@ -377,6 +377,23 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (Kind.of(d) != kind) continue;
         const at: usize = @intCast(offsets.get(d.name).?.start);
         try w.splatByteAll(0, at - w.end);
+        // Our entry stub installs FS instead of running std.start. Supply
+        // initStatic's process-wide descriptor for subsequent prepareArea
+        // calls from Thread.spawn, using the same PT_TLS as the initial TP.
+        if (std.mem.eql(u8, d.name, "std:os/linux/tls.zig:area_desc")) {
+            if (kind != .data or d.bytes.len != 9 * 8 or d.pointers.len != 0) return error.InvalidAtom;
+            // Variant II: block, self pointer, ZigTcb, then two DTV words.
+            try w.writeInt(u64, span + 32, .little);
+            try w.writeInt(u64, tls_align, .little);
+            try w.writeInt(u64, span + 16, .little);
+            try w.writeInt(u64, span, .little);
+            try w.writeInt(u64, base + template, .little);
+            try w.writeInt(u64, filesz, .little);
+            try w.writeInt(u64, 0, .little);
+            try w.writeInt(u64, memsz, .little);
+            try w.writeInt(u64, 0, .little); // GDT entry, unused on x86_64
+            continue;
+        }
         try w.writeAll(d.bytes);
         for (d.pointers) |p| {
             const dest = offsets.get(p.target) orelse {
@@ -922,6 +939,36 @@ test "TLS rejects ordinary references, weak fallbacks and addends outside the sy
     ref.weak_addend = null;
     ref.trailing = 1;
     try testing.expectError(error.InvalidCall, f.validate());
+}
+
+test "Thread.spawn sees the static TLS template and rounded variant II offsets" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Desc = @TypeOf(std.os.linux.tls.area_desc);
+    const name = "std:os/linux/tls.zig:area_desc";
+    var f = load_atom;
+    f.calls = &.{.data(name, 2, 0, 0)};
+    var data = [_]Data{
+        .initialized(name, .data, &@as([@sizeOf(Desc)]u8, @splat(0xaa)), 8, &.{}),
+        .initialized("seed", .data, "abc", 64, &.{}),
+        .bss("tail", 9, 8),
+    };
+    data[1].is_tls = true;
+    data[2].is_tls = true;
+    inline for ([_]usize{ 1, 3 }) |n| {
+        const image = try linkWithData(testing.allocator, &.{f}, data[0..n], "main");
+        defer testing.allocator.free(image);
+        const tls = n == 3;
+        const ph = try checkTable(image, if (tls) 5 else 4);
+        const desc = std.mem.bytesAsValue(Desc, image[ph[1].offset..][0..@sizeOf(Desc)]);
+        try testing.expectEqual(if (tls) 96 else 32, desc.size);
+        try testing.expectEqual(if (tls) 64 else 8, desc.alignment);
+        try testing.expectEqual(if (tls) 80 else 16, desc.dtv.offset);
+        try testing.expectEqual(if (tls) 64 else 0, desc.abi_tcb.offset);
+        try testing.expectEqual(0, desc.block.offset);
+        try testing.expectEqual(if (tls) 17 else 0, desc.block.size);
+        try testing.expectEqual(if (tls) 3 else 0, desc.block.init.len);
+        if (tls) try testing.expectEqual(ph[2].vaddr, @intFromPtr(desc.block.init.ptr));
+    }
 }
 
 test "mixed TLS has block-relative symbols, file padding and a separate zero-filled allocation" {
