@@ -1009,6 +1009,25 @@ test "reflected field name slices check bounds against the selected range" {
     }
 }
 
+test "assigning undefined through a record pointer invalidates only the slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { left: usize, name: []const u8, right: usize };
+        \\fn clear(row: *Row) void { row.name = undefined; }
+        \\fn read() u8 {
+        \\    var row: Row = .{ .left = 11, .name = "old", .right = 29 };
+        \\    clear(&row);
+    ;
+    const tail =
+        \\    return @intCast(row.left + row.name.len + row.right);
+        \\}
+        \\export fn start() u8 { return comptime read(); }
+    ;
+    try tests.checkSource(&s, head ++ "row.name = \"ok\";" ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ tail, "start"));
+}
+
 test "undefined slice defaults stay uninitialized until the descriptor is written" {
     var s = Session.init(gpa);
     defer s.deinit();

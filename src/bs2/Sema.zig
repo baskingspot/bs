@@ -59090,6 +59090,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (try s.initRecord(field.ptr, field.offset, field.ty.record, &.{}, null, 0)) return error.UnsupportedBody;
             return;
         }
+        if (store.rhs == .undef and (field.ty == .slice or field.ty == .sentinel_slice)) {
+            const dst = try s.fieldPtr(field.ptr, field.offset);
+            return s.poison(dst, try s.coerce(.{ .literal = if (field.pointer_only) 8 else 16 }, usize_type));
+        }
         if (optionalSentinelBytes(field.ty) and s.locals.get(field.base).? == .incomplete_pointer) {
             const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, store.rhs, 0);
             if (seq.local_storage) return error.UnsupportedBody;
