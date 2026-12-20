@@ -81443,6 +81443,11 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     // Keep the for capture's binding so finishBorrows can check its record
     // type and local storage even when the projection has no writer.
     if (p.tag(address) == .elem_ptr and obj != .record and obj != .incomplete_pointer) return error.TypeMismatch;
+    if (obj == .tagged_field and p.tag(address) == .ref) {
+        const ty = try s.unionShapeOf(obj) orelse return error.UnsupportedSignature;
+        const slot = try s.taggedSlot(ty, obj.tagged_field);
+        return slot.argument(elem, writable, alignment);
+    }
     if (obj == .union_slot or obj == .union_value) {
         // A by-value parameter owns a snapshot. Other slots already
         // denote addresses, so another ref would add a pointer level.

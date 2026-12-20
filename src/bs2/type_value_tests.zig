@@ -7278,6 +7278,34 @@ test "tagged union construction leaves namespace members cold until lookup" {
     try testing.expectError(error.OutOfRange, session.compile(start ++ decl ++ "const v = U{ .a = 256 }; _ = v; return 7; }", "start"));
 }
 
+test "a const pointer argument borrows a tagged union returned through try" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Item = union(enum) {
+        \\    n: u8, empty,
+        \\    fn eql(a: *const Item, b: *const Item) bool { return a.n == b.n; }
+        \\};
+        \\const Other = union(enum) { n: u8, empty };
+        \\fn make(n: u8) error{Bad}!
+    ;
+    const tail =
+        \\ { return .{ .n = n }; }
+        \\fn check(n: u8) !bool {
+        \\    const expected = try make(n);
+        \\    const item = Item{ .n = 42 };
+        \\    return item.eql(&expected);
+        \\}
+        \\export fn start() u8 {
+        \\    if (!(check(42) catch return 1)) return 2;
+        \\    if (check(41) catch return 3) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "Item" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "union receivers snapshot values before later arguments and borrow pointers in place" {
     var session = Session.init(gpa);
     defer session.deinit();
