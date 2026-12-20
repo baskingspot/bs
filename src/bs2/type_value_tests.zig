@@ -13,6 +13,22 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "integer constructor takes the bit width of an inferred parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matches(x: anytype, comptime Expected: type) bool {
+        \\    const T = @Int(.signed, @bitSizeOf(@TypeOf(x)));
+        \\    return T == Expected;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!matches(@as(u13, 1), i13)) return 1;
+        \\    if (!matches(@as(u32, 1), i32)) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "integer constructor takes a conditional sign and bounded conditional width" {
     var s = Session.init(gpa);
     defer s.deinit();
