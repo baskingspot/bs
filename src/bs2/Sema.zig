@@ -92425,6 +92425,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         }
         return s.scalarMember(.{ .file = file, .index = record.inst }, decl);
     }
+    if (obj == .struct_type and obj.struct_type == .declared) {
+        const d = obj.struct_type.declared;
+        return s.nominalMember(.{ .file = d.file, .index = d.inst }, name);
+    }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(obj.nominal_type, name);
     if (obj == .enum_info) return s.enumInfoField(obj.enum_info, name);
     if (reflectedSlice(obj) != null and std.mem.eql(u8, name, "ptr")) {

@@ -11,20 +11,25 @@ const tests = @import("tests.zig");
 test "a comptime anytype factory captures a struct from a namespace path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\const Ns = struct {
         \\    pub const core = struct {
         \\        pub const implementation = struct {
         \\            pub const Item = struct { pub const width = 42; };
+        \\            pub const Empty = struct { pub const width = 0; };
         \\        };
         \\    };
         \\};
         \\fn Box(comptime T: anytype) type {
+        \\    comptime if (T.width == 0) @compileError("empty");
         \\    return struct { pub const size = T.width; };
         \\}
-        \\const Result = Box(Ns.core.implementation.Item);
         \\export fn start() u8 { const T = Result; return T.size; }
-    , "start", 42);
+        \\const Result = Box(Ns.core.implementation.
+    ;
+    try tests.checkSource(&s, source ++ "Item);", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "Empty);", "start"));
+    try testing.expectEqualStrings("empty", s.diagnostic.?.reason.lowering);
 }
 
 test "a namespace reexports a guarded root type call through its own import" {
