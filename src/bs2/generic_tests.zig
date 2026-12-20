@@ -3911,7 +3911,7 @@ test "reflection distinguishes tuples reified from type arrays from named struct
     , "start", 42);
 }
 
-test "reflected argument tuples preserve integer pointers and their mutability" {
+test "reflected argument tuples preserve integer and local record pointers through erasure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
@@ -3949,6 +3949,16 @@ test "reflected argument tuples preserve integer pointers and their mutability" 
         try tests.checkSource(&s, head ++ run ++ start ++ "var" ++ tail, "start", 49);
         try testing.expectError(error.TypeMismatch, s.compile(head ++ run ++ start ++ "const" ++ tail, "start"));
     }
+    try tests.checkSource(&s, head ++ erased ++ start ++
+        \\    const Context = struct {
+        \\        value: usize,
+        \\        fn bump(self: *@This()) void { self.value += 7; }
+        \\    };
+        \\    var c: Context = .{ .value = 35 };
+        \\    run(Context.bump, .{&c});
+        \\    return c.value;
+        \\}
+    , "start", 42);
 }
 
 test "a factory freezes tuples built from function parameters across edits" {

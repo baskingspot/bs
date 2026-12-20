@@ -387,7 +387,10 @@ pub const Decl = struct {
             .tuple_layout => |tuple| {
                 try name.writer.print("T{d}:{d};", .{ tuple.layout.size, tuple.layout.alignment });
                 if (tuple.record) |record| for (record.tuple_schema.?) |field| {
-                    try writeType(&name.writer, field.ty);
+                    if (field.ty == .tuple_pointer) {
+                        const ptr = field.ty.tuple_pointer;
+                        try name.writer.print("*{d}:{d}:{d}:{s}:{d}", .{ @intFromBool(ptr.mutable), if (ptr.alignment) |a| a.toByteUnits() else 0, ptr.file.len, ptr.file, @backingInt(ptr.inst) });
+                    } else try writeType(&name.writer, field.ty);
                     if (field.fixed) |fixed| try name.writer.print("={d}", .{fixed.bits});
                     try name.writer.writeByte(';');
                 };

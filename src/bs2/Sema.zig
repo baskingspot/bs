@@ -1375,6 +1375,7 @@ const TupleStorage = struct {
     offsets: []const u32,
     fields: []const TupleField,
     parameter: ?*const Program.Record = null,
+    erased: bool = false,
     initial: []const Local,
     // Shared by control-flow arms, separate from immutable tuple snapshots.
     local_slices: []bool,
@@ -1470,7 +1471,7 @@ const TupleStorage = struct {
             if (try s.tuplePointerEnum(field.ty)) |e| return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment } };
             // A caller-local pointee has no file declaration in the callee.
             const record = if (t.parameter) |r| r.fields[index].ty.record_pointer.captured.? else try s.tupleFieldRecord(field.ty);
-            return (FieldAddress{ .elem = .{ .record = record }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
+            return (FieldAddress{ .elem = .{ .record = record }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false, .borrows_local = t.erased }).value();
         }
         if (field.ty == .pointer or field.ty == .array_pointer) {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
@@ -72158,7 +72159,9 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         if (arg == .tuple_layout) {
             const record = arg.tuple_layout.record orelse return error.UnsupportedCapture;
             try s.requireAlignment(ctx.ptr, record.layout.alignment);
-            return .{ .captured_tuple_ptr = (try s.recordParameter(record, ctx.ptr)).tuple_storage };
+            var tuple = (try s.recordParameter(record, ctx.ptr)).tuple_storage;
+            tuple.erased = true;
+            return .{ .captured_tuple_ptr = tuple };
         }
         if (arg != .type_arg or arg.type_arg != .single_pointer) break :captured;
         const elem: Program.Element = .{ .address = try arg.type_arg.single_pointer.address() };
@@ -79510,7 +79513,19 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         // Methods taking the captured tuple by value need its logical fields,
         // including defaults that occupy no space in the argument slot.
         if (value.struct_type.tuple.fields) |schema| scalar_tuple: {
-            for (schema) |field| {
+            var param: ?*const Program.Record = null;
+            for (schema, 0..) |field, index| {
+                if (field.ty == .tuple_pointer and field.fixed == null) {
+                    // The reflected parameter already resolved caller-local
+                    // pointees that have no declaration in this method's file.
+                    if (param == null) {
+                        const arg = s.locals.get(try p.result(p.blockBody(i))) orelse break :scalar_tuple;
+                        if (arg != .tuple_storage) break :scalar_tuple;
+                        param = arg.tuple_storage.parameter orelse break :scalar_tuple;
+                    }
+                    if (param.?.fields[index].ty != .record_pointer) break :scalar_tuple;
+                    continue;
+                }
                 if (field.ty == .single_pointer and field.fixed == null) {
                     _ = NamedParams.tupleSingle(field.ty.single_pointer) catch break :scalar_tuple;
                     continue;
@@ -79522,7 +79537,11 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
             const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
             for (schema, fields, 0..) |field, *out, index| out.* = .{
                 .name = try s.symbols.print("{d}", .{index}),
-                .ty = if (field.ty == .single_pointer) try NamedParams.tupleSingle(field.ty.single_pointer) else .{ .scalar = try field.ty.scalar() },
+                .ty = switch (field.ty) {
+                    .tuple_pointer => param.?.fields[index].ty,
+                    .single_pointer => |one| try NamedParams.tupleSingle(one),
+                    else => .{ .scalar = try field.ty.scalar() },
+                },
                 .fixed = field.fixed != null,
                 .offset = undefined,
                 .default_body = null,
