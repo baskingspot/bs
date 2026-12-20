@@ -23,6 +23,11 @@ test "factory method returns a nested record with an optional sibling pointer in
         \\            fn matches(self: *Entry, item: ?*Item) bool {
         \\                return switch (self.state) { .found => |p| p == item, .removed => false };
         \\            }
+        \\            fn check(self: *Entry, item: ?*Item) bool {
+        \\                var current: ?*Item = undefined;
+        \\                switch (self.state) { .found => |p| current = p, .removed => return false }
+        \\                return current == item;
+        \\            }
         \\        };
         \\        fn get(self: *Self, key: Key, item: ?*Item) Entry {
         \\            return Entry{ .key = key, .owner = self, .state = .{ .found = item } };
@@ -42,6 +47,9 @@ test "factory method returns a nested record with an optional sibling pointer in
         \\    if (!entry.matches(&items[0]) or entry.matches(&items[1])) return 1;
         \\    var empty = box.get(0, null);
         \\    if (!empty.matches(null)) return 2;
+        \\    if (!entry.check(&items[0]) or !empty.check(null)) return 3;
+        \\    entry.state = .removed;
+        \\    if (entry.check(null)) return 4;
         \\    return entry.key;
         \\}
     ;

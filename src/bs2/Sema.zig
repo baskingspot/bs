@@ -87875,6 +87875,9 @@ fn projectedUnionSlot(s: *Sema, record: RecordValue, name: []const u8, base: Ins
     const index = try record.ty.fieldIndex(name);
     const field = record.ty.fields[index];
     if (field.ty != .layout_only and field.ty != .tagged) return null;
+    // Let tagged dispatch use the specialized field. The declaration alone
+    // cannot recover the factory arguments needed for its payloads.
+    if (field.ty == .tagged and record.ty.factory != null) return null;
     const member = try PointerLayout.recordMember(s, record.ty, index);
     return s.recordUnionSlot(record, field, member, base);
 }
