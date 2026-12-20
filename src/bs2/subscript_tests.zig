@@ -723,6 +723,17 @@ test "a reflected name subrange copies descriptors without changing the original
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "4" ++ suffix, "start"));
 }
 
+test "inline tuple array initializers match the element type structurally" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const rows = [_]struct { []const u8, u8 }{ .{ "abc", 2 }, .{ "x", 1 } };
+        \\    return @intCast(rows[0][0].len + rows[1][1]);
+        \\}
+    , "probe", 4);
+}
+
 test "tuple array elements retain slice lengths and enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();

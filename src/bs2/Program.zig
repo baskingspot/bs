@@ -3673,7 +3673,10 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
             return record.fields;
         };
     }
-    if (ref != .none and !std.meta.eql(try p.element(ref), elem)) return error.TypeMismatch;
+    if (ref != .none) {
+        const actual = try p.element(ref);
+        if (actual != .record or elem != .record or !actual.record.sameType(elem.record)) return error.TypeMismatch;
+    }
     return record.fields;
 }
 
