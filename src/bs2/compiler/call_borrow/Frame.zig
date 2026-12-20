@@ -1171,11 +1171,12 @@ pub const Summary = struct {
 
     // An integer input can carry a caller's stack address. Unlike a typed
     // borrow, its lifetime isn't propagated through the return value.
-    pub fn publishesInputWord(s: Summary) bool {
+    pub fn publishedInputWords(s: Summary) borrow.Inputs {
+        var words: borrow.Inputs = .empty;
         for (s.effects.items) |e| {
-            if (e.from.base < outside and e.from.via == .direct and !e.from.fragment_only) return true;
+            if (e.from.base < outside and e.from.via == .direct and !e.from.fragment_only) words.set(e.from.base);
         }
-        return false;
+        return words;
     }
 
     // The entry point may update the value behind an argument but cannot

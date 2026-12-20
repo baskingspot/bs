@@ -2377,7 +2377,7 @@ pub const Retention = struct {
     check_indirect: ?Location,
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
-    check_loop_inputs: bool = false,
+    check_input_words: bool = false,
     check_loans: ?Location,
     loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
@@ -61593,6 +61593,14 @@ fn initOptionalUnion(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion,
     try s.storePresence(ptr, u.storage.layout, .{ .known = true });
 }
 
+fn checkUnionBorrow(s: *Sema, slot: UnionSlot) !void {
+    // Keep the borrow in this frame. A capture can come from @ptrFromInt,
+    // so check integer inputs as well as stack storage after resolving calls.
+    if (s.values.items[slot.ptr].kind != .alloc or s.inline_parent != null or s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
+    if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+    s.retention.check_input_words = true;
+}
+
 fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *aggregate.Stores) !void {
     if (!slot.writable) return error.TypeMismatch;
     var fields: [1]aggregate.InitField = undefined;
@@ -61609,7 +61617,7 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
             const elem = try s.variantElement(slot.ty.file, slot.ty.owner, ptr.elem);
             if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedUnionType;
-            if (try s.storeManyField(slot.ptr, slot.storage.payload_offset, .{ .elem = elem, .passing = ptr.passing }, field.operand, 0)) return error.UnsupportedBody;
+            if (try s.storeManyField(slot.ptr, slot.storage.payload_offset, .{ .elem = elem, .passing = ptr.passing }, field.operand, 0)) try s.checkUnionBorrow(slot);
             s.retention.stores_descriptor = true;
             return;
         }
@@ -61617,7 +61625,7 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
             const elem = try s.variantElement(slot.ty.file, slot.ty.owner, ptr.elem);
             if (elem != .incomplete and elem != .record) return error.UnsupportedUnionType;
             const addr = try s.recordAddress(field.operand, elem, ptr.passing == .writable, false, null, 0);
-            if (addr.local) return error.UnsupportedBody;
+            if (addr.local) try s.checkUnionBorrow(slot);
             s.retention.stores_descriptor = true;
             return s.storeAddress(slot.ptr, slot.storage.payload_offset, addr.ptr);
         }
@@ -68998,7 +69006,7 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     // actual transfers after resolving callees, including integer inputs.
     if (s.loop_address) |loop| if (!call_borrow.privateStack(f, loop.block, s.return_ptr)) {
         if (s.retention.check_frame == null) s.retention.check_frame = loop.site;
-        s.retention.check_loop_inputs = true;
+        s.retention.check_input_words = true;
     };
     // A paired Io lock has a scoped contract, not an arbitrary erased
     // callback. Keep the resolved frame check for every actual transfer.

@@ -863,6 +863,60 @@ test "nested conditional union initializer captures pointers or returns an error
     , "start", 42);
 }
 
+test "conditional union captures check integer addresses at every call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const pick =
+        \\const Entry = extern struct { n: u32 };
+        \\const Choice = union(enum) { entry: *Entry, words: [*]u32 };
+        \\fn pick(tag: usize, addr: usize) error{Missing}!usize {
+        \\    var ptr: ?*Entry = null;
+        \\    var words: ?[*]u32 = null;
+        \\    switch (tag) {
+        \\        3 => ptr = @ptrFromInt(addr),
+        \\        4 => words = @ptrFromInt(addr),
+        \\        else => {},
+        \\    }
+        \\    const choice: Choice = if (ptr) |p| .{ .entry = p } else if (words) |w| .{ .words = w } else return error.Missing;
+        \\    return switch (choice) { .entry => |p| @intFromPtr(p), .words => |w| @intFromPtr(w) + 1 };
+        \\}
+        \\export fn start() usize {
+        \\    if ((pick(3, 64) catch return 1) != 64) return 2;
+    ;
+    try tests.checkSource(&s, pick ++ "return pick(4, 64) catch 3; }", "start", 65);
+    try testing.expectError(error.UnsupportedBody, s.begin(pick ++ "var n: u32 = 5; return pick(4, @intFromPtr(&n)) catch 3; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(pick ++ "var item = Entry{ .n = 5 }; return pick(3, @intFromPtr(&item)) catch 3; }", "start"));
+}
+
+test "conditional union captures stay local across callee edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const reader = @import("reader.zig");
+        \\const Choice = union(enum) { words: [*]u32, empty };
+        \\export fn start() usize {
+        \\    var item: u32 = 41;
+        \\    var ptr: ?[*]u32 = null;
+        \\    ptr = @ptrFromInt(@intFromPtr(&item));
+        \\    const choice: Choice = if (ptr) |p| .{ .words = p } else return 0;
+        \\    return switch (choice) { .words => |p| reader.read(p), .empty => 0 };
+        \\}
+    ;
+    const head = "var saved: ?[*]u32 = null; pub fn read(p: [*]u32) usize { ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "reader.zig", .bytes = head ++ "return p[0]; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[1].bytes = head ++ "return p[0] + 1; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[1].bytes = head ++ "saved = p; return p[0]; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "return @intFromPtr(p); }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "conditional assignment to a tagged field mixes a bare tag and a payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

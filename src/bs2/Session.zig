@@ -1976,7 +1976,7 @@ const Snapshot = struct {
 
     // Recheck all call sites, including reused ones. A private function
     // can publish static storage even when its signature accepts stack data.
-    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
+    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
         if (std.mem.findScalar(u8, name, ':') == null or s.units.getPtr(name).?.aliases.items.len != 0) return false;
         if (s.entry) |entry| if (std.mem.eql(u8, entry, name)) return false;
         for (s.data.values()) |data| for (data.pointers) |ptr| {
@@ -1985,7 +1985,8 @@ const Snapshot = struct {
         var found = false;
         for (s.units.values(), frames) |*u, summary| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
             if (!std.mem.eql(u8, r.target, name)) continue;
-            if (r.kind != .call) return false;
+            // A caller can close a loan and still return the address as an integer.
+            if (r.kind != .call or !words.subsetOf(dep.static_inputs)) return false;
             if (!slots.subsetOf(dep.static_inputs) and !summary.closesCall(u.frame, binding)) return false;
             found = true;
         };
@@ -2047,16 +2048,17 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + read.line, .column = read.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                     return error.Uninitialized;
                 };
-                const closed = if (u.retention.check_loop_inputs)
-                    frame.containsLoans() and !frame.publishesInputWord()
+                const words: call_borrow.Inputs = if (u.retention.check_input_words) frame.publishedInputWords() else .empty;
+                const closed = if (u.retention.check_input_words)
+                    frame.containsLoans()
                 else if (u.retention.check_frame != null)
                     frame.containsLoans() or joined
                 else
                     !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts).intersectWith(lent);
-                if (!closed or published.count() != 0) {
-                    if (!closed or !s.staticCallers(name, published, frames.?)) {
+                if (!closed or published.count() != 0 or words.count() != 0) {
+                    if (!closed or !s.staticCallers(name, published, words, frames.?)) {
                         if (live == null) live = try s.runtimeSymbols(scratch, queue);
                         if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                     }
