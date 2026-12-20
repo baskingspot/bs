@@ -21931,10 +21931,11 @@ fn checkNamedTag(s: *Sema, i: Inst.Index, depth: u32, ty: *const Enum, value: Lo
 
 fn enumDiagnostic(s: *Sema, site: anytype, comptime fmt: []const u8, args: anytype) !void {
     const p = &s.file.program;
-    const span = if (@TypeOf(site) == Ast.Node.Index) p.tree.nodeToSpan(site) else switch (p.tag(site)) {
-        .decl_val, .decl_ref => p.tree.tokenToSpan(p.data(site).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))),
+    const span = if (@TypeOf(site) == Ast.Node.Index) p.tree.nodeToSpan(site) else switch (Inst.Tag.data_tags[@backingInt(p.tag(site))]) {
+        .str_tok => p.tree.tokenToSpan(p.data(site).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))),
+        .pl_tok => p.tree.tokenToSpan(p.data(site).pl_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))),
         else => blk: {
-            const node = p.data(site).pl_node.src_node.toAbsolute(s.baseline);
+            const node = expression_site.instruction(p.zir, s.baseline, site.toRef()) orelse return;
             if (p.tree.nodeTag(node) == .field_access) break :blk p.tree.tokenToSpan(p.tree.nodeData(node).node_and_token[1]);
             break :blk p.tree.nodeToSpan(node);
         },
@@ -48241,7 +48242,9 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     // Result-location initialization selects the new field before
     // its expressions can read back through the destination.
     try s.storeUnionTag(slot, index);
-    if (try pointer.decode(&slot.ty.file.program.zir, slot.ty.fields.values()[index])) |slice| {
+    const ty = slot.ty.fields.values()[index];
+    if (try slot.ty.valueEnum(s, ty)) |e| return s.storeTag(slot.ptr, slot.storage.payload_offset, e, field.operand, 0);
+    if (try pointer.decode(&slot.ty.file.program.zir, ty)) |slice| {
         if (slice.passing == .slice or slice.passing == .mutable_slice) {
             const query: LayoutQuery = .{ .sema = s, .file = slot.ty.file };
             const elem: Program.Element = if (slice.elem.toIndex() != null)

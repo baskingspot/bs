@@ -4278,6 +4278,27 @@ test "a qualified union parameter resolves in the method's enclosing record" {
     try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
 }
 
+test "union element assignment checks the enum payload declaration" {
+    const head =
+        \\const Index = enum(u16) { root = 0, other = 315, _ };
+        \\const Other = enum(u16) { root = 0, other = 315, _ };
+        \\const Data = union { node: Index, token: u32 };
+        \\fn set(a: []Data, value:
+    ;
+    const tail =
+        \\) void { a[1] = .{ .node = value }; }
+        \\export fn start() u8 {
+        \\    var a: [2]Data = undefined;
+        \\    set(&a, .other);
+        \\    return if (a[1].node == .other) 42 else 0;
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, head ++ " Index" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ " Other" ++ tail, "start"));
+}
+
 test "an undefined ordinary union in a record leaves its siblings readable" {
     var session = Session.init(gpa);
     defer session.deinit();
