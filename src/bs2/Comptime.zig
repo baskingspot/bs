@@ -26,6 +26,7 @@ const Comptime = @This();
 pub const max_values = 65536;
 
 pub const Snapshot = union(enum) {
+    integer: @import("types").Layout,
     array: struct { elem: Program.Element, len: u32 },
     record: *const Program.Record,
 };
@@ -149,6 +150,7 @@ const FrozenStorage = struct {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
         const layout = switch (obj) {
+            .integer => return error.UnsupportedBody,
             .array => |a| blk: {
                 if (ty != .many or ty.many.passing != .many or !ty.many.elem.same(a.elem)) return error.UnsupportedBody;
                 if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
@@ -168,6 +170,7 @@ const FrozenStorage = struct {
         if (end > max_values) return error.NoSpaceLeft;
         try f.bytes.appendNTimes(g.arena, 0, end - f.bytes.items.len);
         switch (obj) {
+            .integer => unreachable,
             .array => |a| {
                 if (a.elem != .slice) {
                     for (f.bytes.items[base..end], 0..) |*b, i| b.* = @intCast(try g.mem.load(ptr + i, 1));
@@ -653,7 +656,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
                 .single, .optional_single, .descriptor_ptr, .slice, .optional_slice => {
-                    if (bits != 0) global = try graph.freezeGlobal(parent, bits);
+                    if (bits != 0) global = try graph.freezePointer(parent, bits, ty.word);
                 },
                 else => {},
             };
@@ -816,6 +819,25 @@ const Graph = struct {
             .interior => return error.UnsupportedBody,
         };
         table.slots = slots;
+        return binding;
+    }
+
+    fn freezePointer(g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Result) !*const Sema.Binding {
+        // A const view alone proves nothing about the lifetime of its source.
+        // Only a whole sealed integer has no aliases to mutable storage or relocations.
+        const index = g.seals.types.get(ptr) orelse return g.freezeGlobal(parent, ptr);
+        const source = parent.evaluation.snapshots.items[index];
+        if (source != .integer or ty != .single) return error.UnsupportedBody;
+        const layout = source.integer;
+        const view = ty.single;
+        if (view.writable or !view.child.same(.byte) or view.array_len != layout.size or view.array_sentinel != null) return error.UnsupportedBody;
+        if (view.alignment) |alignment| if (alignment.toByteUnits() > layout.alignment) return error.UnsupportedBody;
+        const binding = try parent.arena.create(Sema.Binding);
+        binding.* = parent.inlineData(.{ .literal_aggregate = .{
+            .bytes = try readBytes(parent.symbols, &g.mem, ptr, layout.size),
+            .alignment = layout.alignment,
+            .slots = &.{},
+        } });
         return binding;
     }
 

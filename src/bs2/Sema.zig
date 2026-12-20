@@ -22139,8 +22139,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 // localAt already evaluated the call. Give the temporary a
                 // read-only address without replaying its side effects.
                 if (p.tag(i) == .ref and base == .integer and base.integer == .value and base.integer.value.address == null) {
-                    if (referenceBase(p, ref).toIndex()) |call| if (error_flow.isCall(p.tag(call)))
-                        return .{ .pointer = try s.stackInteger(base.integer.value, false) };
+                    if (referenceBase(p, ref).toIndex()) |call| if (error_flow.isCall(p.tag(call))) {
+                        var ptr = try s.stackInteger(base.integer.value, false);
+                        const layout = ptr.element().layout();
+                        if (s.evaluation.depth != 0 and s.query_depth == 0 and layout.size != 0 and ptr.ty.bits() == layout.size * 8)
+                            ptr.ptr = try s.sealSnapshot(ptr.ptr, layout, .{ .integer = layout });
+                        return .{ .pointer = ptr };
+                    };
                 }
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base, referenceBase(p, ref));
@@ -25241,7 +25246,7 @@ fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {
     return local;
 }
 
-fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
+pub fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
     return .{ .decl = s.caller, .reached = &.{}, .dependency = .{
         .scope = .lexical,
         .target = null,

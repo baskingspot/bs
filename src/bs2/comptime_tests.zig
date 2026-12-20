@@ -11,6 +11,39 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime byte views of integer temporaries survive the next evaluation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn Bytes(comptime P: type) type {
+        \\    const p = @typeInfo(P).pointer;
+        \\    var attrs = p.attrs;
+        \\    attrs.@"align" = @alignOf(p.child);
+        \\    return @Pointer(.one, attrs, [@sizeOf(p.child)]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(@alignCast(p)); }
+        \\fn number(n: u32) u32 { return n; }
+        \\fn read(p: *const [4]u8) u8 { return p[2]; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    const p = comptime bytes(&number(0x12345678));
+        \\    const q = comptime bytes(&number(0x789abcde));
+        \\    return read(p) + q[3];
+        \\}
+    , "start", 0xac);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\fn bad() *const [4]u8 {
+        \\    var x = number(0x12345678);
+        \\    return bytes(&x);
+        \\}
+        \\export fn start() u8 {
+        \\    const p = comptime bad();
+        \\    return read(p);
+        \\}
+    , "start"));
+}
+
 test "nested comptime array length iterates a captured union slice" {
     var s = Session.init(gpa);
     defer s.deinit();
