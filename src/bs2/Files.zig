@@ -440,6 +440,7 @@ pub const Decl = struct {
                 try writeType(&name.writer, .{ .vector = v });
             },
             .inferred_array => |array| try writeArray(&name.writer, array),
+            .inferred_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .inferred_record, .record_pointer_type => |r| try name.writer.print("{s}R{s}{s}:{d}:{s}", .{ if (arg == .record_pointer_type) "T" else "", if (r.optional) "?" else "", @tagName(r.passing), r.ty.symbol.len, r.ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
             .inferred_single => |ptr| {

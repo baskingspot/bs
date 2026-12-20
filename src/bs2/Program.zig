@@ -5487,6 +5487,7 @@ pub const Argument = union(enum) {
     inferred_extended: Inst.Ref,
     inferred_vector: Vector,
     inferred_record: InferredRecord,
+    inferred_union: struct { file: *const Files.File, index: Inst.Index },
     record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
@@ -5698,7 +5699,7 @@ pub const Argument = union(enum) {
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
@@ -7221,7 +7222,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_union, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -8350,6 +8351,11 @@ pub const Signature = struct {
             sig.alignments[index] = array.alignment;
             return sig.arrayParameter(index, array.ty, array.mode);
         }
+        if (arg == .inferred_union) {
+            if (@TypeOf(resolver) == @TypeOf(null) or param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            const u = arg.inferred_union;
+            return sig.setElement(index, try resolver.inferredUnion(index, u.file, u.index));
+        }
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             if (arg.inferred_record.optional) sig.optional_pointers.set(index);
@@ -9205,7 +9211,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type => false,
-            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
+            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }

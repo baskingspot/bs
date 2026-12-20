@@ -8264,7 +8264,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
     for (s.caller.instance, 0..) |arg, index| {
         const local: Local = switch (arg) {
-            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .void_value => continue,
+            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union, .void_value => continue,
             .function => try s.callbackLocal(params[index], .{ .parameter = @intCast(index) }),
             .union_arg => |u| try s.parameterUnion(params[index], u, s.caller.enclosing),
             .target_cpu => .target_cpu,
@@ -22743,6 +22743,10 @@ pub const NamedParams = struct {
         return params.unionParameter(index, fields, false);
     }
 
+    pub fn inferredUnion(params: *NamedParams, index: usize, file: *const Files.File, inst: Inst.Index) !Program.Element {
+        return params.unionParameter(index, try params.sema.namedUnion(file, inst), false);
+    }
+
     fn unionParameter(params: *NamedParams, index: usize, fields: *const UnionType, optional: bool) !Program.Element {
         const arg = try params.sema.arena.create(UnionArg);
         arg.* = .{ .fields = fields, .optional = optional };
@@ -34022,7 +34026,9 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             if (p.tag(inst) == .field_ptr and (obj == .union_value or obj == .union_slot)) {
                 const address = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, inst, name);
                 if (address) |slot| {
-                    const ty = slot.ty.fields.get(name) orelse return error.MissingMember;
+                    const index = slot.ty.fields.getIndex(name) orelse return error.MissingMember;
+                    if (slot.ty.factory_layouts.len != 0 and slot.ty.factory_layouts[index] != null) return try slot.field(s, name, base);
+                    const ty = slot.ty.fields.values()[index];
                     if (slot.ty.arrayPayload(ty)) return try slot.field(s, name, base);
                     if (ty.toIndex()) |i| if (isTupleDecl(&slot.ty.file.program, i)) return try slot.field(s, name, base);
                 }
@@ -79531,6 +79537,38 @@ const ArgumentBinding = struct {
                 if (value != .tuple) return error.TypeMismatch;
             } else if (value != .tagged_field or !named.inline_locals[slot].tagged_field.ty.sameType(value.tagged_field.ty)) return error.TypeMismatch;
         }
+        // Recursive consumers need a runtime tag, not another expansion
+        // with the active field of this particular argument.
+        if (!param.is_comptime and param.ty == .any_type and ordinary and !expanding and !ctx.inline_only.* and s.query_depth == 0 and
+            index + 1 == g.params.len and g.wrapper != .optional and g.result == .ref and g.result.ref == .void_type and
+            (value == .tagged_field or UnionType.of(value) != null))
+        {
+            var ancestor: ?*Sema = s;
+            while (ancestor) |parent| : (ancestor = parent.inline_parent) {
+                if (parent.caller.file != decl.file or parent.caller.decl.src_node != decl.decl.src_node) continue;
+                const ty = try s.unionShapeOf(value) orelse break;
+                if (ty.kind != .tagged or ty.comptime_payload or ty.reified() or namespace.captures(&ty.file.program.zir, ty.owner).len != 0) break;
+                const slot = try s.unionSlot(ty, null);
+                switch (value) {
+                    .tagged_field => |field| {
+                        try slot.checkTagged(field.ty);
+                        try s.copyVariant(slot.ptr, try s.fieldPtr(field.ptr, field.offset), field.ty.layout);
+                        if (field.borrows_local) frame.local.data = true;
+                    },
+                    .union_slot => |src| {
+                        try s.copyVariant(slot.ptr, src.ptr, src.storage.layout);
+                        if (src.borrows_local) frame.local.data = true;
+                    },
+                    .union_value => |v| {
+                        try s.storeUnion(slot, try v.snapshot(s));
+                        frame.local.data = true;
+                    },
+                    else => unreachable,
+                }
+                op.inferred = .{ .word = slot.ptr };
+                return .{ .inferred_union = .{ .file = ty.file, .index = ty.owner } };
+            }
+        }
         if (!param.is_comptime) if (UnionType.of(value)) |ty| return named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
         if (value == .tagged_field) {
             if (param.is_comptime) return error.RuntimeArgument;
@@ -80498,7 +80536,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // File-level consumers can take snapshot pointers in a separate frame.
     // A method's @This() may need the caller's local union, and mixed
     // signatures can still require expansion, which omits the union slots.
-    const union_frame = ordinary and expansion == null and !inline_only and spec == null and decl.enclosing == null and skip == 0 and
+    var union_frame = ordinary and expansion == null and !inline_only and spec == null and decl.enclosing == null and skip == 0 and
         (sig.result == .plain_void or sig.result == .error_void) and for (named.unions[0..sig.count], 0..) |param, n|
     {
         const u = param orelse break false;
@@ -81109,6 +81147,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
         if (op.value != null and (named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
+            if (instance.len != 0 and instance[index] == .inferred_union) {
+                union_frame = true;
+                const span = try sig.place(&frame.layout, index);
+                frame.inputs[span.start] = op.inferred.word;
+                continue;
+            }
             const saved = if (op.value) |value| blk: {
                 if (sig.passing[index] != .value or u.optional or value.* != .union_slot) return error.UnsupportedSignature;
                 break :blk try s.unionInputValue(value.*, u.fields);

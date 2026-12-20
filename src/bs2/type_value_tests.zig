@@ -11,6 +11,62 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory iterator retains its captured union element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { number: u8, list: Store };
+        \\fn Box(comptime T: type) type { return Storage(T, u8); }
+        \\fn Storage(comptime T: type, comptime N: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        n: N,
+        \\        const Iterator = struct { values: [*]T, len: usize };
+        \\        fn iterator(self: @This()) Iterator { return .{ .values = self.items.ptr, .len = self.items.len }; }
+        \\    };
+        \\}
+        \\const Store = Box(Value);
+        \\export fn start() u8 {
+        \\    var data = [_]Value{ .{ .number = 1 }, .{ .number = 42 } };
+        \\    const items: []Value = &data;
+        \\    return read(items);
+        \\}
+        \\fn read(items: anytype) u8 {
+        \\    const store = Value{ .list = .{ .items = items, .n = 2 } };
+        \\    const it = store.list.iterator();
+        \\    return it.values[it.len - 1].number;
+        \\}
+    , "start", 42);
+}
+
+test "a recursive union dispatches nested values to a generic writer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) {
+        \\    digit: u8, digits: u8,
+        \\    fn emit(v: @This(), writer: anytype) !void {
+        \\        switch (v) {
+        \\            .digit => |n| writer.code = writer.code * 10 + n,
+        \\            .digits => |n| {
+        \\                if (n >= 10) try writer.write(Value{ .digits = n / 10 });
+        \\                try writer.write(Value{ .digit = n % 10 });
+        \\            },
+        \\        }
+        \\    }
+        \\};
+        \\const Writer = struct {
+        \\    code: u8,
+        \\    fn write(w: *@This(), v: anytype) error{Failed}!void { return v.emit(w); }
+        \\};
+        \\export fn start() u8 {
+        \\    var w = Writer{ .code = 0 };
+        \\    w.write(Value{ .digits = 142 }) catch return 0;
+        \\    return w.code;
+        \\}
+    , "start", 142);
+}
+
 test "generic reader borrows a local slice of tagged unions" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5936,17 +5992,27 @@ test "a union factory payload read snapshots the active record" {
 test "a union element lends its factory payload to a method" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const source =
+    const types =
         \\fn Box(comptime T: type) type { return Storage(T, u8); }
         \\fn Storage(comptime T: type, comptime N: type) type {
         \\    return struct {
         \\        n: N,
         \\        pub const Element = T;
+        \\        fn add(self: *@This(), inc: N) void { self.n += inc; }
         \\        fn read(self: *const @This()) N { return self.n; }
         \\    };
         \\}
         \\const Byte = Box(Value);
         \\const Value = union(enum) { item: Byte, empty };
+    ;
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 {
+        \\    var v = Value{ .item = .{ .n = 22 } };
+        \\    v.item.add(20);
+        \\    return v.item.read();
+        \\}
+    , "start", 42);
+    const source = types ++
         \\export fn start() u8 {
         \\    const v = Value{ .item = .{ .n = 42 } };
         \\    return read(&v);
