@@ -1271,6 +1271,34 @@ test "large copies through a pointer and its descendants retain both destination
     }
 }
 
+test "indirect stores to many fields preserve the last source loan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const count = 144;
+    var values: [3 + count * 9]ir.Value = undefined;
+    values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+    values[1] = .{ .width = .qword, .kind = .{ .parameter = 1 } };
+    values[2] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } };
+    for (0..count) |i| {
+        const src: ir.Ref = @intCast(3 + i * 9);
+        values[src] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = @intCast(i * 8) } } };
+        for (0..8) |j| values[src + 1 + j] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = @intCast(j * 8), .value = src } } };
+    }
+    const helper = try analyze(a, &values, &.{}, 2);
+    for ([_]ir.Ref{ 0, 1 }) |saved| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .data = 1 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = count * 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = (count - 1) * 8, .value = saved } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 0, 1 }, 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(actual[0].closed());
+        try testing.expectEqual(saved == 0, actual[1].closed());
+    }
+}
+
 test "three wide input copies publish the last word but not the source address" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
