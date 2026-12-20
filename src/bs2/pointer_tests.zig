@@ -31,6 +31,78 @@ test "generic byte view borrows a slice parameter length" {
     }
 }
 
+test "assign a declaration literal through a field pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Outer = struct {
+        \\    buf: struct {
+        \\        n: u16, counts: [30]u16,
+        \\        pub const reset: @This() = .{ .n = 7, .counts = @splat(3) };
+        \\    },
+        \\    fn run(o: *Outer) void {
+        \\        const p = &o.buf;
+        \\        p.* =
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\};
+        \\export fn start() u16 {
+        \\    var o: Outer = .{ .buf = .{ .n = 1, .counts = @splat(2) } };
+        \\    o.run();
+        \\    return o.buf.n + o.buf.counts[29];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".{ .n = 4, .counts = @splat(5) }" ++ tail, "start", 9);
+    try tests.checkSource(&s, head ++ ".reset" ++ tail, "start", 10);
+    const edited = try std.mem.replaceOwned(u8, testing.allocator, head ++ ".reset" ++ tail ++ "\x00", "@splat(3)", "@splat(8)");
+    defer testing.allocator.free(edited);
+    try tests.checkSource(&s, edited[0 .. edited.len - 1 :0], "start", 15);
+    try testing.expectError(error.MissingMember, s.begin(head ++ ".missing" ++ tail, "start"));
+}
+
+test "assign a declaration literal through an incomplete field pointer" {
+    const head =
+        \\const size: u16 = 4;
+        \\const Outer = struct {
+        \\    stamp: i96,
+        \\    buf: struct {
+        \\        bytes: [@as(usize, size) * 3]u8,
+        \\        n: u32,
+        \\        counts: [3]u16,
+        \\        pub const reset: @This() = .{ .bytes = undefined, .n = 17, .counts = @splat(6) };
+        \\    },
+        \\};
+        \\fn edit(o: *
+    ;
+    const middle = "Outer) void { const p = &o.buf; p.* = .reset; } const Ops = struct { f: *const fn (*";
+    const tail =
+        \\Outer) void };
+        \\export fn start() u8 { const ops = Ops{ .f = edit }; _ = ops; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(head ++ middle ++ tail, "start");
+    const Buf = struct { bytes: [12]u8, n: u32, counts: [3]u16 };
+    const Outer = struct { stamp: i96, buf: Buf };
+    var cells: [512]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(Outer), @alignOf(Outer));
+    const buf = ptr + @offsetOf(Outer, "buf");
+    try mem.store(buf + @offsetOf(Buf, "bytes"), 1, 99);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    _ = try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem);
+    try testing.expectEqual(17, try mem.load(buf + @offsetOf(Buf, "n"), 4));
+    try testing.expectEqual(6, try mem.load(buf + @offsetOf(Buf, "counts") + 4, 2));
+    try testing.expectError(error.Uninitialized, mem.load(buf + @offsetOf(Buf, "bytes"), 1));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ middle ++ "const " ++ tail, "start"));
+}
+
 test "iterate an unaligned array pointer cast from const bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

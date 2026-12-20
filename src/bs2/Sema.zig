@@ -53620,7 +53620,7 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         try dest.field_address.storeVoid(s, store.rhs);
         return true;
     };
-    const target = blk: {
+    var target = blk: {
         if (p.tag(lhs) == .ref_deref) if (s.pointerLocal(store.lhs)) |dest| if (dest == .record or dest == .incomplete_pointer) break :blk dest;
         if (s.pointerAt(store.lhs) != null) return false;
         break :blk try s.localAt(store.lhs, 0) orelse return false;
@@ -53632,14 +53632,20 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             try s.assignUnion(slot, store.rhs);
             return true;
         }
-        // Invalidating the whole record needs its padded size, not a value
-        // representation or a copy of the borrows in its fields.
-        if (store.rhs != .undef or ptr.captured != null) return error.UnsupportedBody;
-        const ns = s.incomplete_types.get(ptr.identity orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
-        const layout = try PointerLayout.resolve(s, ns, 0);
-        try s.visit(layout.reached);
-        if (layout.layout.size != 0) try s.poison(ptr.ptr, try s.coerce(.{ .literal = layout.layout.size }, usize_type));
-        return true;
+        if (ptr.captured != null) return error.UnsupportedBody;
+        const key = ptr.identity orelse return error.UnsupportedBody;
+        const ns = s.incomplete_types.get(key) orelse return error.UnsupportedBody;
+        if (store.rhs == .undef) {
+            // Invalidating the whole record needs only its padded size.
+            const layout = try PointerLayout.resolve(s, ns, 0);
+            try s.visit(layout.reached);
+            if (layout.layout.size != 0) try s.poison(ptr.ptr, try s.coerce(.{ .literal = layout.layout.size }, usize_type));
+            return true;
+        }
+        const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
+        if (ptr.alignment != null or key.extended.opcode != .struct_decl or p.tag(rhs) != .decl_literal) return error.UnsupportedBody;
+        const ty = try s.resolveValueRecord(ns);
+        target = .{ .record = .{ .ty = ty, .ptr = ptr.ptr, .borrow = .writable, .local_projection = ptr.local } };
     }
     if (p.tag(lhs) == .ref_deref and target == .record) {
         const dest = target.record;
