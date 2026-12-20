@@ -68069,6 +68069,11 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
         const index = owner.ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start)) catch return .ignore;
         const ty = owner.ty.fields[index].ty;
         if (ty == .record and ty.record.hasBorrow(.descriptor) and s.loopChildBorrows(store.rhs)) owner.borrows_local = true;
+        // A retry can read the previous iteration's link before replacing it.
+        if (ty == .record_pointer and ty.record_pointer.optional) {
+            const source = s.locals.get(s.recordSource(store.rhs)) orelse return .ignore;
+            if (source == .single_slot and source.single_slot.local_storage) owner.borrows_local = true;
+        }
         return .ignore;
     }
     if (tag == .field_ptr_named and snapshot == .none) {

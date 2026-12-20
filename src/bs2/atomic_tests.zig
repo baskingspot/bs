@@ -395,6 +395,7 @@ test "nullable pointer exchanges distinguish failure with null from success" {
         \\        raw: T,
         \\        const Self = @This();
         \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\        pub inline fn load(c: *const Self) T { return @atomicLoad(T, &c.raw, .monotonic); }
         \\        pub inline fn exchange(c: *Self, old: T, new: T, comptime weak: bool) ?T {
         \\            if (weak) return @cmpxchgWeak(T, &c.raw, old, new, .release, .monotonic);
         \\            return @cmpxchgStrong(T, &c.raw, old, new, .release, .monotonic);
@@ -445,8 +446,25 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     const register = "fn register(t: *Pool) void {";
     files[0].bytes = root ++ storage ++ register ++ retry;
     try tests.checkFiles(&s, &files, "start", 8);
+    const scoped = root ++
+        \\export fn start() u8 {
+        \\    var list: Pool = .{ .head = .init(null) };
+        \\    var node: Node = .{ .next = undefined, .id = 8 };
+        \\    var head = list.head.load();
+        \\    _ = list.head.exchange(null, &first, false);
+        \\    while (true) {
+        \\        node.next = head;
+        \\        head = list.head.exchange(head, &node, true) orelse break;
+        \\    }
+        \\    return list.head.load().?.id * 2 + node.next.?.id;
+        \\}
+    ;
+    files[0].bytes = scoped;
+    try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++ register ++ storage ++ retry;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = scoped;
+    try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++
         \\export fn start() u8 {
         \\    var local: Node = .{ .next = null, .id = 8 };
