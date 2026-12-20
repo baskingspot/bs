@@ -208,7 +208,12 @@ const FrozenStorage = struct {
             target.value_ptr.* = @intCast(f.bytes.items.len);
             try f.bytes.appendSlice(g.arena, input);
         }
-        try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target.value_ptr.* } });
+        try f.slots.append(g.arena, .{
+            .offset = offset,
+            .target = .{ .interior = target.value_ptr.* },
+            // Only a complete literal can be pooled by its visible bytes.
+            .string_descriptor = len + 1 == input.len and input[len] == 0,
+        });
         std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
     }
 
@@ -1289,6 +1294,7 @@ const Graph = struct {
     callbacks: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    literals: std.StringHashMapUnmanaged(u64) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
@@ -1685,13 +1691,21 @@ const Graph = struct {
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
                             if (slot.target != .interior) return error.UnsupportedBody;
-                            g.relocate(literal.bytes.len, slot.offset, ptr + slot.target.interior);
+                            var address = ptr + slot.target.interior;
+                            if (slot.string_descriptor) {
+                                const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
+                                const bytes = literal.bytes[slot.target.interior..][0..len];
+                                const entry = try g.literals.getOrPut(a, bytes);
+                                if (!entry.found_existing) entry.value_ptr.* = address;
+                                address = entry.value_ptr.*;
+                            }
+                            g.relocate(literal.bytes.len, slot.offset, address);
                             if (g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) {
-                                try g.interiors.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..]);
+                                try g.interiors.put(a, address, literal.bytes[slot.target.interior..]);
                             }
                             if (binding.string_descriptors and (g.outputs.result == .records or g.outputs.result == .record)) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
-                                try g.strings.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..][0 .. len + 1]);
+                                try g.strings.put(a, address, literal.bytes[slot.target.interior..][0 .. len + 1]);
                             }
                         }
                         break :blk ptr;

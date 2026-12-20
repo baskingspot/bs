@@ -5506,7 +5506,14 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
 fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Program.Record) !*const Comptime.RecordOutput {
     const key = .{ root.file, value };
     if (s.receivers.get(key)) |frozen| return frozen;
+    // Only a whole declaration owns a quota. Individual rows of an array
+    // initializer must still share the enclosing declaration's budget.
+    const saved = if (try root.file.program.result(root.decl.value_body.?) == value.toRef())
+        s.evaluation.budget.beginDeclaration(Comptime.default_quota)
+    else
+        null;
     const init_value = try s.evaluation.evaluate(s, root, value, .{ .record = .{ .ty = ty, .local = false } });
+    if (saved) |branches| s.evaluation.budget.restore(branches);
     try s.receivers.put(s.arena, key, init_value.result.record);
     return init_value.result.record;
 }

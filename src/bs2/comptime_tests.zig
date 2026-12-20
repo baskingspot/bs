@@ -2421,9 +2421,12 @@ test "a comptime loop reads the lengths returned by a nested constant's method" 
         \\    };
         \\}
         \\const Outer = struct { const table = Box(void).init(.{ "aa", "three", "x" }); };
+        \\const other = Box(void).init(.{ "three", "seven" });
         \\comptime {
         \\    const words = Outer.table.words();
         \\    if (words.len != 3 or words[1][2] != 'r') @compileError("wrong table");
+        \\    if (words[1].ptr != other.words()[0].ptr) @compileError("lost literal");
+        \\    if (words[1].ptr == other.words()[1].ptr) @compileError("merged literals");
         \\}
         \\export fn start() usize {
         \\    const length = comptime blk: {
@@ -5343,6 +5346,31 @@ test "namespace checks neither spend nor raise a sibling's branch quota" {
     try tests.checkSource(&s, prefix ++ "600" ++ suffix, "start", 7);
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "1350" ++ suffix, "start"));
     try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+}
+
+test "a constant receiver spends its own branches but its method charges the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Table = struct {
+        \\    n: usize,
+        \\    fn len(self: Table) usize { return self.n; }
+        \\};
+        \\fn make() Table {
+        \\    var n: usize = 0;
+        \\    while (n < 3) n += 1;
+        \\    return .{ .n = n };
+        \\}
+        \\const table = make();
+        \\comptime {
+    ;
+    const tail =
+        \\    if (table.len() != 3) @compileError("bad");
+        \\}
+        \\export fn start() u8 { return 42; }
+    ;
+    try tests.checkSource(&s, head ++ "for (0..999) |_| {}" ++ tail, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "for (0..1000) |_| {}" ++ tail, "start"));
 }
 
 test "namespace aggregate initializers have their own branch quota" {
