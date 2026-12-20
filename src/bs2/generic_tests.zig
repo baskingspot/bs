@@ -11739,6 +11739,30 @@ test "inferred tuple arguments preserve integer slice width and signedness" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "storing through a returned many pointer publishes the slice argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn base(rows: []T) [*]T { return rows.ptr; }
+        \\        fn set(rows: []T, key: T) void { base(rows)[1] = key; }
+        \\    };
+        \\}
+        \\fn put(xs: [][]const u8) void {
+    ;
+    const tail =
+        \\}
+        \\export fn start() usize {
+        \\    var xs = [2][]const u8{ "a", "b" };
+        \\    put(&xs);
+        \\    return xs[1].len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Table([]const u8).set(xs, \"hello\");" ++ tail, "start", 5);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]u8{17}; tmp[0] += 1; Table([]const u8).set(xs, &tmp);" ++ tail, "start"));
+}
+
 test "anytype preserves writable access to a slice descriptor with const bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

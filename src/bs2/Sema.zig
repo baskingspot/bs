@@ -32797,7 +32797,14 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
     }
     if (seq.elem == .slice) {
         if (use == .borrow and underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
-        return .{ .slice = try s.descriptorElement(seq, target.lhs, index) };
+        var slot = try s.descriptorElement(seq, target.lhs, index);
+        if (base == .slice_ptr and !slot.local_storage) {
+            const p = &s.file.program;
+            if (referenceBase(p, target.lhs).toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
+                slot.ownership = .returned;
+            };
+        }
+        return .{ .slice = slot };
     }
     if (use == .borrow and seq.elem == .scalar and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional()) {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
