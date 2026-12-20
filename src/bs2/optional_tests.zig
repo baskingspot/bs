@@ -2318,6 +2318,41 @@ test "optional while returns the last pointer or continues the outer loop" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "const End = struct { value: u8 };", "start"));
 }
 
+test "optional record pointer in options borrows a writable local for the call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const State = struct { n: u8 };
+        \\const Options = struct { state: ?*State = null };
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn update(options: Options) void {
+        \\    if (options.state) |state| state.n += 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var state = State{ .n = 40 };
+        \\    update(.{});
+        \\    update(.{ .state = &state });
+        \\    return state.n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\const Other = struct { n: u8 };
+        \\fn read(options: Options) u8 { return options.state.?.n; }
+        \\export fn start() u8 {
+        \\    var state = Other{ .n = 40 };
+        \\    return read(.{ .state = &state });
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn leak() Options {
+        \\    var state = State{ .n = 40 };
+        \\    return .{ .state = &state };
+        \\}
+        \\export fn start() u8 { return leak().state.?.n; }
+    , "start"));
+}
+
 test "optional pointer field slots update the parent without publishing local storage" {
     var s = Session.init(gpa);
     defer s.deinit();

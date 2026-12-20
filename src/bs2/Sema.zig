@@ -41928,7 +41928,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             try checkAlignment(.{ .record = child }, r.field_alignment, field.alignment);
             break :blk ptr;
         };
-        if (!field.optional and (field.target == null or ((field.writable or ptr != s.return_ptr) and s.namedRecordLocal(operand)))) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.borrow == .none) {
+        if ((!field.optional and field.target == null) or ((field.writable or ptr != s.return_ptr) and s.namedRecordLocal(operand))) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.borrow == .none) {
             const r = obj.record;
             if (!r.ty.sameType(child) or r.writer != operand) return error.TypeMismatch;
             try checkAlignment(.{ .record = child }, r.field_alignment, field.alignment);
