@@ -5101,13 +5101,16 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             },
             .missing => {
                 if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction;
-                if (e.source == null and e.factory == null) if (e.parent) |parent| {
+                if (e.source == null and e.factory == null) {
+                    // A result typed by a bare sibling name can reach its
+                    // method without the qualifier that supplied the parent.
+                    const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse return error.UnknownFunction).owner;
                     if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent), target.start.decl)) |index| {
                         const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), parent) orelse return error.UnknownNamespace;
                         const prefix = s.file.symbols[p.decls.getIndex(p.zir.nullTerminatedString(name)).?];
                         return s.bindMethod(s.file, .{ .source = null, .prefix = prefix, .owner = parent, .parent = null, .factory = null }, index);
                     }
-                };
+                }
             },
             .file => {},
         };

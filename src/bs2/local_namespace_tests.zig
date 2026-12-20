@@ -5,6 +5,25 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested value methods call a helper in their declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Item = struct {
+        \\        n: u8,
+        \\        fn read(self: Item) u8 { return adjust(self.n); }
+        \\    };
+        \\    fn next() !?Item { return .{ .n = 40 }; }
+        \\    fn adjust(n: u8) u8 { return n + 2; }
+        \\};
+        \\export fn start() u8 {
+        \\    while (Outer.next() catch return 0) |item| return item.read();
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
 test "a nested method returns an iterator pointing back to its declaring record" {
     var s = Session.init(gpa);
     defer s.deinit();
