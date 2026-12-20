@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "signed initializers evaluate calls inside division and remainder operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn offset(x: i32) i32 { return x - 7; }
+        \\const width: i16 = 7;
+        \\const scale: i32 = 3;
+        \\const left: i32 = @mod(offset(5) * scale, width);
+        \\const right: i32 = @mod(offset(9) * scale, width);
+        \\const remainder: i32 = @rem(offset(5) * scale, width);
+        \\const quotient: i32 = @divFloor(-8, offset(10));
+        \\export fn start() u8 {
+        \\    if (left != 1) return 1;
+        \\    if (right != 6) return 2;
+        \\    if (remainder != -6) return 3;
+        \\    if (quotient != -3) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 // Run each leaf in memory. Only a trap needs process isolation.
 pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     if (!tests.native) return error.SkipZigTest;

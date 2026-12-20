@@ -14717,6 +14717,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
             const comparison = Program.comparisonOp(p.tag(root)) != null;
             const scan_operands = switch (p.tag(root)) {
                 .add, .sub, .mul, .bit_and, .bit_or, .xor, .clz, .ctz, .pop_count, .optional_payload_safe => true,
+                .div_exact, .div_ceil, .div_floor, .div_trunc, .mod, .rem => true,
                 .shl, .shr, .shl_sat, .shl_exact, .shr_exact => true,
                 else => comparison or Extrema.read(p, root) != null,
             };
