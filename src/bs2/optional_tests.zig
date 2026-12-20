@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "orelse return initializes sentinel and qualified many pointer fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { pub const Row = struct { n: u8 }; };
+        \\const View = struct { bytes: [*:0]u8, rows: [*]Ns.Row };
+        \\fn view(bytes: ?[*:0]u8, rows: ?[*]Ns.Row) error{Bytes, Rows}!View {
+        \\    return .{
+        \\        .bytes = bytes orelse return error.Bytes,
+        \\        .rows = rows orelse return error.Rows,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [1:0]u8{7};
+        \\    var rows: [2]Ns.Row = undefined;
+        \\    rows[1].n = 35;
+        \\    if (view(null, null)) |_| return 1 else |err| if (err != error.Bytes) return 2;
+        \\    if (view(&bytes, null)) |_| return 3 else |err| if (err != error.Rows) return 4;
+        \\    const v = view(&bytes, &rows) catch return 5;
+        \\    return v.bytes[0] + v.rows[1].n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const View = struct { bytes: [*:0]u8 };
+        \\fn view(bytes: ?[*]u8) error{Bytes}!View {
+        \\    return .{ .bytes = bytes orelse return error.Bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [1]u8{7};
+        \\    const v = view(&bytes) catch return 1;
+        \\    return v.bytes[0];
+        \\}
+    , "start"));
+}
+
 test "a reflected pointer field keeps its anonymous child and writable slot" {
     var s = Session.init(gpa);
     defer s.deinit();

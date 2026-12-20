@@ -32079,8 +32079,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const ty = p.data(alloc).un_node.operand;
                     if (ty.toIndex()) |t| if (p.tag(t) == .array_type and cast.operand.toIndex() != null) return s.arrayInitializer(ty, cast.operand);
                 };
-                if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) {
-                    return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null));
+                if (try s.resultField(ptr, 0)) |field| switch (field.ty) {
+                    .tag => return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null)),
+                    .many => |many| return s.manyArgument(cast.operand, many, depth + 1),
+                    .record_many => |many| {
+                        const elem = try s.fieldRecord(field.record, many.target, .value);
+                        return s.manyArgument(cast.operand, .{ .elem = elem, .passing = many.passing }, depth + 1);
+                    },
+                    else => {},
                 };
                 if (try s.fieldTarget(ptr, false)) |field| if (field.ty == .tag and field.record != null) {
                     const ty = try s.fieldEnum(field.record.?, field.ty);
