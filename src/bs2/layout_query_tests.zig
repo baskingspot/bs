@@ -61,6 +61,37 @@ test "reflection queries: size requires runtime storage" {
     try tests.checkSource(&s, "export fn start() usize { return @alignOf(comptime_int); }", "start", 1);
 }
 
+test "reflection queries: zero-length arrays need no element storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() usize {\n    return @sizeOf([";
+    inline for (.{ "fn () void", "fn (u8) bool", "comptime_int", "type" }) |elem| {
+        try tests.checkSource(&s, head ++ "0]" ++ elem ++ "); }", "start", 0);
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "1]" ++ elem ++ "); }", "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("no size available for comptime-only type '[1]" ++ elem ++ "'", d.reason.lowering);
+        try testing.expectEqual(20, d.location.column);
+    }
+    try tests.checkSource(&s, head ++ "2]u32); }", "start", 8);
+}
+
+test "reflection queries: an empty array still needs a valid element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "0", "1" }) |len| {
+        const source = "export fn start() usize {\n    return @sizeOf([" ++ len ++ "]noreturn); }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("array of 'noreturn' not allowed", d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(23, d.location.column);
+    }
+    const head = "export fn start() usize { return @sizeOf([0]fn (";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "noreturn) void); }", "start"));
+    try testing.expectEqualStrings("parameter of type 'noreturn' not allowed", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "u8) noreturn); }", "start", 0);
+}
+
 test "reflection queries: opaque pointer has no fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

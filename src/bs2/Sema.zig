@@ -10863,6 +10863,14 @@ const LayoutQuery = struct {
 
     const LayoutIssue = struct { ty: Inst.Ref, comptime_only: bool = false };
 
+    fn prototypeInst(p: *const Program, ref: Inst.Ref) ?Inst.Index {
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .block_inline) return null;
+        const func = (p.result(p.blockBody(i)) catch return null).toIndex() orelse return null;
+        if (p.tag(func) != .func and p.tag(func) != .func_fancy) return null;
+        return if (p.zir.getFnInfo(func).body.len == 0) func else null;
+    }
+
     // A struct needs every field; a union only needs one possible alternative.
     // Leave computed types and cycles to normal layout resolution.
     fn layoutIssue(p: *const Program, operand: Inst.Ref, scope: ?names.Container, depth: u32, remaining: *usize) ?LayoutIssue {
@@ -10870,13 +10878,8 @@ const LayoutQuery = struct {
         remaining.* -= 1;
         const ref = directType(p, operand, scope) orelse return null;
         if (ref == .noreturn_type) return .{ .ty = ref };
-        if (Program.generic.comptimeOnly(p.zir, ref)) return .{ .ty = ref, .comptime_only = true };
+        if (Program.generic.comptimeOnly(p.zir, ref) or prototypeInst(p, ref) != null) return .{ .ty = ref, .comptime_only = true };
         const i = ref.toIndex() orelse return null;
-        if (p.tag(i) == .block_inline) {
-            const func = (p.result(p.blockBody(i)) catch return null).toIndex() orelse return null;
-            if ((p.tag(func) == .func or p.tag(func) == .func_fancy) and p.zir.getFnInfo(func).body.len == 0)
-                return .{ .ty = ref, .comptime_only = true };
-        }
         if (p.tag(i) == .array_type) {
             const a = p.arrayType(ref) catch return null;
             const len = p.typeOperand(a.len) catch return null;
@@ -11052,6 +11055,26 @@ const LayoutQuery = struct {
         var shapes: Shapes = .empty;
         const operand = p.data(i).un_node.operand;
         const ref = if (q.scalar == null) try q.sema.localTypeOperand(operand) else operand;
+        if (p.tag(i) == .size_of) if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+            const a = try p.arrayType(ref);
+            if (directType(p, a.elem_type, q.queryScope()) == .noreturn_type) {
+                const baseline = if (q.scalar) |ctx| ctx.baseline else q.sema.baseline;
+                const node = p.data(idx).pl_node.src_node.toAbsolute(baseline);
+                const ty = p.tree.fullArrayType(node) orelse return error.TypeMismatch;
+                q.sema.report(q.file, p.tree.nodeToSpan(ty.ast.elem_type), .{ .lowering = "array of 'noreturn' not allowed" });
+                return error.TypeMismatch;
+            }
+            // Empty arrays don't need runtime storage, but their element type
+            // must still be valid, including every slot in a function type.
+            const elem = try p.typeOperand(a.elem_type);
+            const proto = if (q.scalar == null and q.file == q.sema.file) prototypeInst(p, elem) else null;
+            if (proto != null or Program.generic.comptimeOnly(p.zir, elem)) {
+                const len = try q.length(a.len, depth + 1);
+                if (proto) |func| _ = try q.sema.prototype(func);
+                if (len == 0) return 0;
+                return q.invalidLayout(i, ref, .comptime_only);
+            }
+        };
         if (q.scalar == null and p.tag(i) == .align_of) {
             if (ref.toIndex()) |idx| if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
             if (try q.sema.findLocal(ref)) |local| if (local == .function_type) return 1;
