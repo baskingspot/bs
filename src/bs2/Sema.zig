@@ -13829,13 +13829,19 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     if (call.nominalPayload()) return error.TypeMismatch;
     if (call.ty == .bare_error and call.ty.bare_error == null) return s.typeDiagnostic(node, "error set of type 'anyerror' is ignored", .{}, &.{});
     if (call.ty != .error_void and call.ty != .error_scalar) return s.ignoredResult(node, call.ty);
+    const name = try s.errorUnionSpelling(call);
+    return s.typeDiagnostic(node, "error union of type '{s}' is ignored", .{name}, &.{"consider using 'try', 'catch', or 'if'"});
+}
+
+fn errorUnionSpelling(s: *Sema, call: Emitted) ![]const u8 {
+    if (call.nominalPayload() or (call.ty != .error_void and call.ty != .error_scalar)) return error.TypeMismatch;
     if (call.ty.errors() != null) return error.TypeMismatch;
 
     const set = try s.inferredSetName(call) orelse "anyerror";
     const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
     const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
     const payload = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch;
-    return s.typeDiagnostic(node, "error union of type '{s}!{s}' is ignored", .{ set, payload }, &.{"consider using 'try', 'catch', or 'if'"});
+    return s.arena.print("{s}!{s}", .{ set, payload });
 }
 
 // Both inferred sets and anyerror use an open status at runtime.
@@ -41592,6 +41598,9 @@ fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !
     var cell: ComptimeArray = .{ .runtime_depth = s.runtime_depth, .spec = spec, .contents = .{ .types = null } };
     if (spec.elem == .type_value) {
         if (rhs != .undef or s.evaluation.depth != 0) return error.UnsupportedBody;
+    } else if (rhs == .undef and s.evaluation.depth == 0 and spec.elem == .scalar and spec.elem.scalar == .integer and spec.len != 0 and spec.sentinel == null) {
+        // The address exists before any element has a value.
+        cell.contents = .uninitialized;
     } else {
         if (!spec.elem.same(.{ .scalar = .{ .integer = byte } })) return false;
         const i = rhs.toIndex() orelse return false;
@@ -41656,6 +41665,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     };
     if (dest == .array_snapshot and (p.tag(inst) == .memcpy or p.tag(inst) == .memset)) {
         const cell = dest.array_snapshot.cell;
+        if (cell.contents != .types and !cell.spec.elem.same(.byte)) return error.UnsupportedBody;
         if (s.evaluation.depth != 0 or s.query_depth != 0 or s.runtime_depth != cell.runtime_depth) return error.RuntimeArgument;
         if (p.tag(inst) == .memset) {
             if (cell.contents == .types) return error.UnsupportedBody;
@@ -50039,9 +50049,16 @@ const ForInputs = struct {
         return false;
     }
 
+    fn notIndexable(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, value: ?Local) anyerror {
+        const notes = [_][]const u8{ "for loop operand must be a range, array, slice, tuple, or vector", "consider using 'try', 'catch', or 'if'" };
+        const fallible = value != null and value.? == .fallible;
+        const name = if (fallible) try s.errorUnionSpelling(value.?.fallible) else try s.typeSpelling(try s.projectionOperand(ref, value) orelse return error.UnsupportedExpression);
+        return s.typeDiagnostic(node, "type '{s}' is not indexable and not a range", .{name}, notes[0..if (fallible) 2 else 1]);
+    }
+
     // Evaluate every input once, in source order, before for_len performs
     // even the first subtraction. Later inputs can write earlier storage.
-    fn prepare(f: *ForInputs, s: *Sema, inputs: []const iteration.Input) !ir.Ref {
+    fn prepare(f: *ForInputs, s: *Sema, inputs: []const iteration.Input, syntax: Ast.full.For) !ir.Ref {
         const p = &s.file.program;
         f.items = try s.arena.alloc(ForInput, inputs.len);
         // Bare indices have no input expression. In the common (array,
@@ -50049,7 +50066,7 @@ const ForInputs = struct {
         const defer_copy = !f.unroll and for (inputs[1..]) |other| {
             if (other.source != .range or other.source.range.start != .none) break false;
         } else true;
-        for (inputs, f.items) |input, *item| {
+        for (inputs, f.items, syntax.ast.inputs) |input, *item, node| {
             item.* = .{ .capture = input.capture, .value = undefined };
             const elem = switch (input.source) {
                 .range => |r| {
@@ -50064,7 +50081,10 @@ const ForInputs = struct {
                 .element => |e| e,
             };
             const base = s.recordSource(elem.iterable);
-            const iterable = try s.loopInput(base, input, f.unroll);
+            const iterable = s.loopInput(base, input, f.unroll) catch |err| {
+                if (err == error.UnsupportedExpression and s.diagnostic == null) return notIndexable(s, node, elem.iterable, null);
+                return err;
+            };
             if (elem.by_ref) item.borrow = elem.iterable;
             if (ReflectedList.from(iterable)) |list| {
                 if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument) f.unroll = true;
@@ -50097,7 +50117,16 @@ const ForInputs = struct {
                     }
                 },
                 .sequence => |seq| {
-                    if (elem.by_ref and seq.array and !isAddress(p, elem.iterable.toIndex().?)) return error.TypeMismatch;
+                    if (elem.by_ref and seq.array and !isAddress(p, elem.iterable.toIndex().?)) {
+                        const array = try seq.arrayInfo(s);
+                        const child = try s.typeSpelling(try scalarTypeValue(array.ty.elem));
+                        const scratch = s.evaluation.scratch;
+                        const sentinel = if (array.sentinel) |n| try scratch.print(":{d}", .{n}) else "";
+                        const msg = try scratch.print("pointer capture of non pointer type '[{d}{s}]{s}'", .{ array.ty.len, sentinel, child });
+                        s.report(s.file, p.tree.tokenToSpan(elem.token), .{ .lowering = msg });
+                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "consider using '&' here");
+                        return error.TypeMismatch;
+                    }
                     item.len = seq.len;
                     if (elem.by_ref and seq.elem == .union_storage) {
                         item.value = .{ .union_view = try s.sequenceUnionSlot(seq) };
@@ -50160,6 +50189,21 @@ const ForInputs = struct {
                     item.len = try s.coerce(.{ .literal = slots.fields.len }, usize_type);
                     item.value = .{ .tuple_storage = slots };
                 },
+                .array_snapshot => |snapshot| {
+                    const alloc = base.toIndex() orelse return error.UnsupportedBody;
+                    if (f.unroll or s.evaluation.depth != 0 or base != elem.iterable or p.tag(alloc) != .alloc_comptime_mut) return error.UnsupportedBody;
+                    // A discarded capture reads only the static bound.
+                    if (item.capture == .none) {
+                        item.len = try s.coerce(.{ .literal = snapshot.cell.spec.len }, usize_type);
+                        item.value = .{ .counter = null };
+                        continue;
+                    }
+                    const decl = p.data(alloc).un_node.src_node.toAbsolute(s.baseline);
+                    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "runtime value contains reference to comptime var" });
+                    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "comptime var pointers are not available at runtime");
+                    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(decl), "'runtime_value' points to comptime var declared here");
+                    return error.TypeMismatch;
+                },
                 .comptime_array => |a| {
                     if (!elem.by_ref) {
                         if ((a.slots != .numbers and a.slots != .records) or !a.slice) return error.UnsupportedBody;
@@ -50168,24 +50212,42 @@ const ForInputs = struct {
                     item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
                     item.value = .{ .array = a };
                 },
-                else => return error.UnsupportedExpression,
+                else => return notIndexable(s, node, elem.iterable, iterable),
             }
         }
-        return f.checkLengths(s);
+        return f.checkLengths(s, syntax);
     }
 
-    // Prefer a constant bound, including zero. A dynamic first input
-    // must not hide conflicting constants or force an empty body live.
-    fn checkLengths(f: ForInputs, s: *Sema) !ir.Ref {
-        var limit: ?ir.Ref = null;
-        for (f.items) |*item| {
+    fn checkLengths(f: ForInputs, s: *Sema, syntax: Ast.full.For) !ir.Ref {
+        const tree = &s.file.program.tree;
+        const nodes = syntax.ast.inputs;
+        const scratch = s.evaluation.scratch;
+        var bounds: iteration.Bounds = .{};
+        for (f.items, 0..) |*item, i| {
             const end = item.len orelse continue;
             if (item.value == .counter) if (item.value.counter) |start| {
-                item.len = (try s.binaryRefs(.sub, usize_type, end, start, null, null)).value.ref;
+                item.len = (s.binaryRefs(.sub, usize_type, end, start, null, null) catch |err| {
+                    if (err == error.Overflow and s.reason != null) s.report(s.file, tree.nodeToSpan(nodes[i]), s.reason.?);
+                    return err;
+                }).value.ref;
             };
-            if (limit == null or s.values.items[item.len.?].kind == .constant) limit = item.len;
+            const length: ?u64 = if (s.knownInt(.typed(usize_type, item.len.?))) |n| @intCast(n) else null;
+            bounds.include(i, length) catch {
+                s.report(s.file, tree.tokenToSpan(syntax.ast.for_token), .{ .lowering = "non-matching for loop lengths" });
+                try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(nodes[bounds.index.?]), try scratch.print("length {d} here", .{bounds.length.?}));
+                try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(nodes[i]), try scratch.print("length {d} here", .{length.?}));
+                return error.UnsupportedBody;
+            };
         }
-        const count = limit orelse return error.UnsupportedBody;
+        const bound = bounds.index orelse {
+            s.report(s.file, tree.tokenToSpan(syntax.ast.for_token), .{ .lowering = "unbounded for loop" });
+            for (f.items, nodes) |item, node| if (item.value == .many) {
+                const name = try s.typeSpelling(.{ .pointer = try item.value.many.info() });
+                try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(node), try scratch.print("type '{s}' has no upper bound", .{name}));
+            };
+            return error.TypeMismatch;
+        };
+        const count = f.items[bound].len.?;
         for (f.items) |*item| {
             if (item.value == .many) {
                 item.len = count;
@@ -50553,9 +50615,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         else if (handler != null) .statements else .plain,
     };
     if (each) |e| {
-        if (value == null and e.ends_break and p.data(e.body[e.body.len - 1]).@"break".operand != .void_value) return error.UnsupportedBody;
         if (s.evaluation.depth != 0 and ForInputs.shiftsLiteral(p, inputs, e.body)) captures.unroll = true;
-        limit = try captures.prepare(s, inputs);
+        limit = try captures.prepare(s, inputs, syntax.?);
         if (captures.unroll) {
             if (field != null) return error.UnsupportedBody;
             if (updates.exhaustion.len != 0 and value == null and (e.ends_break or handler == null or p.tree.nodeTag(handler.?) != .@"return")) return error.UnsupportedBody;
@@ -50689,7 +50750,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     var seed: ir.Ref = undefined;
     if (value) |v| {
-        if (!breaks) return error.UnsupportedBody;
         if (len + 2 > carried.len) {
             s.reason = .{ .loop_limit = carried.len - 2 };
             return error.TooManyLoopValues;
@@ -51154,6 +51214,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
     }
     if (components.values.count() != 0) return error.UnsupportedBody;
+    // Body statements still require void when only exhaustion supplies a result.
+    if (value != null and !breaks) return error.UnsupportedBody;
+    if (!labeled and (updates.ends_break or transfer != null) and value == null and terminal == null and closed == null) {
+        try s.voidBreakOperand(parts[0][parts[0].len - 1]);
+    }
     if (tail == .save) {
         const v = value.?;
         const exit = terminal orelse parts[0][parts[0].len - 1];
@@ -51438,6 +51503,10 @@ const InlineLoop = struct {
 };
 
 fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, body: []const Ast.Node.Index, step: ?Ast.Node.Index, range: ?InlineRange, value: ?*LoopValue) !bool {
+    if (value == null and (updates.ends_break or updates.outer_target != null)) {
+        const last = updates.parts[0][updates.parts[0].len - 1];
+        if (s.file.program.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+    }
     const outer_trace = s.trace_targets.on_transfer;
     defer s.trace_targets.on_transfer = outer_trace;
     s.trace_targets.on_transfer = null;
@@ -51685,9 +51754,19 @@ fn voidBreakOperand(s: *Sema, action: Inst.Index) !void {
     const p = &s.file.program;
     const operand = p.data(action).@"break".operand;
     if (operand == .void_value) return;
-    const call = operand.toIndex() orelse return error.TypeMismatch;
-    if (!error_flow.isCall(p.tag(call)) or s.locals.contains(operand)) return error.UnsupportedBody;
-    if ((try s.emitCall(call, 0)).ty != .plain_void) return error.TypeMismatch;
+    const peer = iteration.voidPeer(p.tree, p.zir, s.baseline, action) orelse {
+        const call = operand.toIndex() orelse return error.TypeMismatch;
+        if (!error_flow.isCall(p.tag(call)) or s.locals.contains(operand)) return error.UnsupportedBody;
+        if ((try s.emitCall(call, 0)).ty != .plain_void) return error.TypeMismatch;
+        return;
+    };
+    const value = try s.infer(operand, 0, null);
+    if (value == .void_value) return;
+    const name = try s.typeSpelling(try s.projectionOperand(operand, value) orelse return error.TypeMismatch);
+    const scratch = s.evaluation.scratch;
+    s.report(s.file, p.tree.nodeToSpan(peer.loop), .{ .lowering = try scratch.print("incompatible types: '{s}' and 'void'", .{name}) });
+    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(peer.operand), try scratch.print("type '{s}' here", .{name}));
+    return error.TypeMismatch;
 }
 
 // A nested else or switch may already have emitted this iteration's
@@ -72451,7 +72530,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             // the operand's site, not the enclosing return or declaration.
             errdefer if (p.tag(i) == .as_node) s.scalarDiagnostic(d.pl_node.src_node.toAbsolute(s.baseline));
             const value = s.expression(cast.operand, depth + 1, to) catch |err| {
-                if (p.tag(i) == .as_shift_operand and err == error.UnsupportedExpression) {
+                if (err == error.UnsupportedExpression and s.diagnostic == null) {
                     const site = d.pl_node.src_node.toAbsolute(s.baseline);
                     if (p.tree.nodeTag(site) == .address_of) return s.typeDiagnostic(site, "expected type '{f}', found pointer", .{diagnosticInt(to)}, &.{"address-of operator always returns a pointer"});
                 }

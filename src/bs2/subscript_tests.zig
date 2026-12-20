@@ -10,6 +10,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "for diagnostics distinguish operands, discarded bodies and exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn get() u16 { return 4; }\nexport fn start() u8 {\n    ";
+    const suffix = "\n    return 42; }";
+    inline for (.{
+        .{ "for (false) |_| {}", 10, "type 'bool' is not indexable and not a range", 1 },
+        .{ "for (2..6, 1..4) |_, _| {}", 5, "non-matching for loop lengths", 2 },
+        .{ "for (2..5) |_| true;", 20, "value of type 'bool' ignored", 2 },
+        .{ "const x = for (2..5) |_| get() else false; _ = x;", 33, "value of type 'u16' ignored", 2 },
+        .{ "for (1..4) |_| { break get(); }", 5, "incompatible types: 'u16' and 'void'", 1 },
+        .{ "for (3..7) |i| { break i; }", 5, "incompatible types: 'usize' and 'void'", 1 },
+        .{ "for (0..&.{1, 2}) |_| {}", 13, "expected type 'usize', found pointer", 1 },
+    }) |case| {
+        if (s.begin(prefix ++ case[0] ++ suffix, "start")) |_| return error.TestUnexpectedResult else |err| if (err == error.OutOfMemory) return err;
+        const d = s.diagnostic orelse return error.TestUnexpectedResult;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqual(3, d.location.line);
+        try testing.expectEqual(case[1], d.location.column);
+        try testing.expectEqual(case[3], d.notes.len);
+    }
+    try tests.checkSource(&s, prefix ++ "const x = for (2..6, 1..5) |_, _| { break get(); } else 0; return @intCast(x); }", "start", 4);
+}
+
+test "for diagnostics only reject a comptime address when the capture needs it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 {\n    comptime var a: [4]u16 = undefined;\n    var n: u8 = 0;\n    for (&a) |";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "v| { _ = v; n += 1; } return n; }", "start"));
+    const d = s.diagnostic orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("runtime value contains reference to comptime var", d.reason.lowering);
+    try testing.expectEqual(4, d.location.line);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    try tests.checkSource(&s, prefix ++ "_| { n += 1; } return n; }", "start", 4);
+}
+
 test "slice members distinguish values, calls and type namespaces" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -60,12 +60,39 @@ pub const Flow = struct {
     }
 };
 
+/// Open counters and many pointers supply no bound. Keep the first
+/// constant as the witness even if runtime bounds precede it.
+pub const Bounds = struct {
+    index: ?usize = null,
+    length: ?u64 = null,
+
+    pub fn include(b: *Bounds, index: usize, length: ?u64) error{Mismatch}!void {
+        if (b.length) |known| {
+            if (length != null and length.? != known) return error.Mismatch;
+        } else if (b.index == null or length != null) {
+            b.* = .{ .index = index, .length = length };
+        }
+    }
+};
+
+test "runtime bounds never obscure conflicting constant lengths" {
+    var bounds: Bounds = .{};
+    try bounds.include(0, null);
+    try testing.expectEqual(0, bounds.index.?);
+    try bounds.include(2, 0);
+    try bounds.include(3, null);
+    try bounds.include(4, 0);
+    try testing.expectError(error.Mismatch, bounds.include(5, 1));
+    try testing.expectEqual(2, bounds.index.?);
+    try testing.expectEqual(0, bounds.length.?);
+}
+
 pub const Input = struct {
     /// A discard still contributes a length, but has no capture instruction.
     capture: Inst.Ref,
     source: union(enum) {
         range: struct { start: Inst.Ref, end: Inst.Ref },
-        element: struct { iterable: Inst.Ref, by_ref: bool },
+        element: struct { iterable: Inst.Ref, by_ref: bool, token: Ast.TokenIndex },
     },
 };
 
@@ -138,7 +165,6 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     for (inputs, 0..) |node, n| {
         const by_ref = tree.tokenTag(token) == .asterisk;
         const name = token + @intFromBool(by_ref);
-        token = name + 2;
         const first = refs[2 * n];
         const last = refs[2 * n + 1];
         const range = tree.nodeTag(node) == .for_range;
@@ -147,8 +173,9 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
             break :blk .{ .capture = .none, .source = .{ .range = .{ .start = first, .end = last } } };
         } else blk: {
             if (first == .none or last != .none) return error.UnsupportedBody;
-            break :blk .{ .capture = .none, .source = .{ .element = .{ .iterable = first, .by_ref = by_ref } } };
+            break :blk .{ .capture = .none, .source = .{ .element = .{ .iterable = first, .by_ref = by_ref, .token = token } } };
         };
+        token = name + 2;
         if (!std.mem.eql(u8, tree.tokenSlice(name), "_")) {
             // Zero starts share the index itself. For an open range the
             // add is the only instruction retaining a nonzero start.
@@ -224,13 +251,31 @@ pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const
     const z: Reader = .{ .zir = zir };
     const prefix = statements[0 .. statements.len - 1];
     if (z.breakOperand(action, local)) |operand| {
-        if (operand != .void_value and (local != loop or !value)) return error.UnsupportedBody;
+        if (operand != .void_value and (local != loop or (!value and z.tag(loop) != .loop))) return error.UnsupportedBody;
         return .{ .statements = prefix, .ends_break = local == loop, .outer_target = null };
     }
     if (z.tag(loop) == .block_inline or tree.nodeData(last).opt_token_and_opt_node[0] == .none or z.tag(action) != .@"break") return error.UnsupportedBody;
     const br = z.data(action).@"break";
-    if (br.operand != .void_value) return error.UnsupportedBody;
+    if (br.operand != .void_value and z.tag(z.breakTarget(action)) != .loop) return error.UnsupportedBody;
     return .{ .statements = prefix, .ends_break = false, .outer_target = z.breakTarget(action) };
+}
+
+/// A labeled break takes its peer from the target, not the innermost
+/// loop. A `while (true)` has no exhaustion edge to contribute void.
+pub fn voidPeer(tree: Ast, zir: Zir, baseline: Node, action: Inst.Index) ?struct { loop: Node, operand: Node } {
+    const z: Reader = .{ .zir = zir };
+    if (z.tag(action) != .@"break") return null;
+    const br = zir.extraData(Inst.Break, z.data(action).@"break".payload_index).data;
+    if (z.tag(br.block_inst) != .loop) return null;
+    const node = z.data(br.block_inst).pl_node.src_node.toAbsolute(baseline);
+    if (tree.fullFor(node)) |loop| {
+        if (loop.ast.else_expr != .none) return null;
+    } else if (tree.fullWhile(node)) |loop| {
+        if (loop.ast.else_expr != .none) return null;
+        const cond = Branch.read(zir, z.block(br.block_inst)[0]) catch return null;
+        if (cond.condition == .bool_true) return null;
+    } else return null;
+    return .{ .loop = node, .operand = (br.operand_src_node.unwrap() orelse return null).toAbsolute(baseline) };
 }
 
 /// Only a return at the end of the enclosing value block is bypassed
@@ -706,6 +751,8 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         } else if (scope != .step and tag == .ensure_result_used and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(stmt)), "@compileLog")) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (z.tag(inner) != .extended or z.data(inner).extended.opcode != .compile_log) return error.UnsupportedBody;
+        } else if (scope == .runtime_body and tag == .ensure_result_used and (tree.nodeTag(stmt) == .number_literal or tree.nodeTag(stmt) == .identifier)) {
+            if (ungroup(tree, z.data(inst).un_node.src_node.toAbsolute(scope.runtime_body)) != stmt) return error.UnsupportedBody;
         } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }
