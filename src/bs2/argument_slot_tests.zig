@@ -296,6 +296,24 @@ test "erased arguments run between live reads and only the selected void arm run
     , "start", 15);
 }
 
+test "record argument diagnostics follow declaration identity across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Left = struct { x: u8 };\nconst Right = struct { x: u8 };\nfn pick(_: u8, _: Left) u8 { return 42; }\n";
+    const call = "export fn start() u8 { return pick(0, ";
+    const tail = "{ .x = 1 }); }";
+    try tests.checkSource(&s, head ++ call ++ "Left" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ call ++ "Right" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'root.Left', found 'root.Right'", d.reason.lowering);
+    try testing.expectEqual(3, d.notes.len);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqual(1, d.notes[1].location.line);
+    try testing.expectEqual(3, d.notes[2].location.line);
+    try testing.expectEqualStrings("parameter type declared here", d.notes[2].message);
+    try tests.checkSource(&s, head ++ call ++ "." ++ tail, "start", 42);
+}
+
 test "empty records preserve argument effects and nominal types across signature edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -39523,7 +39523,19 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
         },
         else => return err,
     };
-    if (declared) |ty| if (!std.meta.eql(try s.literalElement(ty), elem)) return error.TypeMismatch;
+    if (declared) |ty| {
+        const dest = try s.literalElement(ty);
+        if (elem == .record and dest == .scalar) {
+            const owner = s.recordOwner(elem.record) orelse return error.TypeMismatch;
+            const node = expression_site.instruction(p.zir, s.baseline, site.toRef()) orelse return error.TypeMismatch;
+            const expected = s.typeSpelling(scalarTypeValue(dest.scalar) catch return error.TypeMismatch) catch |err| return mismatchFallback(err);
+            const actual = s.recordName(owner, elem.record) catch |err| return mismatchFallback(err);
+            const failure = s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ expected, actual }, &.{});
+            if (failure == error.TypeMismatch) try s.structNote(owner);
+            return failure;
+        }
+        if (!std.meta.eql(dest, elem)) return error.TypeMismatch;
+    }
     return s.recordInitAt(site, elem, literal.fields, stores, depth);
 }
 
@@ -41172,11 +41184,46 @@ fn structNote(s: *Sema, t: NominalType) !void {
 }
 
 fn tupleSpelling(s: *Sema, fields: []const TupleField) ![]const u8 {
+    return s.tupleName(fields, null);
+}
+
+const TupleComparison = struct {
+    const Entry = struct { ty: Program.TypeValue, count: usize = 0, label: ?[]const u8 = null };
+    types: std.ArrayList(Entry) = .empty,
+    abbreviations: names.Abbreviations = .{},
+
+    fn entry(c: *TupleComparison, arena: Allocator, ty: Program.TypeValue) !*Entry {
+        for (c.types.items) |*e| if (std.meta.eql(e.ty, ty)) return e;
+        const e = try c.types.addOne(arena);
+        e.* = .{ .ty = ty };
+        return e;
+    }
+};
+
+fn tupleMismatch(s: *Sema, node: Ast.Node.Index, dest: []const TupleField, src: []const TupleField) !void {
+    const arena = s.evaluation.scratch;
+    var comparison: TupleComparison = .{};
+    for ([_][]const TupleField{ dest, src }) |fields| {
+        for (fields) |field| (try comparison.entry(arena, field.ty)).count += 1;
+    }
+    const expected = try s.tupleName(dest, &comparison);
+    const actual = try s.tupleName(src, &comparison);
+    const notes = &comparison.abbreviations;
+    const span = s.file.program.tree.nodeToSpan(node);
+    s.report(s.file, span, .{ .lowering = try arena.print("expected type '{s}', found '{s}'", .{ expected, actual }) });
+    for (notes.definitions[0..notes.count]) |note| try s.addNote(&s.diagnostic.?, s.file, span, note);
+}
+
+fn tupleName(s: *Sema, fields: []const TupleField, comparison: ?*TupleComparison) ![]const u8 {
     if (fields.len == 0) return "@TypeOf(.{})";
     const arena = s.evaluation.scratch;
     const parts = try arena.alloc([]const u8, fields.len);
     for (fields, parts) |field, *part| {
-        const ty = try s.typeSpelling(field.ty);
+        const ty = if (comparison) |c| blk: {
+            const entry = try c.entry(arena, field.ty);
+            if (entry.label == null) entry.label = try c.abbreviations.choose(arena, try s.typeSpelling(field.ty), entry.count);
+            break :blk entry.label.?;
+        } else try s.typeSpelling(field.ty);
         part.* = ty;
         if (field.fixed) |fixed| {
             if (fixed != .bits) return error.UnsupportedExpression;
@@ -41211,6 +41258,12 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     }
     try s.recordMismatch(p.tree.nodeToSpan(expression_site.Cast.operandNode(p.tree, site)), ty, source);
     return error.TypeMismatch;
+}
+
+// A type can be known without a printable name, e.g. a factory with
+// callback captures. Failure to spell it must not change the rejection.
+fn mismatchFallback(err: anyerror) anyerror {
+    return if (err == error.OutOfMemory) err else error.TypeMismatch;
 }
 
 fn recordName(s: *Sema, owner: NominalType, record: *const Program.Record) ![]const u8 {
@@ -53842,7 +53895,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .tuple_storage) {
         const t = dest.tuple_storage;
-        const source = try s.coerceTuple(t.fields, try s.infer(store.rhs, 0, null));
+        const input = try s.infer(store.rhs, 0, null);
+        const source = s.coerceTuple(t.fields, input) catch |err| {
+            if (err != error.ArrayLengthMismatch or input != .tuple or s.diagnostic != null) return err;
+            const node = expression_site.instruction(s.file.program.zir, s.baseline, store.rhs) orelse return err;
+            s.tupleMismatch(node, t.fields, input.tuple.fields orelse return err) catch |failure| {
+                if (failure == error.OutOfMemory) return failure;
+            };
+            return err;
+        };
         for (source.tuple.values, 0..) |value, index| try t.write(s, index, value);
         return;
     };
@@ -71497,6 +71558,47 @@ const CallOperand = struct {
         return err;
     }
 
+    fn recordFailure(op: *const CallOperand, s: *Sema, param: Program.Parameter, err: anyerror) anyerror {
+        if (err != error.TypeMismatch or s.diagnostic != null or param.elem != .record) return err;
+        const decl = op.decl orelse return err;
+        const p = &s.file.program;
+        if (param.passing == .value) {
+            const rejected = s.rejected orelse return err;
+            if (rejected.ref != op.ref) return err;
+            s.recordMismatch(p.tree.nodeToSpan(op.node(s)), param.elem.record, rejected.value) catch |failure| return mismatchFallback(failure);
+        } else if (param.passing.isSingle()) {
+            const source = s.recordSource(op.ref);
+            const value = s.locals.get(source) orelse return err;
+            if (value != .record or value.record.borrow != .none) return err;
+            var record = value.record;
+            record.resolveAddress(op.ref);
+            if (source == op.ref and record.borrow == .none) return err;
+            const dest = s.recordOwner(param.elem.record) orelse return err;
+            const src = s.recordOwner(record.ty) orelse return err;
+            const arena = s.evaluation.scratch;
+            var notes: names.Abbreviations = .{};
+            const same = param.elem.record.sameType(record.ty);
+            const name = s.recordName(dest, param.elem.record) catch |failure| return mismatchFallback(failure);
+            const child = try notes.choose(arena, name, if (same) 2 else 1);
+            const ptr: Conversion.Type = .{ .ptr = viewFacts(param.sequenceType(), null), .elem = child, .natural = param.elem.layout().alignment };
+            const actual = if (same) child else s.recordName(src, record.ty) catch |failure| return mismatchFallback(failure);
+            if (record.borrow == .writable) {
+                if (same) return err;
+                const from: Conversion.Type = .{ .ptr = .{ .kind = .single, .writable = true, .alignment = record.field_alignment }, .elem = actual, .natural = record.ty.layout.alignment };
+                const failure = s.explainPointer(op.node(s), .{ .from = from, .to = ptr }, null, err);
+                if (s.diagnostic == null) return failure;
+                try s.structNote(src);
+                try s.structNote(dest);
+            } else {
+                const failure = s.typeDiagnostic(op.node(s), "expected type '{s}', found '{s}'", .{ try ptr.name(arena), actual }, notes.definitions[0..notes.count]);
+                if (failure != error.TypeMismatch) return failure;
+                try s.structNote(src);
+            }
+        }
+        if (s.diagnostic) |*d| try s.parameterNote(d, decl.*, op.index);
+        return err;
+    }
+
     fn checkVoid(op: *const CallOperand, s: *Sema, depth: u32) !void {
         const value = if (op.value) |v| v.* else try s.infer(op.ref, depth + 1, null);
         if (value != .void_value) return op.mismatch(s, "void", value);
@@ -72305,7 +72407,7 @@ const CallArguments = struct {
                         const value = try s.opaqueValue(ty.singleType(), arg, depth);
                         const ptr = value.incomplete_pointer;
                         break :blk .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local };
-                    } else try s.recordAddress(arg, ty.elem, writable, false, ty.alignment, depth);
+                    } else s.recordAddress(arg, ty.elem, writable, false, ty.alignment, depth) catch |err| return op.recordFailure(s, ty, err);
                     try a.rememberRecord(s.arena, .{
                         .base = address.base,
                         .ty = if (ty.elem == .record) ty.elem.record else null,
@@ -72406,7 +72508,7 @@ const CallArguments = struct {
             const record = if (op.value) |v| blk: {
                 if (v.* != .record or v.record.borrow != .none or !ty.elem.record.sameType(v.record.ty)) return error.TypeMismatch;
                 break :blk v.record;
-            } else if (op.inferred != .none) op.inferred.record else try s.recordInput(op.call, arg, ty.elem, depth + 1);
+            } else if (op.inferred != .none) op.inferred.record else s.recordInput(op.call, arg, ty.elem, depth + 1) catch |err| return op.recordFailure(s, ty, err);
             if (span.len != 0) {
                 try a.rememberRecord(s.arena, .snapshot(record, slot));
                 a.inputs[slot] = try s.recordArgument(record);

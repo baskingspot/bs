@@ -14,6 +14,33 @@ pub const Declarations = std.array_hash_map.String(Inst.Declaration.Unwrapped);
 pub const Scope = enum { file, local, checked };
 pub const Container = struct { owner: Inst.Index, scope: Scope };
 
+/// Zig 0.17 abbreviates a repeated type when the extra occurrences save
+/// at least twenty bytes. The caller counts occurrences by type identity.
+pub const Abbreviations = struct {
+    const labels = [_][]const u8{ "T", "U", "V", "W", "X", "Y", "Z" };
+    definitions: [labels.len][]const u8 = undefined,
+    count: usize = 0,
+
+    pub fn choose(a: *Abbreviations, arena: Allocator, name: []const u8, occurrences: usize) ![]const u8 {
+        if (occurrences < 2 or (name.len - 1) * (occurrences - 1) < 20 or a.count == labels.len) return name;
+        const label = labels[a.count];
+        a.definitions[a.count] = try arena.print("{s} = {s}", .{ label, name });
+        a.count += 1;
+        return label;
+    }
+};
+
+test "comparison abbreviates in display order at the saving threshold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var a: Abbreviations = .{};
+    const name = "01234567890123456789";
+    try testing.expectEqualStrings(name, try a.choose(arena.allocator(), name, 2));
+    try testing.expectEqualStrings("T", try a.choose(arena.allocator(), name ++ "b", 2));
+    try testing.expectEqualStrings("U", try a.choose(arena.allocator(), "comptime_int", 3));
+    try testing.expectEqualStrings("U = comptime_int", a.definitions[1]);
+}
+
 /// File indices and sibling instructions belong to this lowering only. Replay
 /// looks up the spelling again, since edits can move either declaration.
 pub const Binding = union(enum) { file: usize, sibling: Inst.Index, missing };
