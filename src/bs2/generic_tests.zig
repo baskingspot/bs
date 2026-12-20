@@ -1497,6 +1497,39 @@ test "factory pointer arrays default every slot to null" {
     , "start", 41);
 }
 
+test "factory methods pass pointer array elements to sibling functions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn List(comptime n: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        heads: [n]?*Item = @splat(null),
+        \\        const Other = struct { value: u8 };
+        \\        const Item = struct { value: u8 };
+        \\        fn read(item: *Item) u8 { return item.value; }
+        \\        fn first(self: *Self) u8 {
+        \\            for (self.heads) |head| if (head) |item| return read(item);
+        \\            return 1;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const L = List(3);
+        \\    var list = L{};
+        \\    var items: [1]L.
+    ;
+    const tail =
+        \\ = undefined;
+        \\    items[0].value = 57;
+        \\    list.heads[2] = &items[0];
+        \\    return list.first();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Item" ++ tail, "start", 57);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "optional pointer array iteration snapshots slots but not pointees" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

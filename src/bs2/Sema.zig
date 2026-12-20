@@ -4270,6 +4270,15 @@ fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !File
     if (borrowsScope(&value)) return error.UnsupportedSignature;
     const factory = try s.symbols.create(Program.Factory);
     factory.* = value;
+    // Nested structs point back to the original factory and must be rebound.
+    // Independent factory aliases keep their already specialized arguments.
+    factory.members = .empty;
+    var members = value.members.iterator();
+    while (members.next()) |entry| {
+        const record = entry.value_ptr.*;
+        if (record.factory) |child| if (child.parent != null) continue;
+        try factory.members.put(s.symbols, entry.key_ptr.*, record);
+    }
     factory.scope = .checked;
     const source, const prefix = switch (value.origin) {
         .local => |local| .{ local.source, local.prefix },
