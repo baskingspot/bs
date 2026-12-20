@@ -138,6 +138,20 @@ test "break to a switch label joins both slice words and outer writes" {
     , "start", 54);
 }
 
+test "a tagged field distinguishes an inactive variant from a null optional payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { off, count: ?u64 };
+        \\const Options = struct { v: V = .off };
+        \\fn read(n: ?u64) u8 { return @intCast(n orelse 7); }
+        \\fn check(o: Options) u8 { return switch (o.v) { .off => 2, .count => |v| read(v) }; }
+        \\export fn start() u8 {
+        \\    return check(.{}) + check(.{ .v = .{ .count = null } }) + check(.{ .v = .{ .count = 33 } });
+        \\}
+    , "start", 42);
+}
+
 test "enum switch returns null, empty and nonempty string literals as optional slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

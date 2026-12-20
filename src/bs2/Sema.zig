@@ -20135,8 +20135,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
             },
             .block_inline => if (file == s.file and try s.infer(ty, 0, null) == .function_type) return ty else return error.UnsupportedUnionType,
             .optional_type => {
-                const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return error.UnsupportedUnionType;
-                if (!ptr.passing.isSingle()) return error.UnsupportedUnionType;
+                if (try variantPointerType(p, ty) == null) _ = try p.optionalPayload(ty);
                 return ty;
             },
             .block, .as_node => {
@@ -39072,6 +39071,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
         },
         .void_value => try s.checkVoidPayload(item.operand, depth),
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
+        .optional => |opt| try s.storeOptional(ptr, base, try s.optionalValue(opt, item.operand, depth + 1)),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
         .tagged => |nested| return s.initVariant(ptr, base, nested, item.operand, stores, depth + 1, null),
         .error_union => |eu| {
@@ -46447,6 +46447,13 @@ const PointerLayout = struct {
                     } else item.layout_only = storage_layout;
                 }
                 break :blk storage_layout;
+            } else if (try p.optionalPayload(ref)) |opt| blk: {
+                if (variants) |items| {
+                    const ty = try arena.create(Program.Record.FieldType);
+                    ty.* = .{ .optional = opt };
+                    items[seen.count() - 1].resolved = ty;
+                }
+                break :blk try opt.optionalLayout();
             } else (try Program.Scalar.fromElementRef(ref)).layout();
             payload.add(layout, null);
         }
@@ -74077,7 +74084,7 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
 
 fn variantPointerType(p: *const Program, ref: Inst.Ref) !?pointer.Type {
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
-        const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return error.UnsupportedUnionType;
+        const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
         if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedUnionType;
         return ptr;
     };
@@ -74196,6 +74203,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
         return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = variantBorrows(obj, index, payload) });
     }
     if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
+    if (payload == .optional) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.loadOptional(field.ptr, pos, payload.optional);
+    }
     if (payload == .error_union) {
         if (field.frozen != null) return error.UnsupportedBody;
         const eu = payload.error_union;

@@ -145,7 +145,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
         .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
         .optional_type => {
             if (kind != .payload or br.operand != i.toRef()) return unsupported;
-            const child = zir.instructions.items(.data)[@backingInt(i)].un_node.operand.toIndex() orelse return unsupported;
+            const child = zir.instructions.items(.data)[@backingInt(i)].un_node.operand.toIndex() orelse continue;
             if (zir.instructions.items(.tag)[@backingInt(child)] != .ptr_type) return unsupported;
         },
         .block => {
