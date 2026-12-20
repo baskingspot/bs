@@ -5082,8 +5082,10 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\    return struct {
         \\        const Entry = packed struct {
         \\            const Bits = u7;
-        \\            key: Bits, used: u1,
-        \\            pub fn isFree(self: Entry) bool { return @as(u8, @bitCast(self)) == 0; }
+        \\            const free: Bits = 5;
+        \\            key: Bits, used: u1 = 0,
+        \\            const slot_free: u8 = @bitCast(Entry{ .key = free });
+        \\            pub fn isFree(self: Entry) bool { return @as(u8, @bitCast(self)) == slot_free; }
         \\        };
         \\        items: ?[*]Entry = null,
         \\        size: T = 42,

@@ -11776,6 +11776,14 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             const i = (try p.result(body)).toIndex() orelse break :named;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) break :named;
             const ref = try p.scalarBody(body);
+            if (walk.container) |scope| if (p.tag(i) == .decl_val and isPacked(p, scope.owner.toRef())) {
+                const member = try s.packedMemberIn(p, p.zir.typeDecls(scope.owner), ref, scope.scope);
+                if (member != ref) {
+                    const ty = p.typeValue(member);
+                    _ = try ty.integer();
+                    break :init .{ .ty = ty, .operand = try p.scalarBody(bound.decl.value_body orelse return err) };
+                }
+            };
             const named = try s.namedType(bound.file, ref, &walk.reached);
             const ty: Program.Scalar = switch (named) {
                 .integer => |int| .{ .integer = int },
@@ -36900,6 +36908,11 @@ fn packedDefinition(s: *Sema, file: *const Files.File, ty: Inst.Ref, walk: *Scal
     };
     if (namespace.ownerIndex(&file.program.zir, ref) != null) return .{ .file = file, .ref = ref };
     if (file == s.file) {
+        if (s.caller.enclosing) |e| if (walk.owner() == e.owner and isPacked(&file.program, e.owner.toRef())) {
+            if (ref.toIndex()) |i| if (Program.generic.captureSlot(file.program.zir, i)) |slot| {
+                if (s.capturedSelf(e.owner, slot)) return .{ .file = file, .ref = e.owner.toRef() };
+            };
+        };
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = s.caller.enclosing };
         if (try params.nestedSelf(ref)) |ns| {
             try walk.reached.append(s.arena, ns);
