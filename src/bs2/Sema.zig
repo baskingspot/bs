@@ -28500,11 +28500,17 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         break :blk ptr.passing;
     } else null;
     if (!slice and dest == null) switch (p.tag(root)) {
-        .tag_name, .error_name, .type_name, .array_cat => {},
+        .tag_name, .error_name, .type_name, .array_cat, .array_init_anon => {},
         else => return null,
     };
     const concat = p.tag(root) == .array_cat and dest == null;
-    if (concat) {
+    const tuple = p.tag(root) == .array_init_anon and dest == null;
+    if (tuple) {
+        for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+            .str, .int, .array_init_anon => {},
+            else => return null,
+        };
+    } else if (concat) {
         // Replay only pure operands. A load or call needs comptime evaluation.
         for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
             .decl_val => {
@@ -28533,6 +28539,7 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         try s.reads.append(s.arena, .declSource(p, found.file));
         s.caller.enclosing = null;
     } else try s.visit(&.{});
+    if (tuple) return try s.infer(ref, depth + 1, null);
     if (concat) {
         const result = try s.arrayCat(root, depth + 1);
         return result;
@@ -62812,11 +62819,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
         // Literals contribute no nominal site. Only a coercion to the
         // resulting type needs to check that the member exists.
-        if (local == .enum_literal or local == .optional_enum or enumOfValue(local) != null or UnionType.of(local) != null) {
+        var container = try s.unionShapeOf(local);
+        if (local == .enum_literal or local == .optional_enum or enumOfValue(local) != null or container != null) {
             if (index != singletons) return error.TypeMismatch;
             var nullable = nulls != 0 or local == .optional_enum;
             var ty = if (local == .optional_enum) local.optional_enum.ty else enumOfValue(local);
-            var container = UnionType.of(local);
             for (args[index + 1 ..]) |other| {
                 const peer = try s.queryOperand(other);
                 if (peer == .undefined_value) continue;
@@ -62824,7 +62831,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                     nullable = true;
                     continue;
                 }
-                if (UnionType.of(peer)) |u| {
+                if (try s.unionShapeOf(peer)) |u| {
                     if (container != null and container != u) return error.TypeMismatch;
                     if (container == null and u.tag == null) return error.TypeMismatch;
                     container = u;
@@ -63333,15 +63340,16 @@ const IndirectType = struct {
     }
 };
 
+fn unionShapeOf(s: *Sema, local: Local) !?*const UnionType {
+    if (local != .tagged_field) return UnionType.of(local);
+    const ty = local.tagged_field.ty;
+    if (ty.captured or ty.factory != null) return null;
+    return try s.namedUnion(s.files.by_path.get(ty.file).?, ty.inst);
+}
+
 fn localShape(s: *Sema, local: Local) !?Local {
     if (IndirectType.of(s, local)) |ty| return .{ .indirect_type = ty };
-    if (local == .union_value) return .{ .union_type = local.union_value.ty };
-    if (local == .union_slot) return .{ .union_type = local.union_slot.ty };
-    if (local == .tagged_field) {
-        const ty = local.tagged_field.ty;
-        if (ty.captured or ty.factory != null) return null;
-        return .{ .union_type = try s.namedUnion(s.files.by_path.get(ty.file).?, ty.inst) };
-    }
+    if (try s.unionShapeOf(local)) |ty| return .{ .union_type = ty };
     if (local.literalPointer())
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
@@ -77106,7 +77114,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const base = referenceBase(p, field.lhs);
         try s.checkSliceNamespace(i, field.lhs);
         const empty = if (base.toIndex()) |idx| p.tag(idx) == .typeof_builtin and (p.result(p.blockBody(idx)) catch .none) == .empty_tuple else base == .empty_tuple_type;
-        if (!empty) return s.rootLocal(i);
+        if (!empty) {
+            if (try s.qualifiedUnionTag(field.lhs, name)) |tag| return s.enumValue(i, tag, .{ .enum_literal = name });
+            return s.rootLocal(i);
+        }
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("struct '@TypeOf(.{{}})' has no member named '{s}'", .{name}) });
         return error.MissingMember;
@@ -77472,6 +77483,24 @@ fn activeMember(s: *Sema, slot: UnionSlot, name: []const u8, site: ?Inst.Index) 
         };
     }
     return slot.ty.fields.values()[index];
+}
+
+fn qualifiedUnionTag(s: *Sema, lhs: Inst.Ref, name: []const u8) !?*const Enum {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&s.file.program.zir, lhs, null, &fields) catch return null;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const def = try q.unionDefinitionPath(path, &reached) orelse return null;
+    const index = def.extended().?;
+    const p = &def.file.program;
+    const u = p.zir.getUnionDecl(index);
+    if (u.kind != .tagged_enum) return null;
+    for (u.field_names) |field| {
+        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field), name)) continue;
+        try s.visit(reached.items);
+        return (try s.namedUnion(def.file, index)).tag;
+    }
+    return null;
 }
 
 fn unionMember(s: *Sema, slot: UnionSlot, name: []const u8) !Program.Record.FieldType {

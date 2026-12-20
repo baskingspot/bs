@@ -11939,6 +11939,19 @@ test "tuple argument evaluates the selected arm once between its neighbors" {
     , "start", 134);
 }
 
+test "inline iteration reads nested file tuple literals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const pairs = .{ .{ "abc", "d" }, .{ "ef", "ghi" } };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (pairs) |p| n += p[0].len * 10 + p[1].len;
+        \\    return n;
+        \\}
+    , "start", 54);
+}
+
 test "nested tuple switch keeps the selected string length and sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

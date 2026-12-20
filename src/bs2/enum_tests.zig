@@ -1238,6 +1238,23 @@ test "a peer error union keeps the enum declaration through success and failure"
     , "start", 34);
 }
 
+test "an imported union tag peers with a returned union in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("lib.zig").U;
+        \\inline fn eq(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return @as(T, a) == .a and @as(T, b) == .a;
+        \\}
+        \\fn val() U { return .a; }
+        \\export fn start() u8 { return if (eq(U.a, val()) and eq(val(), U.a)) 42 else 0; }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const U = union(enum) { a, b: []const u8 };" },
+    }, "start", 42);
+}
+
 test "an imported peer call reads both tagged union enum payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
