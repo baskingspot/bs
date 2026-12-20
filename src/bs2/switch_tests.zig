@@ -975,6 +975,28 @@ test "a selected type switch prong breaks directly out of a labeled block" {
     , "start", 18);
 }
 
+test "a nested switch consumes type info from the outer capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn width(comptime T: type) u16 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .array => |a| switch (@typeInfo(a.child)) {
+        \\            .int => |i| i.bits,
+        \\            else => 3,
+        \\        },
+        \\        else => 5,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (width([2]u17) != 17) return 1;
+        \\    if (width([2]f32) != 3) return 2;
+        \\    if (width(u17) != 5) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "a selected type switch block can return a scalar from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

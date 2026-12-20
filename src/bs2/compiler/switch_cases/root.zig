@@ -1443,7 +1443,9 @@ const Reader = struct {
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},
             .type_info => if (i.toRef() != value) {
-                const user = r.zir.instructions.get(@backingInt(value.toIndex() orelse return error.UnsupportedExpression));
+                const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
+                const user = r.zir.instructions.get(@backingInt(result_inst));
+                if (user.tag == .switch_block and r.zir.getSwitchBlock(result_inst).main_operand == i.toRef()) continue;
                 if (user.tag != .field_ptr_load) return error.UnsupportedExpression;
                 const field = r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data;
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
