@@ -3797,6 +3797,41 @@ test "named comptime record arguments select contextual literals across edits" {
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "named comptime record arguments preserve file constants in factory captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Options = struct { enabled: bool = true, size: usize = 39 };
+        \\fn Make(comptime opts: Options) type {
+        \\    return struct {
+        \\        fn read() u8 { return if (opts.enabled) opts.size else 7; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Make(config).read(); }
+        \\const config: Options =
+    ;
+    try tests.checkSource(&s, body ++ ".{};", "start", 39);
+    try tests.checkSource(&s, body ++ ".{ .enabled = false };", "start", 7);
+}
+
+test "factory sibling constants project captured record fields per specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { enabled: bool, size: u8 };
+        \\fn Make(comptime opts: Options) type {
+        \\    return struct {
+        \\        const size = opts.size;
+        \\        const enabled = opts.enabled;
+        \\        fn read() u8 { return if (enabled) size else 2; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Make(.{ .enabled = true, .size = 5 }).read() * 10 + Make(.{ .enabled = false, .size = 9 }).read();
+        \\}
+    , "start", 52);
+}
+
 test "named comptime record arguments reject runtime fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

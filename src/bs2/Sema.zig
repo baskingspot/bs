@@ -11806,6 +11806,25 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         if (arg != .inline_enum) return error.TypeMismatch;
         return .{ .integer = .{ .number = arg.inline_enum.fields.count(), .ty = usize_type } };
     }
+    // A captured record has a slot, not a lexical declaration path.
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (field.lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
+        const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
+        if (Program.generic.captureSlot(p.zir, base)) |slot| {
+            const arg = try outer.capture(p, slot);
+            if (arg != .options) return error.UnsupportedCapture;
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            for (arg.options.fields) |item| {
+                if (!std.mem.eql(u8, item.name, name)) continue;
+                return switch (item.value) {
+                    .boolean => |v| .{ .boolean = v },
+                    .integer => |v| .{ .integer = .{ .number = v.number, .ty = v.ty } },
+                    else => error.UnsupportedCapture,
+                };
+            }
+            return error.MissingMember;
+        }
+    };
     const target = try s.nestedMember(file, i.toRef(), walk, depth) orelse return null;
     const inner = target.factory;
     const previous = walk.container;
@@ -13572,7 +13591,12 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
     try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
     const frozen = try s.frozenReceiver(owner, value, record);
-    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = record } };
+    var obj: RecordValue = .{ .ptr = try s.materializeRecord(frozen), .ty = record };
+    // Frozen field lookup requires one initialized word per field.
+    for (record.fields) |field| {
+        if (field.fixed or field.ty != .scalar or field.ty.scalar.zeroBit()) break;
+    } else obj.frozen = frozen;
+    return .{ .record = obj };
 }
 
 // Anonymous constants can group a value and its backing integer.
@@ -67289,7 +67313,22 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
             if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) return error.RuntimeArgument;
             for (frame.words()) |input| if (s.values.items[input].kind != .constant) return error.RuntimeArgument;
-            for (s.values.items[argument_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
+            // A factory can discard a constant record's temporary storage,
+            // never writes through an alias into the caller.
+            for (s.values.items[argument_start..], argument_start..) |v, pos| switch (v.kind) {
+                .constant => {},
+                .alloc => {
+                    if (kind != .type_value) return error.RuntimeArgument;
+                    for (instance, 0..) |arg, n| {
+                        if (arg != .inline_local) continue;
+                        const local = named.inline_locals[n];
+                        if (local.* == .record and local.record.ptr == pos and local.record.frozen != null) break;
+                    } else return error.RuntimeArgument;
+                },
+                .store => |store| if (store.ptr < argument_start or s.values.items[store.ptr].kind != .alloc or
+                    s.values.items[store.value].kind != .constant) return error.RuntimeArgument,
+                else => return error.RuntimeArgument,
+            };
         }
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         expansion = callee.zir.getFnInfo(func);
