@@ -90,6 +90,29 @@ test "factory slice parameters preserve the error set and record payload" {
     }
 }
 
+test "factory pointer parameters distinguish error union payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { word: u64 };
+        \\const Other = struct { word: u64 };
+        \\const Network = struct { pub const Failure = error{Busy, Absent}; };
+        \\fn Queue(Elem: type) type {
+        \\    return struct { mode: u8, pub const Item = Elem; };
+        \\}
+        \\fn use(q: *Queue(Network.Failure!Entry)) u8 { return q.mode; }
+        \\export fn start() u8 {
+        \\    var q = Queue(Network.Failure!
+    ;
+    const tail =
+        \\){ .mode = 42 };
+        \\    return use(&q);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Entry" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "a factory returns a captured error union through a second error set" {
     var s = Session.init(gpa);
     defer s.deinit();

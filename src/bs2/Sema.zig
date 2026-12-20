@@ -20214,6 +20214,25 @@ pub const NamedParams = struct {
         const scope = if (params.enclosing) |e| e.container() else null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const target = try PointerLayout.bindFactory(s, params.file, scope, i, &reached);
+        const p = &params.file.program;
+        const body = target.argument;
+        if (target.params.len == 1 and body.len >= 2 and p.tag(body[body.len - 2]) == .error_union_type) {
+            const eu = body[body.len - 2];
+            if (try Program.generic.operand(p.zir, i, body[body.len - 1]) != eu.toRef()) return error.UnsupportedSignature;
+            const bin = p.storeOperands(eu);
+            const rest = try names.setPrefix(&p.zir, body[0 .. body.len - 2], bin.lhs);
+            var fields: [names.max_fields][]const u8 = undefined;
+            _ = try SetWalk.path(p, rest, bin.rhs, &fields);
+            // Bind both halves in the signature's namespace before entering the factory.
+            const set = try params.mergedSet(bin.lhs) orelse return error.UnsupportedSignature;
+            const record = try params.fileRecord(bin.rhs, .value) orelse return error.UnsupportedSignature;
+            const payload: Local = .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
+            const arg = try s.factoryUnionArg(.{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = &payload } });
+            try s.visit(reached.items);
+            const factory = try PointerLayout.typeFactory(s, target.file, target.index, &.{arg});
+            const specialized = try s.factoryScope(target.file, factory);
+            return .{ .record = try s.factoryLayout(&specialized) };
+        }
         const ty = try PointerLayout.BoundFactory.elementType(target.argument, s, params.file, scope, i, &reached);
         if (target.params.len == 2) {
             // The wrapper supplies the second argument in its own namespace.
