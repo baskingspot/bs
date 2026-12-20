@@ -7,7 +7,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const compile_log = @import("compile_log");
-const Budget = @import("comptime_budget");
+const comptime_budget = @import("comptime_budget");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Node = @import("frontend").Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
@@ -128,10 +128,10 @@ memo: std.array_hash_map.String(Memo) = .empty,
 next_scope: usize = 1,
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
-budget: Budget = .{},
+budget: comptime_budget.Budget = .{},
 reads_error_codes: bool,
 
-pub const default_quota = Budget.default_quota;
+pub const default_quota = comptime_budget.default_quota;
 
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     return .{

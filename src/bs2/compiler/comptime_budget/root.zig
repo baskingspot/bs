@@ -1,13 +1,10 @@
 //! Declarations own branch charges. Lowerings survive declaration restores
 //! because even speculative execution can leave graphs in the caller's arena.
+
 const std = @import("std");
-const Budget = @This();
 
 pub const default_quota = 1000;
 const initial_limit = 1024;
-
-branches: Branches = .init(default_quota),
-graph: Graph = .{},
 
 pub const Branches = struct {
     quota: u32,
@@ -36,61 +33,66 @@ const Graph = struct {
     initializer: bool = false,
 };
 
-pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
-    const saved = b.branches;
-    // A nested declaration resets branch charges, not the graph's allowance.
-    b.extendLowering();
-    b.branches = .init(quota);
-    return saved;
-}
+pub const Budget = struct {
+    branches: Branches = .init(default_quota),
+    graph: Graph = .{},
 
-/// Restore only on success. Diagnostics need the failing declaration's quota.
-pub fn restore(b: *Budget, saved: Branches) void {
-    b.branches = saved;
-}
+    pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
+        const saved = b.branches;
+        // A nested declaration resets branch charges, not the graph's allowance.
+        b.extendLowering();
+        b.branches = .init(quota);
+        return saved;
+    }
 
-const Initializer = struct { branches: Branches, graph: ?Graph };
+    /// Restore only on success. Diagnostics need the failing declaration's quota.
+    pub fn restore(b: *Budget, saved: Branches) void {
+        b.branches = saved;
+    }
 
-/// A top-level array or a named record freezes its storage and releases
-/// its graph. A comptime call can request many such records. Charge each
-/// once, but don't grant another pool inside an initializer.
-pub fn beginInitializer(b: *Budget, kind: enum { array, named_record }, depth: usize) !Initializer {
-    const own_graph = !b.graph.initializer and (depth == 0 or kind == .named_record);
-    if (own_graph) try b.chargeLowering();
-    const branches = b.beginDeclaration(default_quota);
-    const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
-    if (own_graph) b.graph = .{ .initializer = true };
-    return saved;
-}
+    pub const Initializer = struct { branches: Branches, graph: ?Graph };
 
-pub fn endInitializer(b: *Budget, saved: Initializer, outcome: enum { success, failure }) void {
-    if (saved.graph) |graph| b.graph = graph;
-    if (outcome == .success) b.restore(saved.branches);
-}
+    /// A top-level array or a named record freezes its storage and releases
+    /// its graph. A comptime call can request many such records. Charge each
+    /// once, but don't grant another pool inside an initializer.
+    pub fn beginInitializer(b: *Budget, kind: enum { array, named_record }, depth: usize) !Initializer {
+        const own_graph = !b.graph.initializer and (depth == 0 or kind == .named_record);
+        if (own_graph) try b.chargeLowering();
+        const branches = b.beginDeclaration(default_quota);
+        const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
+        if (own_graph) b.graph = .{ .initializer = true };
+        return saved;
+    }
 
-pub fn loweringLimit(b: *const Budget) u32 {
-    return std.math.clamp(b.branches.quota, initial_limit, 8192);
-}
+    pub fn endInitializer(b: *Budget, saved: Initializer, outcome: enum { success, failure }) void {
+        if (saved.graph) |graph| b.graph = graph;
+        if (outcome == .success) b.restore(saved.branches);
+    }
 
-/// Grant only the increase, once, even across speculative quota restores.
-fn extendLowering(b: *Budget) void {
-    const limit = b.loweringLimit();
-    if (limit <= b.graph.limit) return;
-    b.graph.remaining += limit - b.graph.limit;
-    b.graph.limit = limit;
-}
+    pub fn loweringLimit(b: *const Budget) u32 {
+        return std.math.clamp(b.branches.quota, initial_limit, 8192);
+    }
 
-pub fn chargeLowering(b: *Budget) !void {
-    if (b.graph.remaining == 0) b.extendLowering();
-    if (b.graph.remaining == 0) return error.BudgetExceeded;
-    b.graph.remaining -= 1;
-}
+    /// Grant only the increase, once, even across speculative quota restores.
+    fn extendLowering(b: *Budget) void {
+        const limit = b.loweringLimit();
+        if (limit <= b.graph.limit) return;
+        b.graph.remaining += limit - b.graph.limit;
+        b.graph.limit = limit;
+    }
 
-// Synthetic record wrappers must leave the full call budget to constructors.
-pub fn chargeWrapper(b: *Budget) !void {
-    if (b.graph.wrappers >= b.loweringLimit()) return error.BudgetExceeded;
-    b.graph.wrappers += 1;
-}
+    pub fn chargeLowering(b: *Budget) !void {
+        if (b.graph.remaining == 0) b.extendLowering();
+        if (b.graph.remaining == 0) return error.BudgetExceeded;
+        b.graph.remaining -= 1;
+    }
+
+    // Synthetic record wrappers must leave the full call budget to constructors.
+    pub fn chargeWrapper(b: *Budget) !void {
+        if (b.graph.wrappers >= b.loweringLimit()) return error.BudgetExceeded;
+        b.graph.wrappers += 1;
+    }
+};
 
 // Count work done, not fuel left. A grant lasts until the graph dies, but
 // wrappers always use the current declaration's ceiling.
