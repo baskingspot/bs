@@ -8020,7 +8020,7 @@ pub const Signature = struct {
         if (param.ty == .slice) {
             if (param.ty.slice.namedChild()) {
                 const elem = if (try pointer.decode(&p.zir, param.ty.slice.elem)) |inner|
-                    try Element.sliceType(inner)
+                    try sig.sliceChild(p, decl, index, inner)
                 else if (generic.captureSlot(p.zir, param.ty.slice.elem.toIndex().?)) |slot|
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
                 else if (try p.resultRecord(param.ty.slice.elem, resolver, null)) |record|
@@ -8405,6 +8405,21 @@ pub const Signature = struct {
         };
     }
 
+    fn sliceChild(sig: *const Signature, p: *const Program, decl: Decl, count: usize, inner: pointer.Type) !Element {
+        const child = inner.elem.toIndex() orelse return Element.sliceType(inner);
+        if (inner.passing != .slice and inner.passing != .mutable_slice) return error.UnsupportedSignature;
+        const func = (try p.result(decl.value_body.?)).toIndex().?;
+        const params = p.zir.getFnInfo(func).param_body[0..count];
+        const slot = std.mem.findScalar(Inst.Index, params, child) orelse return error.UnsupportedSignature;
+        const arg = sig.instance[slot];
+        if (arg != .type_arg) return error.UnsupportedSignature;
+        return .{ .slice = .{
+            .child = .{ .integer = try arg.type_arg.integer() },
+            .writable = inner.passing.isMutableSlice(),
+            .optional = false,
+        } };
+    }
+
     fn resolveSliceResult(sig: *const Signature, spec: generic.Signature) !Result.Slice {
         const slice = spec.result.slice;
         const elem = sig.instance[slice.parameter orelse return sig.resolveSlice(slice)];
@@ -8780,8 +8795,12 @@ pub const Signature = struct {
                     break :blk try sig.scalarSlice(child, elem.scalar);
                 }
                 if (child.parameter == null and child.sentinel == null) {
-                    if (!child.writable and spec.wrapper == .plain) if (child.elem.toIndex()) |i| {
-                        if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .one) {
+                    if (child.elem.toIndex()) |i| if (p.tag(i) == .ptr_type) {
+                        if (p.data(i).ptr_type.size == .slice) break :blk .{
+                            .elem = try sig.sliceChild(p, decl, spec.params.len, (try pointer.decode(&p.zir, child.elem)).?),
+                            .passing = .forSlice(!child.writable, false),
+                        };
+                        if (!child.writable and spec.wrapper == .plain and p.data(i).ptr_type.size == .one) {
                             const func = (try p.result(decl.value_body.?)).toIndex().?;
                             sig.result = try p.functionResult(decl, p.zir.getFnInfo(func), resolver, context, false);
                             return;

@@ -17497,6 +17497,56 @@ test "a factory slice alias keeps the alignment of its slice elements" {
     , "start", 42);
 }
 
+test "dependent nested slice parameters feed a fallible mutable result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn copy(comptime T: type, rows: []const []const T, out: []T) error{Empty}![]T {
+        \\    if (rows.len == 0) return error.Empty;
+        \\    out[0] = rows[1][0];
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [1]u8 = .{0};
+        \\    const result = copy(u8, &[_][]const u8{ "abc", "A" }, &bytes) catch return 1;
+        \\    result[0] += 1;
+        \\    return bytes[0];
+        \\}
+    , "start", 'B');
+}
+
+test "dependent nested slice parameters preserve child constness and width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn first(comptime T: type, rows: []const ";
+    const tail =
+        \\) T { return rows[0][1]; }
+        \\export fn start() u32 {
+        \\    return first(u32, &[_][]const u32{ &[_]u32{ 1, 65537 } });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]const T" ++ tail, "start", 65537);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]T" ++ tail, "start"));
+}
+
+test "dependent nested slice results borrow the caller's descriptors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const view = "fn view(comptime T: type, rows: [][]const T) [][]const T { return rows; }";
+    try tests.checkSource(&s, view ++
+        \\export fn start() u8 {
+        \\    var rows = [_][]const u8{ "A", "B" };
+        \\    const result = view(u8, &rows);
+        \\    result[0] = result[1];
+        \\    return rows[0][0];
+        \\}
+    , "start", 'B');
+    try testing.expectError(error.UnsupportedBody, s.begin(view ++
+        \\fn leak() [][]const u8 { var rows = [_][]const u8{"A"}; return view(u8, &rows); }
+        \\export fn start() usize { return leak().len; }
+    , "start"));
+}
+
 test "generic nested slices check child alignment on both store and load" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
