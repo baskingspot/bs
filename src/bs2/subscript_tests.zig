@@ -3763,6 +3763,27 @@ test "indexed record initializers keep many pointer borrows through element copi
     try testing.expectError(error.UnsupportedBody, s.begin(put ++ "var tmp = [_]u8{ 5, 9 }; const view = tmp[0..bytes.len];" ++ store, "start"));
 }
 
+test "whole initializers through array fields check incoming pointer lifetimes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { data: [*]u8, state: packed struct(u8) { n: u6, flags: u2 } };
+        \\const Table = struct { entries: [2]Entry };
+        \\export fn start() u8 {
+        \\    var t: Table = undefined;
+        \\    put(&t, 0, 7);
+        \\    put(&t, 1, 35);
+        \\    return @as(u8, t.entries[0].state.n) + t.entries[1].state.n;
+        \\}
+    ;
+    const put = head ++ "fn put(t: *Table, i: usize, n: u6) void {";
+    const tail = ", .state = .{ .n = n, .flags = 2 } }; }";
+    const clear = "t.entries[i] = .{ .data = undefined" ++ tail;
+    try tests.checkSource(&s, put ++ clear, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(put ++ "var local = [_]u8{1}; t.entries[i] = .{ .data = local[0..].ptr" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "fn put(t: *const Table, i: usize, n: u6) void {" ++ clear, "start"));
+}
+
 test "borrowed record slices preserve pointer identity across whole element copies" {
     const head =
         \\const Info = struct { x: usize };

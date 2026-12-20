@@ -39428,10 +39428,10 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         // Only a complete initializer checks every incoming borrow in
         // initRecordAt. Never expose this address to a projection or alias.
         if (use == .init_record and !seq.local_storage and seq.elem.record.hasBorrow(.any)) {
-            if (base != .sequence or seq.array) return error.UnsupportedBody;
+            if (base != .sequence) return error.UnsupportedBody;
             if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
             for (seq.elem.record.fields) |field| switch (field.ty) {
-                .scalar, .tag, .many, .optional, .record_pointer => {},
+                .scalar, .tag, .many, .optional, .record_pointer, .packed_record => {},
                 .slice => |slice| if (slice.elem != .scalar) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             };
