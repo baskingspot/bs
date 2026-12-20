@@ -166,6 +166,70 @@ test "generic optional union peers preserve absence and payload" {
     , "start"));
 }
 
+test "wrapped results require an explicit unwrap in aggregate fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "struct", "union" }) |kind| {
+        const prefix = "const Box = " ++ kind ++ " { n: u16 }; fn read() ?u16 { return 42; } export fn start() u16 { const b = Box{ .n = ";
+        const suffix = " }; return b.n; }";
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "read()" ++ suffix, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(prefix.len - 2, d.span.main);
+        try testing.expectEqualStrings("expected type 'u16', found '?u16'", d.reason.lowering);
+        try testing.expectEqual(2, d.notes.len);
+        try testing.expectEqualStrings("cannot convert optional to payload type", d.notes[0].message);
+        try testing.expectEqualStrings("consider using '.?', 'orelse', or 'if'", d.notes[1].message);
+        try tests.checkSource(&s, prefix ++ "read() orelse 0" ++ suffix, "start", 42);
+    }
+}
+
+test "wrapped results do not expose payload fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ .{ "?", "optional", "'.?', 'orelse'" }, .{ "anyerror!", "error union", "'try', 'catch'" } }) |case| {
+        inline for (.{ .{ "r", ".n += 1; }" }, .{ "_ = r", ".n; _ = &r; }" } }) |access| {
+            const prefix = "const R = struct { n: u8 }; export fn start() void { var r: " ++ case[0] ++ "R = undefined; " ++ access[0];
+            _ = try s.request("tmp.zig", null);
+            try testing.expectError(error.TypeMismatch, s.supply(prefix ++ access[1]));
+            const d = s.diagnostic.?;
+            try testing.expectEqual(prefix.len, d.span.main);
+            try testing.expectEqualStrings(case[1] ++ " type '" ++ case[0] ++ "tmp.R' does not support field access", d.reason.lowering);
+            try testing.expectEqual(1, d.notes.len);
+            try testing.expectEqualStrings("consider using " ++ case[2] ++ ", or 'if'", d.notes[0].message);
+        }
+    }
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var r: ?R = undefined;
+        \\    var e: anyerror!R = undefined;
+        \\    r = R{ .n = 12 };
+        \\    e = R{ .n = 30 };
+        \\    const payload = e catch unreachable;
+        \\    return r.?.n + payload.n;
+        \\}
+    , "start", 42);
+}
+
+test "wrapped results cannot coerce through comptime_int" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "?", "anyerror!" }) |wrapper| {
+        inline for (.{ .{ "u16", "comptime_int" }, .{ "comptime_int", "u16" } }) |types| {
+            const prefix = "comptime { const a: " ++ wrapper ++ types[0] ++ " = 7; const b: " ++ types[1] ++ " = ";
+            _ = try s.request("tmp.zig", null);
+            try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "a; _ = b; }"));
+            const d = s.diagnostic.?;
+            try testing.expectEqual(prefix.len, d.span.main);
+            try testing.expect(d.reason == .lowering);
+            try testing.expectEqualStrings("expected type '" ++ types[1] ++ "', found '" ++ wrapper ++ types[0] ++ "'", d.reason.lowering);
+            try testing.expectEqual(0, d.notes.len);
+            const unwrap = if (wrapper[0] == '?') "a.?" else "a catch unreachable";
+            try tests.checkSource(&s, prefix ++ unwrap ++ "; if (b != 7) @compileError(\"bad payload\"); } export fn start() u8 { return 0; }", "start", 0);
+        }
+    }
+}
+
 test "mutable orelse break bypasses the payload loop on null" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1691,6 +1691,7 @@ const Local = union(enum) {
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
     optional_literal: ?Number,
+    integer_success: struct { set: error_sets.Set, value: Number },
     optional_wide: struct { child: Program.TypeValue, payload: ?*const Local, runtime: bool = false, present: ?ir.Ref = null },
     optional_vector_slot: OptionalVectorSlot,
     optional_string: ir.Ref,
@@ -9325,6 +9326,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     store = null;
                     continue;
                 }
+                if (mutable and rhs == .undef and aligned == null) if ((try p.typeOperand(ty)).toIndex()) |t| {
+                    if (p.tag(t) == .optional_type) if (try s.contextRecordType(try p.typeOperand(p.data(t).un_node.operand))) |record| {
+                        const storage = try s.stackSpace(try record.layout.withPresence(true));
+                        try s.locals.put(s.arena, ref, .{ .optional_record_storage = .{ .ptr = storage, .ty = record, .borrow = .writable, .local_projection = true, .borrows_local = record.hasBorrow(.slice) } });
+                        store = null;
+                        continue;
+                    };
+                };
                 const operand = if (rhs.toIndex()) |i| blk: {
                     if (p.tag(i) != .block or s.locals.contains(rhs)) break :blk rhs;
                     const target = s.locals.get(try p.typeOperand(ty)) orelse break :blk rhs;
@@ -27072,6 +27081,15 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (try s.contextRecordType(try p.typeOperand(cast.dest_type))) |ty|
                     return .{ .record = try s.recordOperand(cast.operand, ty, depth + 1) };
             };
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .error_union_type) {
+                const bin = p.zir.extraData(Inst.Bin, p.data(dest).pl_node.payload_index).data;
+                if (bin.rhs == .comptime_int_type) {
+                    const set = try s.typeBinding(bin.lhs);
+                    if (set != .error_set) return error.TypeMismatch;
+                    const input = try s.infer(cast.operand, depth + 1, null);
+                    return .{ .integer_success = .{ .set = set.error_set, .value = try s.comptimeInteger(input) } };
+                }
+            };
             // resolveScalar coerces the selected result to the declaration type.
             if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, null);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
@@ -27498,6 +27516,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 defer s.comptime_argument = previous;
                 if (target.is(.comptime_int_type) and s.folded_return != null) s.comptime_argument = true;
                 const input = try s.infer(cast.operand, depth + 1, null);
+                if (input == .optional or input == .fallible) {
+                    const found = if (input == .optional) try s.typeSpelling(.{ .optional = input.optional.ty }) else try s.errorUnionName(input.fallible);
+                    return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "expected type '{s}', found '{s}'", .{ try s.typeSpelling(target), found }, &.{});
+                }
                 if (target == .layout_int) if (s.runtimeInteger(input)) |from| return s.coerceWords(input, target.layout_int, from);
                 return s.integerResult(target, arg_type, try s.coercedInteger(input, if (target == .layout_int) target.layout_int else null));
             }
@@ -31302,6 +31324,27 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     };
 }
 
+fn checkWrappedMember(s: *Sema, inst: Inst.Index, lhs: Inst.Ref) !void {
+    const base = referenceBase(&s.file.program, lhs);
+    const record = if (s.locals.get(base)) |obj| switch (obj) {
+        .optional_record => |r| r.ty,
+        .optional_record_storage => |r| r.ty,
+        .optional_record_slot => |r| r.ty,
+        else => return,
+    } else if (s.variables.get(base)) |v| {
+        const slot = v.error_type orelse return;
+        if (slot.ty != .error_record or slot.ty.error_record.wrapper != .plain) return;
+        const node = s.memberNode(inst) orelse return;
+        const ty = slot.ty.error_record;
+        const name = try s.recordName(s.recordOwner(ty.payload) orelse return, ty.payload);
+        const set = if (ty.errors) |errors| errors.explicit() else error_sets.Set.all;
+        return s.typeDiagnostic(node, "error union type '{s}!{s}' does not support field access", .{ try s.errorSetName(set), name }, &.{"consider using 'try', 'catch', or 'if'"});
+    } else return;
+    const node = s.memberNode(inst) orelse return;
+    const name = try s.recordName(s.recordOwner(record) orelse return, record);
+    return s.typeDiagnostic(node, "optional type '?{s}' does not support field access", .{name}, &.{"consider using '.?', 'orelse', or 'if'"});
+}
+
 fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const base = inst.toRef();
@@ -31309,6 +31352,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
         .field_ptr, .field_ptr_load => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
+            try s.checkWrappedMember(inst, field.lhs);
             if (try s.wrappedField(field, depth)) |value| break :blk value;
             if (try s.localMemberValue(inst, field)) |value| break :blk if (value == .cursor) try s.loadCursor(base, value.cursor) else value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base, .value);
@@ -51908,6 +51952,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         return .{ .base = lhs, .ptr = cursor.slot, .offset = 8, .record = null, .ty = .{ .scalar = .{ .integer = usize_type } } };
     };
     const base = if (p.tag(parent) == .ref) p.data(parent).un_tok.operand else lhs;
+    try s.checkWrappedMember(i, base);
     const obj = s.locals.get(base) orelse {
         var target = try s.fieldTarget(base, true) orelse return null;
         if (target.pointer_only) return error.TypeMismatch;
@@ -60107,6 +60152,7 @@ fn knownSuccess(s: *Sema, i: Inst.Index) ?Local {
     const ref = if (p.tag(i) == .ref) p.data(i).un_tok.operand else i.toRef();
     const value = s.locals.get(ref) orelse return null;
     if (value == .slice_success) return .{ .sequence = value.slice_success.value };
+    if (value == .integer_success) return numberLocal(value.integer_success.value);
     return if (value == .union_success) value.union_success.* else null;
 }
 
@@ -77164,14 +77210,20 @@ fn scalarFailure(s: *Sema, err: anyerror, expected: Program.Scalar, ref: Inst.Re
         try s.enumDeclarationNote(ty, "enum declared here");
         return error.TypeMismatch;
     };
-    if (s.rejected) |r| if (r.ref == ref and r.value == .fallible) {
-        const call = r.value.fallible;
+    if (s.rejected) |r| if (r.ref == ref and (r.value == .optional or r.value == .fallible)) {
         const p = &s.file.program;
         const node = expression_site.instruction(p.zir, s.baseline, ref) orelse return err;
         const name = try s.typeSpelling(try scalarTypeValue(expected));
+        const span = expression_site.coercionSpan(p.tree, node);
+        if (r.value == .optional) {
+            const child = r.value.optional.ty;
+            const found = try s.typeSpelling(.{ .optional = child });
+            const payload = std.meta.eql(child.scalar(), expected);
+            return s.typeDiagnosticAt(s.file, span, "expected type '{s}', found '{s}'", .{ name, found }, if (payload) &.{ "cannot convert optional to payload type", "consider using '.?', 'orelse', or 'if'" } else &.{});
+        }
+        const call = r.value.fallible;
         const found = try s.errorUnionName(call);
         const payload = call.ty == .error_scalar and std.meta.eql(call.ty.error_scalar.payload, expected);
-        const span = expression_site.coercionSpan(p.tree, node);
         const failure = s.typeDiagnosticAt(s.file, span, "expected type '{s}', found '{s}'", .{ name, found }, if (payload) &.{ "cannot convert error union to payload type", "consider using 'try', 'catch', or 'if'" } else &.{});
         if (failure == error.TypeMismatch) if (expression_site.returnType(p.tree, s.baseline, node)) |ty| {
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(ty), "function cannot return an error");
@@ -79232,6 +79284,7 @@ fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    try s.checkWrappedMember(i, field.lhs);
     if (s.locals.get(referenceBase(p, field.lhs))) |obj| if (obj == .undef and obj.undef == .pointer)
         try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
     if (try s.caughtUnionField(field)) |value| return value;
@@ -81717,6 +81770,10 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const value = s.expression(cast.operand, depth + 1, to) catch |err| {
                 if (err == error.UnsupportedExpression and s.diagnostic == null) {
                     const site = d.pl_node.src_node.toAbsolute(s.baseline);
+                    if (s.locals.get(cast.operand)) |local| {
+                        if (local == .optional_literal) return s.typeDiagnostic(site, "expected type '{f}', found '?comptime_int'", .{diagnosticInt(to)}, &.{});
+                        if (local == .integer_success) return s.typeDiagnostic(site, "expected type '{f}', found '{s}!comptime_int'", .{ diagnosticInt(to), try s.errorSetName(local.integer_success.set) }, &.{});
+                    }
                     if (p.tree.nodeTag(site) == .address_of) return s.typeDiagnostic(site, "expected type '{f}', found pointer", .{diagnosticInt(to)}, &.{"address-of operator always returns a pointer"});
                 }
                 return s.scalarFailure(err, .{ .integer = to }, cast.operand);
