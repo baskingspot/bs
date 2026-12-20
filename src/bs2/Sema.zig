@@ -6279,6 +6279,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
 fn localFunction(s: *Sema, ordinal: usize, decl: Program.Decl) !Local {
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = try s.localScope(ordinal);
+    if (scope.factory == null) scope.local_record = s.observedRecord(scope.owner);
     try s.checkFunctionConvention(s.file, decl, scope.*);
     const key = try s.symbols.create(Program.Argument.Callback);
     key.* = .{ .file = s.file.path, .name = s.file.program.zir.nullTerminatedString(decl.name), .factory_args = null, .local = scope };
@@ -22984,7 +22985,10 @@ pub const NamedParams = struct {
             return if (record.inst == owner) record else null;
         }
         if (p.tag(i) != .extended or p.data(i).extended.opcode != .this) return null;
-        if (params.file == params.sema.file and params.enclosing != null and params.enclosing.?.source != null) return params.sema.bodyRecord(owner);
+        if (params.enclosing) |scope| if (scope.source != null) {
+            if (scope.local_record) |record| return record;
+            if (params.file == params.sema.file) return params.sema.bodyRecord(owner);
+        };
         return p.recordType(owner);
     }
 

@@ -5473,6 +5473,7 @@ pub const Enclosing = struct {
     source: ?[]const u8,
     prefix: []const u8,
     owner: Inst.Index,
+    local_record: ?*const Record = null,
     parent: ?Inst.Index = null,
     factory: ?*Factory,
     factory_file: ?*const Files.File = null,

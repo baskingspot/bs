@@ -5,6 +5,30 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported callback invoker resolves local self in the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const invoke = "pub fn invoke(comptime callback: anytype, arg: anytype) void { callback(arg); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u32 {
+        \\    const Context = struct {
+        \\        cell: lib.Cell,
+        \\        fn bump(self: *@This()) void { self.cell.n += 7; }
+        \\    };
+        \\    var ctx: Context = .{ .cell = .{ .n = 35 } };
+        \\    lib.invoke(Context.bump, &ctx);
+        \\    return ctx.cell.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Cell = struct { n: u32 };" ++ invoke },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Cell = struct { guard: u32 = 1, n: u32 };" ++ invoke;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "local record captures a tagged union with an optional self pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
