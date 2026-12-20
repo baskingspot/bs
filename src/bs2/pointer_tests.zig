@@ -9903,6 +9903,32 @@ test "atomic loads of optional pointers rebind named and opaque children across 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "factory pointer arguments distinguish equal-layout union captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = union(enum) { number: u8, empty };
+        \\const B = union(enum) { number: u8, empty };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        count: u8,
+        \\        fn put(box: *@This(), item: T) void { box.count = item.number; }
+        \\    };
+        \\}
+        \\fn fill(box: *Box(A)) void { box.put(.{ .number = 42 }); }
+        \\export fn start() u8 {
+        \\    var box: Box(
+    ;
+    const tail =
+        \\) = .{ .count = 0 };
+        \\    fill(&box);
+        \\    return box.count;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "A" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "B" ++ tail, "start"));
+}
+
 test "factory pointer results preserve nominal captures across edits" {
     const cell =
         \\pub fn Cell(comptime T: type) type {

@@ -80517,15 +80517,23 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (!r.ty.sameType(elem.record)) return error.TypeMismatch;
     } else if (elem.incomplete) |identity| {
         if (r.ty.factory) |factory| {
-            // A nominal capture is distinct from its integer storage type.
-            if (factory.owner != r.ty.inst or factory.origin != .file or
-                factory.args.len != 1 or factory.args[0] != .type_arg or factory.args[0].type_arg != .ref) return error.TypeMismatch;
+            if (factory.owner != r.ty.inst or factory.origin != .file or factory.args.len != 1) return error.TypeMismatch;
             const file = s.files.by_path.get(r.ty.file).?;
             const owner = &file.program.zir.instructions.items(.data)[@backingInt(r.ty.inst)];
-            const ty: Files.MemberType = if (factory.nominal) |nominal|
-                .direct(s.files.by_path.get(nominal.file).?, nominal.inst.toRef())
-            else
-                .direct(file, factory.args[0].type_arg.ref);
+            const ty: Files.MemberType = switch (factory.args[0]) {
+                .type_arg => |t| blk: {
+                    if (t != .ref) return error.TypeMismatch;
+                    // A nominal capture is distinct from its integer storage type.
+                    if (factory.nominal) |nominal| break :blk .direct(s.files.by_path.get(nominal.file).?, nominal.inst.toRef());
+                    break :blk .direct(file, t.ref);
+                },
+                // As in FactoryPointer.scope, the declaration alone must identify the union.
+                .inline_union => |u| if (namespace.captures(&u.file.program.zir, u.index).len == 0)
+                    .direct(u.file, u.index.toRef())
+                else
+                    return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            };
             const actual = try s.files.factoryPointee(s.evaluation.symbols, owner, ty);
             if (identity != actual.incomplete) return error.TypeMismatch;
         } else if (!s.identifiesRecord(identity, r.ty)) return error.TypeMismatch;
