@@ -75702,7 +75702,9 @@ const CallOperands = struct {
 
     fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, sig: *const Program.Signature, member: bool, decl: ?Files.Decl, depth: u32) !void {
         const len = if (args.tuple) |ref| blk: {
-            const value = try s.infer(ref, depth + 1, null);
+            var value = try s.infer(ref, depth + 1, null);
+            if (value == .record and value.record.ty.kind == .tuple)
+                value = try s.coerceTuple(try s.parameterFields(value.record.ty), value);
             if (value != .tuple) return s.expectedTuple(args.nodes[0], value);
             args.values = value.tuple.values;
             if (args.values.len > Program.max_parameters) return error.UnsupportedSignature;

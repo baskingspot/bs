@@ -100,21 +100,29 @@ test "local context captures a factory self pointer and the argument tuple" {
         \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
         \\    return @Tuple(&fields);
         \\}
-        \\fn process(n: u8) u8 { return n; }
+        \\const Input = struct { n: u8 };
+        \\fn process(input: Input, scale: u8) u8 { return input.n * scale; }
         \\fn Box(T: type) type {
         \\    return struct {
         \\        n: T,
         \\        const Self = @This();
         \\        fn read(self: *Self, f: anytype, args: Args(@TypeOf(f))) u8 {
-        \\            const Context = struct { box: *Self, args: @TypeOf(args) };
+        \\            const Context = struct {
+        \\                box: *Self,
+        \\                args: @TypeOf(args),
+        \\                fn start(ptr: *const anyopaque) u8 {
+        \\                    const ctx: *const @This() = @ptrCast(@alignCast(ptr));
+        \\                    return @call(.auto, f, ctx.args);
+        \\                }
+        \\            };
         \\            const ctx: Context = .{ .box = self, .args = args };
-        \\            return ctx.box.n + ctx.args[0];
+        \\            return ctx.box.n + ctx.args[1] + Context.start(&ctx);
         \\        }
         \\    };
         \\}
         \\export fn start() u8 {
-        \\    var box: Box(u8) = .{ .n = 35 };
-        \\    return box.read(process, .{7});
+        \\    var box: Box(u8) = .{ .n = 18 };
+        \\    return box.read(process, .{ .{ .n = 7 }, 3 });
         \\}
     , "start", 42);
 }
