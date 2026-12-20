@@ -4028,6 +4028,49 @@ test "closed tuple calls distinguish integer slots and charge nested branches on
     try tests.checkSource(&s, source, "start", 17);
 }
 
+test "closed calls cannot reuse a local method across inline captures" {
+    const head =
+        \\const Item = struct { x: u8 };
+        \\inline fn outer(comptime n: u8) comptime_int {
+        \\    const S = struct {
+        \\        fn read(comptime text: []const u8) Item {
+    ;
+    const tail =
+        \\            return .{ .x = n + text.len };
+        \\        }
+        \\    };
+        \\    const a = comptime S.read("a");
+        \\    const b = comptime S.read("a");
+        \\    return a.x + b.x;
+        \\}
+        \\export fn start() u8 { return outer(2) + outer(7); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 22);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "if (n == 7) @compileError(\"second\");" ++ tail, "start"));
+    // Four wrappers, two method bodies. Six calls plus twice 497 back edges.
+    try checkLowerings(head ++ "if (n == 7) { for (0..497) |_| {} }" ++ tail, 6, 1000);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "if (n == 7) { for (0..498) |_| {} }" ++ tail, "start"));
+}
+
+test "closed calls distinguish local declarations with the same ordinal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn outer(comptime first: bool) comptime_int {
+        \\    if (first) {
+        \\        const S = struct { fn read(comptime text: []const u8) u8 { return 2 + text.len; } };
+        \\        return comptime S.read("a");
+        \\    } else {
+        \\        const S = struct { fn read(comptime text: []const u8) u8 { return 7 + text.len; } };
+        \\        return comptime S.read("a");
+        \\    }
+        \\}
+        \\export fn start() u8 { return outer(true) + outer(false); }
+    , "start", 11);
+}
+
 test "closed calls under a different branch quota run again" {
     try checkLowerings(
         \\fn count(comptime bytes: []const u8) usize {

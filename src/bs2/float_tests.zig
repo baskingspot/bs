@@ -1510,6 +1510,20 @@ test "a constant float result cannot hide a runtime store" {
     , "start", 16);
 }
 
+test "closed calls preserve each inline compile log" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\inline fn make(comptime T: type) T { @compileLog(42); return 7; }
+        \\export fn start() u8 {
+        \\    const a = make(f32);
+        \\    const b = make(f32);
+        \\    return @intFromFloat(a + b);
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("@as(comptime_int, 42)\n@as(comptime_int, 42)\n", s.diagnostic.?.compile_log);
+}
+
 test "closed calls still charge each expansion's branches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

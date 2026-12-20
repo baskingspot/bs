@@ -125,6 +125,7 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 frame_errors: std.StringHashMapUnmanaged(Program.ErrorSet),
 frame_parent: ?*Comptime = null,
 memo: std.array_hash_map.String(Memo) = .empty,
+next_scope: usize = 1,
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
 budget: Budget = .{},
@@ -612,7 +613,7 @@ const Memo = struct {
 
     const Pending = struct { key: []const u8, left: u32, quota: u32, log: usize };
 
-    fn key(a: Allocator, decl: Files.Decl, args: []const u64, record: bool, quota: u32) !?[]const u8 {
+    fn key(a: Allocator, parent: *Sema, decl: Files.Decl, args: []const u64, record: bool) !?[]const u8 {
         if (decl.instance.len == 0) return null;
         var n: usize = 0;
         for (decl.instance) |arg| switch (arg) {
@@ -628,8 +629,18 @@ const Memo = struct {
         };
         if (args.len != n + @as(usize, @intFromBool(record))) return null;
         const words = std.mem.sliceAsBytes(args[0..n]);
+        const ctx = parent.evaluation;
+        // Inline expansions can assign the same symbol to different local
+        // declarations or captures. Their stack addresses are reused too.
+        const scope = if (decl.enclosing != null and decl.enclosing.?.source != null) blk: {
+            if (parent.memo_scope == 0) {
+                parent.memo_scope = ctx.next_scope;
+                ctx.next_scope += 1;
+            }
+            break :blk parent.memo_scope;
+        } else 0;
         // A quota increase that was a no-op here may matter in another declaration.
-        const bytes = try a.print("{d}:{d}:{s}{s}", .{ quota, decl.symbol.len, decl.symbol, words });
+        const bytes = try a.print("{d}:{d}:{d}:{s}{s}", .{ ctx.budget.branches.quota, scope, decl.symbol.len, decl.symbol, words });
         return bytes;
     }
 
@@ -739,7 +750,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 const exit = body.blocks[0].exit;
                 const final = requirement != null and body.blocks.len == 1 and call.site + 1 == body.values.len and exit == .ret and exit.ret == call.site;
                 const record = final and graph.outputs.result == .record;
-                const key = try Memo.key(a, decl, call.arguments, record, ctx.budget.branches.quota) orelse break :memo;
+                const key = try Memo.key(a, parent, decl, call.arguments, record) orelse break :memo;
                 defer if (!final) a.free(key);
                 if (ctx.memo.get(key)) |hit| {
                     // The machine has already charged the call. Run normally

@@ -2439,6 +2439,7 @@ comptime_argument: bool,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
+memo_scope: usize = 0,
 outer: ?*Sema,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
 error_file: ?*const Files.File,
@@ -65700,13 +65701,15 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (s.closed_calls.count() >= 32) return s.contextualCall(i, depth, .{});
 
     const quota = ctx.budget.branches.quota;
+    const log = ctx.log.text.items.len;
     const start = s.values.items.len;
     const blocks = s.blocks.items.len;
     const visits = s.evaluations.items.len;
     const result = try s.contextualCall(i, depth, .{});
     // The first evaluation retains its ordered dependencies and prevents
     // replay. A constant return alone doesn't rule out a store or a call.
-    if (ctx.budget.branches.quota != quota or s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
+    if (ctx.budget.branches.quota != quota or ctx.log.text.items.len != log) return result;
+    if (s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
     for (s.values.items[start..]) |v| if (v.kind != .constant) return result;
     const value: ClosedCall.Value = switch (result) {
         .float => |ref| blk: {
