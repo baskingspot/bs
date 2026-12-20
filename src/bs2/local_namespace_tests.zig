@@ -1048,6 +1048,38 @@ test "factory captures follow lexical bindings and external edits" {
     try tests.checkSource(&s, "const offset = 7;\n" ++ source, "start", 58);
 }
 
+test "runtime parameter captures fail only when the method or fields are demanded" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn run(input: u8) u8 {
+        \\    const S = struct {
+        \\        n: u8 = input,
+        \\        fn get() u8 { return input; }
+        \\        fn safe() u8 { return if (false) input else 7; }
+        \\    };
+        \\
+    ;
+    const suffix = "\n}\nexport fn start() u8 { return run(42); }";
+    try tests.checkSource(&s, prefix ++ "return S.safe();" ++ suffix, "start", 7);
+    try testing.expectError(error.UnsupportedCapture, s.begin(prefix ++ "return S.get();" ++ suffix, "start"));
+    const method = s.diagnostic.?;
+    try testing.expect(method.reason == .lowering);
+    try testing.expectEqualStrings("\"input\" not accessible from inner function", method.reason.lowering);
+    try testing.expectEqual(4, method.location.line);
+    try testing.expectEqual(30, method.location.column);
+    try testing.expectEqual(1, method.notes.len);
+    try testing.expectEqualStrings("crossed function definition here", method.notes[0].message);
+    try testing.expectEqual(9, method.notes[0].location.column);
+    try testing.expectError(error.UnsupportedCapture, s.begin(prefix ++ "_ = S{ .n = 7 }; return 7;" ++ suffix, "start"));
+    const field = s.diagnostic.?;
+    try testing.expect(field.reason == .lowering);
+    try testing.expectEqualStrings("'input' not accessible outside function scope", field.reason.lowering);
+    try testing.expectEqual(3, field.location.line);
+    try testing.expectEqual(17, field.location.column);
+    try testing.expectEqual(0, field.notes.len);
+}
+
 test "local methods capture folded constants but not runtime values" {
     var s = Session.init(gpa);
     defer s.deinit();

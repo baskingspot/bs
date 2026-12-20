@@ -3807,6 +3807,30 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
     return s.infer(ref, 0, null);
 }
 
+fn checkParameterCapture(s: *Sema, captures: []const Inst.Capture, i: Inst.Index, fields: ?Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const slot = Program.generic.captureSlot(p.zir, i) orelse return;
+    const source = captures[slot].unwrap();
+    if (source != .instruction or p.tag(source.instruction) != .param) return;
+    if (fields != null) {
+        // An inline or comptime call can supply a known parameter value.
+        const local = s.locals.get(source.instruction.toRef()) orelse return;
+        _, const word = local.scalarArgument() catch return;
+        if (s.values.items[word].kind == .constant) return;
+    } else if (s.query_depth != 0 or p.tree.nodeTag(s.caller.decl.src_node) != .fn_decl) return;
+
+    const offset: Ast.Node.Offset = @fromBackingInt(@bitCast(p.data(i).extended.operand));
+    const node = offset.toAbsolute(fields orelse s.baseline);
+    const name = p.tree.tokenSlice(p.tree.nodeMainToken(node));
+    const message = if (fields != null)
+        try s.evaluation.scratch.print("'{s}' not accessible outside function scope", .{name})
+    else
+        try s.evaluation.scratch.print("{q} not accessible from inner function", .{name});
+    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
+    if (fields == null) try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(s.baseline), "crossed function definition here");
+    return error.UnsupportedCapture;
+}
+
 fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (ref == .undef_bool or ref == .undef_usize or ref == .undef_u1) return error.Uninitialized;
     if (s.locals.get(ref)) |local| {
@@ -3823,7 +3847,10 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (s.caller.enclosing) |e| if (ref.toIndex()) |i| {
         const p = &s.file.program;
         if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
-            const captured = try s.capturedScalar(e.owner, p.data(i).extended.small);
+            const captured = s.capturedScalar(e.owner, p.data(i).extended.small) catch |err| {
+                if (err == error.UnsupportedCapture) try s.checkParameterCapture(namespace.captures(&p.zir, e.owner), i, null);
+                return err;
+            };
             return captured;
         }
     };
@@ -5862,8 +5889,19 @@ fn checkFieldAlignments(s: *Sema, file: *const Files.File, decl: anytype) !void 
     }
 }
 
+fn checkDefaultCaptures(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
+    if (decl.captures.len == 0 or decl.field_default_body_lens == null) return;
+    // Layout demands defaults even for explicitly initialized fields. Stay
+    // in the outer body: @TypeOf and unselected arms own separate bodies.
+    var fields = decl.iterateFields();
+    while (fields.next()) |field| {
+        for (field.default_body orelse continue) |i| try s.checkParameterCapture(decl.captures, i, decl.fields_baseline_src_node);
+    }
+}
+
 fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
     if (decl.captures.len == 0) return;
+    try s.checkDefaultCaptures(decl);
     const p = &s.file.program;
     var fields = decl.iterateFields();
     while (fields.next()) |field| for (field.type_body) |inst| {
@@ -32537,6 +32575,7 @@ fn bodyRecord(s: *Sema, owner: Inst.Index) anyerror!?*const Program.Record {
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(owner);
     try s.checkFieldAlignments(s.file, decl);
+    try s.checkDefaultCaptures(decl);
     if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) {
         // A named local can still need the body's resolver for file aliases.
         // A method replays its signature without the outer body's bindings.
