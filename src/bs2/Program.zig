@@ -4694,16 +4694,9 @@ pub const TypeValue = union(enum) {
         return null;
     }
 
-    // Interpreter words preserve the union tag and identity, including
-    // distinct C types with identical storage. Never encode file-local refs.
-    pub fn identity(ty: TypeValue) !u64 {
+    pub fn checkBuiltin(ty: TypeValue) !void {
+        assert(ty == .ref);
         if (ty.singleton() == null and !ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.enum_literal_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.is(.noreturn_type) and !ty.extendedFloat()) _ = try ty.scalar();
-        return switch (ty) {
-            .ref => |ref| @backingInt(ref),
-            .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
-            .optional, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
-            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector => unreachable,
-        };
     }
 
     pub fn integer(ty: TypeValue) !Int {
@@ -5981,7 +5974,7 @@ pub const Factory = struct {
             .type_arg => |ty| switch (ty) {
                 .pointer => |ptr| .{ .slice = try .fromInfo(ptr) },
                 .array => |array| array.asRow(),
-                else => .{ .scalar = if (ty.is(.void_type)) .void_value else try ty.scalar() },
+                else => if (ty.is(.type_type)) .type_value else .{ .scalar = if (ty.is(.void_type)) .void_value else try ty.scalar() },
             },
             else => error.UnsupportedSignature,
         };
@@ -6051,6 +6044,7 @@ pub const Factory = struct {
             return .{ .slice = .{ .elem = .{ .address = try a.addressElement() }, .passing = ptr.passing } };
         }
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
+        if (ty.is(.type_type) and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .type_value, .passing = ptr.passing } };
         const scalar: Scalar = if (ptr.passing.terminated()) try ty.scalar() else if (ty.is(.void_type)) .void_value else try ty.valueScalar();
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
@@ -7871,7 +7865,7 @@ pub const Signature = struct {
         if (sig.typeArgument(param) or (param.ty == .any_type and arg == .type_arg)) {
             if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
-            if (arg.type_arg == .ref) _ = try arg.type_arg.identity();
+            if (arg.type_arg == .ref) try arg.type_arg.checkBuiltin();
             return;
         }
         sig.aggregate_info[index] = .{ .record = null };
@@ -8069,6 +8063,7 @@ pub const Signature = struct {
                 if (arg_type == .inline_union and !ptr.many and !param.optional)
                     return sig.setElement(index, .{ .union_storage = arg_type.inline_union.storage orelse return error.UnsupportedSignature });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
+                if (arg_type.type_arg.is(.type_type) and !ptr.many and !param.optional and sig.passing[index] == .writable) return sig.setElement(index, .type_value);
                 if (arg_type.type_arg.is(.void_type) and !ptr.many) {
                     sig.scalars[index] = .void_value;
                     return;
@@ -8782,6 +8777,7 @@ pub const Signature = struct {
     }
 
     pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
+        if (elem == .type_value) return sig.type_slices.set(index);
         if (sig.c_abi and sig.passing[index] == .value and elem == .scalar and elem.scalar == .float) sig.floats.setScalar(index);
         // An array alias has the same signature as [N]T, by value or by pointer.
         if (elem == .row) {
@@ -8872,7 +8868,7 @@ pub const Signature = struct {
         assert(!sig.callbacks.isSet(index));
         assert(!sig.named_params.isSet(index));
         if (sig.passing[index].isSlice() and sig.extended[index] != .none) return .{ .elem = .{ .extended = sig.extended[index] }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
-        if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
+        if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.enum_slices.isSet(index)) return .{ .elem = .{ .enumeration = sig.aggregate_info[index].enumeration }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
@@ -9802,6 +9798,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;
             if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
+            if (elem.is(.type_type) and !c_abi and @TypeOf(resolver) != @TypeOf(null)) return resolver.optionalTypeResult();
             return .{ .scalar = .{ .optional = if (elem.is(.void_type)) .void_value else try Payload.fromScalar(try elem.scalar()) } };
         }
         return c.factory.capturedPointer(p, body[0], body[1].toRef(), resolver);

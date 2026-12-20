@@ -39,6 +39,13 @@ pub const Snapshot = union(enum) {
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
+// Interpreter words index this declaration's scratch table. Resolve them
+// before returning to Sema, never through a program signature or atom.
+pub const TypeIdentity = union(enum) {
+    builtin: Inst.Ref,
+    small: Int,
+    nominal: struct { file: *const Files.File, index: Inst.Index },
+};
 pub const Aggregate = struct {
     labels: ?[]const []const u8,
     fields: []const Program.TupleField,
@@ -56,6 +63,7 @@ pub const Result = union(enum) {
     undefined_value,
     optional_literal: ?Number,
     optional_int: OptionalInt,
+    optional_type: ?TypeIdentity,
     optional_bytes: ?[]const u8,
     string: Program.Argument.String,
     type_value: Program.TypeValue,
@@ -122,6 +130,7 @@ checked_namespaces: std.StringHashMapUnmanaged(void),
 namespace_errors: ?*NamespaceErrors = null,
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,
+type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
@@ -158,6 +167,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 // One atom for the whole result. An allocation reached through two fields
 // gets one offset, even if one of the fields is in a nested record.
 const FrozenStorage = struct {
+    contains_types: bool = false,
     forwarded: ?u64 = null,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
@@ -197,7 +207,9 @@ const FrozenStorage = struct {
             .integer => return error.UnsupportedBody,
             .array => |a| blk: {
                 if (ty != .many or ty.many.passing != .many or !ty.many.elem.same(a.elem)) return error.UnsupportedBody;
-                if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
+                if (a.elem == .type_value) {
+                    f.contains_types = true;
+                } else if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
             .record => |r| blk: {
@@ -277,6 +289,7 @@ pub const RecordOutput = struct {
 
     ty: *const Program.Record,
     words: std.ArrayList(Word),
+    contains_types: bool = false,
     storage: ?constant_data.Table = null,
 
     pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
@@ -302,6 +315,9 @@ pub const RecordOutput = struct {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining);
+        // Only a local receiver can bring these words back into this declaration.
+        if (storage.contains_types and (graph.file_initializer != null or graph.outputs.result != .record)) return error.RuntimeArgument;
+        out.contains_types = storage.contains_types;
         if (storage.bytes.items.len != 0) out.storage = .{
             .bytes = try arena.dupe(u8, storage.bytes.items),
             .alignment = storage.alignment,
@@ -385,6 +401,7 @@ pub const RecordOutput = struct {
                         if (storage.forwarded == null) {
                             if (storage.bytes.items.len != 0) return error.UnsupportedBody;
                             storage.forwarded = index;
+                            storage.contains_types = source.contains_types;
                             const table = source.storage.?;
                             out.storage = .{
                                 .bytes = try arena.dupe(u8, table.bytes),
@@ -483,6 +500,7 @@ pub const Outputs = struct {
         integer_lanes: Program.IntVector,
         extended: struct { ty: Inst.Ref, hi: ir.Ref },
         wide: struct { ty: Int, status: ir.Ref },
+        optional_type: ir.Ref,
         optional_bytes: ir.Ref,
         string: ir.Ref,
         record: *const Program.Record,
@@ -927,6 +945,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .extended => |x| blk: {
             const raw = @as(u128, slots[x.hi]) << 64 | bits;
             break :blk .{ .extended_float = .fromBits(x.ty, raw) };
+        },
+        .optional_type => |status| blk: {
+            if (try graph.mem.load(slots[status], 1) != 0) break :blk .{ .optional_type = null };
+            if (bits >= ctx.type_ids.count()) return error.TypeMismatch;
+            break :blk .{ .optional_type = ctx.type_ids.keys()[bits] };
         },
         .wide => |w| blk: {
             const absent = try graph.mem.load(slots[w.status], 1) != 0;

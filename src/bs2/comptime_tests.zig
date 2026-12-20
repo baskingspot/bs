@@ -2162,6 +2162,64 @@ test "comptime can discard a runtime subscript but cannot use its value" {
     try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "_ = a[2]; } return 7; }", "start"));
 }
 
+const typeTable =
+    \\fn swap(comptime T: type, a: *T, b: *T) void {
+    \\    const tmp = a.*;
+    \\    a.* = b.*;
+    \\    b.* = tmp;
+    \\}
+    \\fn Table(comptime T: type) type {
+    \\    return struct {
+    \\        const Self = @This();
+    \\        items: [*]const T,
+    \\        inline fn make(comptime rows: anytype) Self {
+    \\            comptime {
+    \\                var items: [rows.len]T = undefined;
+    \\                for (rows, 0..) |row, i| items[i] = row.@"0";
+    \\                swap(T, &items[0], &items[1]);
+    \\                const saved = items;
+    \\                return .{ .items = &saved };
+    \\            }
+    \\        }
+    \\        fn get(self: Self, i: usize) ?T {
+    \\            if (i >= 2) return null;
+    \\            return self.items[i];
+    \\        }
+    \\    };
+    \\}
+;
+
+test "comptime type table resolves equal-layout declarations again after an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = typeTable ++
+        \\export fn start() u8 {
+        \\    const table = Table(type).make(.{ .{struct { pub const n = 7; }}, .{struct { pub const n =
+    ;
+    const tail =
+        \\; }} });
+        \\    if (table.get(2) != null) return 1;
+        \\    return table.get(0).?.n - table.get(1).?.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "49" ++ tail, "start", 42);
+    try testing.expectEqual(0, s.committed.?.data.count());
+    try testing.expectEqual(1, s.committed.?.units.count());
+    try tests.checkSource(&s, head ++ "13" ++ tail, "start", 6);
+    try tests.checkSource(&s, head ++ "49" ++ tail, "start", 42);
+}
+
+test "comptime type table distinguishes builtin and odd-width types and rejects a missing payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const table = "const t = Table(type).make(.{ .{u16}, .{u13} });";
+    const head = typeTable ++ "export fn start() u8 {" ++ table;
+    try tests.checkSource(&s, head ++ "return @bitSizeOf(t.get(0).?) + @bitSizeOf(t.get(1).?); }", "start", 29);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "return @bitSizeOf(t.get(2).?); }", "start"));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.RuntimeArgument, s.supply(typeTable ++ "export fn start(i: usize) u8 {" ++ table ++ "return @bitSizeOf(t.get(i).?); }"));
+}
+
 test "comptime type slices share writes and report a failing try in a loop arm" {
     const head =
         \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
