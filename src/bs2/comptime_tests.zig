@@ -28,6 +28,25 @@ test "comptime range uses the final mutable bound" {
     , "start", 84);
 }
 
+test "comptime block returns a sealed array pointer including its sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(n: usize) usize { return n; }
+        \\inline fn name(comptime n: usize) *const [count(n):0]u8 {
+        \\    comptime {
+        \\        var buf: [count(n):0]u8 = undefined;
+        \\        buf[0] = 'x';
+        \\        buf[1] = 'y';
+        \\        buf[buf.len] = 0;
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\export fn start() u8 { const p = name(2); return p[1] - p[0] + p[2]; }
+    , "start", 1);
+}
+
 test "discarded catch unreachable in a comptime block performs the call once" {
     var s = Session.init(gpa);
     defer s.deinit();

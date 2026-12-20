@@ -2706,10 +2706,11 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
             try s.endReturn(dest);
         } else if (value.result == .array) {
             const ty = result orelse return error.UnsupportedBody;
-            if (ty != .slice or ty.slice.elem != .enumeration or ty.slice.passing != .slice) return error.UnsupportedBody;
             const array = try s.materializeArray(value.result.array);
-            const len = try s.coerce(.{ .literal = array.ty.array.len }, usize_type);
-            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
+            if (ty == .slice and ty.slice.elem == .enumeration and ty.slice.passing == .slice) {
+                const len = try s.coerce(.{ .literal = array.ty.array.len }, usize_type);
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
+            } else if (ty != .single or ty.single.array_len == null or ty.single.writable) return error.UnsupportedBody;
             try s.endReturn(array.value);
         } else try s.endReturn((try s.materializeWord(value)).value);
         return true;
@@ -3040,6 +3041,21 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                         }
                         s.return_ptr = try s.stackSpace(ty.record.layout);
                         result.* = .{ .record = ty.record };
+                    } else if (ty == .single and ty.single.array_len != null and !ty.single.writable) {
+                        const inst = ret.toIndex() orelse return error.UnsupportedBody;
+                        if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
+                        const ptr = ty.single;
+                        const seq = try s.arrayPointerSequence(p.data(inst).un_node.operand, .{
+                            .elem = ptr.child,
+                            .passing = .const_array,
+                            .alignment = ptr.alignment,
+                            .sentinel_bits = ptr.array_sentinel,
+                        }, ptr.array_len.?, 0);
+                        if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
+                        try outputs.setArray(ptr.child, try Program.Array.storageCount(ptr.array_len.?, ptr.array_sentinel));
+                        outputs.returned = true;
+                        try s.endReturn(seq.ptr);
+                        return s.finish(.qword);
                     } else if (ty == .slice and ty.slice.elem == .enumeration and ty.slice.passing == .slice) {
                         const inst = ret.toIndex() orelse return error.UnsupportedBody;
                         if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
