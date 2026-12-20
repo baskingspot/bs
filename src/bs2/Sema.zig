@@ -3890,6 +3890,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 }
                 const block = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                if (p.tag(block) == .switch_block) {
+                    if (try s.runtimeStatementSwitch(block, stmt, .plain_void, depth, .known_statement, null)) return true;
+                    continue;
+                }
                 if (tree.fullAsm(stmt)) |node| {
                     if (s.evaluation.depth != 0 and s.caller.decl.kind != .@"comptime") {
                         try s.endReached(stmt, .assembly);
@@ -25860,7 +25864,13 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 if (s.evaluation.depth != 0 and v.address_lanes) return error.RuntimeArgument;
                 return s.loadLanes(v.ptr, .{ .integer = usize_type }, v.ty.len, false);
             }
-            return .{ .integer = try s.pointerInteger(value) };
+            const bits = s.pointerInteger(value) catch |err| {
+                if (err != error.TypeMismatch) return err;
+                const ty = try s.projectionOperand(operand, value) orelse return err;
+                const node = p.data(i).un_node.src_node.toAbsolute(s.baseline);
+                return s.typeDiagnostic(s.builtinArgNode(node, 0), "expected pointer, found '{s}'", .{try s.typeSpelling(ty)}, &.{});
+            };
+            return .{ .integer = bits };
         },
         .int_from_float, .truncate, .int_cast => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -31100,14 +31110,51 @@ fn projectionOperand(s: *Sema, ref: Inst.Ref, value: ?Local) !?Program.TypeValue
     return .{ .ref = aggregate.literalType(&p.zir, ref) orelse return null };
 }
 
+fn invalidRecordProjection(s: *Sema, node: Ast.Node.Index, owner: NominalType) anyerror {
+    const name = try s.containerName(owner.file, owner.index);
+    const failure = if (s.file.program.tree.nodeTag(node) == .array_access)
+        s.typeDiagnostic(node, "type '{s}' does not support indexing", .{name}, &.{"operand must be an array, slice, tuple, or vector"})
+    else
+        s.typeDiagnostic(node, "cannot dereference non-pointer type '{s}'", .{name}, &.{});
+    if (s.diagnostic != null) try s.structNote(owner);
+    return failure;
+}
+
+fn invalidArrayDeref(s: *Sema, node: Ast.Node.Index, len: u64, elem: Program.Element, err: anyerror) anyerror {
+    const name = s.elementSpelling(elem) catch return err;
+    return s.typeDiagnostic(node, "cannot dereference non-pointer type '[{d}]{s}'", .{ len, name }, &.{});
+}
+
 fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err: anyerror) anyerror {
     if (s.diagnostic != null or s.failed_decl != null) return err;
     const p = &s.file.program;
     const node = expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return err;
     const indexing = p.tree.nodeTag(node) == .array_access;
+    // AstGen borrows the left operand for indexing, even for a value read.
+    const source = if (indexing) referenceBase(p, ref) else ref;
+    const operand = s.locals.get(source) orelse value;
     if (!indexing) {
         if (p.tree.nodeTag(node) != .deref) return err;
-        if (value) |v| switch (v) {
+        // A store can reject an address before loading its aggregate. Recover
+        // the pointee from the binding without emitting a load or copying it.
+        if (operand == null) if (ref.toIndex()) |idx| {
+            const indirect = p.tag(idx) == .deref;
+            const base = if (indirect) p.data(idx).un_node.operand else ref;
+            const slot = s.recordSource(base);
+            if (s.locals.get(slot)) |local| switch (local) {
+                .record => |r| if (indirect or (slot != base and r.borrow == .none)) return s.invalidRecordProjection(node, s.recordOwner(r.ty) orelse return err),
+                .incomplete_pointer => |ptr| if (indirect and !ptr.optional) {
+                    const ns = s.incomplete_types.get(ptr.identity orelse return err) orelse return err;
+                    const file = s.files.by_path.values()[ns.file];
+                    const index = namespace.structIndex(&file.program.zir, ns.container.toRef()) orelse return err;
+                    return s.invalidRecordProjection(node, .{ .file = file, .index = index });
+                },
+                .cursor => |c| if (indirect and slot != base and c.passing.isArray() and c.sentinel_bits == null) return s.invalidArrayDeref(node, c.array_len, c.elem, err),
+                .sequence => |seq| if (indirect and seq.array_ptr and seq.sentinel == null) return s.invalidArrayDeref(node, seq.fixedLen(s) catch return err, seq.elem, err),
+                else => {},
+            };
+        };
+        if (operand) |v| switch (v) {
             .slice_ptr => |ptr| {
                 if (ptr.is_c) return err;
                 const name = s.typeSpelling(.{ .pointer = ptr.info() catch return err }) catch return err;
@@ -31116,9 +31163,8 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
             .sequence => |seq| {
                 if (seq.array_ptr) return err;
                 if (!seq.array) return s.typeDiagnostic(node, "index syntax required to access runtime-known slice", .{}, &.{});
-                if (seq.elem != .scalar or seq.sentinel != null) return err;
-                const elem = s.typeSpelling(scalarTypeValue(seq.elem.scalar) catch return err) catch return err;
-                return s.typeDiagnostic(node, "cannot dereference non-pointer type '[{d}]{s}'", .{ seq.fixedLen(s) catch return err, elem }, &.{});
+                if (seq.sentinel != null) return err;
+                return s.invalidArrayDeref(node, seq.fixedLen(s) catch return err, seq.elem, err);
             },
             .incomplete_pointer => |ptr| if (!ptr.optional) {
                 const id = ptr.identity orelse return s.typeDiagnostic(node, "cannot load opaque type 'anyopaque'", .{}, &.{});
@@ -31126,19 +31172,16 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
                 const file = s.files.by_path.values()[ns.file];
                 if (file.program.data(ns.container).extended.opcode == .opaque_decl) return s.opaqueStorageFailure(node, file, ns.container, "cannot load opaque type");
             },
+            .enum_value => |e| {
+                const failure = s.typeDiagnostic(node, "cannot dereference non-pointer type '{s}'", .{try s.switchEnumName(e.ty)}, &.{});
+                if (s.diagnostic != null) try s.enumDeclarationNote(e.ty, "enum declared here");
+                return failure;
+            },
             else => {},
         };
     }
-    // AstGen borrows the left operand for indexing, even for a value read.
-    const source = if (indexing) referenceBase(p, ref) else ref;
-    const operand = s.locals.get(source) orelse value;
-    if (indexing) if (operand) |v| if (v == .record and v.record.borrow == .none) {
-        const owner = s.recordOwner(v.record.ty) orelse return err;
-        const name = try s.containerName(owner.file, owner.index);
-        const failure = s.typeDiagnostic(node, "type '{s}' does not support indexing", .{name}, &.{"operand must be an array, slice, tuple, or vector"});
-        if (s.diagnostic != null) try s.structNote(owner);
-        return failure;
-    };
+    if (operand) |v| if (v == .record and v.record.borrow == .none and (indexing or !isAddress(p, ref.toIndex().?)))
+        return s.invalidRecordProjection(node, s.recordOwner(v.record.ty) orelse return err);
     const ty = (s.projectionOperand(source, operand) catch return err) orelse return err;
     if (!indexing and ty == .single_pointer) return err;
     const name = s.typeSpelling(ty) catch return err;
@@ -53624,7 +53667,14 @@ fn assignmentFailure(s: *Sema, stmt: Ast.Node.Index, dest: Inst.Ref, err: anyerr
     if (s.immutableDestination(dest)) {
         const lhs = ungroup(p.tree, p.tree.nodeData(stmt).node_and_node[0]);
         s.report(s.file, p.tree.nodeToSpan(lhs), .{ .lowering = "cannot assign to constant" });
-    } else if (dest.toIndex()) |i| if (p.tag(i) == .ref_deref) return s.invalidProjection(i, p.data(i).un_node.operand, null, err);
+        return err;
+    }
+    var base = dest;
+    while (base.toIndex()) |i| switch (p.tag(i)) {
+        .field_ptr => base = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs,
+        .ref_deref => return s.invalidProjection(i, p.data(i).un_node.operand, null, err),
+        else => break,
+    };
     return err;
 }
 
@@ -78198,6 +78248,13 @@ fn checkPointerChild(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
     const p = &file.program;
     const ptr = p.zir.extraData(Inst.PtrType, p.data(i).ptr_type.payload_index).data;
     const elem = try p.typeOperand(ptr.elem_type);
+    if (file == s.file) if (s.locals.get(elem)) |local| if (pointerOperand(local)) |operand| {
+        const source = p.tree.fullPtrType(ptr.src_node.toAbsolute(baseline)) orelse return error.TypeMismatch;
+        if (p.tag(elem.toIndex().?) == .param and s.evaluation.depth == 0)
+            return s.typeDiagnostic(source.ast.child_type, "unable to resolve comptime value", .{}, &.{"types must be comptime-known"});
+        const notes: []const []const u8 = if (operand.size == .one) &.{"use '.*' to dereference pointer"} else &.{};
+        return s.typeDiagnostic(source.ast.child_type, "expected type 'type', found '{s}'", .{try s.operandSpelling(local)}, notes);
+    };
     if (elem != .noreturn_type and elem != .anyopaque_type) return;
     const source = p.tree.fullPtrType(ptr.src_node.toAbsolute(baseline)) orelse return error.TypeMismatch;
     if (elem == .anyopaque_type and source.size == .one) return;

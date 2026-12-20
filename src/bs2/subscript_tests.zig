@@ -674,6 +674,30 @@ test "invalid projections distinguish the operand from the index" {
     , "start", 42);
 }
 
+test "invalid pointer operands name the value and locate the operator or argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        .{ "export fn f(v: i16) usize { return @intFromPtr(v); }", "v", "expected pointer, found 'i16'", "" },
+        .{ "export fn f() void { const ptr: *u16 = undefined; _ = *ptr; }", "ptr", "expected type 'type', found '*u16'", "use '.*' to dereference pointer" },
+        .{ "export fn f(ptr: *u8) void { _ = *ptr; }", "ptr", "unable to resolve comptime value", "types must be comptime-known" },
+        .{ "export fn f(p: *[4]u8) void { p.*.* = 3; }", "p.*.*", "cannot dereference non-pointer type '[4]u8'", "" },
+        .{ "const R = extern struct { n: u32 }; export fn f(p: *R) void { p.*.*.n = 2; }", "p.*.*", "cannot dereference non-pointer type 'tmp.R'", "struct declared here" },
+        .{ "const R = struct { n: i32 }; export fn f() void { var r = R{ .n = 1 }; const p = &r; p.*.*.n = 2; }", "p.*.*", "cannot dereference non-pointer type 'tmp.R'", "struct declared here" },
+        .{ "const E = enum { a, b }; comptime { const e = E.a; switch (e.*) { else => {} } }", "e.*", "cannot dereference non-pointer type 'tmp.E'", "enum declared here" },
+        .{ "var buf: [7]u8 = undefined; export fn f() void { var p = &buf; _ = &p; p.*.* = 3; }", "p.*.*", "cannot dereference non-pointer type '[7]u8'", "" },
+    }) |case| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply(case[0]));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqualStrings(case[1], case[0][d.span.start..d.span.end]);
+        try testing.expectEqual(@intFromBool(case[3].len != 0), d.notes.len);
+        if (case[3].len != 0) try testing.expectEqualStrings(case[3], d.notes[0].message);
+    }
+}
+
 test "invalid projections in a store blame the destination before the right hand side" {
     var s = Session.init(gpa);
     defer s.deinit();
