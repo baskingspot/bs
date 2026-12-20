@@ -3234,7 +3234,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (try s.bindComptimeNumber(bound, store)) continue;
                 const ty = try s.localScalar(bound);
                 const value = try s.initialScalar(ty, store.rhs);
-                try s.bindVariable(store.lhs, .{ .ty = ty, .ref = value });
+                try s.bindVariable(store.lhs, .{ .ty = ty, .ref = value, .comptime_depth = if (s.comptime_argument and s.evaluation.depth == 0) s.runtime_depth else null });
             }
             continue;
         }
@@ -3294,7 +3294,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         if (layout.size != 0) try s.poison(seq.ptr, try s.coerce(.{ .literal = layout.size }, usize_type));
                         continue;
                     },
-                    .comptime_integer, .comptime_float_cell, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .single_slot, .single_payload, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
+                    .comptime_integer, .comptime_float_cell, .comptime_strings, .comptime_slice, .comptime_optional, .comptime_address, .optional_slot, .single_slot, .single_payload, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -3370,7 +3370,7 @@ fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !voi
 }
 
 fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
-    if (s.type_result or (s.folded_return != null and s.outer == null)) {
+    if (s.type_result or (s.folded_return != null and s.outer == null) or (s.comptime_argument and s.evaluation.depth == 0)) {
         // A folded function has no frame to execute effects. A comptime
         // wrapper does, even when selecting a return for its parent.
         try s.comptimeStatementResult(stmt, inst);
@@ -3489,7 +3489,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                 // Anonymous and capturing schemas can reflect their fields
                 // without a file-level name or a complete runtime layout.
                 const schema = t.schema();
-                if (schema.name_strategy == .anon or schema.captures.len != 0) break :blk .{ .struct_type = fields };
+                if (schema.name_strategy == .anon or schema.captures.len != 0 or comptimeField(&t.file.program, t.inst.toRef())) break :blk .{ .struct_type = fields };
                 var params: NamedParams = .{ .sema = s, .file = t.file, .enclosing = null };
                 const elem = try params.capturedStruct(t.file, t.inst);
                 break :blk .{ .struct_type = .{ .record = .{ .file = t.file, .ty = elem.record } } };
@@ -3581,6 +3581,11 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     };
     if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
     if (local == .comptime_array and local.comptime_array.slots == .numbers) return local;
+    if (local == .comptime_array and local.comptime_array.slots == .records) {
+        var view = local.comptime_array;
+        if (view.slots.records.outer == null) view.slots.records.outer = outer;
+        return .{ .comptime_array = view };
+    }
     if (local == .factory and local.factory.factory_file.?.program.data(local.factory.owner).extended.opcode == .opaque_decl) return local;
     // A null C pointer has no storage to rebase. Other integer addresses
     // must never alias an interpreter allocation.
@@ -21111,7 +21116,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (try s.comptimeAddress(operand)) |addr| return addr.load(s);
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
             if (s.pointerLocal(operand)) |v| switch (v) {
-                .comptime_element => |elem| if (elem.array.slots == .numbers) return numberLocal(elem.array.slots.numbers[elem.index]),
+                .comptime_element => |elem| if (elem.array.slots == .records or elem.array.slots == .numbers) return elem.array.read(s, elem.index),
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
                 .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.loadScalar(ptr.ptr, ptr.ty),
@@ -37082,17 +37087,14 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
-    if (base == .comptime_array and base.comptime_array.slots == .records) {
-        if (op != .elem_ptr_load and op != .elem_ptr_node) return error.UnsupportedExpression;
-        const values = base.comptime_array.slots.records.values;
-        return values[try s.tupleIndex(start_ref, depth, values.len)] orelse error.Uninitialized;
-    }
-    if (base == .comptime_array and base.comptime_array.slots == .numbers) {
+    if (base == .comptime_array and (base.comptime_array.slots == .numbers or base.comptime_array.slots == .records)) {
         var view = base.comptime_array;
-        const values = view.slots.numbers;
-        if (op == .elem_ptr_load) return numberLocal(values[try s.tupleIndex(start_ref, depth, values.len)]);
-        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, values.len);
-        view.slots.numbers = values[start..end];
+        if (op == .elem_ptr_load or (op == .elem_ptr_node and view.slots == .records))
+            return view.read(s, try s.tupleIndex(start_ref, depth, view.len()));
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, view.len());
+        if (view.slots == .records) {
+            view.slots.records.values = view.slots.records.values[start..end];
+        } else view.slots.numbers = view.slots.numbers[start..end];
         view.slice = true;
         return .{ .comptime_array = view };
     }
@@ -38073,13 +38075,58 @@ const InlineArray = struct {
         names: []?[]const u8,
         types: []?Type,
         numbers: []Number,
-        records: struct { owner: Program.StructFields.Declaration, values: []?Local },
+        records: Records,
     },
+
+    const Records = struct {
+        owner: Program.StructFields.Declaration,
+        values: []?Local,
+        outer: ?*Sema = null,
+
+        fn read(rows: Records, s: *Sema, index: usize) !Local {
+            const value = rows.values[index] orelse return error.Uninitialized;
+            return if (rows.outer) |outer| transfer(value, outer, s) else value;
+        }
+
+        fn write(rows: Records, s: *Sema, index: usize, value: Local) !void {
+            if (value != .anonymous or !std.meta.eql(value.anonymous.ty.site, rows.owner)) return error.TypeMismatch;
+            rows.values[index] = if (rows.outer) |outer| try transfer(value, s, outer) else value;
+        }
+
+        // Slots belong to the declaring frame. A nested interpreter shares
+        // the slots, but neither its IR references nor its arena can escape.
+        fn transfer(value: Local, from: *Sema, to: *Sema) !Local {
+            const fields = try to.arena.dupe(Local, value.anonymous.values);
+            for (fields) |*field| {
+                if (literalNumber(field.*)) |n| {
+                    field.* = numberLocal(try n.clone(to.arena));
+                } else if (field.* == .sequence and field.sequence.sentinel == 0) {
+                    const bytes = try to.arena.dupe(u8, try from.knownBytes(field.sequence));
+                    field.* = try to.inlineString(.{ .literal = bytes });
+                    field.sequence.array_ptr = false;
+                } else if (field.* == .integer and field.integer == .value) {
+                    const v = field.integer.value;
+                    field.* = .typed(.{ .integer = v.ty }, try to.captureWord(from.values.items[v.ref]));
+                } else return error.RuntimeArgument;
+            }
+            var ty = value.anonymous.ty;
+            ty.labels = try to.arena.dupe([]const u8, ty.labels);
+            return .{ .anonymous = .{ .ty = ty, .values = fields } };
+        }
+    };
 
     fn recordType(arg: Program.Argument) ?Program.StructFields.Declaration {
         if (arg != .inline_struct or arg.inline_struct != .declared) return null;
         const decl = arg.inline_struct.declared;
         return if (comptimeField(&decl.file.program, decl.inst.toRef())) decl else null;
+    }
+
+    fn read(a: InlineArray, s: *Sema, index: usize) !Local {
+        return switch (a.slots) {
+            .records => |rows| rows.read(s, index),
+            .numbers => |items| numberLocal(items[index]),
+            else => error.UnsupportedExpression,
+        };
     }
 
     fn borrow(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool, record: ?Program.StructFields.Declaration) !Local {
@@ -38950,7 +38997,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             if (s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             const rows = elem.array.slots.records;
             const fields = try s.arena.alloc(aggregate.InitField, rows.owner.schema().field_names.len);
-            rows.values[elem.index] = try s.typeRecord(&rows.owner.file.program, rows.owner.inst, try stores.record(&p.zir, inst, fields), 0);
+            try rows.write(s, elem.index, try s.typeRecord(&rows.owner.file.program, rows.owner.inst, try stores.record(&p.zir, inst, fields), 0));
             return;
         }
         if (try s.packedTarget(dest, 0)) |target| {
@@ -44202,7 +44249,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (!elem.array.writable) return error.TypeMismatch;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
-                .records => return error.UnsupportedBody,
+                .records => |rows| try rows.write(s, elem.index, try s.infer(store.rhs, 0, null)),
                 .scalars => |items| {
                     const ref = try s.scalarValue(items.lane, store.rhs, 0);
                     const value = s.values.items[ref].kind;
@@ -46525,7 +46572,7 @@ const ForInputs = struct {
                 },
                 .comptime_array => |a| {
                     if (!elem.by_ref) {
-                        if (a.slots != .numbers or !a.slice) return error.UnsupportedBody;
+                        if ((a.slots != .numbers and a.slots != .records) or !a.slice) return error.UnsupportedBody;
                     } else if (base != elem.iterable) return error.UnsupportedBody;
                     f.unroll = true;
                     item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
@@ -46675,7 +46722,7 @@ const ForInputs = struct {
                 else
                     try slots.read(s, @intCast(position.literal)),
                 .array => |a| if (item.borrow == .none)
-                    numberLocal(a.slots.numbers[@intCast(position.literal)])
+                    try a.read(s, @intCast(position.literal))
                 else
                     .{ .comptime_element = .{ .array = a, .index = @intCast(position.literal) } },
             };
@@ -61031,11 +61078,21 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
                 continue;
             }
-            if (param.ty == .pointer and param.ty.pointer.child == .parameter and sig.comptimeInt(.{ .parameter = param.ty.pointer.child.parameter })) {
+            if (param.ty == .ref and !param.optional) if (callee.comptimeRecordOwner(param.ty.ref, decl.enclosing)) |owner| {
+                const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                const expected: Program.StructFields.Declaration = .{ .file = decl.file, .inst = owner };
+                if (value != .anonymous or !std.meta.eql(value.anonymous.ty.site, expected)) return error.TypeMismatch;
+                instance[index] = try named.inlineLocal(index, value);
+                inline_only = true;
+                continue;
+            };
+            if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
+                const record = InlineArray.recordType(instance[ptr.child.parameter]);
+                if (record == null and !sig.comptimeInt(.{ .parameter = ptr.child.parameter })) break :pointer_param;
                 if (param.optional or ptr.aligned != null or ptr.many_sentinel != null or op.value != null) return error.UnsupportedSignature;
                 const elem = s.elementTarget(arg) orelse return error.TypeMismatch;
-                const array = try InlineArray.borrow(s, elem.lhs, depth, ptr.writable, null);
+                const array = try InlineArray.borrow(s, elem.lhs, depth, ptr.writable, record);
                 const idx = try s.tupleIndex(elem.rhs, depth, array.comptime_array.len());
                 instance[index] = try named.inlineLocal(index, .{ .comptime_element = .{ .array = array.comptime_array, .index = idx } });
                 inline_only = true;
@@ -62222,7 +62279,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             const local = named.inline_locals[index].*;
             // The helper shares its caller's comptime slots even when a
             // selected comptime arm runs in the caller's runtime frame.
-            if (local == .comptime_array) child.comptime_argument = named.sema.comptime_argument;
+            if (local == .comptime_array or local == .comptime_element) child.comptime_argument = named.sema.comptime_argument;
             if (local == .anonymous and local.anonymous.scope != null) child.borrows_comptime_record = true;
             try child.locals.put(child.arena, param.toRef(), local);
             continue;
@@ -64232,7 +64289,8 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         } else value.* = ty;
     }
     if (supplied != fields.len) return error.MissingMember;
-    return .{ .anonymous = .{ .ty = .{ .labels = labels }, .values = values, .scope = scope } };
+    const site: Program.StructFields.Declaration = .{ .file = s.files.by_path.get(p.file_path).?, .inst = owner };
+    return .{ .anonymous = .{ .ty = .{ .labels = labels, .site = site }, .values = values, .scope = scope } };
 }
 
 // A comptime anytype literal can carry nested types into an inline factory.

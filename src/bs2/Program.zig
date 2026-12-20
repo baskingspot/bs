@@ -5225,7 +5225,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                     const arg = try c.factory.capture(p, slot);
                     if (arg == .type_arg and arg.type_arg == .ref) ref = arg.type_arg.ref;
                 };
-                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref)) {
+                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref) and p.comptimeRecordOwner(ref, enclosing) == null) {
                     const i = ref.toIndex() orelse continue;
                     if (p.tag(i) != .ptr_type) continue;
                     const ptr = p.data(i).ptr_type;

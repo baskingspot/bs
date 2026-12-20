@@ -339,25 +339,31 @@ test "comptime arrays store records with string and arbitrary precision fields" 
     , "start", 42);
 }
 
-test "a comptime switch lends a record slice and its callback prototype across files" {
+test "a comptime switch lends records to a comparator and swaps whole rows across files" {
     var s = Session.init(gpa);
     defer s.deinit();
     const root =
-        \\const Item = struct { n: comptime_int };
-        \\const Other = struct { n: comptime_int };
+        \\const Item = struct { name: [:0]const u8, n: comptime_int };
+        \\const Other = struct { name: [:0]const u8, n: comptime_int };
         \\fn less(_: void, a: Item, b: Item) bool { return a.n < b.n; }
         \\inline fn pick(T: type) []const u8 {
         \\    return comptime switch (@typeInfo(T)) {
         \\        .int => blk: {
-        \\            var a: [2]Item = undefined;
-        \\            a[0] = .{ .n = -3 };
-        \\            a[1] = .{ .n = 4 };
+        \\            var a: [3]Item = undefined;
+        \\            a[0] = .{ .name = "high", .n = 1 << 90 };
+        \\            a[1] = .{ .name = "q", .n = -13 };
+        \\            a[2] = .{ .name = "mid", .n = 8 };
         \\            const before = a;
         \\            @import("helper.zig").edit(
     ;
     const tail =
         \\, &a, {}, less);
-        \\            if (a[1].n != 1 << 87 or before[1].n != 4) @compileError("wrong result");
+        \\            if (a[0].n != -13 or a[1].n != 1 << 87 or a[2].n != 1 << 90) @compileError("wrong order");
+        \\            if (a[0].name.len != 1 or a[1].name.len != 3 or a[2].name.len != 4) @compileError("wrong names");
+        \\            if (before[1].n != -13) @compileError("aliased copy");
+        \\            for (a[0..2], a[1..]) |l, r| {
+        \\                if (l.n >= r.n) @compileError("bad pair");
+        \\            }
         \\            break :blk "*";
         \\        },
         \\        else => @compileError("wrong arm"),
@@ -372,18 +378,51 @@ test "a comptime switch lends a record slice and its callback prototype across f
         \\    write(T, a, ctx, cmp);
         \\}
         \\fn write(comptime T: type, a: []T, ctx: anytype, comptime cmp: fn (@TypeOf(ctx), T, T) bool) void {
-        \\    _ = cmp;
-        \\    const Context = struct { items: []T, sub: @TypeOf(ctx) };
+        \\    const Context = struct {
+        \\        items: []T, sub: @TypeOf(ctx),
+        \\        pub fn step(self: @This(), i: usize) void {
+        \\            if (cmp(self.sub, self.items[i], self.items[i - 1])) swap(T, &self.items[i], &self.items[i - 1]);
+        \\        }
+        \\    };
         \\    use(Context{ .items = a, .sub = ctx });
-        \\    if (a[0].n != -3) @compileError("wrong input");
-        \\    a[a.len - 1] = .{ .n = 1 << 87 };
+        \\    if (a[1].n != 8) @compileError("wrong middle");
+        \\    a[1] = .{ .name = "mid", .n = 1 << 87 };
         \\}
-        \\fn use(c: anytype) void { if (c.items.len != 2) @compileError("wrong len"); }
+        \\fn use(c: anytype) void {
+        \\    var i: usize = 1;
+        \\    while (i < 3) : (i += 1) c.step(i);
+        \\}
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
         },
     };
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ "Other" ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a selected comptime arm rebinds a slice using a typed local in a nested call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn index(n: u64) usize { return @intCast(n); }
+        \\inline fn pick(T: type) []const u8 {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => blk: {
+        \\            var s: []const u8 = "abc";
+        \\            var i: u64 = 1;
+        \\            i += 1;
+        \\            s = s[index(i)..];
+        \\            break :blk s;
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 { return pick(u8)[0]; }
+    , "start", 'c');
 }
 
 test "comptime record arrays copy fields without rebasing pointers" {
