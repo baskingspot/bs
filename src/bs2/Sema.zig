@@ -87744,6 +87744,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         const errors: Program.ErrorSet = .{ .members = eu.codes.names.keys(), .owners = &.{} };
         const code = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + eu.error_offset } } });
         const status = try s.intCast(.typed(ir.Width.word.integer(), code), byte, false);
+        if (eu.void_payload) return .{ .fallible = .{ .ty = .{ .error_void = errors }, .value = status } };
         const offset = eu.payloadOffset();
         if (eu.record) |r| return .{ .fallible = .{
             .ty = .{ .error_record = .{ .errors = errors, .payload = r } },

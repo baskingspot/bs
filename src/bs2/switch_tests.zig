@@ -6588,6 +6588,48 @@ test "grouped pointer captures borrow the method receiver across integer peers" 
     , "answer", 42);
 }
 
+test "inline else compares matching error union fields by tag and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn equal(a: anytype, b: @TypeOf(a)) bool {
+        \\    switch (@typeInfo(@TypeOf(a))) {
+        \\        .@"union" => |info| {
+        \\            const Tag = info.tag_type.?;
+        \\            if (@as(Tag, a) != @as(Tag, b)) return false;
+        \\            return switch (a) {
+        \\                inline else => |v, tag| return equal(v, @field(b, @tagName(tag))),
+        \\            };
+        \\        },
+        \\        .error_union => {
+        \\            if (a) |x| {
+        \\                if (b) |y| return equal(x, y) else |_| return false;
+        \\            } else |e| {
+        \\                if (b) |_| return false else |f| return e == f;
+        \\            }
+        \\        },
+        \\        else => return a == b,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { ready: bool, done: error{Canceled,Closed}!void, count: error{Bad}!u8 };
+        \\    return Check(U).run();
+        \\}
+        \\fn Check(U: type) type { return struct { fn run() u8 {
+        \\    var items: [6]U = undefined;
+        \\    items[0] = .{ .ready = true };
+        \\    items[1] = .{ .done = {} };
+        \\    items[2] = .{ .done = error.Canceled };
+        \\    items[3] = .{ .done = error.Closed };
+        \\    items[4] = .{ .count = 7 };
+        \\    items[5] = .{ .count = 9 };
+        \\    for (0..items.len - 1) |i| {
+    ;
+    const end = " } return 42; } }; }";
+    try tests.checkSource(&s, source ++ "if (!equal(items[i], items[i])) return 1;" ++ end, "start", 42);
+    try tests.checkSource(&s, source ++ "if (equal(items[i], items[i + 1])) return 2;" ++ end, "start", 42);
+}
+
 test "generic union peers snapshot writes through either grouped pointer capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
