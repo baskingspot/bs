@@ -19033,29 +19033,47 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 const ty = literal.ty.toIndex() orelse break :rows;
                 if (p.tag(ty) != .array_type) break :rows;
                 const array = try p.arrayType(literal.ty);
-                const outer = try pointer.decode(&p.zir, array.elem_type) orelse break :rows;
-                const inner = try pointer.decode(&p.zir, outer.elem) orelse break :rows;
-                if (outer.passing != .slice or inner.passing != .slice_z or inner.elem != .u8_type) break :rows;
+                const record = if (try pointer.decode(&p.zir, array.elem_type)) |outer| blk: {
+                    const inner = try pointer.decode(&p.zir, outer.elem) orelse break :rows;
+                    if (outer.passing != .slice or inner.passing != .slice_z or inner.elem != .u8_type) break :rows;
+                    break :blk null;
+                } else try s.contextRecordType(array.elem_type) orelse break :rows;
                 if (try p.integer(array.len) != literal.operands.len) return error.ArrayLengthMismatch;
-                const values = try s.arena.alloc(Program.StructFields, literal.operands.len);
+                // Only the row operands will be evaluated. Reject any other effects.
                 var n: usize = 0;
                 for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
                     .int, .ptr_type, .array_type, .dbg_stmt, .array_init => {},
+                    .validate_struct_init_result_ty, .struct_init_field_type => if (record == null) return error.UnsupportedBody,
                     .decl_val => {
-                        if (n == values.len) return error.UnsupportedBody;
+                        if (step.toRef() == array.elem_type) continue;
+                        if (n == literal.operands.len) return error.UnsupportedBody;
                         const call = literal.operands[n].toIndex() orelse return error.UnsupportedBody;
                         if (p.tag(call) != .call or p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee != step.toRef()) return error.UnsupportedBody;
                     },
-                    .field_call, .call => {
-                        if (n == values.len or step.toRef() != literal.operands[n]) return error.UnsupportedBody;
-                        const item = try s.comptimeResult(step);
-                        if (item != .field_names) return error.TypeMismatch;
-                        values[n] = item.field_names;
+                    .field_call, .call, .struct_init => {
+                        if (n == literal.operands.len or step.toRef() != literal.operands[n]) return error.UnsupportedBody;
+                        if (p.tag(step) == .struct_init and (record == null or (try s.readStruct(p, step)).ty != array.elem_type)) return error.TypeMismatch;
                         n += 1;
                     },
                     else => return error.UnsupportedBody,
                 };
-                if (n != values.len) return error.UnsupportedBody;
+                if (n != literal.operands.len) return error.UnsupportedBody;
+                if (record) |r| {
+                    _ = try s.observeRecord(r);
+                    const records = try s.arena.alloc(Local, n);
+                    for (literal.operands, records) |operand, *row| {
+                        const item = try s.evaluation.evaluate(s, s.caller, operand.toIndex().?, .{ .record = .{ .ty = r, .local = true } });
+                        const output = item.result.record;
+                        row.* = .{ .record = .{ .ty = r, .ptr = try s.materializeRecord(output), .frozen = output } };
+                    }
+                    return .{ .record_list = .{ .values = records } };
+                }
+                const values = try s.arena.alloc(Program.StructFields, n);
+                for (literal.operands, values) |operand, *value| {
+                    const item = try s.comptimeResult(operand.toIndex().?);
+                    if (item != .field_names) return error.TypeMismatch;
+                    value.* = item.field_names;
+                }
                 return .{ .name_rows = values };
             };
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .block) {

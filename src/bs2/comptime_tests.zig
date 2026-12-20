@@ -11,6 +11,28 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for reads nonuniform records returned into a comptime array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Cell = struct { row: usize, col: usize };
+        \\fn cell(x: usize, y: usize) Cell { return Cell{ .row = y, .col = x }; }
+        \\export fn start() usize {
+        \\    const cells = comptime [_]Cell{ cell(2, 5),
+    ;
+    const tail =
+        \\        cell(3, 4) };
+        \\    var n: usize = 0;
+        \\    inline for (cells) |c| n = n * 2 + c.row * 3 + c.col;
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "cell(7, 1)," ++ tail, "start", 103);
+    try tests.checkSource(&s, head ++ ".{ .col = 1, .row = 7 }," ++ tail, "start", 127);
+    const other = "const Other = struct { row: usize, col: usize }; fn other() Other { return .{ .row = 1, .col = 7 }; }";
+    try testing.expectError(error.TypeMismatch, s.begin(other ++ head ++ "other()," ++ tail, "start"));
+}
+
 test "namespace array length uses a caught call in arithmetic" {
     var s = Session.init(gpa);
     defer s.deinit();
