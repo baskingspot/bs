@@ -7765,6 +7765,19 @@ fn breakCast(p: *const Program, ref: Inst.Ref) ?Inst.As {
     return p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
 }
 
+fn nestedGuard(tree: Ast, statements: []const Ast.Node.Index) bool {
+    for (statements) |stmt| {
+        if (tree.nodeTag(stmt) != .if_simple) continue;
+        const arm = tree.ifSimple(stmt).ast.then_expr;
+        // A labeled arm owns its own exits and can still fall through.
+        if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const inner = tree.blockStatements(&buf, arm) orelse &.{arm};
+        for (inner) |node| if (iteration.guardedExit(tree, node)) return true;
+    }
+    return false;
+}
+
 fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?Local {
     const outer = s.value_block;
     const base = s.value_base;
@@ -7981,14 +7994,20 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
     // A nested guard can leave the outer arm live. Carry the break through
     // that join and close it only after lowering the label's fallthrough.
     if (statements.len >= 2 and body.len != 0 and valueTarget(p, body) == @backingInt(inst) and
-        p.tree.nodeTag(statements[0]) == .if_simple and iteration.guardedExit(p.tree, p.tree.ifSimple(statements[0]).ast.then_expr))
+        nestedGuard(p.tree, statements))
     {
-        var value: LoopValue = .{ .depth = depth, .arg_type = null };
+        var value: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = true };
         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = inst, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
         s.inline_loop = &dest;
         defer s.inline_loop = dest.parent;
         const outer_vars = s.variables.count();
         defer s.variables.shrinkRetainingCapacity(outer_vars);
+        const pending = s.early_returns.items.len;
+        if (s.inline_depth != 0 and result == .error_slice) {
+            dest.no_descriptor = try s.coerce(.{ .literal = 0 }, usize_type);
+            try s.variables.putNoClobber(s.arena, inst.toRef(), .{ .ty = .{ .integer = byte }, .ref = try s.coerce(.{ .literal = 0 }, byte) });
+        }
+        const carried = s.variables.count();
         if (!try s.lowerStatements(statements, body, result, depth + 1)) return error.UnsupportedBody;
         if (s.inline_transfer) |exit| {
             if (exit.loop != &dest) return error.UnsupportedBody;
@@ -7999,10 +8018,17 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             if (dest.pending.items.len == 0) return fallback;
             value.ref = try value.join(s, fallback);
         }
-        s.variables.shrinkRetainingCapacity(outer_vars);
+        s.variables.shrinkRetainingCapacity(carried);
+        if (dest.no_descriptor != null and value.slice != null) value.ref = try dest.joinSliceReturns(s, pending, value.ref);
         try dest.finish(s);
-        try s.bindConst(inst.toRef(), value.result());
-        return value.result();
+        if (dest.has_return) {
+            const returned = try s.runtimeCompare(.eq, value.ref, dest.no_descriptor.?, usize_type);
+            try s.finishExit(s.variables.get(inst.toRef()).?.ref.?);
+            try s.afterGuard(returned.runtime);
+        }
+        const joined = try value.loadResult(s, inst);
+        try s.bindConst(inst.toRef(), joined);
+        return joined;
     }
     if (!try s.valueStatements(statements, body, result, depth + 1)) return error.UnsupportedBody;
     // A return exits the function. Only a break targeting this block binds a value.
@@ -55379,7 +55405,11 @@ const LoopValue = struct {
             cursor.field_alignment = ty.alignment;
             cursor.sentinel_bits = ty.sentinel_bits;
             if (v.slice) |prior| {
-                if (!prior.elem.same(ty.elem) or prior.passing != ty.passing or prior.field_alignment != ty.alignment or prior.sentinel_bits != ty.sentinel_bits) return error.TypeMismatch;
+                if (!prior.elem.same(ty.elem) or prior.field_alignment != ty.alignment or prior.sentinel_bits != ty.sentinel_bits) return error.TypeMismatch;
+                if (prior.passing != ty.passing) {
+                    if (prior.passing.allowZero() != ty.passing.allowZero()) return error.TypeMismatch;
+                    cursor.passing = try pointer.Passing.forSlice(true, ty.sentinel_bits != null).qualified(ty.passing.allowZero());
+                }
                 cursor.local_storage = prior.local_storage;
             } else {
                 if (v.ty != null or v.literals.items.len != 0) return error.TypeMismatch;
@@ -57102,10 +57132,32 @@ const InlineLoop = struct {
     runtime_depth: u32,
     value: ?*LoopValue,
     found: ?ir.Ref = null,
+    no_descriptor: ?ir.Ref = null,
+    has_return: bool = false,
     pending: std.ArrayList(Arm) = .empty,
 
     const Arm = struct { split: ir.Ref, yes: ir.Ref, vars: Variables, taken: ir.Ref };
     const Transfer = struct { loop: *InlineLoop, step: bool, ref: ?ir.Ref, vars: Variables };
+
+    // A successful break always carries a descriptor address, even for an
+    // empty slice. A null address forwards the expanded function's return
+    // through the same joins without ever reading a missing descriptor.
+    fn joinSliceReturns(loop: *InlineLoop, s: *Sema, pending: usize, address: ir.Ref) !ir.Ref {
+        var ptr = address;
+        const status = &s.variables.getPtr(loop.target.toRef()).?.ref.?;
+        while (s.early_returns.items.len > pending) {
+            if (loop.pending.getLastOrNull()) |exit| {
+                if (s.early_returns.items[s.early_returns.items.len - 1].split < exit.split) return error.UnsupportedBody;
+            }
+            const arm = s.early_returns.pop().?;
+            const code = s.blocks.items[arm.yes].exit.jump.value;
+            const pair = try s.mergePair(arm.split, arm.yes, try s.endArm(ptr), .{ code, loop.no_descriptor.? }, .{ status.*, ptr });
+            status.* = pair[0];
+            ptr = pair[1];
+            loop.has_return = true;
+        }
+        return ptr;
+    }
 
     // Close only the breaks emitted inside this live prong. Its fallthrough
     // carries a false flag, so the payload is unread on that edge.
@@ -58244,6 +58296,10 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     };
     if (!terminated) if (tail) |ret| try s.lowerReturn(ret, result);
     if (terminated or tail != null) {
+        if (s.inline_transfer) |*exit| {
+            if (exit.loop.no_descriptor != null and exit.loop.value.?.slice != null and !exit.step)
+                exit.ref = try exit.loop.joinSliceReturns(s, pending, exit.ref.?);
+        }
         try s.joinReturns(pending);
         return null;
     }

@@ -84,6 +84,55 @@ test "inner for continues a counting while after decrement" {
     , "start", 2);
 }
 
+test "nested guards carry an inferred slice past the block tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: u8, a: []const u8, b: []u8, hits: *u32) u32 {
+        \\    const bytes = out: {
+        \\        const enabled = n != 0;
+        \\        if (enabled) {
+        \\            const first = n == 1;
+        \\            if (first) break :out a;
+        \\            if (n == 2) break :out b[1..];
+        \\        }
+        \\        hits.* += 1;
+        \\        break :out b;
+        \\    };
+        \\    return bytes[0] + @as(u32, @intCast(bytes.len));
+        \\}
+        \\export fn start() u32 {
+        \\    var hits: u32 = 0;
+        \\    var b = [_]u8{ 10, 20, 30 };
+        \\    const x = pick(0, "a", &b, &hits);
+        \\    const y = pick(1, "a", &b, &hits);
+        \\    const z = pick(2, "a", &b, &hits);
+        \\    const w = pick(3, "a", &b, &hits);
+        \\    return x + y + z + w + hits * 100;
+        \\}
+    , "start", 346);
+}
+
+test "nested slice exits still require compatible elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn pick(n: u8, a: []const u16, b: []u8) usize {
+        \\    const bytes = out: {
+        \\        if (n != 0) {
+        \\            if (n == 1) break :out a;
+        \\        }
+        \\        break :out b;
+        \\    };
+        \\    return bytes.len;
+        \\}
+        \\export fn start() usize {
+        \\    var b = [_]u8{1};
+        \\    return pick(1, &.{2}, &b);
+        \\}
+    , "start"));
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -9,6 +9,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an expanded try in a nested slice break skips both tails on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(data: []const u8, fail: bool) error{Bad}![]const u8 {
+        \\    if (fail) return error.Bad;
+        \\    return data[1..];
+        \\}
+        \\inline fn pick(n: u8, data: []const u8, hits: *u32) ![]const u8 {
+        \\    const bytes = out: {
+        \\        if (n != 0) {
+        \\            if (n == 1) break :out data;
+        \\            if (n < 4) break :out try read(data, n == 3);
+        \\        }
+        \\        hits.* += 1;
+        \\        const rest = try read(data[1..], n == 4);
+        \\        break :out rest;
+        \\    };
+        \\    hits.* += 10;
+        \\    return bytes;
+        \\}
+        \\fn run(n: u8, hits: *u32) u32 {
+        \\    const bytes = pick(n, "abcd", hits) catch return 5;
+        \\    return @intCast(bytes.len);
+        \\}
+        \\export fn start() u32 {
+        \\    var hits: u32 = 0;
+        \\    const a = run(0, &hits);
+        \\    const b = run(1, &hits);
+        \\    const c = run(2, &hits);
+        \\    const d = run(3, &hits);
+        \\    if (run(4, &hits) != 5) return 0;
+        \\    return hits * 10000 + a * 1000 + b * 100 + c * 10 + d;
+        \\}
+    , "start", 322435);
+}
+
 test "stored wide error unions forward both words and remap failures" {
     var s = Session.init(gpa);
     defer s.deinit();
