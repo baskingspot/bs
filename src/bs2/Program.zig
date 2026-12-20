@@ -5633,6 +5633,7 @@ pub const Argument = union(enum) {
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
+    explicit_error_integer: struct { payload: Int, errors: ErrorSet },
     explicit_error_record: struct { symbol: []const u8, elem: *const Element.ErrorRecord },
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
@@ -5789,6 +5790,7 @@ pub const Argument = union(enum) {
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
             .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
+            .explicit_error_integer => |i| b == .explicit_error_integer and i.payload == b.explicit_error_integer.payload and i.errors.explicit().eql(b.explicit_error_integer.errors.explicit()),
             .explicit_error_record => |r| b == .explicit_error_record and std.mem.eql(u8, r.symbol, b.explicit_error_record.symbol) and r.elem.errors.explicit().eql(b.explicit_error_record.elem.errors.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .optional_bytes => |x| b == .optional_bytes and sameBytes(x, b.optional_bytes),
@@ -5930,6 +5932,7 @@ pub const Argument = union(enum) {
             }
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
             if (arg.* == .explicit_error_void) try arg.explicit_error_void.copyMembers(arena);
+            if (arg.* == .explicit_error_integer) try arg.explicit_error_integer.errors.copyMembers(arena);
             if (arg.* == .union_arg) {
                 arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
                 if (arg.union_arg.payload == .string) {
@@ -6578,6 +6581,27 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (field.ty == body[0].toRef()) if (try Factory.resultRecord(arg, resolver)) |record| return .{ .record = record };
+                if (field.ty == body[0].toRef() and field.default_body == null) switch (arg) {
+                    .explicit_error_integer => |i| {
+                        const storage = try Layout.errorUnion((Scalar{ .integer = i.payload }).layout(), ErrorSet.layout);
+                        return .{ .error_union = .{
+                            .codes = try i.errors.fieldCodes(arena),
+                            .layout = storage.layout,
+                            .error_offset = storage.error_offset,
+                            .integer = i.payload,
+                        } };
+                    },
+                    .explicit_error_record => |r| {
+                        if (r.elem.payload.hasBorrow(.any)) return error.UnsupportedSignature;
+                        return .{ .error_union = .{
+                            .codes = try r.elem.errors.fieldCodes(arena),
+                            .layout = r.elem.storage.layout,
+                            .error_offset = r.elem.storage.error_offset,
+                            .record = r.elem.payload,
+                        } };
+                    },
+                    else => {},
+                };
                 if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union and field.ty == body[0].toRef()) {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
@@ -7488,7 +7512,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_union, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_union, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -9539,7 +9563,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type => false,
+            .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

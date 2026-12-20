@@ -4507,6 +4507,11 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 const proto = try s.declaredPrototype(decl.*, .{ .func = u.func, .outer = &.{} }, &.{});
                 break :blk proto.result.?.*;
             },
+            .explicit_error_integer => |i| blk: {
+                const payload = try s.arena.create(Local);
+                payload.* = try integerTypeValue(i.payload);
+                break :blk .{ .error_union_type = .{ .set = .{ .explicit = i.errors.explicit() }, .payload = payload } };
+            },
             .explicit_error_void => |set| blk: {
                 const payload = try s.arena.create(Local);
                 payload.* = .{ .type_value = .{ .ref = .void_type } };
@@ -8500,7 +8505,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_enum => |ty| .{ .enum_type = ty },
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
-            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record => unreachable, // Only factory captures.
+            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -13082,10 +13087,18 @@ const LayoutQuery = struct {
                 }
                 if (local == .function_pointer_type) return pointerShape(false, false);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
-                if (local == .error_union_type and local.error_union_type.payload.* == .type_value) {
-                    const child = local.error_union_type.payload.type_value;
-                    if (child.is(.void_type)) return .{ .layout = Program.ErrorSet.layout, .bits = null };
-                    const result = try Layout.errorUnion((try child.scalar()).layout(), Program.ErrorSet.layout);
+                if (local == .error_union_type) {
+                    const payload = switch (local.error_union_type.payload.*) {
+                        .type_value => |child| if (child.is(.void_type)) return .{ .layout = Program.ErrorSet.layout, .bits = null } else (try child.scalar()).layout(),
+                        .nominal_type => |t| blk: {
+                            const d = t.structDeclaration() orelse return error.TypeMismatch;
+                            const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(d.file.path).?, d.inst, null);
+                            break :blk try PointerLayout.nestedLayout(q.sema, ns, depth);
+                        },
+                        .record_type => |ty| ty.record.layout,
+                        else => return error.TypeMismatch,
+                    };
+                    const result = try Layout.errorUnion(payload, Program.ErrorSet.layout);
                     return .{ .layout = result.layout, .bits = null };
                 }
                 if (local == .reflected_pointer) {
@@ -53997,8 +54010,9 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), if (field.ty == .slice) try word.array(2) else word);
             continue;
         }
-        if (field.ty == .error_void_storage or (field.ty == .error_union and field.ty.error_union.layout.size == Program.ErrorSet.layout.size)) {
-            try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), Program.ErrorSet.layout);
+        if (field.ty == .error_void_storage or field.ty == .error_union) {
+            const layout = if (field.ty == .error_union) field.ty.error_union.layout else Program.ErrorSet.layout;
+            try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), layout);
             continue;
         }
         if (field.ty == .optional_storage) {
@@ -84979,7 +84993,7 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
     return .{ .options = .{ .schema = record.ty.literal, .fields = fields } };
 }
 
-fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
+fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
     if (local == .error_union_type) {
         const eu = local.error_union_type;
         const is_void = eu.payload.* == .type_value and eu.payload.type_value.is(.void_type);
@@ -84987,8 +85001,16 @@ fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
             const set = try eu.set.explicit.sorted(s.symbols);
             const errors = closedSet(set) orelse return error.UnsupportedSignature;
             if (is_void) return .{ .explicit_error_void = errors };
-            if (eu.payload.* != .record_type) return error.UnsupportedSignature;
-            const ty = eu.payload.record_type;
+            const ty = switch (eu.payload.*) {
+                .type_value => |t| return .{ .explicit_error_integer = .{ .payload = try t.integer(), .errors = errors } },
+                .record_type => |r| r,
+                .nominal_type => |t| blk: {
+                    const d = t.structDeclaration() orelse return error.UnsupportedSignature;
+                    const record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(d.file.path).?, d.inst, null));
+                    break :blk try s.recordTypeArgument(record) orelse return error.UnsupportedSignature;
+                },
+                else => return error.UnsupportedSignature,
+            };
             return .{ .explicit_error_record = .{ .symbol = ty.symbol, .elem = try Program.Element.ErrorRecord.create(s.symbols, ty.record, errors) } };
         }
         if (!is_void) return error.UnsupportedSignature;
@@ -85019,7 +85041,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         },
         .wide_int => |v| if (!v.ty.isWordPair()) return error.UnsupportedSignature,
         .spill => |v| if (v.ty == null or !v.ty.?.isWordPair()) return error.UnsupportedSignature,
-        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .optional_bytes, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_record => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .optional_bytes, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .array_pointer, .vector => {},
@@ -87268,6 +87290,18 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
         };
         break :blk try s.reflectionBinding(ref);
     };
+    // A reflected result can travel to a factory in another file. Bind a
+    // named payload while its ZIR reference still belongs to this prototype.
+    if (slot.* == .error_union_type) {
+        const payload = slot.error_union_type.payload.*;
+        if (payload == .type_value and payload.type_value == .ref) {
+            if (try s.nominalLocal(payload.type_value.ref)) |ty| if (ty.nominal_type.structDeclaration() != null) {
+                const bound = try s.arena.create(Local);
+                bound.* = ty;
+                slot.error_union_type.payload = bound;
+            };
+        }
+    }
     _ = try typeId(slot.*);
     return slot;
 }

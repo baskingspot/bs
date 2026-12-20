@@ -3346,6 +3346,33 @@ test "a fallible factory result reflects each callback and short circuits" {
     , "start", 42);
 }
 
+test "a fallible factory result captures a callback error union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn Box(T: type) type { return struct { result: T, tag: u8 }; }
+        \\const Failure = error{Busy};
+        \\fn run(f: anytype) Failure!Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\    const T = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\    var b: Box(T) = undefined;
+        \\    b.tag = @sizeOf(Box(T)) + @sizeOf(T);
+        \\    return b;
+        \\}
+        \\fn work() error{Canceled}!u32 { return 7; }
+        \\export fn start() u8 {
+        \\    const a = run(work) catch return 1;
+        \\    const b = run(@import("other.zig").work) catch return 2;
+        \\    return a.tag * 2 + b.tag;
+        \\}
+        },
+        .{ .path = "other.zig", .bytes =
+        \\const Item = struct { value: u64 };
+        \\pub fn work() error{Canceled}!Item { return error.Canceled; }
+        },
+    }, "start", 80);
+}
+
 test "a computed factory result reflects the callback parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

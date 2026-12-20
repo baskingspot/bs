@@ -307,6 +307,10 @@ pub const Decl = struct {
                 try name.writer.writeAll("!e");
                 try writeErrors(&name.writer, set);
             },
+            .explicit_error_integer => |i| {
+                try name.writer.print("!i{d};", .{@backingInt(i.payload)});
+                try writeErrors(&name.writer, i.errors);
+            },
             .explicit_error_record => |r| {
                 try name.writer.print("!r{d}:{s}", .{ r.symbol.len, r.symbol });
                 try writeErrors(&name.writer, r.elem.errors);
