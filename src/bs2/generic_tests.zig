@@ -5558,6 +5558,20 @@ test "implicit type arguments specialize fallible calls without a runtime slot" 
     , "start"));
 }
 
+test "forwarded local records keep distinct method namespaces through anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn apply(ctx: anytype, key: u32) u32 { return ctx.hash(key); }
+        \\fn forward(ctx: anytype, key: u32) u32 { return apply(ctx, key); }
+        \\export fn start() u32 {
+        \\    const A = struct { fn hash(_: @This(), key: u32) u32 { return key + 13; } };
+        \\    const B = struct { fn hash(_: @This(), key: u32) u32 { return key * 3; } };
+        \\    return forward(A{}, 8) + forward(B{}, 7);
+        \\}
+    , "start", 42);
+}
+
 test "forwarded local records bind typed parameters in their declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

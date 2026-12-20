@@ -36508,6 +36508,20 @@ fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
     return s.containerMethodScope(ty.key.file.path, ty.key.index);
 }
 
+fn argumentMethodScope(s: *Sema, file: *const Files.File, ty: Program.Argument.RecordType) !CallScope {
+    const decl = file.program.zir.getStructDecl(ty.record.inst);
+    assert(decl.captures.len == 0);
+    const scope = try s.symbols.create(Program.Enclosing);
+    scope.* = .{
+        .source = file.program.tree.getNodeSource(decl.src_node),
+        .prefix = ty.symbol,
+        .owner = ty.record.inst,
+        .factory = null,
+        .factory_file = file,
+    };
+    return .{ .factory = scope };
+}
+
 // Layout can reach a nested record before its declaring name. Its instruction
 // belongs to the defining file, even when a union capture crosses an import.
 fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
@@ -36520,24 +36534,22 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
             if (arg != .inferred_record or arg.inferred_record.ty.record != record) continue;
             const decl = file.program.zir.getStructDecl(record.inst);
             if (decl.name_strategy != .anon or decl.captures.len != 0) break;
-            const scope = try s.symbols.create(Program.Enclosing);
-            scope.* = .{
-                .source = file.program.tree.getNodeSource(decl.src_node),
-                .prefix = arg.inferred_record.ty.symbol,
-                .owner = record.inst,
-                .factory = null,
-                .factory_file = file,
-            };
-            return .{ .factory = scope };
+            return s.argumentMethodScope(file, arg.inferred_record.ty);
         }
     };
     return s.containerMethodScope(record.file, record.inst) catch |err| {
         if (err != error.UnknownNamespace) return err;
-        // A selector arm has no direct declaration path. Only its enclosing
-        // alias can name it, and that alias must select this exact struct.
         const p = &file.program;
         if (namespace.structIndex(&p.zir, record.inst.toRef()) == null) return err;
-        const token = p.tree.nodeMainToken(p.zir.getStructDecl(record.inst).src_node);
+        const structure = p.zir.getStructDecl(record.inst);
+        // A forwarded local has no ordinal in the generic body. Only the
+        // original caller can supply its symbol and any captured bindings.
+        if (structure.captures.len == 0) if (s.forwardedRecord(.{ .record = record })) |ty| {
+            if (std.mem.startsWith(u8, ty.symbol, ":local:")) return s.argumentMethodScope(file, ty);
+        };
+        // A selector arm has no direct declaration path. Only its enclosing
+        // alias can name it, and that alias must select this exact struct.
+        const token = p.tree.nodeMainToken(structure.src_node);
         for (p.decls.keys(), p.decls.values()) |name, decl| {
             if (decl.kind != .@"const" or p.tree.nodeMainToken(decl.src_node) > token or p.tree.lastToken(decl.src_node) < token) continue;
             const body = decl.value_body orelse return err;
