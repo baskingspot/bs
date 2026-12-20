@@ -36,6 +36,27 @@ test "copying back an input slice cannot publish a sibling stack slice" {
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "scratch" ++ tail, "start"));
 }
 
+test "mutable and const slice parameters resolve imported integer aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Word = @import("types.zig").Word;
+        \\fn write(items: []Word) void { items[1] = 0x1234; }
+        \\fn read(items: []const Word) u8 { return @intCast(items[1] >> 8); }
+        \\export fn start() u8 {
+        \\    var data = [_]u16{0, 0};
+        \\    write(&data);
+        \\    return read(&data);
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Word = u16;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 18);
+    files[1].bytes = "pub const Word = u32;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "imported extern record array literals initialize packed fields and defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

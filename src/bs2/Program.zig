@@ -10255,7 +10255,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         else if ((ref.toIndex() != null and (passing == .slice or passing == .mutable_slice)) or p.namedMany(passing, ref)) blk: {
             if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
             if (@TypeOf(resolver) != @TypeOf(null) and passing == .mutable_slice and decl.linkage == .normal)
-                break :blk try resolver.mutableUnionElement(ref);
+                break :blk try resolver.mutableSliceElement(ref);
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .slice or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk try resolver.namedSliceParameter(index, ref);
         } else if (self) |r| blk: {

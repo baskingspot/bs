@@ -19077,13 +19077,17 @@ const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
-    pub fn mutableUnionElement(params: *NamedParams, ref: Inst.Ref) !Program.Element {
+    pub fn mutableSliceElement(params: *NamedParams, ref: Inst.Ref) !Program.Element {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&params.file.program.zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const def = try s.typeDefinition(params.file, path, &reached);
-        if (def.union_name == null) return error.UnsupportedSignature;
+        if (def.union_name == null) {
+            const ty = try s.resolvedType(params.file, path, params.call, def, reached);
+            if (ty != .integer or ty.integer.bits() > 64) return error.UnsupportedSignature;
+            return .{ .scalar = .{ .integer = ty.integer } };
+        }
         const owner = def.extended().?;
         if (def.file.program.zir.getUnionDecl(owner).kind != .auto) return error.UnsupportedSignature;
         try s.visit(reached.items);
@@ -19120,6 +19124,7 @@ const NamedParams = struct {
             };
         };
         const ty = try params.signatureType(ref);
+        if (ty == .integer and ty.integer.bits() <= 64) return .{ .scalar = .{ .integer = ty.integer } };
         if (ty == .enum_type) {
             _ = try ty.enum_type.runtimeTag();
             return .{ .enumeration = ty.enum_type };
