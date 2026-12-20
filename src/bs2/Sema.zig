@@ -6373,6 +6373,7 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     if (file.zir.getFnInfo(func).ret_ty_ref != .type_type) return null;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
+    errdefer if (child.diagnostic != null) s.childFailure(&child);
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     const value = try child.lowerCall(idx, depth + 1);
     s.evaluation.budget.restore(saved);
@@ -80263,9 +80264,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const message = if (trace_expansion and s.evaluation.depth != 0) "called at comptime here" else "called inline here";
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), message);
         }
-        const trace_comptime = err == error.MissingMember or err == error.ArrayLengthMismatch or err == error.ComptimeStore or
-            (err == error.ComptimeError and pending.kind == .type_value);
-        if (trace_comptime and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
+        // A type call runs at comptime even when a runtime body demands its initializer.
+        const trace_comptime = (err == error.ComptimeError and pending.kind == .type_value) or
+            ((err == error.MissingMember or err == error.ArrayLengthMismatch or err == error.ComptimeStore) and
+                (s.evaluation.depth != 0 or pending.kind == .comptime_record));
+        if (trace_comptime and s.diagnostic != null) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");
