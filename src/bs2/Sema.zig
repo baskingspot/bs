@@ -267,6 +267,7 @@ const Sequence = struct {
 
     // Check the coerced stores, including values folded from layout queries.
     fn knownArrayStores(seq: Sequence, s: *const Sema) !bool {
+        if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return false;
         var words: usize = 1;
         if (seq.elem == .record) {
             words = 0;
@@ -4368,6 +4369,29 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     }
     if (s.query_depth == 0 and local.arrayValue() and local.sequence.writer == .none) {
         const seq = local.sequence;
+        if (seq.elem == .record and try seq.knownArrayStores(outer)) {
+            // Replay the checked stores, not the initializer in a different namespace.
+            var captured = seq;
+            captured.ptr = s.captured_literals.get(seq.ptr) orelse blk: {
+                const ptr = try s.add(outer.values.items[seq.ptr]);
+                for (outer.values.items[seq.ptr..seq.len]) |v| {
+                    if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
+                    var store = v;
+                    store.kind.store.ptr = ptr;
+                    const src = v.kind.store.value;
+                    const input = outer.values.items[src];
+                    store.kind.store.value = if (input.kind == .data)
+                        try s.captureLiteral(src, outer.bindings.items[input.kind.data].dependency.kind)
+                    else
+                        try s.captureWord(input);
+                    _ = try s.add(store);
+                }
+                try s.captured_literals.put(s.arena, seq.ptr, ptr);
+                break :blk ptr;
+            };
+            captured.len = try s.captureWord(outer.values.items[seq.len]);
+            return .{ .sequence = captured };
+        }
         if (seq.initializer) |initializer| {
             var captured = seq;
             captured.ptr = s.captured_literals.get(seq.ptr) orelse blk: {
@@ -71851,7 +71875,7 @@ const ArgumentBinding = struct {
         if (param.is_comptime and value != .tuple) {
             if (value.arrayValue() and value.sequence.elem == .record) {
                 const seq = value.sequence;
-                if (seq.writer != .none or seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
+                if (seq.writer != .none or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
                 return named.inlineLocal(index, value);
             }
             if (value == .open_void or (value == .fallible and value.fallible.ty == .error_void)) {

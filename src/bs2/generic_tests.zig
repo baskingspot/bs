@@ -3382,6 +3382,33 @@ test "nested comptime calls read array length without capturing tuple storage" {
     , "start", 2);
 }
 
+test "comptime record arrays capture strings and enum tags but reject runtime fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum { a, b };
+        \\const Row = struct { []const u8, E };
+        \\inline fn pick(comptime rows: anytype) u8 {
+        \\    comptime {
+        \\        return if (rows[0].@"1" == .b) rows[1].@"0"[0] else 0;
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ "hi", .b }, .{ "x", .a } };
+        \\    return pick(rows);
+        \\}
+    , "start", 'x');
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++
+        \\fn read(key: []const u8) u8 {
+        \\    const rows = [_]Row{ .{ "hi", .b }, .{ key, .a } };
+        \\    return pick(rows);
+        \\}
+        \\export fn start() u8 { return read("x"); }
+    , "start"));
+}
+
 test "comptime arrays keep distinct storage across calls and pointer offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
