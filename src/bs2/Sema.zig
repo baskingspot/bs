@@ -2427,6 +2427,16 @@ fn statementFailure(s: *Sema, stmt: Ast.Node.Index) void {
 }
 
 fn localTypeFailure(s: *Sema, local: Ast.full.VarDecl, err: anyerror) anyerror {
+    if (err == error.RuntimeArgument and s.diagnostic != null) {
+        const ty = local.ast.type_node.unwrap() orelse return err;
+        const tree = s.file.program.tree;
+        var buf: [1]Ast.Node.Index = undefined;
+        if (tree.fullCall(&buf, ty) != null) {
+            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "called at comptime from here");
+            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "types must be comptime-known");
+        }
+        return err;
+    }
     if (err != error.UnsupportedSignature or s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return err;
     const tree = &s.file.program.tree;
     const init_node = local.ast.init_node.unwrap().?;
@@ -48263,7 +48273,10 @@ const PointerLayout = struct {
                     if (p.tag(bound) == .decl_val)
                         walk.container = try namespace.lexicalScope(&p.zir, &p.decls, ns.container, .decl(try p.declName(bound.toRef()))) orelse scope;
                 };
-                const len = try q.length(array.len, depth + 1);
+                const len = q.length(array.len, depth + 1) catch |err| {
+                    if (err == error.UnsupportedExpression and s.diagnostic == null) try s.fieldLengthFailure(file, decl.fields_baseline_src_node, f.ty, array.len);
+                    return err;
+                };
                 if (array.elem_type.toIndex() == null) {
                     const elem = try Program.Scalar.fromRef(array.elem_type);
                     if (std.math.cast(u32, len)) |n| field.value = .{ .array = .{ .elem = .{ .scalar = elem }, .len = n } };
@@ -50572,6 +50585,11 @@ fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Prog
     // Only its success edge reaches assign.
     const p = &s.file.program;
     const tag = p.tree.nodeTag(node);
+    if (s.type_result and s.evaluation.depth != 0 and tag != .assign and mutableGlobal(p, store.lhs)) {
+        s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "unable to evaluate comptime expression" });
+        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[0]), "operation is runtime due to this operand");
+        return error.RuntimeArgument;
+    }
     if ((tag == .assign_add or tag == .assign_sub) and s.variables.contains(store.lhs)) {
         const rhs = p.tree.nodeData(node).node_and_node[1];
         if (isCapture(p.tree, rhs)) {
@@ -68314,7 +68332,10 @@ const ArgumentBinding = struct {
         }
         if (value == .enum_literal or value == .type_info) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
-        if (param.is_comptime and value == .anonymous and value.anonymous.types_only) return named.inlineLocal(index, value);
+        if (value == .anonymous) {
+            if (param.is_comptime and value.anonymous.types_only) return named.inlineLocal(index, value);
+            if (value.anonymous.ty.site) |site| if (comptimeField(&site.file.program, site.inst.toRef())) return named.inlineLocal(index, value);
+        }
         if (value == .source_location) return .{ .source_location = value.source_location };
         if (value == .float_literal) return .{ .float_literal = @bitCast(value.float_literal) };
         if (!param.is_comptime) if (value.extendedType()) |ty| {
@@ -68724,11 +68745,168 @@ const ArgumentBinding = struct {
     }
 };
 
+fn mutableGlobal(p: *const Program, ref: Inst.Ref) bool {
+    const name = p.declName(ref) catch return false;
+    const decl = p.decls.get(name) orelse return false;
+    return decl.kind == .@"var";
+}
+
+// A field dimension has no scalar replay owner. Only trace a direct return
+// of a mutable global; don't speculate about branches in the callee.
+fn fieldLengthFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, array: Inst.Ref, len: Inst.Ref) !void {
+    const p = &file.program;
+    const call = len.toIndex() orelse return;
+    if (p.tag(call) != .call) return;
+    const data = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data;
+    const decl = p.decls.get(p.declName(data.callee) catch return) orelse return;
+    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return;
+    const func = (try p.result(decl.value_body.?)).toIndex() orelse return;
+    const info = p.zir.getFnInfo(func);
+    if (data.flags.args_len != info.total_params_len) return;
+    for (info.body) |inst| switch (p.tag(inst)) {
+        .dbg_stmt, .decl_val, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => {},
+        .ret_node => {
+            const ret = p.data(inst).un_node;
+            if (!mutableGlobal(p, ret.operand)) return;
+            const proto = p.tree.nodeData(decl.src_node).node_and_node[0];
+            const expr = p.tree.nodeData(ret.src_node.toAbsolute(proto)).opt_node.unwrap() orelse return;
+            const ty = expression_site.instruction(p.zir, baseline, array) orelse return;
+            s.report(file, p.tree.nodeToSpan(expr), .{ .lowering = "unable to resolve comptime value" });
+            try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(p.data(call).pl_node.src_node.toAbsolute(baseline)), "called at comptime from here");
+            try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(ty), "struct field types must be comptime-known");
+            return;
+        },
+        else => return,
+    };
+}
+
+const ComptimeField = struct {
+    name: []const u8,
+    span: Ast.Span,
+    prototype: ?[]const u8,
+
+    const Capture = struct { param: Inst.Index, prototype: []const u8, name: []const u8 };
+
+    fn resolve(s: *Sema, file: *const Files.File, owner: Inst.Index, capture: ?Capture) !?ComptimeField {
+        const p = &file.program;
+        const decl = p.zir.getStructDecl(owner);
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (field.is_comptime) continue;
+            const ty = p.result(field.type_body) catch continue;
+            if (capture) |c| {
+                const slot = Program.generic.captureSlot(p.zir, ty.toIndex() orelse continue) orelse continue;
+                const captured = decl.captures[slot].unwrap();
+                if (captured != .instruction or captured.instruction != c.param) continue;
+            } else if (ty != .type_type and LayoutQuery.prototypeInst(p, ty) == null) continue;
+            const node = packedFieldNode(&p.tree, decl.src_node, field.idx);
+            return .{
+                .name = if (capture) |c| c.name else s.containerName(file, owner) catch |err| return if (err == error.OutOfMemory) err else null,
+                .span = p.tree.nodeToSpan(node),
+                .prototype = if (capture) |c| c.prototype else if (ty == .type_type) null else p.tree.getNodeSource(node),
+            };
+        }
+        return null;
+    }
+
+    fn instantiated(s: *Sema, file: *const Files.File, call: Program.generic.Call, args: []const Inst.Ref) !?ComptimeField {
+        const p = &file.program;
+        if (call.count != 1 or p.tag(call.inst) != .call) return null;
+        const ty = call.typeArgument(p.zir, 0) catch return null;
+        if (ty != .parameter or ty.parameter >= args.len) return null;
+        const arg = args[ty.parameter];
+        if (LayoutQuery.prototypeInst(&s.file.program, arg) == null) return null;
+        const decl = p.decls.get(call.name) orelse return null;
+        if (p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+        const func = (try p.result(decl.value_body.?)).toIndex() orelse return null;
+        const info = p.zir.getFnInfo(func);
+        const owner = p.returnedOwner(info) orelse return null;
+        if (info.total_params_len != 1) return null;
+        const spelling = s.prototypeName(arg.toIndex().?, 0) catch |err| return if (err == error.OutOfMemory) err else null;
+        return ComptimeField.resolve(s, file, owner, .{
+            .param = info.param_body[0],
+            .prototype = spelling,
+            .name = try s.arena.print("{s}.{s}({s})", .{ try file.typePrefix(s.arena), call.name, spelling }),
+        });
+    }
+
+    fn notes(field: ComptimeField, s: *Sema, file: *const Files.File) !void {
+        try s.addNote(&s.diagnostic.?, file, field.span, "struct requires comptime because of this field");
+        const message = if (field.prototype) |name| try s.evaluation.scratch.print("use '*const {s}' for a function pointer type", .{name}) else "types are not available at runtime";
+        try s.addNote(&s.diagnostic.?, file, field.span, message);
+    }
+
+    fn initializer(s: *Sema, owner: Inst.Index, location: Inst.Ref) !void {
+        const p = &s.file.program;
+        const inst = location.toIndex() orelse return;
+        if (p.tag(inst) != .struct_init_field_type and p.tag(inst) != .struct_init_field_ptr) return;
+        const node = expression_site.instruction(p.zir, s.baseline, location) orelse return;
+        const reason = try ComptimeField.resolve(s, s.file, owner, null) orelse return;
+        const span = p.tree.tokenToSpan(p.tree.firstToken(node) - 2);
+        s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
+        try s.addNote(&s.diagnostic.?, s.file, span, try s.evaluation.scratch.print("initializer of comptime-only struct '{s}' must be comptime-known", .{reason.name}));
+        try reason.notes(s, s.file);
+    }
+};
+
+fn explainComptimeCall(s: *Sema, i: Inst.Index, decl: Files.Decl, args: *const CallOperands, factory: ?Program.generic.Call) !void {
+    if (s.diagnostic != null or s.reason != null or s.evaluation.depth != 0) return;
+    const caller = &s.file.program;
+    const p = &decl.file.program;
+    const node = caller.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [1]Ast.Node.Index = undefined;
+    const call = caller.tree.fullCall(&buf, node) orelse return;
+    const span = caller.tree.nodeToSpan(node);
+    var proto_buf: [1]Ast.Node.Index = undefined;
+    const proto = p.tree.fullFnProto(&proto_buf, decl.decl.src_node) orelse return;
+    const ret = proto.ast.return_type.unwrap() orelse return;
+    const func = (try p.result(decl.decl.value_body orelse return)).toIndex() orelse return;
+    if (!Program.generic.isRegular(p.zir, func)) return;
+    const info = p.zir.getFnInfo(func);
+    if (info.total_params_len != args.refs.len or args.refs.len != call.ast.params.len) return;
+    const params = info.param_body[0..info.total_params_len];
+    const result = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+    if (p.tree.fullArrayType(ret)) |array| {
+        const len = (try p.arrayType(result)).len.toIndex() orelse return;
+        if (p.tag(len) != .param or std.mem.findScalar(Inst.Index, params, len) == null) return;
+        const site = p.tree.nodeToSpan(array.ast.elem_count);
+        s.report(decl.file, site, .{ .lowering = "unable to resolve comptime value" });
+        try s.addNote(&s.diagnostic.?, decl.file, site, "array length must be comptime-known");
+        try s.addNote(&s.diagnostic.?, s.file, span, "generic function instantiated here");
+        return;
+    }
+    // Signature resolution may fail before argument lowering. Inspect existing
+    // bindings only: evaluating an argument here could force a dormant call.
+    const arg = for (args.refs, call.ast.params, params) |ref, expr, param| {
+        if (p.tag(param) != .param and p.tag(param) != .param_anytype) continue;
+        const idx = ref.toIndex() orelse continue;
+        const base = if (caller.tag(idx) == .load) caller.data(idx).un_node.operand else ref;
+        if (s.variables.contains(base) or caller.tag(base.toIndex() orelse continue) == .alloc_mut) break expr;
+        const local = s.locals.get(ref) orelse continue;
+        const scalar = local.scalarArgument() catch continue;
+        if (s.values.items[scalar[1]].kind != .constant) break expr;
+    } else return;
+    const reason = if (factory) |f| try ComptimeField.instantiated(s, decl.file, f, args.refs) orelse return else if (result == .type_type) null else blk: {
+        const record = p.decls.get(p.declName(result) catch return) orelse return;
+        break :blk try ComptimeField.resolve(s, decl.file, p.recordDecl(record) catch return, null) orelse return;
+    };
+    const what = if (factory != null) "generic function instantiated with" else "function with";
+    const message = try s.evaluation.scratch.print("call to {s} comptime-only return type '{s}' is evaluated at comptime", .{ what, if (reason) |r| r.name else "type" });
+    s.report(s.file, caller.tree.nodeToSpan(arg), .{ .lowering = "unable to resolve comptime value" });
+    try s.addNote(&s.diagnostic.?, s.file, span, message);
+    try s.addNote(&s.diagnostic.?, decl.file, p.tree.nodeToSpan(ret), "return type declared here");
+    if (reason) |r| return r.notes(s, decl.file);
+    try s.addNote(&s.diagnostic.?, s.file, span, "types are not available at runtime");
+}
+
 fn argumentFailure(s: *Sema, i: Inst.Index, decl: Files.Decl, index: usize, skip: u8, err: anyerror) anyerror {
     if (err != error.RuntimeArgument or s.diagnostic != null or s.reason != null) return err;
     const p = &s.file.program;
     const call = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-    const site = expression_site.ComptimeArgument.resolve(p.tree, call, decl.file.program.tree, decl.decl.src_node, index, skip) orelse return err;
+    const site = expression_site.ComptimeArgument.resolve(p.tree, call, decl.file.program.tree, decl.decl.src_node, index, skip) orelse {
+        if (s.call_args) |args| try s.explainComptimeCall(i, decl, args, null);
+        return err;
+    };
     s.report(s.file, site.argument, .{ .lowering = "unable to resolve comptime value" });
     try s.addNote(&s.diagnostic.?, s.file, site.argument, "argument to comptime parameter must be comptime-known");
     try s.addNote(&s.diagnostic.?, decl.file, site.parameter, "parameter declared comptime here");
@@ -68825,7 +69003,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var instance = try s.arena.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     if (scope == .local and expansion != null and spec == null) named.inline_namespace = scope.local;
     const function = if (spec == null)
-        callee.resolveFunction(s.symbols, decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)
+        callee.resolveFunction(s.symbols, decl.decl, &.{}, expansion, &named, context, &site) catch |err| {
+            if (site == .result and (err == error.UnsupportedSignature or err == error.ExpectedName)) try s.explainComptimeCall(i, decl, args, null);
+            return s.signatureFailure(decl, site, err);
+        }
     else
         null;
     var sig: Program.Signature = if (function) |f| f.signature else try .init(s.arena, instance.len, undefined, instance);
@@ -69677,7 +69858,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else if (g.wrapper == .plain and g.result == .type_of and sig.error_params.isSet(g.result.type_of)) {
             sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
         } else if (g.wrapper == .plain and g.result == .type_call) {
-            const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| return s.signatureFailure(decl, .result, err);
+            const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| {
+                if (err == error.UnsupportedSignature) try s.explainComptimeCall(i, decl, args, g.result.type_call);
+                return s.signatureFailure(decl, .result, err);
+            };
             if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
                 if (ordinary) inline_only = true;
@@ -69803,7 +69987,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (slots != 0) return error.UnsupportedSignature;
             try decl.instantiate(s.symbols, instance);
         } else if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
-            if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) return error.RuntimeArgument;
+            if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) {
+                if (kind == .type_value) try s.explainComptimeCall(i, decl, args, null);
+                return error.RuntimeArgument;
+            }
             for (frame.words()) |input| if (s.values.items[input].kind != .constant) return error.RuntimeArgument;
             // A factory can discard a constant record's temporary storage,
             // never writes through an alias into the caller.
@@ -72659,12 +72846,13 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         const optional = field.type_body.len == 2 and p.tag(field.type_body[0]) == .optional_type and
             field.ty == field.type_body[0].toRef() and p.data(field.type_body[0]).un_node.operand == .type_type;
         label.* = field.name;
-        const input: ?Inst.Ref = for (fields) |item| {
+        const init_field: ?aggregate.InitField = for (fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) {
                 supplied += 1;
-                break item.operand;
+                break item;
             }
         } else null;
+        const input = if (init_field) |item| item.operand else null;
         if (p == &s.file.program) if (try s.functionField(owner, field, input)) |callback_value| {
             value.* = callback_value;
             continue;
@@ -72704,7 +72892,10 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         if (!optional and field.ty != .type_type and field.ty != .comptime_int_type) {
             const int = Program.intType(field.ty) catch return error.UnsupportedDeclaration;
             const word = try s.scalarValue(.{ .integer = int }, ref, depth + 1);
-            if (s.values.items[word].kind != .constant) return error.RuntimeArgument;
+            if (s.values.items[word].kind != .constant) {
+                if (p == &s.file.program) try ComptimeField.initializer(s, owner, init_field.?.result_location);
+                return error.RuntimeArgument;
+            }
             value.* = .typed(.{ .integer = int }, word);
             continue;
         }

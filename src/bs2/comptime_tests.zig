@@ -31,6 +31,53 @@ test "constant record table constructors charge one branch per call" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ tests.repeat(row, 1000) ++ tail, "start"));
 }
 
+test "comptime return diagnostics follow the reached call and runtime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn choose(comptime T: type, x: anytype) type { _ = x; return T; }
+        \\fn bad() void {
+        \\    var n: u32 = 1;
+        \\    _ = &n;
+        \\    _ = choose(u8, n);
+        \\}
+        \\export fn start() u8 {
+    ;
+    const ok = head ++ " if (false) bad(); return 7; }";
+    try tests.checkSource(&s, ok, "start", 7);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ " bad(); return 7; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(5, d.location.line);
+    try testing.expectEqual(20, d.location.column);
+    try testing.expectEqualStrings("unable to resolve comptime value", d.reason.lowering);
+    try testing.expectEqual(3, d.notes.len);
+    try testing.expectEqualStrings("call to function with comptime-only return type 'type' is evaluated at comptime", d.notes[0].message);
+    try testing.expectEqual(1, d.notes[1].location.line);
+    try testing.expectEqualStrings("types are not available at runtime", d.notes[2].message);
+    try tests.checkSource(&s, ok, "start", 7);
+}
+
+test "anytype keeps a known comptime record and blames the runtime field by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const S = struct { a: u8, b: type };
+        \\fn read(v: anytype) u8 { return v.a; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    _ = &n;
+        \\    return read(S{ .b = u8, .a =
+    ;
+    try tests.checkSource(&s, head ++ " 7 }); }", "start", 7);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ " n }); }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(6, d.location.line);
+    try testing.expectEqual(30, d.location.column);
+    try testing.expectEqual(3, d.notes.len);
+    try testing.expectEqualStrings("struct requires comptime because of this field", d.notes[1].message);
+    try testing.expectEqual(1, d.notes[1].location.line);
+}
+
 test "undefined consumers blame the call, tag operand or explicit discriminant" {
     var s = Session.init(gpa);
     defer s.deinit();
