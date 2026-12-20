@@ -13,6 +13,89 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    _ = try session.requestLibrary("root.zig");
+    _ = session.supply(source) catch |err| {
+        const diagnostic = session.diagnostic orelse return err;
+        var buf: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        try diagnostic.write(&writer);
+        return testing.expectEqualStrings(expected, writer.buffered());
+    };
+    return error.ExpectedDiagnostic;
+}
+
+const unionHead = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
+const unionNote = "root.zig:1:11: note: union declared here\n";
+
+test "union initializer diagnostics distinguish values from result locations" {
+    try expectUnionDiagnostic(unionHead ++ "const v: U = .{}; _ = v; }", "root.zig:4:19: error: union initializer must initialize one field\n");
+    try expectUnionDiagnostic(unionHead ++ "_ = U{ .a = 1, .b = 2 }; }", "root.zig:4:10: error: union initialization expects exactly one field\n");
+    try expectUnionDiagnostic("const U = union { a: u8, b: u8, c: u8 };\nexport fn start() void {\n    const v: U = .{ .a = 1, .b = 2, .c = 3 }; _ = v; }", "root.zig:3:19: error: cannot initialize multiple union fields at once; unions can only have one active field\n" ++
+        "root.zig:3:30: note: additional initializer here\nroot.zig:3:38: note: additional initializer here\n" ++ unionNote);
+}
+
+test "unionInit diagnoses its type argument" {
+    try expectUnionDiagnostic(unionHead ++ "_ = @unionInit(0, \"a\", 1); }", "root.zig:4:20: error: expected type 'type', found 'comptime_int'\n");
+    try expectUnionDiagnostic(unionHead ++ "_ = @unionInit(u32, \"a\", 1); }", "root.zig:4:20: error: expected struct or union; found 'u32'\n");
+    try expectUnionDiagnostic(unionHead ++ "_ = @unionInit(S, \"a\", 1); }", "root.zig:4:20: error: expected union type, found 'root.S'\nroot.zig:2:11: note: struct declared here\n");
+}
+
+test "missing union fields point to the name" {
+    const message = ": error: no field named 'bad' in union 'root.U'\n" ++ unionNote;
+    try expectUnionDiagnostic(unionHead ++ "_ = U{ .bad = 1 }; }", "root.zig:4:13" ++ message);
+    try expectUnionDiagnostic(unionHead ++ "_ = @unionInit(U, \"bad\", 1); }", "root.zig:4:23" ++ message);
+    try expectUnionDiagnostic(unionHead ++ "const v = U{ .a = 1 }; _ = v.bad; }", "root.zig:4:34" ++ message);
+}
+
+test "inactive union reads, calls and addresses point to the field access" {
+    const head = unionHead ++ "const v = U{ .a = 1 }; _ = ";
+    const message = ": error: access of union field 'b' while field 'a' is active\n" ++ unionNote;
+    try expectUnionDiagnostic(head ++ "v.b; }", "root.zig:4:33" ++ message);
+    try expectUnionDiagnostic(head ++ "v.b(); }", "root.zig:4:33" ++ message);
+    try expectUnionDiagnostic(head ++ "&v.b; }", "root.zig:4:34" ++ message);
+}
+
+test "discarded union addresses check the active field without loading a slice" {
+    try expectUnionDiagnostic(
+        \\const U = union(enum) { a: []const u8, b: []const u8 };
+        \\export fn start() void {
+        \\    const v = U{ .a = "hello" };
+        \\    _ = &v.a;
+        \\    _ = &v.b;
+        \\}
+    , "root.zig:5:11: error: access of union field 'b' while field 'a' is active\n" ++ unionNote);
+}
+
+test "comptime union diagnostics use the tag at the failing read" {
+    try expectUnionDiagnostic(
+        \\const U = union { a: u8, b: u8 };
+        \\comptime {
+        \\    var u: U = .{ .b = 7 };
+        \\    u = .{ .a = 1 };
+        \\    const v = u.b;
+        \\    _ = &u;
+        \\    _ = v;
+        \\}
+    , "root.zig:5:16: error: access of union field 'b' while field 'a' is active\n" ++ unionNote);
+    try expectUnionDiagnostic(
+        \\const U = union(enum(i8)) { a: u8 = 42, b: u8 = -7 };
+        \\fn run() u8 { var u: U = .{ .a = 3 }; u = .{ .b = 7 }; return u.a; }
+        \\export fn entry() u8 { return comptime run(); }
+    , "root.zig:2:64: error: access of union field 'a' while field 'b' is active\n" ++ unionNote ++ "root.zig:3:43: note: called at comptime here\n");
+    const head =
+        \\const U = union(enum(i8)) { a: u8 = 42, b: u8 = -7 };
+        \\fn run() u8 { var u: U = .{ .a = 3 }; const p = &u; u = .{ .b = 7 }; return p.
+    ;
+    const tail = "; }\nexport fn entry() u8 { return comptime run(); }";
+    try expectUnionDiagnostic(head ++ "a" ++ tail, "root.zig:2:78: error: access of union field 'a' while field 'b' is active\n" ++ unionNote ++ "root.zig:3:43: note: called at comptime here\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "b" ++ tail, "entry", 7);
+}
+
 test "reflected field declarations retain their type in a generic call" {
     var s = Session.init(gpa);
     defer s.deinit();

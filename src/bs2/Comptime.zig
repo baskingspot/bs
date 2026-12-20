@@ -428,6 +428,9 @@ pub const Outputs = struct {
 };
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
+const Node = @import("frontend").Ast.Node.Index;
+const Request = union(enum) { expression: Node, record: Initializer };
+const Requirement = struct { owner: *const Files.Decl, node: Node };
 
 // Large explicit branch quotas often mean more distinct calls to lower.
 // Only grant the increase once, even across speculative quota restores.
@@ -508,20 +511,20 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
         ctx.snapshots.shrinkRetainingCapacity(snapshots);
     }
     const wrapper = try graph.bind(s, body);
-    const run = try execute(a, &graph, s, wrapper);
+    const run = try execute(a, &graph, s, wrapper, null);
     // Keep the active quota on failure for the diagnostic.
     ctx.quota = quota;
     ctx.branches_left = left;
     return run.bits;
 }
 
-pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, initializer: ?Initializer) anyerror!Value {
+pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == ctx.active_receivers.len) return error.DepthExceeded;
     // Only file constants have one value across all invocations. A local
     // initializer may legitimately run again with different arguments.
-    const receiver = if (initializer != null and !initializer.?.local)
+    const receiver = if (request == .record and !request.record.local)
         &owner.file.program.zir.instructions.items(.data)[@backingInt(root)]
     else
         null;
@@ -547,12 +550,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         f.* = saved.?;
     };
     var graph: Graph = .{ .arena = a, .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
-    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
-    const run = try execute(a, &graph, parent, wrapper);
+    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .request = request } });
+    const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression else owner.decl.src_node });
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
 
-fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Definition) anyerror!struct { bits: u64, slots: []const u64 } {
+fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Definition, requirement: ?Requirement) anyerror!struct { bits: u64, slots: []const u64 } {
     const ctx = parent.evaluation;
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
@@ -570,15 +573,24 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
         if (err == error.ReachedUnreachable) {
             if (graph.failures.get(&frame.body.blocks[frame.block])) |failure| {
                 var diagnostic = failure.diagnostic;
-                diagnostic.reason = .{ .lowering = switch (failure.message) {
+                const message: ?[]const u8 = switch (failure.message) {
+                    .reached, .assembly => null,
+                    .union_access => |access| blk: {
+                        try access.report(parent, &diagnostic, slots[access.tag]);
+                        break :blk null;
+                    },
                     .literal => diagnostic.reason.lowering,
                     .invalid_type => return error.TypeMismatch,
                     .computed => "reached @compileError (computed message unsupported)",
                     .capture => |capture| capture.names.names.keys()[slots[capture.ref] - 1],
                     .bytes => |bytes| try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len),
-                } };
+                };
                 parent.diagnostic = diagnostic;
-                return error.ComptimeError;
+                if (message) |text| {
+                    parent.diagnostic.?.reason = .{ .lowering = text };
+                    return error.ComptimeError;
+                }
+                try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], if (failure.message == .assembly) requirement else null);
             }
         }
         return err;
@@ -592,12 +604,24 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 break :blk index;
             } else try caller.target(call.site);
             const decl = graph.decls.values()[target];
-            if (decl.decl.linkage == .@"extern") return error.ComptimeExtern;
+            if (decl.decl.linkage == .@"extern") {
+                if (graph.call_sites.get(&caller.body.values[call.site])) |site| {
+                    parent.diagnostic = Sema.sourceDiagnostic(site.file, site.file.program.tree.nodeToSpan(site.node), .{ .lowering = "comptime call of extern function" });
+                    try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
+                }
+                return error.ComptimeExtern;
+            }
             const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = call.arguments });
             if (!slot.found_existing) {
                 // The machine reuses its argument staging area on resume.
                 slot.key_ptr.words = try a.dupe(u64, call.arguments);
-                slot.value_ptr.* = try graph.lower(parent, decl, .{ .arguments = call.arguments });
+                slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = call.arguments }) catch |err| {
+                    // A known tag or a nested evaluation can fail while
+                    // lowering the callee, before its frame exists.
+                    if (err == error.ReachedUnreachable or err == error.ComptimeExtern or err == error.InactiveUnionField)
+                        try graph.callNotes(parent, machine.frames[0..machine.depth], null);
+                    return err;
+                };
             }
             const def = slot.value_ptr.*;
             // Keep room for the next suspension's staged arguments. No
@@ -735,7 +759,7 @@ const Graph = struct {
         }
     };
     const Input = union(enum) {
-        wrapper: struct { root: Inst.Index, initializer: ?Initializer },
+        wrapper: struct { root: Inst.Index, request: Request },
         arguments: []const u64,
     };
 
@@ -747,6 +771,7 @@ const Graph = struct {
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
+    call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
     mem: memory.Memory = .init(&.{}),
     seals: memory.Memory.Seals,
     error_strings: ?u64 = null,
@@ -808,6 +833,25 @@ const Graph = struct {
         return binding;
     }
 
+    // Only suspended frames are callers. The innermost evaluation owns the
+    // reason; unwinding an enclosing graph adds only ordinary call notes.
+    fn callNotes(g: *const Graph, parent: *Sema, callers: []const ir.Frame, requirement: ?Requirement) !void {
+        if (parent.diagnostic == null) return;
+        const d = &parent.diagnostic.?;
+        const notes = try parent.evaluation.scratch.alloc(@import("diagnostic").Diagnostic.Note, d.notes.len + callers.len);
+        @memcpy(notes[0..d.notes.len], d.notes);
+        var count = d.notes.len;
+        const message = if (requirement == null) "called at comptime here" else "called at comptime from here";
+        var it = std.mem.reverseIterator(callers);
+        while (it.next()) |frame| {
+            const site = g.call_sites.get(&frame.body.values[frame.next.? - 1]) orelse continue;
+            notes[count] = Sema.sourceNote(d, site.file, site.file.program.tree.nodeToSpan(site.node), message);
+            count += 1;
+        }
+        d.notes = notes[0..count];
+        if (requirement) |r| try parent.comptimeReason(r.owner.*, r.node);
+    }
+
     fn functionIndex(g: *Graph, decl: Files.Decl) !ir.Ref {
         const slot = try g.decls.getOrPut(g.arena, decl.symbol);
         if (!slot.found_existing) slot.value_ptr.* = decl;
@@ -820,8 +864,8 @@ const Graph = struct {
         try ctx.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
-            .wrapper => |w| if (w.initializer) |init_record|
-                sema.wrapRecord(parent, w.root, init_record, &g.outputs)
+            .wrapper => |w| if (w.request == .record)
+                sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
             else
                 sema.wrapComptime(parent, w.root, &g.outputs),
             .arguments => |words| sema.analyze(words),
@@ -871,6 +915,7 @@ const Graph = struct {
             const kind = binding.dependency.kind;
             if (v.kind == .call) {
                 assert(kind == .call);
+                if (binding.comptime_site) |site| try g.call_sites.put(a, &body.values[i], site);
                 try calls.append(a, .{ .site = @intCast(i), .function = try g.functionIndex(decl) });
             } else {
                 assert(v.kind.data == cursor);

@@ -526,7 +526,7 @@ const GlobalWriter = struct {
 
     fn evaluateRecord(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, i: Inst.Index, expected: ?*const Program.Record) !void {
         const sema = w.sema orelse return error.UnsupportedDeclaration;
-        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .ty = expected, .local = false });
+        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = expected, .local = false } });
         const record = value.result.record;
         if (!record.ty.sameType(child)) return error.TypeMismatch;
         for (record.words.items) |word| {

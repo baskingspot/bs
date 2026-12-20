@@ -246,6 +246,59 @@ test "scalar operations blame the undefined use even for shared references" {
     , "start", 7);
 }
 
+test "comptime traps diagnose the reached instruction and its caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "@trap()", "@breakpoint()", "unreachable", "asm volatile (\"nop\")" }, .{
+        "encountered @trap at comptime",
+        "encountered @breakpoint at comptime",
+        "reached unreachable code",
+        "unable to evaluate comptime expression",
+    }, 0..) |op, message, i| {
+        const head = "fn run(ok: bool) void { if (ok) " ++ op ++ "; }\nexport fn start() u8 { comptime run(";
+        const tail = "); return 7; }";
+        try tests.checkSource(&s, head ++ "false" ++ tail, "start", 7);
+        try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "true" ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(message, d.reason.lowering);
+        try testing.expectEqual(1, d.location.line);
+        try testing.expectEqual(33, d.location.column);
+        try testing.expectEqual(if (i == 3) 2 else 1, d.notes.len);
+        try testing.expectEqual(2, d.notes[0].location.line);
+        try testing.expectEqual(36, d.notes[0].location.column);
+        try testing.expectEqualStrings(if (i == 3) "called at comptime from here" else "called at comptime here", d.notes[0].message);
+        if (i == 3) try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", d.notes[1].message);
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.ReachedUnreachable, s.supply("export fn start() void { comptime " ++ op ++ "; }"));
+        try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(35, s.diagnostic.?.location.column);
+        const guard = "fn flag() bool { return ";
+        const body = "; } export fn start() u8 { comptime { if (flag()) " ++ op ++ "; } return 9; }";
+        try tests.checkSource(&s, guard ++ "false" ++ body, "start", 9);
+        try testing.expectError(error.ReachedUnreachable, s.begin(guard ++ "true" ++ body, "start"));
+        try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
+    }
+}
+
+test "only executing an assembly expression at comptime fails" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn flag() bool { return ";
+    const body =
+        \\; }
+        \\fn get() u8 {
+        \\    const x: u8 = if (flag()) asm volatile ("mov $42, %[dst]" : [dst] "=r" (-> u8)) else 7;
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return
+    ;
+    try tests.checkSource(&s, head ++ "false" ++ body ++ " comptime get(); }", "start", 7);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "true" ++ body ++ " comptime get(); }", "start"));
+    try testing.expectEqual(3, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, head ++ "true" ++ body ++ " get(); }", "start", 42);
+}
+
 test "comptime reports the undefined operand at its use, not its storage" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2646,6 +2699,41 @@ test "changing a comptime argument stops demanding a broken transitive body" {
     try testing.expectEqual(null, try s.next(worker.allocator()));
 }
 
+test "an extern call diagnoses the executed call and the enclosing comptime requirement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "extern fn count() usize;\n";
+    const tail = "\nexport fn start() usize { return result; }";
+    try testing.expectError(error.ComptimeExtern, s.begin(head ++ "const result = count();" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(21, d.location.column);
+    try testing.expect(d.reason == .lowering);
+    try testing.expectEqualStrings("comptime call of extern function", d.reason.lowering);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqual(21, d.notes[0].location.column);
+    try testing.expectEqualStrings("initializer of container-level variable must be comptime-known", d.notes[0].message);
+    try s.begin(head ++ "export fn start() usize { return count(); }", "start");
+    try testing.expectEqual(1, s.state.building.units.get("start").?.relocations.len);
+}
+
+test "a nested extern failure keeps only the innermost comptime reason across files" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeExtern, s.beginFiles(&.{
+        .{ .path = "root.zig", .bytes = "export fn start() usize { return comptime @import(\"lib.zig\").run(); }" },
+        .{ .path = "lib.zig", .bytes = "extern fn count() usize;\npub fn run() usize { return comptime count(); }" },
+    }, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("lib.zig", d.file);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqual(null, d.notes[0].file);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", d.notes[0].message);
+    try testing.expectEqualStrings("root.zig", d.notes[1].file.?);
+    try testing.expectEqualStrings("called at comptime here", d.notes[1].message);
+}
+
 test "an extern reached through a computed branch fails only when executed" {
     const source =
         \\extern fn outside() u8;
@@ -2656,6 +2744,14 @@ test "an extern reached through a computed branch fails only when executed" {
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.ComptimeExtern, s.begin(source ++ "export fn main() u8 { return comptime choose(7); }", "main"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(3, d.location.line);
+    try testing.expectEqual(69, d.location.column);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqual(45, d.notes[0].location.column);
+    try testing.expectEqualStrings("called at comptime from here", d.notes[0].message);
+    try testing.expectEqual(30, d.notes[1].location.column);
+    try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", d.notes[1].message);
     try s.begin(source ++ "export fn main() u8 { return comptime choose(41); }", "main");
     try testing.expectEqual(0, s.state.building.units.get("main").?.relocations.len);
 }
