@@ -14283,17 +14283,21 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
     return .{ .scalar = if (init_value.ty) |ty| try s.coerceScalarType(value, ty) else value };
 }
 
+fn scalarFromBits(scalar: Program.Scalar, bits: u64) !ScalarValue {
+    return switch (scalar) {
+        .integer => |ty| .{ .integer = .{ .number = decode(ty, bits), .ty = ty } },
+        .boolean => .{ .boolean = bits != 0 },
+        .float => |width| .{ .float = .{ .width = width, .bits = bits } },
+        .void_value, .optional, .optional_context => error.UnsupportedExpression,
+    };
+}
+
 fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
     return switch (evaluated.result) {
         .optional_type => return error.UnsupportedExpression,
         .float_literal => |x| .literal(x),
         .literal => |n| if (n == .small) .{ .integer = .{ .number = n.small, .ty = null } } else return error.UnsupportedExpression,
-        .word => |word| if (word != .scalar) return error.UnsupportedExpression else switch (word.scalar) {
-            .integer => |ty| .{ .integer = .{ .number = decode(ty, evaluated.bits), .ty = ty } },
-            .boolean => .{ .boolean = evaluated.bits != 0 },
-            .float => |width| .{ .float = .{ .width = width, .bits = evaluated.bits } },
-            .void_value, .optional, .optional_context => return error.UnsupportedExpression,
-        },
+        .word => |word| if (word != .scalar) return error.UnsupportedExpression else try scalarFromBits(word.scalar, evaluated.bits),
         .type_value => |ty| .{ .type_value = ty },
         .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .labels, .field_types, .aggregate, .array, .records, .enum_slice, .table_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
@@ -22754,8 +22758,12 @@ pub const NamedParams = struct {
     fn parameterTuple(params: *NamedParams, site: Inst.Index, baseline: Ast.Node.Index, schema: []const TupleField) !*const Program.Record {
         const s = params.sema;
         const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
+        var has_fixed = false;
         for (fields, schema, 0..) |*field, item, index| {
-            if (item.fixed != null) return error.UnsupportedSignature;
+            if (item.fixed) |fixed| {
+                if (fixed != .bits or (item.ty != .ref and item.ty != .small)) return error.UnsupportedSignature;
+                has_fixed = true;
+            }
             const ty: Program.Record.FieldType = if (try s.tupleUnion(item.ty)) |u| blk: {
                 const tagged = (try s.unionSliceElement(u)).union_storage.tagged orelse return error.UnsupportedSignature;
                 // The erased tuple carries no per-variant borrow information.
@@ -22777,10 +22785,12 @@ pub const NamedParams = struct {
                 if (ptr.sentinel != 0 or ptr.child != byte or ptr.attrs.alignment != null) return error.UnsupportedSignature;
                 break :blk .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
             } else .{ .scalar = try item.ty.scalar() };
-            field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+            field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = item.fixed != null, .empty_slice_default = false };
         }
         const shape = try s.fieldLayout(schema, .tuple);
-        return params.file.program.resolvedTuple(s.symbols, site, baseline, fields, shape.offsets, shape.layout);
+        const record = try params.file.program.resolvedTuple(s.symbols, site, baseline, fields, shape.offsets, shape.layout);
+        if (has_fixed) record.tuple_schema = try s.symbols.dupe(TupleField, schema);
+        return record;
     }
 
     pub fn computedField(params: *NamedParams, call: Program.generic.Call) anyerror!Program.Record.FieldType {
@@ -46853,7 +46863,9 @@ fn scalarDefault(s: *Sema, read: DefaultField) !ScalarValue {
 }
 
 fn fixedScalar(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !ScalarValue {
-    return s.scalarDefault(.{ .layout = try s.observeRecord(record), .index = @intCast(try record.fieldIndex(field.name)), .overridden = false });
+    const index = try record.fieldIndex(field.name);
+    if (record.tuple_schema) |schema| return scalarFromBits(field.ty.scalar, @intCast(schema[index].fixed.?.bits));
+    return s.scalarDefault(.{ .layout = try s.observeRecord(record), .index = @intCast(index), .overridden = false });
 }
 
 // Compare logical components, never bytes: record literals may list members
@@ -58724,6 +58736,17 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const dest = try s.packedTarget(store.lhs, 0) orelse return error.TypeMismatch;
         return dest.store(s, store.rhs, null);
     };
+    if (store.lhs.toIndex()) |i| if (p.tag(i) == .field_ptr_named) {
+        const named = try p.namedField(i);
+        if (s.addressLocal(s.pointerBase(named.object))) |obj| if (obj == .tuple_storage) {
+            const t = obj.tuple_storage;
+            const field = t.fields[try TupleStorage.member(obj, try s.stringArgument(named.name.toRef(), 0))];
+            if (field.fixed != null) {
+                if (t.read_only) return error.TypeMismatch;
+                return s.checkTupleField(field, try s.tupleOperand(field.ty, store.rhs, 0));
+            }
+        };
+    };
     if (try s.fixedTarget(store.lhs)) |dest| return s.checkFixed(dest.record, dest.field, store.rhs, null, 0);
     if (s.elementTarget(store.lhs)) |target| {
         if (try s.fixedTarget(target.lhs)) |dest| {
@@ -60474,7 +60497,7 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
                 value.* = try s.recordField(record, field, ref, ref);
                 if (field.ty == .record) value.* = try s.recordCopy(value.record);
             }
-            return s.bindConst(ref, .{ .tuple = .{ .values = values, .fields = try s.inferredTupleFields(values) } });
+            return s.bindConst(ref, .{ .tuple = .{ .values = values, .fields = record.ty.tuple_schema orelse try s.inferredTupleFields(values) } });
         }
         return s.bindConst(ref, if (call.binding == null) try s.recordCopy(record) else .{ .record = record });
     }
@@ -66247,7 +66270,21 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
             try s.beginElse(edge.runtime);
             if (fallback == branch_ast.ast.then_expr) try split.bindSuccess(s);
             const other_flag = if (flag != null) try s.coerce(.{ .literal = 1 }, byte) else null;
-            const right = try s.lowerArm(block, .{ .node = fallback }, other, ty, depth, null) orelse return unsupported;
+            const right = try s.lowerArm(block, .{ .node = fallback }, other, ty, depth, null) orelse {
+                // Comptime selection can expose a return behind a synthetic void break.
+                if (label != null or s.inline_transfer != null) return unsupported;
+                if (s.inline_result) |value| {
+                    s.inline_result = null;
+                    var plan = try assignment_join.plan(s.variables, left, s.variables);
+                    const pair = try s.mergeReturns(edge.runtime, yes, try s.endArm(operand), &plan, a, .{ other_flag.?, value });
+                    try s.resumeGuardedReturn(pair[0], pair[1]);
+                } else {
+                    if (flag != null) return unsupported;
+                    try s.resumeJump(yes);
+                    for (s.variables.keys(), s.variables.values()) |key, *v| v.* = left.get(key).?;
+                }
+                return false;
+            };
             if (label) |l| if (decision != null or l.crosses(edge.runtime)) {
                 if (guarded or before != s.early_returns.items.len) return unsupported;
                 const rhs = try l.decision(s, edge.runtime, right);

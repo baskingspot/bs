@@ -5114,6 +5114,67 @@ test "generic fallible results use the bound tuple layout" {
     , "start", 42);
 }
 
+test "fallible tuple results preserve and check reflected comptime defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const make =
+        \\fn fill(out: anytype, x: u8) void {
+        \\    const info = @typeInfo(@TypeOf(out.*)).@"struct";
+        \\    out[0] = x;
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1])) |default| {
+        \\        @field(out.*, info.field_names[1]) = default;
+        \\    }
+        \\}
+        \\fn make(T: type, x: u8) error{Bad}!T {
+        \\    var value: T = undefined;
+        \\    fill(&value, x);
+        \\    return value;
+        \\}
+    ;
+    try tests.checkSource(&s, make ++
+        \\export fn start() u8 {
+        \\    const a = make(struct { u8, comptime u8 = 7 }, 20) catch return 1;
+        \\    const b = make(struct { u8, comptime u8 = 15 }, a[0]) catch return 2;
+        \\    if (!@typeInfo(@TypeOf(b)).@"struct".field_attrs[1].@"comptime") return 3;
+        \\    return a[1] + b[0] + b[1];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.NarrowingReturn, s.compile(make ++
+        \\export fn start() u8 {
+        \\    const a = make(struct { u4, comptime u8 = 7 }, 20) catch return 1;
+        \\    return a[1];
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn set(out: anytype) void { @field(out.*, "1") = 8; }
+        \\export fn start() u8 {
+        \\    var a: struct { u8, comptime u8 = 7 } = undefined;
+        \\    set(&a);
+        \\    return a[1];
+        \\}
+    , "start"));
+}
+
+test "comptime selection in the second runtime arm leaves only the first arm live" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "", "inline " }) |prefix| {
+        try tests.checkSource(&s, prefix ++
+            \\fn choose(x: u8, comptime stop: bool) error{Bad}!u8 {
+            \\    var y: u8 = 1;
+            \\    if (x > 5) {
+            \\        y = x + 7;
+            \\    } else {
+            \\        if (stop) return error.Bad;
+            \\    }
+            \\    return y;
+            \\}
+            \\fn call(x: u8) u8 { return choose(x, true) catch 3; }
+            \\export fn start() u8 { return call(32) + call(4); }
+        , "start", 42);
+    }
+}
+
 test "a local result record captures the inline iteration's slice type" {
     var s = Session.init(gpa);
     defer s.deinit();
