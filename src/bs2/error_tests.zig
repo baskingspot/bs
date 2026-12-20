@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tagged field switch initializes a fallible record through the return pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Size = union(enum) { full, limit: usize };
+        \\const Options = struct { size: Size };
+        \\const View = struct { bytes: []u8, count: usize };
+        \\fn view(opts: *Options, bytes: []u8) error{Empty}!View {
+        \\    return switch (opts.size) {
+        \\        .full => .{ .bytes = bytes, .count = bytes.len },
+        \\        .limit => |n| .{ .bytes = bytes, .count = n },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [3]u8{ 9, 17, 25 };
+        \\    var opts: Options = .{ .size = .{ .limit = 2 } };
+        \\    const a = view(&opts, &data) catch return 1;
+        \\    opts.size = .full;
+        \\    const b = view(&opts, &data) catch return 2;
+        \\    return a.bytes[a.count - 1] + b.bytes[b.count - 1];
+        \\}
+    , "start", 42);
+}
+
 test "a sibling constant catches a fallible record constructor before passing the payload" {
     var s = Session.init(gpa);
     defer s.deinit();

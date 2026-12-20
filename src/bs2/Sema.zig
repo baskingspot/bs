@@ -9740,9 +9740,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             try s.switchExit(inst, arm, result, node, depth, last);
                             return true;
                         }
-                        const key, const sw = try s.decodeSwitch(inst, depth, .returns);
-                        try s.returnSwitch(inst, key, sw, result, node, depth, last, null);
-                        return true;
+                        return s.runtimeStatementSwitch(inst, node, result, depth, .returns, last);
                     }
                 }
                 if (p.tag(inst) == .loop) if (ForField.destination(s, node, inst)) |dest| {
@@ -71640,8 +71638,8 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
             if (last == 0 or arm.body[last - 1] != nested) return error.UnsupportedBody;
             const expr = try switch_cases.statement(arm.index, p.tree, node);
             if (p.tag(nested) == .switch_block) {
-                const key, const sw = try s.decodeSwitch(nested, depth + 1, .returns);
-                return s.returnSwitch(nested, key, sw, result, expr, depth + 1, ret, null);
+                if (!try s.runtimeStatementSwitch(nested, expr, result, depth + 1, .returns, ret)) return error.UnsupportedBody;
+                return;
             }
             if (p.tag(nested) != .block) return error.UnsupportedBody;
             const stmts = p.tree.blockStatements(&buf, expr) orelse return error.UnsupportedBody;
@@ -71810,7 +71808,7 @@ fn returnSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection, result:
     return s.returnArm(sel.body, result, node, depth);
 }
 
-fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
+fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32, ret: ?Inst.Index) !void {
     const zir = s.file.program.zir;
     const block = zir.getSwitchBlock(i);
     const tag, const arms, _ = try s.taggedArms(i, obj, depth);
@@ -71833,7 +71831,10 @@ fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Resul
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
             try s.locals.put(s.arena, capture.toRef(), try s.variantPayload(obj, arm.field, capture.toRef()));
         }
-        try s.returnSelection(i, sel, result, node, depth + 1);
+        if (ret) |load| {
+            const prong = switch_cases.Arm.init(sel.body, .void_value, sel.index);
+            try s.switchExit(i, prong, result, node, depth, load);
+        } else try s.returnSelection(i, sel, result, node, depth + 1);
         if (split) |guard| try s.afterGuard(guard);
     }
     return s.joinReturns(pending);
@@ -71998,7 +71999,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (p.tag(i) == .switch_block and result == .scalar) {
                 // An expanded union parameter can still have a runtime tag.
                 if (s.locals.get(p.zir.getSwitchBlock(i).main_operand)) |obj| {
-                    if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth);
+                    if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth, null);
                 }
             }
             if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
@@ -72010,7 +72011,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 // each prong, joining only the packed results when inlined.
                 const block = p.zir.getSwitchBlock(i);
                 const operand = try s.infer(block.main_operand, depth + 1, null);
-                if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth);
+                if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth, null);
                 if (operand == .union_slot and switch_cases.hasCapture(block)) {
                     const key, const sw, const captured = try s.unionSwitch(i, operand.union_slot, depth);
                     return s.returnSwitch(i, key, sw, result, node, depth, null, captured);
@@ -98609,7 +98610,7 @@ fn bindSwitchSnapshot(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock, input:
     return ref;
 }
 
-fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode, tail: ?Inst.Index) !bool {
+fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode, tail: ?Inst.Index) anyerror!bool {
     var temporary: ?Inst.Ref = null;
     defer if (temporary) |ref| assert(s.locals.swapRemove(ref));
     const key, const sw = if (try s.switchPointee(i)) |slot| try s.pointeeSwitch(i, depth, mode, slot) else blk: {
@@ -98627,13 +98628,18 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
             }
             return err;
         };
-        if (input == .tagged_field) return s.taggedStatement(i, input, result, node, depth);
+        if (input == .tagged_field) {
+            // A result-location switch must close each prong's stores before joining.
+            if (tail) |ret| if (s.file.program.tag(ret) == .ret_load) {
+                try s.returnTaggedSwitch(i, input, result, node, depth, ret);
+                return true;
+            };
+            return s.taggedStatement(i, input, result, node, depth);
+        }
         temporary = try s.bindSwitchSnapshot(block, input);
         if (temporary != null and tail == null) return s.dispatchUnion(i, node, input.union_slot, depth);
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
-    // Tagged fields join their live prongs above and reach the tail once.
-    // Scalar dispatch can instead close each prong against the return.
     if (tail) |ret| {
         try s.returnSwitch(i, key, sw, result, node, depth, ret, null);
         return true;
