@@ -2041,6 +2041,8 @@ const String = union(enum) {
     }
 };
 
+pub const FactoryConstants = std.StringHashMapUnmanaged(ScalarValue);
+
 const ScalarValue = union(enum) {
     info_type,
     info_tag,
@@ -2279,6 +2281,7 @@ bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
+factory_constants: ?*FactoryConstants = null,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput),
 incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
 factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
@@ -11768,12 +11771,21 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                         .{ .owner = bound.owner orelse return error.UnsupportedExpression, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(bound.owner.?) }), .factory = null, .source = null };
                     break :member .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
                 };
+                // Each argument tuple gets its own lowered body, but the
+                // factory's constants spend quota once across those bodies.
+                const key = if (s.factory_constants != null and owner.enclosing != null and owner.enclosing.?.factory != null)
+                    try owner.enclosing.?.memberSymbol(s.arena, p.zir.nullTerminatedString(bound.decl.name))
+                else
+                    null;
+                if (key) |name| if (s.factory_constants.?.get(name)) |cached| break :blk cached;
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
                 const evaluated = s.evaluate(owner, root, node) catch |err| switch (err) {
                     error.UnsupportedBody => return error.UnsupportedExpression,
                     else => return err,
                 };
-                break :blk try evaluatedScalar(evaluated);
+                const scalar = try evaluatedScalar(evaluated);
+                if (key) |name| try s.factory_constants.?.put(s.arena, name, scalar);
+                break :blk scalar;
             }
         }
         break :blk try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);

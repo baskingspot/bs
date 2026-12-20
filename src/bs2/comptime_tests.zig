@@ -2543,6 +2543,36 @@ test "array initialization publishes one complete table and charges each back ed
     }
 }
 
+test "factory array calls share a computed sibling type across argument values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn width(n: u16) u16 {
+        \\    var i: u16 = 0;
+        \\    while (i <
+    ;
+    const tail =
+        \\) i += 1;
+        \\    return n;
+        \\}
+        \\fn Table(comptime bits: u16) type {
+        \\    return struct {
+        \\        const Entry = @Int(.unsigned, width(bits));
+        \\        fn get(i: usize) Entry { return @intCast(i + 17); }
+        \\        const items: [16]Entry = make: {
+        \\            var a: [16]Entry = undefined;
+        \\            for (&a, 0..) |*v, i| v.* = get(i);
+        \\            break :make a;
+        \\        };
+        \\        fn last() u8 { return @intCast(items[15]); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(9).last(); }
+    ;
+    try tests.checkSource(&s, head ++ " 100" ++ tail, "start", 32);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ " 1100" ++ tail, "start"));
+}
+
 test "comptime calls narrow each actual return without relaxing runtime returns" {
     var s = Session.init(gpa);
     defer s.deinit();

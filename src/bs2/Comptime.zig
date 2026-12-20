@@ -822,6 +822,7 @@ const Graph = struct {
     stores_descriptor: bool = false,
     // @extern function addresses have a symbol but no Zig declaration.
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
+    factory_constants: Sema.FactoryConstants = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
@@ -945,6 +946,7 @@ const Graph = struct {
         const ctx = parent.evaluation;
         try ctx.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
+        sema.factory_constants = &g.factory_constants;
         const body = (switch (request) {
             .wrapper => |w| if (w.request == .record)
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
