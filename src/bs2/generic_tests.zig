@@ -25,7 +25,10 @@ test "a method on a defaulted factory field borrows its enum argument" {
         \\    return Impl(K, V, Context(K));
         \\}
         \\fn Context(comptime K: type) type {
-        \\    return struct { pub fn code(_: @This(), k: K) u8 { return @intFromEnum(k); } };
+        \\    return struct { pub const code = makeCode(K, @This()); };
+        \\}
+        \\fn makeCode(comptime K: type, comptime C: type) fn(C, K) u8 {
+        \\    return struct { fn code(_: C, k: K) u8 { return @intFromEnum(k); } }.code;
         \\}
         \\fn Impl(comptime K: type, comptime V: type, comptime C: type) type {
         \\    return struct {
@@ -38,6 +41,22 @@ test "a method on a defaulted factory field borrows its enum argument" {
         \\}
         },
     }, "start", 42);
+}
+
+test "a returned callback cannot substitute a different enum with the same tags" {
+    const prefix =
+        \\const A = enum(u8) { x = 42, y = 4 };
+        \\const B = enum(u8) { x = 42, y = 4 };
+        \\fn Context(comptime K: type) type { return struct { pub const code = makeCode(K, @This()); }; }
+        \\export fn start() u8 { const ctx = Context(A){}; return ctx.code(.x); }
+        \\fn makeCode(comptime K: type, comptime C: type) fn(C, K) u8 {
+        \\    return struct { fn code(_: C, k:
+    ;
+    const suffix = ") u8 { return @intFromEnum(k); } }.code; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "K" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "B" ++ suffix, "start"));
 }
 
 test "a nested parameter copy preserves defaulted factory fields" {

@@ -4588,12 +4588,25 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
                 return error.UnsupportedSignature;
         }
     } else try p.factoryArguments(spec, args, file, s.arena, factory, s.files, reached) orelse return error.UnsupportedSignature;
-    for (args) |arg| if (arg != .record_type and arg != .type_arg and arg != .value_arg) return error.UnsupportedSignature;
-    try checkFactoryArgs(args);
+    for (args) |arg| {
+        if (arg == .inline_enum) continue;
+        if (arg != .record_type and arg != .type_arg and arg != .value_arg) return error.UnsupportedSignature;
+        try checkFactoryArgs(&.{arg});
+    }
     const method = try s.returnedMethod(file, target.file, spec, args);
     const sig = try Program.Signature.init(s.arena, args.len, undefined, args);
     var named: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
-    try sig.checkCallback(p, spec.result.prototype, &try s.declSignature(method), &named, method);
+    const actual = try s.namedDeclSignature(method);
+    if (actual.result_enum != null) return error.UnsupportedSignature;
+    const proto = spec.result.prototype;
+    try sig.checkCallback(p, proto, &actual.signature, &named, method);
+    if (borrowsEnum(args)) {
+        const info = p.zir.getFnInfo(proto.func);
+        for (info.param_body[0..actual.signature.count], 0..) |param, i| {
+            const ty = try proto.parameter(p.zir, param);
+            if (ty == .parameter and args[ty.parameter] == .inline_enum and actual.enums[i] != args[ty.parameter].inline_enum) return error.TypeMismatch;
+        }
+    }
     return method;
 }
 
@@ -62428,7 +62441,7 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
     const decl = file.declaration(index);
     if (spec.params.len != args.len or spec.wrapper != .plain or spec.result != .prototype) return error.UnsupportedSignature;
     for (spec.params, args) |param, arg| {
-        if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg or arg == .record_type)) return error.UnsupportedSignature;
+        if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg or arg == .record_type or arg == .inline_enum)) return error.UnsupportedSignature;
     }
     const info = p.zir.getFnInfo((try p.result(decl.decl.value_body.?)).toIndex().?);
     var body = info.body;
@@ -62453,7 +62466,11 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
     const ns = p.zir.getStructDecl(owner);
     const factory: Program.Factory = .init(.{ .file = index }, owner, info.param_body[0..args.len], args);
     for (0..ns.captures.len) |slot| _ = try factory.capture(p, @intCast(slot));
-    const scope = try s.factoryScope(file, factory);
+    const scope = if (borrowsEnum(args)) blk: {
+        const borrowed = try s.arena.create(Program.Factory);
+        borrowed.* = factory;
+        break :blk (try s.borrowedMethod(file, borrowed, owner)).factory.*;
+    } else try s.factoryScope(file, factory);
     const member = try names.findMember(&p.zir, scope.container().scope, ns.decls, method.name) orelse return error.UnknownFunction;
     return s.bindMethod(file, scope, member);
 }
@@ -62503,11 +62520,11 @@ fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
     return actual.signature;
 }
 
-fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.Signature, result_enum: ?*const Enum } {
+fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.Signature, result_enum: ?*const Enum, enums: @FieldType(NamedParams, "enums") } {
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
     var site: Program.generic.Site = .declaration;
     const actual = decl.file.program.resolveFunction(s.symbols, decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
-    return .{ .signature = actual.signature, .result_enum = named.result };
+    return .{ .signature = actual.signature, .result_enum = named.result, .enums = named.enums };
 }
 
 fn checkPrototypeArch(s: *Sema, file: *const Files.File, node: Ast.Node.Index) !void {
