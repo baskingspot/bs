@@ -18313,6 +18313,20 @@ const NamedParams = struct {
             if (decl.kind != .@"const" or decl.type_body != null or (e.source != null and e.factory == null)) break :factory;
             const body = decl.value_body orelse break :factory;
             const result = (try p.result(body)).toIndex() orelse break :factory;
+            if (e.factory) |outer| if (body.len == 3 and result == body[1] and p.tag(result) == .field_ptr_load) {
+                try p.checkDecl(decl);
+                const s = params.sema;
+                var walk: ScalarWalk = .specialization(params.file, outer);
+                const target = try s.nestedMember(params.file, result.toRef(), &walk, 0) orelse break :factory;
+                const child = &target.file.program;
+                const inst = namespace.container(&child.zir, target.decl) orelse break :factory;
+                if (child.data(inst).extended.opcode != .struct_decl) break :factory;
+                const scope = try s.factoryScope(target.file, target.factory);
+                var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = scope, .call = params.call };
+                const record = try scope.factory.?.memberRecord(s.symbols, child, child.zir.nullTerminatedString(target.decl.name), &resolver) orelse break :factory;
+                if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                return .{ .record = record };
+            };
             if (p.tag(result) != .call) break :factory;
             try p.checkDecl(decl);
             const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result.toRef(), &.{});

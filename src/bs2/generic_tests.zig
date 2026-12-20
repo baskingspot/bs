@@ -207,6 +207,31 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "fallible generic method projects a nested factory record through an alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = error{Bad};
+        \\fn Inner(comptime T: type) type {
+        \\    return struct { pub const Entry = struct { item: T }; };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        const Child = Inner(T);
+        \\        const Entry = Child.Entry;
+        \\        fn get(self: *@This(), extra: anytype) E!Entry { return .{ .item = self.value + extra }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var t: Table(u32) = .{ .value = 31 };
+        \\    const e = t.get(@as(u32, 11)) catch return 0;
+        \\    return e.item;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "factory method takes a pointer to a captured integer including a zero-bit payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
