@@ -4008,6 +4008,28 @@ test "for values save either break operand before cleanup and call else only on 
     };
 }
 
+test "a labeled break skips the guarded tail of a buffer scan" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(n: usize, mask: u8) u8 {
+        \\    const words = [_]u8{0, mask, 0};
+        \\    const found = done: {
+        \\        for (words[0..n]) |word| {
+        \\            if (word != 0) break :done true;
+        \\        }
+        \\        if (n == 0) break :done false;
+        \\        const next = words[n];
+        \\        break :done next == 3;
+        \\    };
+        \\    return @intFromBool(found);
+        \\}
+        \\export fn main() u8 {
+        \\    return scan(0, 3) + 2 * scan(1, 3) + 4 * scan(1, 4) + 8 * scan(3, 4);
+        \\}
+    , "main", 10);
+}
+
 test "terminal break supplies the value and only exhaustion returns from the function" {
     const body = " { if (i < skip) continue; break i; } else return n + 99;";
     inline for (.{

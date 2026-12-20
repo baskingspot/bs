@@ -8743,16 +8743,25 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try inner.forwardSlice(s);
                         continue;
                     };
-                    // A final loop can yield the label's value. Only exhaustion
-                    // reaches the trailing fallback or function return.
+                    // Only exhaustion reaches the rest of the label. A bare
+                    // fallback expression can join directly in LoopValue.
                     const last = body[body.len - 1];
-                    const returns = iteration.exhaustionReturn(p.tree, p.zir, s.baseline, target, last);
-                    if (count == statements.len and p.tag(block) == .loop and
+                    const tail = count != statements.len;
+                    const returns = if (tail) null else iteration.exhaustionReturn(p.tree, p.zir, s.baseline, target, last);
+                    const scan = if (p.tree.fullFor(stmt)) |loop| loop.ast.else_expr == .none and s.deferred.items.len == s.value_base else false;
+                    if (p.tag(block) == .loop and (!tail or scan) and
                         (returns != null or (p.tag(last) == .@"break" and try p.breakTarget(last) == target)))
                     {
-                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .allow_descriptor = returns != null };
+                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .allow_descriptor = tail or returns != null };
                         if (try s.lowerLoop(stmt, block, result, .{ .value = &value })) return true;
                         if (value.ty != null) {
+                            if (tail) {
+                                if (value.slice != null) return error.UnsupportedBody;
+                                const split = (try s.runtimeCompare(.eq, value.exhausted, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+                                const joined = try s.breakFallback(split, value.result(), null, statements[count..], body[index + 1 ..], result, depth);
+                                try s.bindConst(target.toRef(), joined);
+                                return true;
+                            }
                             if (returns) |node| {
                                 if (value.slice != null) return error.UnsupportedBody;
                                 const split = (try s.runtimeCompare(.neq, value.exhausted, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
@@ -83105,10 +83114,10 @@ fn guardedBreaks(s: *Sema, target: Inst.Index, guards: []const Ast.Node.Index, b
     return error.UnsupportedExpression;
 }
 
-fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, payload_var: ?Inst.Bin, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
+fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.Bin, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    const first = try s.infer(selected, depth + 1, null);
+    const first = if (@TypeOf(selected) == Local) selected else try s.infer(selected, depth + 1, null);
     var pointers: PointerPeers = .{};
     const slice = if (first == .sequence and !first.sequence.array) try pointers.arm(s, first) else null;
     const word = if (slice == null) try s.localWord(first) else undefined;
@@ -83138,7 +83147,13 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, payload_var: ?Inst
                 break :blk bits;
             };
         }
-        if (try s.statementsBeforeReturn(tail, body, result, depth + 1, null)) return error.UnsupportedBody;
+        if (try s.statementsBeforeReturn(tail, body, result, depth + 1, null)) {
+            if (slice != null) return error.UnsupportedBody;
+            const nested = s.locals.get(s.value_block.?.toRef()) orelse return error.UnsupportedBody;
+            const ty, const bits = try s.localWord(nested);
+            if (!std.meta.eql(ty, word[0])) return error.TypeMismatch;
+            break :blk bits;
+        }
         if (s.deferred.items.len != s.value_base) return error.UnsupportedBody;
         const fallback = try s.file.program.result(body);
         if (slice == null) break :blk try s.scalarValue(word[0], fallback, depth + 1);
