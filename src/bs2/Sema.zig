@@ -44946,6 +44946,8 @@ const PointerLayout = struct {
             }
             if (f.sibling_factory) |alias| return .{ .record = try alias.receiver(s, null) };
             if (f.specialization) |spec| return .{ .record = try spec.receiver(s) };
+            // Only borrowed methods expand before the default's scratch arguments expire.
+            if (f.default_factory) |child| if (borrowsScope(child.factory.?)) return .{ .record = child };
             return .{ .record = if (f.value == .record) f.value.record else f.factory orelse f.factory_alias orelse f.option_record orelse f.array_view orelse return null };
         }
     };
@@ -67132,6 +67134,9 @@ const ArgumentBinding = struct {
             const address = r.borrow != .none or r.writer == arg;
             if (address and r.field_alignment != null) return error.UnsupportedSignature;
             if (address and declared_inline) ctx.inline_only.* = true;
+            // A zero-sized context needs no snapshot. Keep its borrowed factory
+            // in the expansion rather than requesting a persistent type symbol.
+            if (!address and r.ty.layout.size == 0 and r.ty.factory != null and borrowsScope(r.ty.factory.?)) return named.inlineLocal(index, value);
             if (!address) op.inferred = .{ .record = r };
             return .{ .inferred_record = .{
                 .ty = try s.recordTypeArgument(r.ty) orelse if (address) return error.UnsupportedSignature else return .fixed,

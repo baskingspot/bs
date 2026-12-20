@@ -8,26 +8,58 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method on a defaulted factory field borrows its enum argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("cell.zig");
+        \\const Key = enum(u8) { x = 25, y = 4 };
+        \\const Inner = struct { map: lib.Cell(Key, u8) = .empty };
+        \\const Outer = struct { value: Inner };
+        \\fn check(arg: *Outer) u8 { return arg.value.map.get(.x); }
+        \\export fn start() u8 { var o: Outer = .{ .value = .{} }; return check(&o); }
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime K: type, comptime V: type) type {
+        \\    return Impl(K, V, Context(K));
+        \\}
+        \\fn Context(comptime K: type) type {
+        \\    return struct { pub fn code(_: @This(), k: K) u8 { return @intFromEnum(k); } };
+        \\}
+        \\fn Impl(comptime K: type, comptime V: type, comptime C: type) type {
+        \\    return struct {
+        \\        size: V = 17,
+        \\        pub const empty: @This() = .{};
+        \\        pub fn get(self: @This(), k: K) V { return self.read(k, undefined); }
+        \\        fn read(self: @This(), k: K, ctx: C) V { return self.adapt(k, ctx); }
+        \\        fn adapt(self: @This(), k: anytype, ctx: anytype) V { return self.size + ctx.code(k); }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a nested parameter copy preserves defaulted factory fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
-            \\const lib = @import("table.zig");
-            \\const Inner = struct { map: lib.Table(u32, u8) = .empty, count: u8 = 7 };
-            \\const Outer = struct { value: Inner };
-            \\fn check(arg: Inner) u8 {
-            \\    var o: Outer = .{ .value = arg };
-            \\    o.value.count += 3;
-            \\    const bytes: [*]const u8 = @ptrCast(&o);
-            \\    return o.value.count + arg.count + bytes[0] + bytes[4];
-            \\}
-            \\export fn start() u8 { return check(.{}); }
+        \\const lib = @import("table.zig");
+        \\const Inner = struct { map: lib.Table(u32, u8) = .empty, count: u8 = 7 };
+        \\const Outer = struct { value: Inner };
+        \\fn check(arg: Inner) u8 {
+        \\    var o: Outer = .{ .value = arg };
+        \\    o.value.count += 3;
+        \\    const bytes: [*]const u8 = @ptrCast(&o);
+        \\    return o.value.count + arg.count + bytes[0] + bytes[4];
+        \\}
+        \\export fn start() u8 { return check(.{}); }
         },
         .{ .path = "table.zig", .bytes =
-            \\pub fn Table(comptime T: type, comptime V: type) type {
-            \\    return struct { size: T = 19, other: V = 3, pub const empty: @This() = .{}; };
-            \\}
+        \\pub fn Table(comptime T: type, comptime V: type) type {
+        \\    return struct { size: T = 19, other: V = 3, pub const empty: @This() = .{}; };
+        \\}
         },
     }, "start", 39);
 }
