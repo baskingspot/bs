@@ -3901,11 +3901,11 @@ pub const Result = union(enum) {
         }
 
         pub fn writable(ty: OptionalSingle) bool {
-            return ty.passing.writableSingle() or ty.passing.isMutableMany();
+            return ty.passing.writableAddress();
         }
 
         pub fn tagged(ty: OptionalSingle) bool {
-            return ty.nested or ty.passing.acceptsZero();
+            return ty.passing.optionalTagged(ty.nested);
         }
 
         pub fn layout(ty: OptionalSingle) Layout {

@@ -26231,10 +26231,7 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
 
 fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
     if (src.nested != dest.nested) return error.TypeMismatch;
-    if (dest.passing.terminated() and !src.passing.terminated()) return error.TypeMismatch;
-    if (src.passing.isVolatile() and !dest.passing.isVolatile()) return error.TypeMismatch;
-    if (src.passing.isC() != dest.passing.isC()) return error.TypeMismatch;
-    if (src.tagged() != dest.tagged() or (dest.writable() and !src.writable())) return error.TypeMismatch;
+    try src.passing.checkOptionalQualifiers(dest.passing, src.nested);
     if (dest.child == .incomplete and dest.child.incomplete == null and dest.passing.isSingle()) {
         switch (src.child) {
             .address, .record_address, .const_indirect, .slice, .callback => return error.TypeMismatch,

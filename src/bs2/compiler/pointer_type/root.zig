@@ -45,13 +45,31 @@ pub const Passing = enum {
         return self.isC() or self.allowZero();
     }
 
+    pub fn writableAddress(self: Passing) bool {
+        return self.writableSingle() or self.isMutableMany();
+    }
+
+    pub fn optionalTagged(self: Passing, nested: bool) bool {
+        return nested or self.acceptsZero();
+    }
+
+    /// Both sides have the same optional depth. Reusing the stored address
+    /// requires the same null encoding, even when erasing the pointee.
+    pub fn checkOptionalQualifiers(src: Passing, dest: Passing, nested: bool) !void {
+        if (dest.terminated() and !src.terminated()) return error.TypeMismatch;
+        if (src.isVolatile() and !dest.isVolatile()) return error.TypeMismatch;
+        if (src.isC() != dest.isC()) return error.TypeMismatch;
+        if (src.optionalTagged(nested) != dest.optionalTagged(nested)) return error.TypeMismatch;
+        if (dest.writableAddress() and !src.writableAddress()) return error.TypeMismatch;
+    }
+
     pub fn addressPeer(x: Passing, y: Passing) !Passing {
         if (x.isC() or y.isC()) {
             const other = if (x.isC()) y else x;
             if (!other.isSingle() and !other.isMany()) return error.TypeMismatch;
             if (other.isVolatile()) return error.UnsupportedSignature;
             if (x == .c or y == .c) return .c;
-            return if (other.writableSingle() or other.isMutableMany()) .mutable_c else .c;
+            return if (other.writableAddress()) .mutable_c else .c;
         }
         if (x.isSingle() != y.isSingle()) return error.TypeMismatch;
         const mode: Passing = if (x.isSingle())
@@ -239,6 +257,36 @@ test "address peers preserve zero and const independently of order" {
     try testing.expectEqual(Passing.zero_read_only, try Passing.zero_writable.addressPeer(.read_only));
     try testing.expectEqual(Passing.zero_many, try Passing.zero_mutable_many.addressPeer(.many_z));
     try testing.expectError(error.TypeMismatch, Passing.zero_writable.addressPeer(.zero_many));
+}
+
+test "optional address views can add const or volatile and drop a sentinel" {
+    for ([_][2]Passing{
+        .{ .writable, .read_only },
+        .{ .writable, .volatile_writable },
+        .{ .volatile_writable, .volatile_read_only },
+        .{ .mutable_many_z, .mutable_many },
+        .{ .zero_mutable_many_z, .zero_many_z },
+        .{ .mutable_c, .c },
+    }) |pair| {
+        const src, const dest = pair;
+        try src.checkOptionalQualifiers(dest, false);
+        try testing.expectError(error.TypeMismatch, dest.checkOptionalQualifiers(src, false));
+    }
+    // Both have room for a present zero, but only one is a C pointer.
+    try testing.expectError(error.TypeMismatch, Passing.zero_many.checkOptionalQualifiers(.c, false));
+    try testing.expectError(error.TypeMismatch, Passing.c.checkOptionalQualifiers(.zero_many, false));
+}
+
+test "optional coercion cannot reinterpret the null tag" {
+    inline for (.{ *u8, *allowzero u8, [*]u8, [*]allowzero u8, @Pointer(.c, .{}, u8, null) }, .{
+        Passing.writable, Passing.zero_writable, Passing.mutable_many, Passing.zero_mutable_many, Passing.mutable_c,
+    }) |P, mode| {
+        try testing.expectEqual(@sizeOf(?P) > @sizeOf(P), mode.optionalTagged(false));
+        try testing.expectEqual(@sizeOf(??P) > @sizeOf(P), mode.optionalTagged(true));
+    }
+    try testing.expectError(error.TypeMismatch, Passing.writable.checkOptionalQualifiers(.zero_writable, false));
+    try testing.expectError(error.TypeMismatch, Passing.zero_writable.checkOptionalQualifiers(.writable, false));
+    try Passing.writable.checkOptionalQualifiers(.zero_writable, true);
 }
 
 test "only C pointers absorb null without an optional, even with allowzero" {
