@@ -264,6 +264,31 @@ test "a data address is independent of a published local but its contents may al
     }
 }
 
+test "a descriptor backed by an incoming field is independent of an unrelated stack escape" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    for ([_]ir.Ref{ 4, 1 }) |destination| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            slot, // scratch
+            slot, // descriptor
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = destination, .offset = 0, .value = 2 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 6 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 8);
+        var node: Frame.Node = .init(body, &.{});
+        node.loan_roots = &.{.{ .descriptor = 3 }};
+        const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
+        try testing.expect(!summary.unknown and !summary.closed());
+        try testing.expectEqual(destination == 4, summary.loan_escapes);
+    }
+}
+
 test "a published container reaches a loan through a later store only when the pointees alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

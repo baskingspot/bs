@@ -705,12 +705,19 @@ const Scan = struct {
                 if (p.base < local) return true;
                 const i = p.allocation();
                 if (s.allocations[i].reach == .escaped) return true;
-                // A descriptor needs a known local backing allocation. An
-                // inline array already lives in the borrowed storage itself.
+                // An inline array lives in the loan itself. A descriptor
+                // also needs a traceable backing address.
                 if (entry_point == .descriptor) {
                     for (s.memory[i].items) |entry| {
                         if (entry.from.base >= local) break;
-                    } else return true;
+                    } else {
+                        // Input paths survive substitution into callers. A
+                        // store through an alias could make a later load
+                        // recover this frame's scratch instead.
+                        if (s.memory[i].items.len == 0) return true;
+                        for (s.memory[i].items) |entry| if (entry.from.base >= outside) return true;
+                        for (s.summary.effects.items) |e| if (e.to.base < outside) return true;
+                    }
                 }
                 s.allocations[i].reach = .borrowed;
             }
