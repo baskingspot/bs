@@ -673,6 +673,41 @@ test "fallible generic method projects a nested factory record through an alias"
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "generic method takes a captured small integer by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn read(base: anytype, key: T, extra: u8) u8 { return base + key + extra; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(
+    ;
+    try tests.checkSource(&s, prefix ++ "u0).read(@as(u8, 30), 0, 5); }", "start", 35);
+    try tests.checkSource(&s, prefix ++ "u3).read(@as(u8, 30), 7, 5); }", "start", 42);
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(prefix ++ "u3).read(@as(u8, 30), 8, 5); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "u3).read(@as(u8, 30), true, 5); }", "start"));
+    try testing.expectEqual(3, s.diagnostic.?.reason.found_bool.bits);
+}
+
+test "generic method returns an optional captured small integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn get(value: anytype, present: bool) ?T { return if (present) value else null; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(
+    ;
+    try tests.checkSource(&s, prefix ++ "u0).get(@as(u0, 0), true) orelse return 99; }", "start", 0);
+    try tests.checkSource(&s, prefix ++ "u0).get(@as(u0, 0), false) orelse return 99; }", "start", 99);
+    try tests.checkSource(&s, prefix ++ "u5).get(@as(u5, 23), true) orelse return 99; }", "start", 23);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "u5).get(true, true) orelse return 99; }", "start"));
+}
+
 test "factory method takes a pointer to a captured integer including a zero-bit payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

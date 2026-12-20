@@ -7929,6 +7929,8 @@ pub const Signature = struct {
                     if (!param.optional) if (generic.captureSlot(p.zir, i)) |slot| if (resolver.enclosing) |scope| if (scope.factory) |f| {
                         const captured = try f.capture(p, slot);
                         if (captured == .type_arg and captured.type_arg == .pointer) return sig.pointerParameter(index, captured.type_arg.pointer);
+                        if (f.nominal == null and f.pointee == null and captured == .type_arg and captured.type_arg == .small)
+                            break :blk try captured.type_arg.scalar();
                         if (captured == .inline_struct and captured.inline_struct == .declared) {
                             const t = captured.inline_struct.declared;
                             return sig.setElement(index, try resolver.capturedStruct(t.file, t.inst));
@@ -9151,6 +9153,8 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
             const captured = try resolver.enumResult(arg.inline_enum, true);
             return captured;
         }
+        if (c.factory.nominal == null and c.factory.pointee == null and arg == .type_arg and arg.type_arg == .small)
+            return .{ .scalar = .{ .optional = .{ .integer = arg.type_arg.small } } };
         if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice)
             return .{ .optional_slice = Result.fromSlice(arg.type_arg.pointer).slice };
     };
