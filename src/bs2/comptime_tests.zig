@@ -1766,6 +1766,43 @@ test "a wrapper lends its computed integer array to a slice parameter" {
     try tests.checkSource(&s, head ++ "a[2] = 11; }", "start", 11);
 }
 
+test "a comptime loop reads the lengths returned by a nested constant's method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Data = struct { keys: [*]const []const u8, vals: [*]const V, len: usize };
+        \\        inner: *const Data,
+        \\        inline fn init(comptime names: anytype) Self {
+        \\            comptime {
+        \\                var keys: [names.len][]const u8 = undefined;
+        \\                var vals: [names.len]V = undefined;
+        \\                for (names, 0..) |name, i| keys[i] = name;
+        \\                const final = keys;
+        \\                const values = vals;
+        \\                _ = &vals;
+        \\                return .{ .inner = &.{ .keys = &final, .vals = &values, .len = names.len } };
+        \\            }
+        \\        }
+        \\        fn words(self: Self) []const []const u8 { return self.inner.keys[0..self.inner.len]; }
+        \\    };
+        \\}
+        \\const Outer = struct { const table = Box(void).init(.{ "aa", "three", "x" }); };
+        \\export fn start() usize {
+        \\    const length = comptime blk: {
+        \\        var longest = 0;
+        \\        for (Outer.table.words()) |word| {
+        \\            if (word.len > longest) longest = word.len;
+        \\        }
+        \\        break :blk longest;
+        \\    };
+        \\    return length;
+        \\}
+    , "start", 5);
+}
+
 test "a frozen slice table preserves repeated string addresses and rejects mutable backing" {
     var s = Session.init(gpa);
     defer s.deinit();

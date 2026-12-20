@@ -10,6 +10,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "destructure into an enum array element and a new binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { a = 3, b = 8 };
+        \\const Data = union { pair: struct { Index, Index }, other: usize };
+        \\fn write(out: *[2]Index, i: usize) u32 {
+        \\    const data = Data{ .pair = .{ .b, .a } };
+        \\    const first, out[i] = data.pair;
+        \\    return @backingInt(first);
+        \\}
+        \\export fn start() u32 {
+        \\    var buf: [2]Index = undefined;
+        \\    buf[0] = .b;
+        \\    const first = write(&buf, 1);
+        \\    return first * 100 + @backingInt(buf[0]) * 10 + @backingInt(buf[1]);
+        \\}
+    , "start", 883);
+}
+
+test "an enum tuple field supplies an array argument in index order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { a = 3, b = 8 };
+        \\const Data = union { pair: struct { Index, Index }, other: usize };
+        \\fn combine(items: [2]Index) u32 { return @backingInt(items[0]) * 10 + @backingInt(items[1]); }
+        \\export fn start() u32 {
+        \\    const data = Data{ .pair = .{ .b, .a } };
+        \\    return combine(data.pair);
+        \\}
+    , "start", 83);
+}
+
 test "a borrowed union tuple field supplies a singleton enum slice" {
     var s = Session.init(gpa);
     defer s.deinit();

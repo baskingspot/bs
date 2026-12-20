@@ -7,6 +7,49 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a loop local can be undefined and written again without touching the back edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(bytes: []const u8) u32 {
+        \\    var n: u32 = 0;
+        \\    for (bytes) |c| {
+        \\        var local: u32 = c;
+        \\        n += local;
+        \\        local = undefined;
+        \\        local = 4;
+        \\        n += local;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u32 { return run("12"); }
+    , "start", 107);
+}
+
+test "breaks supply the value and writes while a trailing continue advances the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(input: []const u8) u32 {
+        \\    var n: u32 = 0;
+        \\    for (input) |c| {
+        \\        const flag = found: {
+        \\            if (c == 'a') break :found false;
+        \\            if (c == 'b') {
+        \\                n += 3;
+        \\                break :found true;
+        \\            }
+        \\            n += 5;
+        \\            continue;
+        \\        };
+        \\        n += if (flag) @as(u32, 20) else 10;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u32 { return run("acbb"); }
+    , "start", 61);
+}
+
 test "guarded reads after a labeled loop see the last conditional store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

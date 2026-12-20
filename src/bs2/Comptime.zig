@@ -65,7 +65,7 @@ pub const Result = union(enum) {
     array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
     records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
-    named_slice: struct { elem: Program.Element, table: constant_data.Table },
+    table_slice: struct { elem: Program.Element, table: constant_data.Table },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -475,7 +475,7 @@ pub const Outputs = struct {
         array: struct { elem: Program.Element, len: u32, size: u32 },
         records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
-        named_slice: struct { elem: Program.Element, len: ir.Ref },
+        table_slice: struct { elem: Program.Element, len: ir.Ref },
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
@@ -862,11 +862,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk ty;
         },
         .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
-        .named_slice => |slice| blk: {
+        .table_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
             if (len > max_values / 8) return error.NoSpaceLeft;
-            const table = try graph.freezeNamedSlice(parent, bits, len, slice.elem);
-            break :blk .{ .named_slice = .{ .elem = slice.elem, .table = table } };
+            const table = if (slice.elem == .named_address) try graph.freezeNamedSlice(parent, bits, len, slice.elem) else try graph.freezeStrings(parent, bits, len);
+            break :blk .{ .table_slice = .{ .elem = slice.elem, .table = table } };
         },
         .enum_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
@@ -1036,6 +1036,7 @@ const Graph = struct {
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
     constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     named_records: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
+    interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
@@ -1048,6 +1049,28 @@ const Graph = struct {
 
     // Only complete immutable records with a stable symbol can escape.
     // Both the slots and the records' interior string pointers relocate.
+    fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
+        if (len > max_values / 16) return error.NoSpaceLeft;
+        var storage: FrozenStorage = .{};
+        try storage.bytes.appendNTimes(g.arena, 0, len * 16);
+        for (0..len) |index| {
+            const offset: u32 = @intCast(index * 16);
+            const src = try std.math.add(u64, ptr, offset);
+            const address = try g.mem.load(src, 8);
+            if (g.interiors.get(address)) |bytes| {
+                const size = try g.mem.load(src + 8, 8);
+                if (size > bytes.len) return error.OutOfBounds;
+                try g.strings.put(g.arena, address, bytes[0..size]);
+            }
+            try storage.string(g, src, offset, false);
+        }
+        return .{
+            .alignment = 8,
+            .bytes = try parent.arena.dupe(u8, storage.bytes.items),
+            .slots = try parent.arena.dupe(constant_data.Table.Slot, storage.slots.items),
+        };
+    }
+
     fn freezeNamedSlice(g: *const Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
         const slots = try parent.arena.alloc(constant_data.Table.Slot, len);
         const bytes = try parent.arena.alloc(u8, len * 8);
@@ -1313,7 +1336,7 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior)) blk: {
+                    .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice) and (literal.slots.len == 0 or literal.slots[0].target == .interior)) blk: {
                         if (binding.named_record != null) {
                             if (g.inputs.get(literal.symbol.?)) |ptr| break :blk ptr;
                         }
@@ -1330,6 +1353,9 @@ const Graph = struct {
                         for (literal.slots) |slot| {
                             if (slot.target != .interior) return error.UnsupportedBody;
                             g.relocate(literal.bytes.len, slot.offset, ptr + slot.target.interior);
+                            if (g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) {
+                                try g.interiors.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..]);
+                            }
                             if (binding.string_descriptors and g.outputs.result == .records) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
                                 try g.strings.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..][0 .. len + 1]);

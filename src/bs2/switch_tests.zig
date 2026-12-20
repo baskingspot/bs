@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a runtime for expression in a switch arm yields the break or exhaustion tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { one, two, other };
+        \\fn check(n: u8, items: []const u8) u8 {
+        \\    const k: Kind = switch (n) {
+        \\        1 => .one,
+        \\        2 => for (items) |item| {
+        \\            if (item == 7) break .other;
+        \\        } else .two,
+        \\        else => .other,
+        \\    };
+        \\    return switch (k) { .one => 1, .two => 2, .other => 3 };
+        \\}
+        \\export fn start() u8 { return check(1, "\x07") * 100 + check(2, "a") * 10 + check(2, "a\x07"); }
+    , "start", 123);
+}
+
 test "loop switch breaks initialize a labeled record and skip its tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1345,13 +1345,17 @@ const Reader = struct {
             };
         }
         var result_arm: Arm = .init(body, value, index);
-        // The counter store belongs to an inline for expression. Sema decodes
+        // The counter store belongs to a for expression. Sema decodes
         // the loop when it follows the arm result, including its inputs.
         var start: usize = 0;
         var end = body.len - 1;
         const tags = r.zir.instructions.items(.tag);
-        if (body.len >= 5 and tags[@backingInt(body[0])] == .alloc_comptime_mut and tags[@backingInt(body[1])] == .store_node and
-            tags[@backingInt(body[end - 2])] == .for_len and tags[@backingInt(body[end - 1])] == .block_inline and body[end - 1].toRef() == value)
+        if (body.len >= 5 and tags[@backingInt(body[1])] == .store_node and tags[@backingInt(body[end - 2])] == .for_len and
+            body[end - 1].toRef() == value and switch (tags[@backingInt(body[0])]) {
+                .alloc_comptime_mut => tags[@backingInt(body[end - 1])] == .block_inline,
+                .alloc => tags[@backingInt(body[end - 1])] == .loop,
+                else => false,
+            })
         {
             const data = r.zir.instructions.items(.data);
             const store = r.zir.extraData(Inst.Bin, data[@backingInt(body[1])].pl_node.payload_index).data;

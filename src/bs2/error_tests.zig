@@ -9430,6 +9430,68 @@ test "runtime labeled break joins the exchange count and skips loop writes" {
     , "start", 1);
 }
 
+test "a catch switch breaks past a returning tail without using its slice or running its defer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Bad,Skip}![]const u8 {
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return error.Skip;
+        \\    return "hello";
+        \\}
+        \\fn mark(hits: *u8) void { hits.* += 10; }
+        \\fn run(n: u8, hits: *u8) error{Bad}!void {
+        \\    if (n != 3) f: {
+        \\        const v = get(n) catch |err| switch (err) {
+        \\            error.Bad => |e| return e,
+        \\            error.Skip => break :f,
+        \\        };
+        \\        defer mark(hits);
+        \\        hits.* += @intCast(v.len);
+        \\        return;
+        \\    }
+        \\    hits.* += 4;
+        \\}
+        \\export fn start() u8 {
+        \\    var hits: u8 = 0;
+        \\    run(0, &hits) catch return 1;
+        \\    if (hits != 15) return 2;
+        \\    run(1, &hits) catch { hits += 30; };
+        \\    if (hits != 45) return 3;
+        \\    run(2, &hits) catch return 5;
+        \\    if (hits != 49) return 6;
+        \\    run(3, &hits) catch return 7;
+        \\    return hits;
+        \\}
+    , "start", 53);
+}
+
+test "a fallible tagged result preserves a named nested union's tag and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Reason = union(enum) { missing, invalid: usize };
+        \\const Parsed = union(enum) { ok, failure: Reason };
+        \\fn parse(n: usize) error{Bad}!Parsed {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return .ok;
+        \\    if (n == 2) return .{ .failure = .missing };
+        \\    return .{ .failure = .{ .invalid = n + 10 } };
+        \\}
+        \\fn read(n: usize) usize {
+        \\    const p = parse(n) catch |err| switch (err) { error.Bad => return 5 };
+        \\    switch (p) {
+        \\        .ok => return 7,
+        \\        .failure => |r| switch (r) {
+        \\            .missing => return 9,
+        \\            .invalid => |i| return i,
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() usize { return read(0) + 2 * read(1) + 3 * read(2) + 4 * read(3); }
+    , "start", 98);
+}
+
 test "a runtime labeled break bypasses a returning tail and its writes" {
     var s = Session.init(gpa);
     defer s.deinit();

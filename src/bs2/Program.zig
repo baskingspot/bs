@@ -5993,8 +5993,7 @@ pub const Factory = struct {
             return .{ .slice = .{ .elem = .{ .address = try a.addressElement() }, .passing = ptr.passing } };
         }
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
-        if (ty.is(.void_type) and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .scalar = .void_value }, .passing = ptr.passing } };
-        const scalar = if (ptr.passing.terminated()) try ty.scalar() else try ty.valueScalar();
+        const scalar: Scalar = if (ptr.passing.terminated()) try ty.scalar() else if (ty.is(.void_type)) .void_value else try ty.valueScalar();
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
 
