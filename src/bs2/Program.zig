@@ -2412,6 +2412,7 @@ pub const Element = union(enum) {
     error_vector: *const ErrorVector,
     record: *const Record,
     record_address: *const Record,
+    named_address: struct { identity: *const Inst.Data, writable: bool },
     optional_record_address: *const Record,
     const_indirect: *const ConstIndirect,
     optional_address: OptionalAddress,
@@ -2596,7 +2597,7 @@ pub const Element = union(enum) {
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
         }
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -4381,7 +4382,7 @@ pub const TypeValue = union(enum) {
     const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: ?*const anyopaque },
+        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: ?*const Inst.Data },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5693,7 +5694,13 @@ pub const Factory = struct {
         if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
-        if (ty == .single_pointer and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .address = try ty.single_pointer.addressElement() }, .passing = ptr.passing } };
+        if (ty == .single_pointer and !ptr.passing.terminated()) {
+            const a = ty.single_pointer;
+            if (a.child == .incomplete and !a.optional and !a.is_volatile and !a.allow_zero and a.alignment == null) {
+                if (a.child.incomplete) |id| return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = a.writable } }, .passing = ptr.passing } };
+            }
+            return .{ .slice = .{ .elem = .{ .address = try a.addressElement() }, .passing = ptr.passing } };
+        }
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         const scalar = if (ptr.passing.terminated()) try ty.scalar() else try ty.valueScalar();
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };

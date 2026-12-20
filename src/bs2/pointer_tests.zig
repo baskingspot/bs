@@ -1454,6 +1454,39 @@ test "a named aggregate array keeps the field access on the caller's line" {
     , "start", 42);
 }
 
+test "forwarded factory fields bind the caller's recursive pointer and the wrapper's fixed arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Node = struct { children: lib.Table(*Node), marker: u8 };
+        \\fn put(memory: []u8) void {
+        \\    const p: *Node = @ptrCast(@alignCast(memory.ptr));
+        \\    p.marker = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = @splat(3);
+        \\    put(&bytes);
+        \\    return bytes[24];
+        \\}
+    ;
+    const lib =
+        \\pub fn Table(comptime V: type) type { return Custom([]const u8, V, true); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime flag: bool) type {
+        \\    return struct {
+        \\        const Slice = []V;
+        \\        const Key = if (flag) K else void;
+        \\        items: Slice,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " count: usize, }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ " }; }";
+    try tests.checkFiles(&s, &files, "start", 3);
+}
+
 test "a field factory checks its returned namespace again after an imported edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6507,6 +6540,8 @@ test "a returned field snapshots aligned forwarded factory descriptors" {
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try checkFactorySnapshot(&s, &files);
+    files[1].bytes = "const State = @This(); guard: u8, list: @import(\"api.zig\").List(*State) align(16) = .empty,";
     try checkFactorySnapshot(&s, &files);
     files[1].bytes = state ++ "align(1) = .empty,";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
