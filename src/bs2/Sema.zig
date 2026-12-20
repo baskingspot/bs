@@ -779,7 +779,9 @@ const UnionType = struct {
         if (try ty.qualifiedPayload(s, ref)) |member| return member;
         const p = &ty.file.program;
         // A factory layout alone cannot prove the lifetime of a borrowed field.
-        if (ref.toIndex()) |i| if (p.tag(i) == .field_call) return error.UnsupportedUnionType;
+        if (ty.factory_layouts.len != 0) if (ref.toIndex()) |i| {
+            if (p.tag(i) == .field_call or p.tag(i) == .call) return error.UnsupportedUnionType;
+        };
         const inst = namespace.structIndex(&p.zir, ref) orelse return null;
         if (try p.recordType(inst)) |record| return if (ty.file == s.file) null else .{ .record = record };
         if (s.forwardedPayload(ty.file, inst)) |record| return .{ .record = record };
@@ -17794,10 +17796,12 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
         };
         if (body.ptr != init_body.ptr) try s.visit(reached.items);
         ty = try p.result(body);
-        if (ns == null and factory_layout != null) if (ty.toIndex()) |call| if (p.tag(call) == .field_call) {
+        if (ns == null and factory_layout != null) if (ty.toIndex()) |call| if (p.tag(call) == .field_call or p.tag(call) == .call) {
             if ((try names.setPrefix(&p.zir, body, ty)).len != 1) return error.UnsupportedUnionType;
-            const record = try PointerLayout.factoryCallRecord(s, s.evaluation.symbols, file, null, call, &reached);
-            factory_layout.?.* = record.layout;
+            factory_layout.?.* = if (p.tag(call) == .call)
+                try PointerLayout.forwardedUnionLayout(s, file, call, &reached)
+            else
+                (try PointerLayout.factoryCallRecord(s, s.evaluation.symbols, file, null, call, &reached)).layout;
             try s.visit(reached.items);
             return ty;
         };
@@ -40951,32 +40955,31 @@ const PointerLayout = struct {
         }
     };
 
+    fn tailCall(p: *const Program, info: frontend.Zir.FnInfo) !Program.generic.Call {
+        const b = info.body;
+        if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 7 or p.tag(b[0]) != .dbg_stmt or
+            p.tag(b[2]) != .dbg_stmt or p.tag(b[4]) != .dbg_stmt or
+            p.tag(b[5]) != .restore_err_ret_index_fn_entry or p.tag(b[6]) != .ret_node or p.data(b[6]).un_node.operand != b[3].toRef()) return error.UnsupportedSignature;
+        if (p.tag(b[3]) == .call) return Program.generic.directCall(p.zir, b[1..4], b[3].toRef(), &.{});
+        if (p.tag(b[3]) != .field_call or p.tag(b[1]) != .decl_ref) return error.UnsupportedSignature;
+        const c = p.zir.extraData(Inst.FieldCall, p.data(b[3]).pl_node.payload_index);
+        if (c.data.obj_ptr != b[1].toRef()) return error.UnsupportedSignature;
+        return .{ .name = p.zir.nullTerminatedString(c.data.field_name_start), .inst = b[3], .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
+    }
+
     // Follow a tail return of namespace.Factory(T, null). The type argument
     // still belongs to the original caller; both captures belong to Factory.
     fn forwarded(s: *Sema, file: *const Files.File, info: frontend.Zir.FnInfo, argument: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
         const p = &file.program;
         const b = info.body;
-        if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 7 or p.tag(b[0]) != .dbg_stmt or
-            p.tag(b[2]) != .dbg_stmt or p.tag(b[4]) != .dbg_stmt or
-            p.tag(b[5]) != .restore_err_ret_index_fn_entry or p.tag(b[6]) != .ret_node or p.data(b[6]).un_node.operand != b[3].toRef()) return error.UnsupportedSignature;
-        const qualified = p.tag(b[3]) == .field_call;
-        const name, const start = if (qualified) blk: {
-            const c = p.zir.extraData(Inst.FieldCall, p.data(b[3]).pl_node.payload_index);
-            if (p.tag(b[1]) != .decl_ref or c.data.flags.args_len != 2 or c.data.obj_ptr != b[1].toRef()) return error.UnsupportedSignature;
-            break :blk .{ p.zir.nullTerminatedString(c.data.field_name_start), c.end };
-        } else blk: {
-            if (p.tag(b[3]) != .call or p.tag(b[1]) != .decl_val) return error.UnsupportedSignature;
-            const c = p.zir.extraData(Inst.Call, p.data(b[3]).pl_node.payload_index);
-            if (c.data.flags.args_len != 2 or c.data.callee != b[1].toRef()) return error.UnsupportedSignature;
-            break :blk .{ try p.declName(c.data.callee), c.end };
-        };
-        const call: Program.generic.Call = .{ .name = name, .inst = b[3], .start = start, .count = 2, .params = &.{} };
+        const call = try tailCall(p, info);
+        if (call.count != 2) return error.UnsupportedSignature;
         for ([_]Inst.Ref{ info.param_body[0].toRef(), .null_value }, 0..) |expected, pos| {
             const arg = call.argument(p.zir, pos);
             if (arg.len != 1 or try Program.generic.operand(p.zir, b[3], arg[0]) != expected) return error.UnsupportedSignature;
         }
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&p.zir, b[1].toRef(), if (qualified) name else null, &fields);
+        const path = try names.read(&p.zir, b[1].toRef(), if (p.tag(call.inst) == .field_call) call.name else null, &fields);
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
@@ -41002,6 +41005,14 @@ const PointerLayout = struct {
         return .{ .file = target.file, .index = target.index, .owner = callee.returnedOwner(inner) orelse return error.UnsupportedSignature, .params = inner.param_body[0..2], .argument = argument };
     }
 
+    fn typeFactoryInfo(s: *Sema, callee: *const Program, index: usize) !frontend.Zir.FnInfo {
+        var site: Program.generic.Site = .declaration;
+        const decl = callee.decls.values()[index];
+        const sig = try callee.genericSignature(decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
+        if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
+        return callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
+    }
+
     fn bindFactory(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
         const p = &file.program;
         const call = try names.setCall(&p.zir, i);
@@ -41011,11 +41022,7 @@ const PointerLayout = struct {
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
-        var site: Program.generic.Site = .declaration;
-        const decl = callee.decls.values()[target.index];
-        const sig = try callee.genericSignature(decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
-        if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
-        const info = callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
+        const info = try typeFactoryInfo(s, callee, target.index);
         const result: BoundFactory = if (callee.returnedOwner(info)) |owner|
             .{ .file = target.file, .index = target.index, .owner = owner, .params = info.param_body[0..1], .argument = call.argument }
         else
@@ -41232,6 +41239,74 @@ const PointerLayout = struct {
         return .{ .record = if (mode == .local) record else try alias.?.receiver(s, null) };
     }
 
+    const ForwardedType = struct { param: Inst.Ref, value: Program.Argument };
+
+    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
+        const p = &file.program;
+        const callee = &target.file.program;
+        var site: Program.generic.Site = .declaration;
+        const sig = try callee.genericSignature(target.decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
+        if (sig.params.len != call.count) return error.ArgumentCount;
+        const args = try s.symbols.alloc(Program.Argument, sig.params.len);
+        for (sig.params, args, 0..) |param, *arg, pos| {
+            if (!param.is_comptime or param.optional) return error.UnsupportedSignature;
+            const argument = call.argument(p.zir, pos);
+            const ref = try Program.generic.operand(p.zir, call.inst, argument[argument.len - 1]);
+            if (!param.isTypeArgument()) {
+                if (param.ty != .ref or param.ty.ref != .bool_type or argument.len != 1) return error.UnsupportedSignature;
+                if (ref != .bool_true and ref != .bool_false) return error.TypeMismatch;
+                arg.* = .{ .value_arg = .{ .ty = .boolean, .value = .{ .bits = @intFromBool(ref == .bool_true) } } };
+                continue;
+            }
+            if (forwarded_type) |binding| if (argument.len == 1 and ref == binding.param) {
+                arg.* = binding.value;
+                continue;
+            };
+            if (argument.len == 2 and argument[0].toRef() == ref and p.tag(argument[0]) == .ptr_type) {
+                const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+                if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
+                arg.* = .{ .type_arg = .{ .pointer = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) } };
+                continue;
+            }
+            const ty = try BoundFactory.elementType(argument, s, file, scope, call.inst, reached);
+            if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
+                try checkFactory(&ty.file.program.zir, inst);
+                if (ty.file.program.zir.getStructDecl(inst).captures.len != 0) return error.UnsupportedCapture;
+                arg.* = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
+            } else if (ty.ref.toIndex() == null) {
+                arg.* = .{ .type_arg = ty.file.program.typeValue(ty.ref) };
+            } else return error.UnsupportedSignature;
+        }
+        return args;
+    }
+
+    fn forwardedUnionLayout(s: *Sema, file: *const Files.File, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const call = try names.setCall(&file.program.zir, i);
+        const ty = try BoundFactory.elementType(call.argument, s, file, null, i, reached);
+        const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedUnionType;
+        if (ty.file.program.data(inst).extended.opcode != .union_decl) return error.UnsupportedUnionType;
+        try checkFactory(&ty.file.program.zir, inst);
+        var origin: Files.Origin = .empty;
+        const wrapper = try s.files.bind(.factory, s.arena, file, .decl(try file.program.declName(call.callee)), reached, &origin);
+        const p = &wrapper.file.program;
+        const info = try typeFactoryInfo(s, p, wrapper.index);
+        const inner = try tailCall(p, info);
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, info.body[1].toRef(), if (p.tag(inner.inst) == .field_call) inner.name else null, &fields);
+        const target = try s.files.bind(.factory, s.arena, wrapper.file, path, reached, &origin);
+        // Only the forwarded type belongs to the caller. Resolve the fixed
+        // arguments in the wrapper, and the fields in the returned struct.
+        const args = try mixedArguments(s, wrapper.file, null, inner, target.file.declaration(target.index), .{
+            .param = info.param_body[0].toRef(),
+            .value = .{ .inline_union = .{ .file = ty.file, .index = inst } },
+        }, reached);
+        const factory = try target.file.program.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
+        try checkFactory(&target.file.program.zir, factory.owner);
+        const enclosing = try s.factoryScope(target.file, factory);
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
+        return (try factoryFields(s, ns, enclosing.factory.?, reached)).layout;
+    }
+
     const Destination = union(enum) { direct: ?*Field, sibling: ?*?*const Field.SiblingFactory, local: **const Program.Record };
 
     fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
@@ -41262,37 +41337,8 @@ const PointerLayout = struct {
         const callee = &target.file.program;
         if (element != null or c.data.flags.args_len > 2) {
             const instance = if (element) |arg| try typeInstance(s, target.file, target.index, &.{arg}) else mixed: {
-                var site: Program.generic.Site = .declaration;
-                const sig = try callee.genericSignature(callee.decls.values()[target.index], s.arena, null, null, &site) orelse return error.UnsupportedSignature;
-                if (sig.params.len != c.data.flags.args_len) return error.ArgumentCount;
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
-                const args = try s.symbols.alloc(Program.Argument, sig.params.len);
-                for (sig.params, args, 0..) |param, *arg, pos| {
-                    if (!param.is_comptime or param.optional) return error.UnsupportedSignature;
-                    const argument = call.argument(p.zir, pos);
-                    const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
-                    if (!param.isTypeArgument()) {
-                        if (param.ty != .ref or param.ty.ref != .bool_type or argument.len != 1) return error.UnsupportedSignature;
-                        if (ref != .bool_true and ref != .bool_false) return error.TypeMismatch;
-                        arg.* = .{ .value_arg = .{ .ty = .boolean, .value = .{ .bits = @intFromBool(ref == .bool_true) } } };
-                        continue;
-                    }
-                    if (argument.len == 2 and argument[0].toRef() == ref and p.tag(argument[0]) == .ptr_type) {
-                        const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
-                        if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
-                        arg.* = .{ .type_arg = .{ .pointer = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) } };
-                        continue;
-                    }
-                    const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
-                    if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
-                        try checkFactory(&ty.file.program.zir, inst);
-                        if (ty.file.program.zir.getStructDecl(inst).captures.len != 0) return error.UnsupportedCapture;
-                        arg.* = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
-                    } else if (ty.ref.toIndex() == null) {
-                        arg.* = .{ .type_arg = ty.file.program.typeValue(ty.ref) };
-                    } else return error.UnsupportedSignature;
-                }
-                break :mixed args;
+                break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, reached);
             };
             const factory = try callee.returnedStruct(target.index, instance) orelse return null;
             const enclosing = try s.factoryScope(target.file, factory);

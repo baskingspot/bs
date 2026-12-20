@@ -2080,6 +2080,48 @@ test "a recursive tagged union follows its list factory's layout across edits" {
     try testing.expectError(error.UnsupportedDeclaration, s.beginFiles(&files, "start"));
 }
 
+test "a union payload forwards its type alongside the wrapper's fixed arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const wrapper = "const Context = struct {}; pub fn Table(comptime V: type) type { return Make([]const u8, V, Context, ";
+    const factory =
+        \\); }
+        \\fn Make(comptime K: type, comptime V: type, comptime C: type, comptime hashed: bool) type {
+        \\    return struct {
+        \\        pub const Pair = struct { key: K, value: V, context: C, hash: if (hashed) u32 else void };
+        \\        keys: K,
+        \\        count: usize,
+    ;
+    const table = wrapper ++ "true" ++ factory;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("map.zig").Value;
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() usize { return size(Value); }
+        },
+        .{ .path = "map.zig", .bytes =
+        \\const Make = @import("dict.zig").Table;
+        \\const Object = Make(Value);
+        \\pub const Value = union(enum) { none, object: Object };
+        },
+        .{ .path = "dict.zig", .bytes = table ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[2].bytes = table ++ " guard: bool, }; }";
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[2].bytes = wrapper ++ "u8" ++ factory ++ " }; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = table ++ " }; }";
+    files[0].bytes =
+        \\const Value = @import("map.zig").Value;
+        \\export fn start() usize {
+        \\    const v = Value{ .object = .{ .keys = "abc", .count = 3 } };
+        \\    return v.object.keys.len;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+}
+
 test "layout factories resolve nested list elements in the returned namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
