@@ -3147,7 +3147,8 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
 
 /// Lower an expression or statement block without emitting its calls, storage or
 /// relocations into the caller's runtime body.
-pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?[]const TupleField, outputs: *Comptime.Outputs) !ir.Function {
+pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime.Expression, outputs: *Comptime.Outputs) !ir.Function {
+    const tuples = request.tuples;
     const result = &outputs.result;
     const p = &s.file.program;
     const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
@@ -3267,6 +3268,28 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
             result.* = .{ .direct = .{ .word = .plain_void } };
             if (p.tree.blockStatements(&buf, node) != null) {
                 const plan = try comptime_call.valueBlock(p.tree, p.zir, node, root, &buf);
+                if (request.reify_element) |elem| {
+                    // Reification consumes the elements before the block's local
+                    // array expires. Never expose its address to the caller.
+                    s.value_block = root;
+                    if (try s.wrapStatements(plan.statements, plan.body, 0)) return error.UnsupportedBody;
+                    const cast = plan.fallback.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(cast) != .as_node) return error.UnsupportedBody;
+                    const operand = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data.operand;
+                    if (!isAddress(p, operand.toIndex() orelse return error.TypeMismatch)) return error.TypeMismatch;
+                    const local = s.locals.get(operand) orelse return error.UnsupportedBody;
+                    if (!local.arrayValue() or !local.sequence.elem.same(elem)) return error.TypeMismatch;
+                    const seq = local.sequence;
+                    const len = try seq.fixedLen(s);
+                    if (len > Comptime.max_values) return error.NoSpaceLeft;
+                    if (elem.same(string_element)) {
+                        result.* = .{ .table_slice = .{ .elem = elem, .len = try s.stackScalar(.{ .integer = usize_type }, seq.len, 8) } };
+                    } else {
+                        result.* = .{ .integer_lanes = .{ .lane = elem.scalar.integer, .refs = try s.loadLaneRefs(seq.ptr, elem.scalar, len, false) } };
+                    }
+                    try s.endReturn(seq.ptr);
+                    return s.finish(.qword);
+                }
                 block_value = try s.wrapValueBlock(root, plan, 0) orelse return s.finish(.qword);
                 break :block;
             }
@@ -20705,7 +20728,7 @@ const NamedParams = struct {
         return .{ .enum_type = enumeration };
     }
 
-    fn projectedArgument(params: *NamedParams, f: *const Program.Factory, decl: Program.Decl) !?Program.Argument {
+    pub fn projectedArgument(params: *NamedParams, f: *const Program.Factory, decl: Program.Decl) !?Program.Argument {
         const p = &params.file.program;
         if (!try Program.Factory.canAliasType(p, decl)) return null;
         const body = decl.value_body orelse return null;
@@ -22004,10 +22027,11 @@ const NamedParams = struct {
         return params.file.program.resolvedTuple(s.symbols, site, baseline, fields, shape.offsets, shape.layout);
     }
 
-    pub fn computedField(params: *NamedParams, call: Program.generic.Call) !Program.Record.FieldType {
+    pub fn computedField(params: *NamedParams, call: Program.generic.Call) anyerror!Program.Record.FieldType {
         const factory = params.enclosing.?.factory.?;
         if (factory.origin == .local) return error.UnsupportedSignature;
         const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
+        if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.TypeMismatch;
         if (result.type_value.wordPair()) |int| return .{ .wide = int };
         return .{ .scalar = try result.type_value.scalar() };
@@ -23948,8 +23972,19 @@ fn inlineArrayOperand(s: *Sema, ref: Inst.Ref) ?InlineArray {
     return if (local == .comptime_array) local.comptime_array else null;
 }
 
+fn reifiedBlock(s: *Sema, operand: Inst.Ref, elem: Program.Element) !?Comptime.Result {
+    const p = &s.file.program;
+    const root = operand.toIndex() orelse return null;
+    if (p.tag(root) != .block_comptime) return null;
+    const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    if (p.tree.blockStatements(&buf, node) == null) return null;
+    return (try s.evaluateExpression(s.caller, root, .{ .node = node, .reify_element = elem })).result;
+}
+
 fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
     const p = &s.file.program;
+    if (try s.reifiedBlock(operand, .{ .scalar = .{ .integer = tag } })) |result| return result.vector.words.values;
     const ptr = try p.typeOperand(operand);
     if (ptr.toIndex()) |index| if (p.tag(index) == .ref) {
         const root = referenceBase(p, ptr).toIndex() orelse return error.TypeMismatch;
@@ -23972,6 +24007,15 @@ fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
 }
 
 fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
+    if (try s.reifiedBlock(operand, string_element)) |result| {
+        const table = result.table_slice.table;
+        const labels = try s.arena.alloc([]const u8, table.slots.len);
+        for (labels, table.slots) |*label, slot| {
+            const len = std.mem.readInt(u64, table.bytes[slot.offset + 8 ..][0..8], .little);
+            label.* = table.bytes[slot.target.interior..][0..len];
+        }
+        return labels;
+    }
     if (s.inlineArrayOperand(operand)) |a| return a.labels(s.arena);
     return if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
 }
@@ -39395,7 +39439,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
     const body = decl.value_body orelse return error.UnsupportedExpression;
     const init_inst = (try owner.result(body)).toIndex() orelse return error.TypeMismatch;
-    const direct = if (owner.tag(init_inst) == .block) null else try s.readStruct(owner, init_inst);
+    const direct = if (owner.tag(init_inst) == .block or owner.tag(init_inst) == .call) null else try s.readStruct(owner, init_inst);
     const declared = if (decl.type_body) |annotation| blk: {
         if (annotation.len != 2 or try owner.result(annotation) != annotation[0].toRef()) return error.TypeMismatch;
         if (direct) |literal| if (literal.ty != index.toRef() and !try factory.isSelf(owner, literal.ty)) return error.TypeMismatch;
@@ -39408,8 +39452,10 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     // An edit to the initializer need not change the record layout.
     try s.visit(reached.items);
     const literal = direct orelse {
-        if (body.len != 2 or body[0] != init_inst) return error.UnsupportedExpression;
-        // The same block has a different value for each specialization.
+        if (owner.tag(init_inst) == .block) {
+            if (body.len != 2 or body[0] != init_inst) return error.UnsupportedExpression;
+        } else _ = try owner.scalarResult(body, init_inst.toRef());
+        // The same initializer can have a different value for each specialization.
         const value = try s.evaluation.evaluate(s, root, init_inst, .{ .record = .{ .ty = record, .local = false } });
         return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(value.result.record) } };
     };
@@ -85708,7 +85754,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         };
         if (decl.value_body) |body| if ((try owner.result(body)).toIndex()) |init_inst| switch (owner.tag(init_inst)) {
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
-            .block => if (decl.type_body) |annotation| {
+            .block, .call => if (decl.type_body) |annotation| {
                 if (try f.isSelf(owner, try owner.result(annotation))) return s.factoryLiteral(&s.file.program, scope, name, 0);
             },
             else => {},

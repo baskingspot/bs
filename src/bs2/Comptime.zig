@@ -563,7 +563,11 @@ pub const Initializer = struct {
     named_storage: bool = false,
     factory_receiver: ?Inst.Ref = null,
 };
-pub const Expression = struct { node: Node, tuples: []const ?[]const Program.TupleField = &.{} };
+pub const Expression = struct {
+    node: Node,
+    tuples: []const ?[]const Program.TupleField = &.{},
+    reify_element: ?Program.Element = null,
+};
 pub const Request = union(enum) { expression: Expression, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 
@@ -1337,7 +1341,7 @@ const Graph = struct {
             .wrapper => |w| if (w.request == .record)
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
             else
-                sema.wrapComptime(parent, w.root, w.request.expression.tuples, &g.outputs),
+                sema.wrapComptime(parent, w.root, w.request.expression, &g.outputs),
             .arguments => |inputs| sema.analyze(inputs),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.

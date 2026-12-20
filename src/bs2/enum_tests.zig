@@ -202,6 +202,100 @@ test "factory method accepts an explicitly typed enum alias through a nested fac
     , "start", 42);
 }
 
+test "nested optional result uses the parent's projected enum alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Inner(comptime E: type) type {
+        \\    return struct { pub const Value: type = E; };
+        \\}
+        \\fn Outer(comptime E: type) type {
+        \\    return struct {
+        \\        const I = Inner(E);
+        \\        const Key = I.Value;
+        \\        pub const Cursor = struct {
+        \\            n: u8,
+        \\            pub fn get(self: *Cursor) ?Key { return if (self.n == 1) .a else null; }
+        \\        };
+        \\        pub fn cursor(n: u8) Cursor { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { a = 42, b = 7 };
+        \\    var it = Outer(E).cursor(1);
+    ;
+    try tests.checkSource(&s, head ++
+        \\    return @backingInt(it.get() orelse return 1);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    const Other = enum(u8) { a = 42, b = 7 };
+        \\    const other: Other = it.get() orelse return 1;
+        \\    return @backingInt(other);
+        \\}
+    , "start"));
+}
+
+test "factory Self constant initialized by a contextual constructor call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: T,
+        \\        pub const first: Self = .make(42);
+        \\        pub fn make(comptime n: T) Self { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const box = Box(u8).first;
+        \\    return box.n;
+        \\}
+    , "start", 42);
+}
+
+test "factory Self constant with a field computed by a sibling factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime T: type) type {
+        \\    return struct { n: T };
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: Cell(T),
+        \\        pub const first: Self = .{ .value = .{ .n = 42 } };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const box = Box(u8).first;
+        \\    return box.value.n;
+        \\}
+    , "start", 42);
+}
+
+test "reified enum consumes arrays populated in labeled argument blocks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, names: {
+        \\        var names: [2][]const u8 = undefined;
+        \\        names[0] = "a";
+        \\        names[1] = "bb";
+        \\        break :names &names;
+        \\    }, vals: {
+        \\        var vals: [2]u8 = undefined;
+        \\        for (&vals, 0..) |*val, i| val.* = 43 - i;
+        \\        break :vals &vals;
+        \\    });
+        \\    return @backingInt(E.bb);
+        \\}
+    , "start", 42);
+}
+
 test "integer widths allow subtraction in inline type lists" {
     var s = Session.init(gpa);
     defer s.deinit();

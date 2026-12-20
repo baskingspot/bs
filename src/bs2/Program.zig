@@ -10140,6 +10140,15 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             const slot = generic.captureSlot(p.zir, body[0]).?;
             if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record| return .{ .optional_record = record };
+            if (@TypeOf(resolver) != @TypeOf(null)) if (c.factory.parent) |parent| {
+                const captures = namespace.captures(&p.zir, c.factory.owner);
+                if (generic.capturedName(p.zir, captures, body[0])) |name| {
+                    if (try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), name)) |member| {
+                        if (try resolver.projectedArgument(parent, p.zir.getDeclaration(member))) |arg|
+                            if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
+                    }
+                }
+            };
             const arg = try c.factory.capture(p, slot);
             if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
             if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
