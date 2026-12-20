@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a statement switch captures payloads from an optional union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: usize, b: usize };
+        \\const Kind = enum(u32) { first, second };
+        \\const Value = union(enum) { none, pair: Pair, kind: Kind };
+        \\const Box = struct { item: ?Value };
+        \\fn read(box: Box) u8 {
+        \\    var n: u8 = 1;
+        \\    if (box.item) |item| {
+        \\        switch (item) {
+        \\            .none => {},
+        \\            .pair => |p| { n = @intCast(p.b); },
+        \\            .kind => |k| { n = if (k == .second) 9 else 3; },
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .item = .{ .pair = .{ .a = 7, .b = 32 } } }) +
+        \\        read(.{ .item = .{ .kind = .second } }) + read(.{ .item = null });
+        \\}
+    , "start", 42);
+}
+
 test "an immediate tuple borrows an optional capture with recursive record links" {
     var s = Session.init(gpa);
     defer s.deinit();

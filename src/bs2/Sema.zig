@@ -9725,7 +9725,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             continue;
                         }
                     }
-                    const operand = try s.infer(p.zir.getSwitchBlock(block).main_operand, depth + 1, null);
+                    const operand = try s.infer(dispatch.main_operand, depth + 1, null);
+                    const temporary = try s.bindSwitchSnapshot(dispatch, operand);
+                    defer if (temporary) |ref| assert(s.locals.swapRemove(ref));
                     if (s.value_block) |owner| if (count == statements.len and switch_cases.exitArm(p.zir, dispatch, owner) != null) {
                         // A terminal switch can break directly to the value block.
                         // Keep the whole prong so its statements and cleanups run
@@ -90776,6 +90778,15 @@ fn switchPointee(s: *Sema, block: Inst.Index) !?UnionSlot {
     return slot;
 }
 
+// An if capture can be the unbound optional payload itself. Keep its
+// snapshot for the prongs instead of evaluating the field again.
+fn bindSwitchSnapshot(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock, input: Local) !?Inst.Ref {
+    const ref = block.main_operand;
+    if (input != .union_slot or !switch_cases.hasCapture(block) or s.locals.contains(ref)) return null;
+    try s.locals.put(s.arena, ref, input);
+    return ref;
+}
+
 fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode, tail: ?Inst.Index) !bool {
     var temporary: ?Inst.Ref = null;
     defer if (temporary) |ref| assert(s.locals.swapRemove(ref));
@@ -90795,12 +90806,7 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
             return err;
         };
         if (input == .tagged_field) return s.taggedStatement(i, input, result, node, depth);
-        // An if capture can be the unbound optional payload itself. Keep
-        // its snapshot for the prongs instead of evaluating the field again.
-        if (input == .union_slot and switch_cases.hasCapture(block) and !s.locals.contains(ref)) {
-            try s.locals.put(s.arena, ref, input);
-            temporary = ref;
-        }
+        temporary = try s.bindSwitchSnapshot(block, input);
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
     // Tagged fields join their live prongs above and reach the tail once.
