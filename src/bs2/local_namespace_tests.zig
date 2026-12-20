@@ -310,7 +310,7 @@ test "a nested method returns an iterator pointing back to its declaring record"
     , "start", 42);
 }
 
-test "an erased callback captures slice parameter types across equal layout edits" {
+test "an erased callback captures slice and enum parameter types across equal layout edits" {
     const head =
         \\fn ArgsTuple(comptime F: type) type {
         \\    const params = @typeInfo(F).@"fn".param_types;
@@ -328,14 +328,13 @@ test "an erased callback captures slice parameter types across equal layout edit
         \\    };
         \\    return Handler.invoke(&args);
         \\}
-        \\fn read(a: []const
     ;
     const bytes = head ++
-        \\ u8, b: []const u8) u8 { return a[1] + b[0]; }
+        \\fn read(a: []const u8, b: []const u8) u8 { return a[1] + b[0]; }
         \\export fn start() u8 { return run(read, .{ "AB", "!" }); }
     ;
     const words = head ++
-        \\ u16, b: []const u8) u8 { return @as(u8, @intCast(a[1])) + b[0]; }
+        \\fn read(a: []const u16, b: []const u8) u8 { return @as(u8, @intCast(a[1])) + b[0]; }
         \\export fn start() u8 {
         \\    const a = [_]u16{ 7, 9 };
         \\    return run(read, .{ &a, "!" });
@@ -345,6 +344,19 @@ test "an erased callback captures slice parameter types across equal layout edit
     defer s.deinit();
     try tests.checkSource(&s, bytes, "start", 99);
     try tests.checkSource(&s, words, "start", 42);
+    const tags =
+        \\const Item = struct { n: u8 };
+        \\const Index = enum(u8) { none = 255, _ };
+        \\fn read(item: *Item, n: usize, kind: Kind, index: Index) u8 {
+        \\    return item.n + @as(u8, @intCast(n)) + @intFromEnum(kind) + @intFromEnum(index);
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 2 };
+        \\    return run(read, .{ &item, 5, .last, @as(Index, @fromBackingInt(4)) });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const Kind = enum(u8) { first = 7, last = 31 };" ++ tags, "start", 42);
+    try tests.checkSource(&s, head ++ "const Kind = enum(u8) { first = 31, last = 7 };" ++ tags, "start", 18);
     try tests.checkSource(&s, bytes, "start", 99);
 }
 

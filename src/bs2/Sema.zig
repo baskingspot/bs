@@ -88895,14 +88895,29 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         // Methods taking the captured tuple by value need its logical fields,
         // including defaults that occupy no space in the argument slot.
         typed_tuple: {
-            const schema = shape.fields;
+            const schema = try s.symbols.dupe(TupleField, shape.fields);
             const param = if (arg == .tuple_storage) arg.tuple_storage.parameter else null;
             const fields = if (param == null) try s.symbols.alloc(Program.Record.Field, schema.len) else null;
+            var enum_fields: ?[]Program.Record.Field = null;
             for (schema, 0..) |field, index| {
                 const ty: Program.Record.FieldType = if (field.ty == .ref or field.ty == .small) blk: {
                     if (field.fixed) |fixed| if (fixed != .bits) break :typed_tuple;
                     break :blk .{ .scalar = field.ty.scalar() catch break :typed_tuple };
                 } else if (field.fixed != null) break :typed_tuple else switch (field.ty) {
+                    .tuple_enum => |e| blk: {
+                        const r = param orelse break :typed_tuple;
+                        if (r.fields[index].ty != .tag) break :typed_tuple;
+                        // The callback outlives the caller's resolved enum table.
+                        const saved = Program.Argument.forCall(s.symbols, &.{.{ .inline_enum = e }}) catch |err| switch (err) {
+                            error.UnsupportedSignature => break :typed_tuple,
+                            else => return err,
+                        };
+                        if (enum_fields == null) enum_fields = try s.symbols.dupe(Program.Record.Field, r.fields);
+                        const member = &enum_fields.?[index].ty;
+                        member.tag.captured = saved[0].inline_enum;
+                        schema[index].ty.tuple_enum = saved[0].inline_enum;
+                        break :blk member.*;
+                    },
                     .tuple_record => blk: {
                         if (param) |r| {
                             const member = r.fields[index].ty;
@@ -88944,7 +88959,8 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
                 copy.* = param.?.*;
                 break :blk copy;
             };
-            record.tuple_schema = try s.symbols.dupe(TupleField, schema);
+            if (enum_fields) |members| record.fields = members;
+            record.tuple_schema = schema;
             return .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
         }
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return result;
