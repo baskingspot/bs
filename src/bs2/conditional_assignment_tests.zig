@@ -312,6 +312,29 @@ test "an optional capture runs fallible statements before joining its labeled va
     , "start", 42);
 }
 
+test "a discarded optional can break with an enum after a loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { none = 1, found = 10 };
+        \\fn finish(count: *u32) Index { count.* += 10; return .found; }
+        \\fn run(first: ?u32, second: ?u32, count: *u32) u32 {
+        \\    const index: Index = if (first) |_| pick: {
+        \\        var n: u32 = 0;
+        \\        while (n < 2) : (n += 1) count.* += 1;
+        \\        _ = second orelse break :pick .none;
+        \\        break :pick finish(count);
+        \\    } else .none;
+        \\    return @backingInt(index);
+        \\}
+        \\export fn start() u32 {
+        \\    var count: u32 = 0;
+        \\    const sum = run(null, 3, &count) + run(1, null, &count) + run(1, 2, &count);
+        \\    return count + sum;
+        \\}
+    , "start", 26);
+}
+
 test "a record field guard skips later bindings on null and propagates errors on success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

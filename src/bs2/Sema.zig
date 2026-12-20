@@ -8377,6 +8377,21 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         p.data(cond.yes[1]).un_node.operand != cond.yes[0].toRef() or try p.voidTarget(cond.yes[2]) != inst) return unsupported;
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
                     const edge = try s.conditionBranch(inst, cond.condition, depth);
+                    // A discarded payload can still choose between two values
+                    // of the enclosing label. Evaluate the tail only on success.
+                    if (s.value_block) |target| if (count + 1 == statements.len and fallbackTag(p.tree, node) == .@"break" and
+                        valueTarget(p, cond.no) == @backingInt(target) and valueTarget(p, body) == @backingInt(target))
+                    {
+                        if (s.deferred.items.len != s.value_base) return unsupported;
+                        const yes: ValueArm = .{ .ref = try p.result(body) };
+                        const no: ValueArm = .{ .ref = try p.result(cond.no) };
+                        const value = if (edge == .runtime)
+                            try s.joinArms(target, edge.runtime, yes, no, depth, null, null)
+                        else
+                            try s.infer(if (edge.known) yes.ref else no.ref, depth + 1, null);
+                        try s.bindConst(target.toRef(), value);
+                        return true;
+                    };
                     if (fallbackTag(p.tree, node) == .@"return") {
                         if (try s.guardReturn(edge, cond.no, result, false, depth)) return true;
                     } else if (edge == .runtime or !edge.known) {
@@ -85774,10 +85789,10 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         const prefix = stmts[0 .. stmts.len - 2];
         for (prefix) |stmt| {
             if (p.tree.nodeTag(stmt) == .simple_var_decl and p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) == .keyword_const) continue;
-            // Earlier effects and the assignment must share the record arm's scope.
+            // Earlier effects and the assignment must share the arm's scope.
             if (!iteration.assignment(p.tree, effect)) return error.UnsupportedExpression;
             const value = try s.scopedValueBlock(i, all, depth);
-            if (value == .record and value.record.borrow == .none) return value;
+            if (value == .enum_value or (value == .record and value.record.borrow == .none)) return value;
             return error.UnsupportedBody;
         }
         for (body, 0..) |inst, pos| {
