@@ -55924,7 +55924,19 @@ const PointerLayout = struct {
             } else try callee.returnedStruct(target.index, instance) orelse {
                 if (destination == null) return null;
                 const info = try typeFactoryInfo(s, callee, target.index);
-                const inner = try tailCall(callee, info);
+                const inner = tailCall(callee, info) catch |err| {
+                    if (err != error.UnsupportedSignature) return err;
+                    // A field can compute its integer type from an enum's tag.
+                    // Keep comptime evaluation out of the caller's parameter slots.
+                    const mark = s.values.items.len;
+                    defer s.values.shrinkRetainingCapacity(mark);
+                    const result = try expandFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance, .type_value);
+                    if (result != .type_value) return err;
+                    const scalar = try result.type_value.scalar();
+                    if (scalar != .integer or scalar.integer.bits() > 64) return err;
+                    destination.?.value = .{ .scalar = scalar };
+                    return scalar.layout();
+                };
                 if (inner.count == 2) return null;
                 const forwarded_layout = try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
                 return forwarded_layout;

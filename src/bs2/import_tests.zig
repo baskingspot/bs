@@ -9,6 +9,35 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "file result field computes its integer type from an imported function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const row =
+        \\const h = @import("helper.zig");
+        \\n: h.Backing(Kind),
+        \\pub fn init(n: u16) @This() { return .{ .n = n }; }
+        \\const Kind =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("row.zig");
+        \\export fn start() u8 { return @truncate(Row.init(298).n); }
+        },
+        .{ .path = "row.zig", .bytes = row ++ " enum(u16) { a, _ };" },
+        .{ .path = "helper.zig", .bytes =
+        \\pub fn Backing(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"enum" => |e| e.tag_type,
+        \\        else => @compileError("expected enum"),
+        \\    };
+        \\}
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = row ++ " enum(u8) { a, _ };";
+    try testing.expectError(error.NarrowingReturn, s.compileFiles(&files, "start"));
+}
+
 test "loop const infers a declaration literal call from the imported result type" {
     var s = Session.init(gpa);
     defer s.deinit();
