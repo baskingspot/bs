@@ -1722,8 +1722,11 @@ pub const Function = struct {
                     .trace_push => |ref| blk: {
                         if (scratch[ref] == 0) break :blk 0;
                         if (fold) |ctx| {
+                            const count = if (ctx.caller) |caller| caller.kind.call.len else 0;
                             try ctx.returns.append(ctx.arena, .{
                                 .site = v,
+                                .function = frame.function,
+                                .arguments = try ctx.arena.dupe(u64, parameters[0..count]),
                                 .status = scratch[ref],
                                 .caller = ctx.caller,
                                 .operand = &f.values[ref],
@@ -2124,6 +2127,8 @@ pub const Machine = struct {
         caller: ?*const Value = null,
         returns: std.ArrayList(struct {
             site: *const Value,
+            function: Ref,
+            arguments: []const u64,
             status: u64,
             caller: ?*const Value,
             operand: *const Value,

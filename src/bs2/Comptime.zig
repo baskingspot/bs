@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 const compile_log = @import("compile_log");
 const comptime_budget = @import("comptime_budget");
 const Diagnostic = @import("diagnostic").Diagnostic;
-const Node = @import("frontend").Ast.Node.Index;
+const Ast = @import("frontend").Ast;
+const Node = Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
 const ir = @import("ir");
 const memory = @import("memory");
@@ -708,13 +709,8 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     .unexpected_error => |caught| blk: {
                         const actual = try statusName(caught.errors, slots[caught.status]) orelse
                             try graph.caughtName(&fold, &frame.body.values[caught.status]) orelse break :blk null;
-                        const notes = try ctx.scratch.alloc(Diagnostic.Note, fold.returns.items.len);
-                        for (fold.returns.items, notes) |entry, *note| {
-                            const site = graph.error_returns.get(entry.site).?;
-                            note.* = Sema.sourceNote(&diagnostic, site.file, site.span, "error returned here");
-                        }
                         diagnostic.reason = .{ .lowering = try ctx.scratch.print("caught unexpected error '{s}'", .{actual}) };
-                        diagnostic.notes = notes;
+                        diagnostic.notes = try graph.returnNotes(&fold, &diagnostic, ctx.scratch);
                         break :blk null;
                     },
                     .sentinel => |access| blk: {
@@ -1161,6 +1157,30 @@ const Graph = struct {
         }
         d.notes = notes[0..count];
         if (requirement) |r| try parent.comptimeReason(r.owner.*, r.node);
+    }
+
+    // Zig memoizes immutable calls, then counts repeated notes by source
+    // location. Keep the execution log intact for tracing saved results.
+    fn returnNotes(g: *const Graph, fold: *const ir.Machine.Fold, diagnostic: *const Diagnostic, scratch: Allocator) ![]const Diagnostic.Note {
+        var calls: std.array_hash_map.Custom(Key, void, Context, true) = .empty;
+        const Location = struct { file: *const Files.File, main: u32 };
+        var sites: std.array_hash_map.Auto(Location, struct { span: Ast.Span, count: usize }) = .empty;
+        for (fold.returns.items) |entry| {
+            const site = g.error_returns.get(entry.site).?;
+            if (site.value_args) {
+                const call = try calls.getOrPut(g.arena, .{ .target = entry.function, .words = entry.arguments });
+                if (call.found_existing) continue;
+            }
+            const slot = try sites.getOrPut(g.arena, .{ .file = site.file, .main = site.span.main });
+            if (!slot.found_existing) slot.value_ptr.* = .{ .span = site.span, .count = 0 };
+            slot.value_ptr.count += 1;
+        }
+        const notes = try scratch.alloc(Diagnostic.Note, sites.count());
+        for (sites.keys(), sites.values(), notes) |loc, site, *note| {
+            const message = if (site.count == 1) "error returned here" else try scratch.print("error returned here ({d} times)", .{site.count});
+            note.* = Sema.sourceNote(diagnostic, loc.file, site.span, message);
+        }
+        return notes;
     }
 
     // An inferred error set collapses ordinary failures to status 1. Follow

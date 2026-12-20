@@ -2424,6 +2424,7 @@ blocks: std.ArrayList(ir.Block),
 failures: std.ArrayList(DeferredError),
 instruction_sites: std.ArrayList(struct { ref: ir.Ref, location: Failure }) = .empty,
 return_site: ?ErrorReturn = null,
+trace_value_args: bool = false,
 error_returns: std.ArrayList(struct { ref: ir.Ref, site: ErrorReturn }) = .empty,
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
@@ -2826,6 +2827,7 @@ fn inactiveMessage(scratch: Allocator, name: []const u8, active: []const u8) ![]
 pub const ErrorReturn = struct {
     file: *const Files.File,
     span: Ast.Span,
+    value_args: bool = false,
     name: ?[]const u8 = null,
     errors: ?Program.ErrorSet = null,
 };
@@ -7214,6 +7216,11 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     s.retention.auto_callback = !info.signature.variadic and !info.signature.c_abi and !info.signature.naked;
     if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
     if (info.signature.naked) return s.nakedBody(info.body);
+    if (inputs != null) {
+        s.trace_value_args = for (info.signature.passing, 0..) |passing, index| {
+            if (info.signature.runtime(index) and (passing != .value or info.signature.address_params.isSet(index))) break false;
+        } else true;
+    }
     const tuples = try s.arena.alloc([]Local, s.caller.instance.len);
     var pending_slots: [Program.max_parameters]ir.Ref = undefined;
     var erased: std.bit_set.Static(Program.max_parameters) = .empty;
@@ -56105,7 +56112,19 @@ const CatchResultUse = union(enum) { statement: Ast.Node.Index, discard, returne
 fn checkCatchResult(s: *Sema, call: Emitted, use: CatchResultUse) !void {
     if (!call.ty.fallible()) return error.TypeMismatch;
     if (call.ty.hasErrorPayload()) switch (use) {
-        .statement => |node| return s.ignoredPayload(node, call),
+        .statement => |node| {
+            if (s.evaluation.depth == 0 or s.query_depth != 0) return s.ignoredPayload(node, call);
+            // At comptime only the success arm produces a payload to discard.
+            const status = try s.errorStatus(call);
+            const success = try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+            const previous = s.diagnostic;
+            defer s.diagnostic = previous;
+            const err = s.ignoredPayload(node, call);
+            if (err != error.TypeMismatch or s.diagnostic == null) return err;
+            try s.failures.append(s.arena, .{ .block = s.blocks.items.len, .diagnostic = s.diagnostic.?, .message = .reached });
+            try s.endTrap();
+            try s.beginElse(success.runtime);
+        },
         .returned => return error.TypeMismatch,
         .discard => {},
     };
@@ -56199,6 +56218,19 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const failed = try s.failureEdge(status.ty, status.ref);
     if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
+    if (use == .returned and result.? == .error_void and s.evaluation.depth != 0) {
+        const last = cond.no[cond.no.len - 1];
+        if (p.tag(last) == .@"break" and try p.breakTarget(last) == block) {
+            const fallback = returnOperand(p, p.data(last).@"break".operand);
+            if (fallback != .void_value) {
+                const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+                try s.returnExpr(fallback, result.?, p.tree.nodeData(node).node_and_node[1], depth + 1);
+                if (failed == .known) return true;
+                try s.afterGuard(failed.runtime);
+                return false;
+            }
+        }
+    }
     if (use == .statement and status.ty == .error_void) check: {
         const last = cond.no[cond.no.len - 1];
         if (p.tag(last) != .@"break" or try p.breakTarget(last) != block) break :check;
@@ -59081,7 +59113,10 @@ fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.R
     if (status) |code| if (s.tracesReturns()) {
         if (s.trace == null) s.trace = .owner;
         const ref = try s.add(.{ .width = .qword, .kind = .{ .trace_push = code } });
-        if (s.return_site) |site| try s.error_returns.append(s.arena, .{ .ref = ref, .site = site });
+        if (s.return_site) |*site| {
+            site.value_args = s.trace_value_args;
+            try s.error_returns.append(s.arena, .{ .ref = ref, .site = site.* });
+        }
     };
     if (failure == null) if (s.trace_targets.on_return) |saved| {
         const ty = s.body_result orelse .plain_void;

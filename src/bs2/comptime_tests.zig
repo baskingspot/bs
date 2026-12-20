@@ -2088,6 +2088,64 @@ test "comptime catch names the saved failure even after a different error" {
     try testing.expectEqual(3, s.diagnostic.?.notes.len);
 }
 
+test "comptime trace counts distinct value calls at the same return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(
+        \\fn fail(x: u8) !void { _ = x; return error.Bad; }
+        \\comptime {
+        \\    fail(1) catch {};
+        \\    fail(2) catch {};
+        \\    fail(1) catch unreachable;
+        \\}
+    ));
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("error returned here (2 times)", s.diagnostic.?.notes[0].message);
+}
+
+test "comptime trace counts both calls with the same mutable argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(
+        \\fn fail(x: *u8) !void { x.* += 1; return error.Bad; }
+        \\comptime {
+        \\    var n: u8 = 0;
+        \\    fail(&n) catch {};
+        \\    fail(&n) catch unreachable;
+        \\}
+    ));
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("error returned here (2 times)", s.diagnostic.?.notes[0].message);
+}
+
+test "comptime trace includes the returned catch fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(
+        \\fn first() !void { return error.First; }
+        \\fn retry() !void { return error.Second; }
+        \\fn run() !void { return first() catch retry(); }
+        \\comptime { run() catch unreachable; }
+    ));
+    try testing.expectEqualStrings("caught unexpected error 'Second'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(3, s.diagnostic.?.notes.len);
+}
+
+test "a comptime catch only discards a payload on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn read(ok: bool) !u8 { if (ok) return 3; return error.Empty; }\n";
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectEqual(null, try s.supply(prefix ++ "comptime { read(false) catch {}; }"));
+    s.cancel();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(prefix ++ "comptime { read(true) catch {}; }"));
+    try testing.expectEqualStrings("value of type 'u8' ignored", s.diagnostic.?.reason.lowering);
+}
+
 test "comptime expression: a guarded break exits only on the taken edge" {
     var s = Session.init(gpa);
     defer s.deinit();
