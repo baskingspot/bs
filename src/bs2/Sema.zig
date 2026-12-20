@@ -11050,7 +11050,7 @@ const LayoutQuery = struct {
             break :blk (try q.sema.unionType(q.file, owner)).union_type.tag.?;
         } else null;
         if (decl.field_align_body_lens != null and decl.kind.layout() != .auto) return error.UnsupportedUnionAlignment;
-        if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape(try q.packedBits(owner, null)) };
+        if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape(try q.packedBits(owner, null, depth)) };
         if (decl.field_names.len == 0) return error.EmptyUnion;
         var payload: Layout.UnionPayload = .{};
         var fields = decl.iterateFields();
@@ -11506,7 +11506,7 @@ const LayoutQuery = struct {
         if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_align_body_lens != null or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
         var fields = decl.iterateFields();
         const info: Shape = switch (decl.layout) {
-            .@"packed" => q.integerShape(try q.packedBits(inst, null)),
+            .@"packed" => q.integerShape(try q.packedBits(inst, null, depth)),
             .@"extern" => blk: {
                 const layouts = try arena.alloc(Layout, decl.field_names.len);
                 while (fields.next()) |field| {
@@ -12020,13 +12020,14 @@ const LayoutQuery = struct {
 
     // Layout is independent of the 64-bit limit on materialized packed values.
     // Validate all fields and the backing integer even for an early offset.
-    fn packedBits(q: LayoutQuery, inst: Inst.Index, name: ?[]const u8) !u16 {
+    fn packedBits(q: LayoutQuery, inst: Inst.Index, name: ?[]const u8, depth: u32) !u16 {
         var local: ScalarWalk = .{};
         const walk = if (q.scalar) |ctx| ctx.walk else &local;
         const previous = walk.packed_layout_only;
         walk.packed_layout_only = true;
         defer walk.packed_layout_only = previous;
-        const layout = try q.sema.packedLayout(.{ .file = q.file, .ref = inst.toRef() }, walk, 0);
+        // A computed width may ask for this layout again with a new Shapes map.
+        const layout = try q.sema.packedLayout(.{ .file = q.file, .ref = inst.toRef() }, walk, depth);
         // Even a same-file enum can change independently of the record.
         if (local.named_type) try q.sema.visit(local.reached.items);
         return if (name) |key| (try layout.member(key)).offset else layout.carrier.bits();
@@ -12221,7 +12222,7 @@ const LayoutQuery = struct {
                     return error.MissingMember;
                 }
                 if (p.data(inst).extended.opcode == .struct_decl and p.zir.getStructDecl(inst).layout == .@"packed") {
-                    const bits = try q.packedBits(inst, name);
+                    const bits = try q.packedBits(inst, name, depth);
                     return if (p.tag(i) == .bit_offset_of) bits else bits / 8;
                 }
             };
@@ -15837,7 +15838,14 @@ fn checkUndefinedContainer(s: *Sema, i: Inst.Index, ty: Inst.Ref) !void {
         if (namespace.containerIndex(&p.zir, target)) |owner| try s.containerNote(s.file, owner);
         return error.TypeMismatch;
     }
-    _ = try result;
+    _ = result catch |err| return s.discardedLayoutFailure(ty, err);
+}
+
+fn discardedLayoutFailure(s: *Sema, ty: Inst.Ref, err: anyerror) anyerror {
+    if (s.caller.enclosing != null or s.diagnostic != null or s.reason != null or !LayoutLoop.candidate(err)) return err;
+    const name = s.file.program.declName(ty) catch return err;
+    s.diagnostic = try LayoutLoop.diagnose(s.evaluation.symbols, s.file, name);
+    return err;
 }
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
@@ -15911,7 +15919,7 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
         return;
     };
     // A failed discard can blame `undefined` instead of the cast target.
-    var discarded_type: ?[]const u8 = null;
+    var discarded_type: ?Inst.Ref = null;
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.operand == .undef) {
@@ -15928,16 +15936,13 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
                     if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), &params) != null) return;
                 } else if (owner) |inst| {
                     try s.validateExternFields(s.file, inst);
-                    if (s.caller.enclosing == null) discarded_type = try p.declName(ty);
+                    discarded_type = ty;
                 }
             };
         }
     };
     s.bindLocalUse(ref, .discard) catch |err| {
-        if (discarded_type) |name| {
-            if (s.diagnostic == null and s.reason == null and LayoutLoop.candidate(err))
-                s.diagnostic = try LayoutLoop.diagnose(s.evaluation.symbols, s.file, name);
-        }
+        if (discarded_type) |ty| return s.discardedLayoutFailure(ty, err);
         return err;
     };
     if (s.locals.get(ref)) |value| {

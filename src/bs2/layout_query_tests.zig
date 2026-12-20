@@ -384,6 +384,19 @@ test "layout loop diagnostics follow field edits and ignore unused declarations"
     try testing.expect(s.diagnostic == null);
 }
 
+test "discarded packed values report recursive field queries and recover on edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Bits = packed struct {\n    part: ";
+    const tail = ",\n};\ncomptime { _ = @as(Bits, undefined); }\nexport fn start() usize { return @bitSizeOf(Bits); }";
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "(T: { _ = @hasField(Bits, \"part\"); break :T void; })" ++ tail, "start"));
+    try testing.expectEqualStrings("type 'root.Bits' depends on itself for field query here", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.ExpressionTooDeep, s.begin(head ++ "@Int(.unsigned, @sizeOf(Bits))" ++ tail, "start"));
+    try testing.expectEqualStrings("type 'root.Bits' depends on itself for size query here", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "@Int(.unsigned, @sizeOf(u32))" ++ tail, "start", 4);
+    try testing.expect(s.diagnostic == null);
+}
+
 test "runtime storage distinguishes inferred literals from coerced values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
