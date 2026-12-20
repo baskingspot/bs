@@ -17350,11 +17350,7 @@ const NamedParams = struct {
             if (err != error.ExpectedNamespace) return err;
             var fields: [names.max_fields][]const u8 = undefined;
             const target = try names.read(&p.zir, ref, null, &fields);
-            if (target.fields.len == 0) return err;
-            const last = target.fields.len - 1;
-            const alias = names.Path.init(target.start, target.fields[0..last]);
-            const elem = try PointerLayout.factoryAliasElement(s, params.file, null, alias, .{ .member = target.fields[last] }) orelse return err;
-            return .{ .record = elem.record };
+            return .{ .record = try PointerLayout.factoryMember(s, params.file, target) orelse return err };
         };
         const scope = params.enclosing orelse return error.UnsupportedSignature;
         if (p.tag(scope.owner) != .extended) return error.UnsupportedSignature;
@@ -44928,15 +44924,21 @@ const PointerLayout = struct {
             return record.layout;
         }
         const def = s.typeDefinition(file, path, reached) catch |err| {
+            if (err == error.ExpectedNamespace) {
+                const record = try factoryMember(s, file, path) orelse return err;
+                if (field) |f| f.value = .{ .record = record };
+                return record.layout;
+            }
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-            if (bound.owner) |owner| if (field) |dest| if (bound.decl.value_body) |body| {
+            if (field) |dest| if (bound.decl.value_body) |body| {
                 const source = &bound.file.program;
                 if (bound.field == null and bound.receiver == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal and
                     body.len >= 2 and source.tag(body[body.len - 2]) == .field_call and try source.result(body) == body[body.len - 2].toRef())
                 {
                     try source.checkDecl(bound.decl);
-                    if (try specializedLayout(s, bound.file, .{ .owner = owner, .scope = .file }, body, body[body.len - 2], .{ .direct = dest }, reached)) |layout| return layout;
+                    const alias_scope: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+                    if (try specializedLayout(s, bound.file, alias_scope, body, body[body.len - 2], .{ .direct = dest }, reached)) |layout| return layout;
                 }
             };
             return try reflectedTag(s, bound, false, field) orelse return err;
@@ -45619,6 +45621,14 @@ const PointerLayout = struct {
         return s.factoryLayout(&try s.factoryScope(target.file, factory));
     }
 
+    fn factoryMember(s: *Sema, file: *const Files.File, target: names.Path) !?*const Program.Record {
+        if (target.fields.len == 0) return null;
+        const last = target.fields.len - 1;
+        const alias = names.Path.init(target.start, target.fields[0..last]);
+        const elem = try factoryAliasElement(s, file, null, alias, .{ .member = target.fields[last] }) orelse return null;
+        return elem.record;
+    }
+
     fn factoryAliasElement(s: *Sema, file: *const Files.File, scope: ?names.Container, target: names.Path, mode: union(enum) { local, sibling, member: []const u8 }) !?Program.Element {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
@@ -45742,9 +45752,10 @@ const PointerLayout = struct {
             const argument = (try names.setCall(&p.zir, i)).argument;
             const initializer = (try Program.generic.operand(p.zir, i, argument[argument.len - 1])).toIndex() orelse return null;
             if (destination != null and p.tag(initializer) == .ptr_type) break :blk null;
-            if (destination == null or namespace.structIndex(&p.zir, initializer.toRef()) != null) {
+            if (destination == null or p.tag(initializer) == .decl_val or namespace.structIndex(&p.zir, initializer.toRef()) != null) {
                 const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
                 const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return null;
+                if (destination != null and p.tag(initializer) == .decl_val and isPacked(&ty.file.program, ty.ref)) return null;
                 // memberType queued the named row's namespace checks with the layout.
                 if (destination == null and !(output == .member and ty.prefix != null)) try checkFactory(&ty.file.program.zir, inst);
                 element = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };

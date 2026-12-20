@@ -934,11 +934,17 @@ test "a file alias specializes an imported factory on an anonymous struct" {
     const head =
         \\const Root = @This();
         \\const api = @import("list.zig");
-        \\const List = api.List(struct { tag: u8, start:
+        \\const Reader = @import("reader.zig");
+        \\const Row = struct { tag: u8, start: u16 };
+        \\pub const Rows = api.List(Row);
+        \\pub const List = api.List(struct { tag: u8, start:
     ;
     const tail =
         \\ });
-        \\fn count(slice: Root.List.Slice) usize { return slice.total(); }
+        \\fn count(slice: Root.List.Slice) usize {
+        \\    const reader: Reader = .{ .slice = slice, .rows = .{ .len = 3 } };
+        \\    return reader.slice.total() + reader.rows.len;
+        \\}
         \\export fn start() usize {
         \\    var list = Root.List{};
         \\    return count(list.add(.{ .tag = 4, .start = 30 }));
@@ -946,6 +952,11 @@ test "a file alias specializes an imported factory on an anonymous struct" {
     ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = head ++ " u32" ++ tail },
+        .{ .path = "reader.zig", .bytes =
+        \\const Root = @import("root.zig");
+        \\slice: Root.List.Slice,
+        \\rows: Root.Rows,
+        },
         .{ .path = "list.zig", .bytes =
         \\pub fn List(comptime T: type) type {
         \\    return struct {
@@ -968,9 +979,9 @@ test "a file alias specializes an imported factory on an anonymous struct" {
         \\}
         },
     };
-    try tests.checkFiles(&s, &files, "start", 46);
+    try tests.checkFiles(&s, &files, "start", 49);
     files[0].bytes = head ++ " u16" ++ tail;
-    try tests.checkFiles(&s, &files, "start", 40);
+    try tests.checkFiles(&s, &files, "start", 43);
 }
 
 test "an imported factory alias binds integer arguments in the declaring file" {
