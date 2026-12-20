@@ -48512,7 +48512,7 @@ fn yieldsValue(p: *const Program, arm: switch_cases.Arm) bool {
 }
 
 fn breaksLabel(p: *const Program, arm: switch_cases.Arm) bool {
-    return arm.terminal_statements and p.tag(arm.body[arm.body.len - 1]) == .@"break";
+    return arm.terminal_statements and p.tag(arm.result.toIndex() orelse return false) == .@"break";
 }
 
 fn catchDefault(s: *Sema, key: Typed, cases: []const switch_cases.Case) !ir.Ref {

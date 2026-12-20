@@ -986,6 +986,13 @@ const Reader = struct {
             const i = operand.toIndex() orelse return error.UnsupportedBody;
             const tags = r.zir.instructions.items(.tag);
             const tag = tags[@backingInt(r.target)];
+            // AstGen emits a break even for a noreturn call. Keep the
+            // operand so Sema can require termination on the error edge.
+            if (r.mode == .returns and tag == .switch_block_err_union and (tags[@backingInt(i)] == .call or tags[@backingInt(i)] == .field_call)) {
+                var terminal: Arm = .init(body, operand, index);
+                terminal.terminal_statements = true;
+                return terminal;
+            }
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and (tag == .switch_block or tag == .switch_block_ref))) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
                 .block, .block_comptime, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},

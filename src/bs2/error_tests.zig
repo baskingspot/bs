@@ -2259,6 +2259,48 @@ test "prototype error identity survives equal members and empty bodies" {
     try tests.checkSource(&s, source, "start", 'R');
 }
 
+test "a captured catch fallback calls a noreturn handler only for residual errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\var value: u8 = 42;
+        \\fn get(n: u8) error{Busy,Bad}!*u8 {
+        \\    if (n == 1) return error.Busy;
+        \\    if (n == 2) return error.Bad;
+        \\    return &value;
+        \\}
+        \\fn fail(e: anytype) noreturn {
+        \\    switch (e) { error.Bad => unreachable }
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const p = get(n) catch |err| switch (err) {
+    ;
+    const tail =
+        \\        else => |other| fail(other),
+        \\    };
+        \\    return p.*;
+        \\}
+        \\export fn start() u8 { return read(
+    ;
+    const source = prefix ++ "error.Busy => return 7," ++ tail;
+    try tests.checkSource(&s, source ++ "0); }", "start", 42);
+    try tests.checkSource(&s, source ++ "1); }", "start", 7);
+    try tests.checkSource(&s, source ++ "2); }", "start", error.ReachedUnreachable);
+    inline for (.{ "Unknown", "Other" }) |name| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "error." ++ name ++ " => return 7," ++ tail ++ "0); }", "start"));
+        try testing.expectEqualStrings("'error." ++ name ++ "' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    }
+    // A void call cannot initialize the pointer on the failure edge.
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\        else => |other| log(other),
+        \\    };
+        \\    return p.*;
+        \\}
+        \\fn log(e: anytype) void { switch (e) { error.Busy, error.Bad => {} } }
+        \\export fn start() u8 { return read(0); }
+    , "start"));
+}
+
 test "discarded catch ends only the failed path in a generic noreturn handler" {
     var s = Session.init(gpa);
     defer s.deinit();
