@@ -20109,8 +20109,21 @@ pub const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
-        const bound = try s.bindConstant(params.file, path, &walk, null);
-        const value = try s.resolveScalar(bound, &walk, 0);
+        const value = value: {
+            const bound = s.bindConstant(params.file, path, &walk, null) catch |err| {
+                if (err != error.ExpectedNamespace or path.explicit_container or path.start != .decl or path.fields.len != 1) return err;
+                const p = &params.file.program;
+                if (try names.lookup(&p.zir, &p.decls, walk.container, path.start.decl) != .file) return err;
+                const field = p.zir.extraData(Inst.Field, p.data(ref.toIndex().?).pl_node.payload_index).data;
+                const record = try s.constantFactoryRecord(params.file, field.lhs, &walk.reached) orelse return err;
+                const factory = record.factory orelse return err;
+                const file = s.files.by_path.get(record.file).?;
+                const decl = try factoryConstant(&file.program, factory, path.fields[0]);
+                if (file != params.file and !decl.is_pub) return error.PrivateFunction;
+                break :value try s.factoryScalar(file, factory, decl, &walk, 0);
+            };
+            break :value try s.resolveScalar(bound, &walk, 0);
+        };
         if (value != .integer) return error.TypeMismatch;
         if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
         return std.math.cast(u64, value.integer.number) orelse error.OutOfRange;

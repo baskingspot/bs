@@ -5,6 +5,28 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an array pointer dimension reads a forwarded factory constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Block = @import("block.zig").wide(3);
+        \\fn set(out: *[Block.width]u8) void { out[3] = 42; }
+        \\export fn start() u8 {
+        \\    var out: [4]u8 = undefined;
+        \\    set(&out);
+        \\    return out[3];
+        \\}
+        },
+        .{ .path = "block.zig", .bytes =
+        \\pub fn wide(comptime n: usize) type { return Make(u32, n); }
+        \\fn Make(comptime T: type, comptime n: usize) type {
+        \\    return struct { pub const width = @sizeOf(T); data: [n]u8 };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory constants use the captured enum backing layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
