@@ -264,7 +264,14 @@ pub const Selection = struct {
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
 
-    pub fn valueArm(sel: Selection, zir: Zir, target: Inst.Index) !Arm {
+    pub fn valueArm(sel: Selection, zir: Zir, target: Inst.Index, loop_exit: ?Inst.Index) !Arm {
+        // A direct loop exit contributes no peer. Keep the transfer itself
+        // so Sema can branch before reading any other variant's payload.
+        if (loop_exit) |dest| if (directExit(zir, sel.body, .@"break")) |exit| {
+            const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
+            if (br.operand == .void_value and zir.extraData(Inst.Break, br.payload_index).data.block_inst == dest)
+                return .init(sel.body, exit.toRef(), sel.index);
+        };
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0, .mode = .return_expression };
         return reader.arm(sel.body, sel.index, false);
     }

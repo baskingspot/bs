@@ -3277,6 +3277,40 @@ test "a switch supplying a labeled break can also break directly to that label" 
     , "start", 37);
 }
 
+test "tagged switch peers omit a loop break and a function return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "end, bad", "bad, end" }) |tags| {
+        try tests.checkSource(&s, "const Item = union(enum) { text: []const u8, " ++ tags ++ " };\n" ++
+            \\fn get(n: u8) Item {
+            \\    if (n == 1) return .end;
+            \\    if (n == 2) return .bad;
+            \\    return .{ .text = "\x0a" };
+            \\}
+            \\fn score(n: u8) u8 {
+            \\    var i: u8 = 0;
+            \\    var sum: u8 = 0;
+            \\    while (i < 2) : (i += 1) {
+            \\        sum += 1;
+            \\        const item = get(n);
+            \\        const bytes = switch (item) {
+            \\            .text => |s| s,
+            \\            .end => { break; },
+            \\            .bad => return 99,
+            \\        };
+            \\        sum += bytes[0];
+            \\    }
+            \\    return i * 10 + sum;
+            \\}
+            \\export fn start() u8 {
+            \\    if (score(1) != 1) return 1;
+            \\    if (score(2) != 99) return 2;
+            \\    return score(0);
+            \\}
+        , "start", 42);
+    }
+}
+
 test "a value switch breaks the loop with current state and skips the suffix and step" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

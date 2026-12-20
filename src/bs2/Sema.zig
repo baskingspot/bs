@@ -59466,6 +59466,7 @@ const UnionCases = union(enum) { statement, ordinal, enumeration: *const Enum };
 
 fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode: UnionCases) !switch_cases.Switch {
     const block = s.file.program.zir.getSwitchBlock(i);
+    const loop_exit = if (s.loop_continue) |loop| loop.targets.exit else null;
     const ranges = try s.arena.alloc(switch_cases.Range, arms.len);
     const cases = try s.arena.alloc(switch_cases.Case, arms.len - 1);
     var sw: switch_cases.Switch = .{ .operand = block.main_operand, .cases = cases, .ranges = ranges, .fallback = undefined };
@@ -59475,7 +59476,7 @@ fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode
         const sel = arm.selection;
         const number: i128 = if (mode == .enumeration) @intCast(mode.enumeration.fields.values()[arm.field]) else arm.field;
         range.* = .{ .first = number, .last = number };
-        var prong = if (mode != .statement) try sel.valueArm(s.file.program.zir, i) else switch_cases.Arm.init(sel.body, .void_value, sel.index);
+        var prong = if (mode != .statement) try sel.valueArm(s.file.program.zir, i, loop_exit) else switch_cases.Arm.init(sel.body, .void_value, sel.index);
         if (sel.capture != .none) {
             sw.capture = .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false };
             prong.capture_item = range;
