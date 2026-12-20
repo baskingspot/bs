@@ -1388,6 +1388,8 @@ const Reader = struct {
         var coercion: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
+            // `&.{}` carries the expected pointer type on the initializer itself.
+            if (inst.tag == .struct_init_empty_ref_result) destination = inst.data.un_node.operand;
             if (inst.tag == .slice_start) array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
             if (inst.tag == .elem_ptr_load) {
                 const lhs = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.lhs;
@@ -1553,6 +1555,7 @@ const Reader = struct {
                 if (tag != .array_init and tag != .array_init_ref and tag != .array_cat) return error.UnsupportedExpression;
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
+            .struct_init_empty_ref_result => if (source != i.toRef()) return error.UnsupportedExpression,
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,

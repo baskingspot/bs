@@ -2216,6 +2216,25 @@ test "slice destinations coerce each switch arm before joining its pointer and l
     , "start", 42);
 }
 
+test "returned slice switch joins byte arrays and an empty literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { none, long, short };
+        \\fn pick(kind: Kind) []const u8 {
+        \\    return switch (kind) {
+        \\        .long => &[_]u8{ 1, 2, 19 },
+        \\        .short => &[_]u8{ 23 },
+        \\        .none => &.{},
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(.none).len != 0) return 1;
+        \\    return pick(.long)[2] + pick(.short)[0];
+        \\}
+    , "start", 42);
+}
+
 test "a ring buffer switch checks only the selected range and preserves its borrow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
