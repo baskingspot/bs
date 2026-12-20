@@ -927,6 +927,8 @@ pub const Block = struct {
 
     /// Source line of the exit, relative to the function declaration.
     line: ?u32 = null,
+    /// A direct error return, even when the status is computed at runtime.
+    returns_error: bool = false,
     end: Ref,
     exit: union(enum) {
         ret: Ref,

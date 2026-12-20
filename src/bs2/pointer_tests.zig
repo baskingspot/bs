@@ -16627,6 +16627,59 @@ test "try defines a scalar output only on success and only with a definite store
     try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
 }
 
+test "scalar output survives a diagnostic loop and a catch that only returns errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn write(out: *u8, n: u8) error{Bad, Other}!void {
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return error.Other;
+        \\    out.* = 35;
+        \\}
+        \\fn translate() error{Invalid, Other} { return error.Invalid; }
+        \\fn forward(out: *u8, n: u8) error{Invalid, Other}!void {
+        \\    if (n > 2) {
+        \\        var i: u8 = 0;
+        \\        while (i < n) : (i += 1) {}
+        \\        return error.Invalid;
+        \\    }
+        \\    return write(out, n) catch |err| switch (err) {
+        \\        error.Bad =>
+    ;
+    const tail =
+        \\        else => |e| return e,
+        \\    };
+        \\}
+        \\fn read(n: u8) error{Invalid, Other}!u8 {
+        \\    var value: u8 = undefined;
+        \\    try forward(&value, n);
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    return (read(0) catch 0) + (read(1) catch 2) + (read(2) catch 4) + (read(3) catch 1);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " return translate()," ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ " return," ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " return translate()," ++ tail, "start", 42);
+}
+
+test "a scalar store inside a zero-trip loop cannot initialize an output" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\fn fill(p: *u8, n: u8) void {
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) { p.* = i; }
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = undefined;
+        \\    fill(&x, 0);
+        \\    return x;
+        \\}
+    , "start"));
+}
+
 test "a failed try never defines the output for a catch or an errdefer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

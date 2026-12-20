@@ -1295,7 +1295,7 @@ pub fn readAddresses(f: ir.Function) Inputs {
     return scanInputs(f, .address, null);
 }
 
-// Only direct stores and a single forwarded try may touch an output.
+// Only direct stores or a single forwarded call may touch an output.
 // Propagate missing stores down both arms, excluding error returns. A
 // forwarded store remains conditional on the current callee's proof.
 pub const Output = struct {
@@ -1309,11 +1309,8 @@ pub const Output = struct {
         const missing = try scratch.alloc(Inputs, f.blocks.len);
         @memset(missing, .empty);
         missing[0] = candidates;
-        const tried = try scratch.alloc(?u32, f.blocks.len);
-        @memset(tried, null);
-        for (bindings, 0..) |*binding, i| if (binding.try_split) |split| {
-            tried[split] = @intCast(i);
-        };
+        const on_success = try scratch.alloc(Inputs, f.blocks.len);
+        @memset(on_success, .empty);
         var first: ir.Ref = 0;
         for (f.blocks, 0..) |block, i| {
             var pending = missing[i];
@@ -1330,13 +1327,20 @@ pub const Output = struct {
                     const ptr = f.values[arg].kind;
                     if (ptr != .parameter or !candidates.isSet(ptr.parameter)) continue;
                     const slot = ptr.parameter;
-                    const binding = tried[i];
-                    if (sources[slot] != null or binding == null or bindings[binding.?].call_ref != @as(ir.Ref, @intCast(index))) {
+                    const binding = bindingIndex(bindings, @intCast(index));
+                    if (sources[slot] != null or binding == null) {
                         candidates.unset(slot);
                         continue;
                     }
+                    const b = bindings[binding.?];
+                    const split = b.try_split orelse b.catch_split orelse {
+                        candidates.unset(slot);
+                        continue;
+                    };
                     sources[slot] = .{ .slot = slot, .source = .{ .forward = .{ .binding = binding.?, .slot = @intCast(dest) } } };
-                    pending.unset(slot);
+                    // Remapping error codes can put branches between the call
+                    // and its status test. Only the zero edge proves a write.
+                    on_success[split].set(slot);
                 },
                 else => {},
             };
@@ -1344,15 +1348,17 @@ pub const Output = struct {
             switch (block.exit) {
                 .ret => |ref| {
                     const status = f.values[ref].kind;
-                    if (!error_void or status != .constant or status.constant == 0) candidates = candidates.differenceWith(pending);
+                    if (!error_void or (!block.returns_error and (status != .constant or status.constant == 0))) candidates = candidates.differenceWith(pending);
                 },
                 .branch => |b| {
-                    missing[b.no].setUnion(pending);
-                    if (tried[i] == null) missing[b.yes].setUnion(pending);
+                    missing[b.no].setUnion(pending.differenceWith(on_success[i]));
+                    missing[b.yes].setUnion(pending);
                 },
                 .jump => |j| missing[j.target].setUnion(pending),
-                .trap => {},
-                .enter, .repeat => return &.{},
+                .enter => |e| missing[e.target].setUnion(pending),
+                // A back edge can only remove missing bits. The first entry
+                // already covers the zero-trip path and every later trip.
+                .repeat, .trap => {},
             }
         }
         var outputs: std.ArrayList(Output) = .empty;

@@ -2319,6 +2319,7 @@ pub const Binding = struct {
     receiver_arg: ?ir.Ref = null,
     call_ref: ?ir.Ref = null,
     try_split: ?ir.Ref = null,
+    catch_split: ?ir.Ref = null,
     stderr_loan: ?call_borrow.Frame.StderrLoan = null,
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
@@ -60136,6 +60137,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             if (labeled_binding) return s.catchBinding(block, &call, status, cases, result, handler, depth);
             const failed = try s.failureEdge(call.ty, status);
             if (failed == .known) return failed.known and try s.statementSwitch(block, handler, key, cases, result, depth);
+            if (call.ty == .error_void and s.inline_depth == 0 and s.query_depth == 0 and s.evaluation.depth == 0 and error_flow.callSyntax(p.tree, expr)) {
+                if (call.binding) |index| s.bindings.items[index].catch_split = failed.runtime;
+            }
             // Join live error arms first, then merge their definitions with
             // the untouched success edge. A nested return skips both joins.
             s.runtime_depth += 1;
@@ -63842,6 +63846,7 @@ fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.R
         if (ty != .bare_error and ty != .bare_status) try s.restoreTrace(saved, status);
     };
     try s.finishExit(result);
+    if (failure != null and s.loop_return == null and s.inline_depth == 0) s.blocks.items[s.blocks.items.len - 1].returns_error = true;
 }
 
 fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
