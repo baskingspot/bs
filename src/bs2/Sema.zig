@@ -1271,6 +1271,7 @@ const UnionSlot = struct {
     pointer_local: bool = true,
     // The address of the payload itself borrows the union's backing storage.
     storage_local: bool = true,
+    value_parameter: bool = false,
     borrows_local: bool = false,
     address_only: bool = false,
 
@@ -1359,6 +1360,16 @@ const UnionSlot = struct {
     fn address(slot: UnionSlot, s: *Sema, member: Program.Record.FieldType, name: []const u8, base: Inst.Ref) !Local {
         if (member == .array) {
             var seq = try slot.arrayView(s, member, name);
+            // Even a zero-offset projection needs a distinct address ref:
+            // the tag check applies to this arm, not every use of the union.
+            if (slot.value_parameter and slot.storage.tag_offset != null) {
+                seq.ptr = try s.add(.{ .width = .qword, .kind = .{ .binary = .{
+                    .op = .add,
+                    .lhs = slot.ptr,
+                    .rhs = try s.coerce(.{ .literal = slot.storage.payload_offset }, usize_type),
+                    .variant = std.math.cast(u8, slot.ty.fields.getIndex(name).?),
+                } } });
+            }
             if (slot.writable) seq.writer = base;
             return arrayAddress(seq);
         }
@@ -8151,9 +8162,11 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             pairLocal(info.signature.extended[index], int, try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword))
         else if (named.enums[index]) |e|
             .enumParameter(e, ty, try s.parameter(slot, if (ty.passing == .value) ty.elem.scalar.storage() else .qword))
-        else if (named.unions[index]) |u|
-            u.local(try s.unionSlot(u.fields, try s.parameter(slot, .qword)))
-        else if (named.records[index]) |ty_info|
+        else if (named.unions[index]) |u| blk: {
+            var arg = try s.unionSlot(u.fields, try s.parameter(slot, .qword));
+            arg.value_parameter = true;
+            break :blk u.local(arg);
+        } else if (named.records[index]) |ty_info|
             ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing.isSingle()) .qword else Program.storageWidth(ty_info.carrier())))
         else if (ty.passing.isSingle() or ty.passing.isMany() or ty.passing == .many_string)
             .borrowedParameter(ty, param, try s.parameter(slot, .qword), &info.signature, index)

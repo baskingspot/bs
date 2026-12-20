@@ -71,7 +71,7 @@ test "checked byte casts reject whole interior stack addresses but not masked fr
     }
 }
 
-test "only a typed union snapshot can rule out a different arm in the caller" {
+test "a checked union projection rules out only a different arm in the caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -91,6 +91,25 @@ test "only a typed union snapshot can rule out a different arm in the caller" {
         const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
         try testing.expectEqual(typed and arm == 2, summaries[1].closed());
     };
+    // Passing &arg.array to a reader keeps the original payload address.
+    // Returning its first word leaks the stack pointer only for arm 3 or
+    // an unchecked projection. Returning the address itself always leaks.
+    for ([_]?u8{ null, 3, 2 }) |arm| {
+        const project = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1, .variant = arm } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{2}, 3);
+        for (0..2) |ret| {
+            const reader = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            }, &.{}, @intCast(ret));
+            const summaries = try Frame.solve(a, testing.allocator, &.{ .init(reader, &.{}), .init(project, &.{&.{0}}), .init(caller, &.{&.{1}}) });
+            try testing.expectEqual(ret == 1 and arm == 2, summaries[2].closed());
+        }
+    }
 }
 
 test "a copied argument closes a publication only for the field with static storage" {

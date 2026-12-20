@@ -18396,6 +18396,23 @@ test "a captured factory pointer can forward a nullable field but not a stack ad
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = Node{ .value = 7 }; p.next = @ptrFromInt(@intFromPtr(&tmp));" ++ tail, "start"));
 }
 
+test "diagnostic attachment cannot leave a helper local in the caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Info = struct { n: u8 = 42 };
+        \\const Source = struct { info: ?*Info = null };
+        \\fn attach(src: *Source, info: *Info) void { src.info = info; }
+    ;
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 { var src = Source{}; var info = Info{}; attach(&src, &info); return src.info.?.n; }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn run(src: *Source) void { var info = Info{}; attach(src, &info); }
+        \\export fn start() u8 { var src = Source{}; run(&src); return src.info.?.n; }
+    , "start"));
+}
+
 test "captured links check nominal identity, const and publication through a neighbour" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -473,7 +473,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     else => .any,
                 };
                 if (op.pointer_check == .offset and op.op == .add and offset == .any) offset = .forward;
-                break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset, .field_key = op.field_key, .refinement = if (op.pointer_check == .parent) .parent else .none };
+                break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset, .variant = op.variant, .field_key = op.field_key, .refinement = if (op.pointer_check == .parent) .parent else .none };
             },
             .call => |c| blk: {
                 if (c.variadic or c.abi.extended_result != null) return null;
@@ -1169,6 +1169,7 @@ const Scan = struct {
                 .child_prefix = p.child_prefix,
                 .grandchild_prefix = p.grandchild_prefix,
                 .numeric_field = numeric_field,
+                .capture = if (p.via == .direct) p.capture else null,
                 .allocator = if (p.first != .direct and (p.allocator == .backing or p.allocator == .contents)) .contents else .none,
             });
             return;
@@ -1596,6 +1597,7 @@ const Scan = struct {
                         var p = s.values[step.src].items[idx];
                         if (step.refinement == .parent and step.offset != .any) p = p.requirePrefix(@intCast(@abs(step.offset.residue())), step.field_key) orelse continue;
                         var value = p.transfer(step.offset, step.refinement == .checked_byte) orelse continue;
+                        if (step.variant) |tag| value.capture = tag;
                         if (p.offset == .zero and step.refinement != .parent and step.field_key != 0 and p.base != outside) value.projected = step.field_key;
                         try s.add(step.dst, value);
                     },
