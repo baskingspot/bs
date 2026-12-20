@@ -49,6 +49,32 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "a nested receiver returns only the selected word of the borrowed record" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 8, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{5}, 7);
+    // Only the last aligned word excludes every byte of the local pointer.
+    for ([_]u32{ 8, 0, 7, 8 }) |offset| {
+        const leaf = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } },
+        }, &.{}, 2);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{1}}), .init(leaf, &.{}) });
+        try testing.expectEqual(offset == 8, summaries[0].closed());
+    }
+}
+
 test "a published container reaches a loan through a later store only when the pointees alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
