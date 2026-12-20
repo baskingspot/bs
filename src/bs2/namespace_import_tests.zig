@@ -5,6 +5,29 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling record with imported fields supplies a declaration literal call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const data = @import("data.zig");
+        \\const Owner = struct {
+        \\    const Box = struct {
+        \\        value: data.Item,
+        \\        fn init(n: u8) Box { return .{ .value = .{ .n = n } }; }
+        \\    };
+        \\    fn read(n: u8) u8 {
+        \\        const box: Box = .init(n);
+        \\        return box.value.n;
+        \\    }
+        \\};
+        \\export fn start() u8 { return Owner.read(42); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "data.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    }, "start", 42);
+}
+
 test "file factory aliases distinguish imported records with identical layouts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

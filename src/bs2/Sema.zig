@@ -29579,7 +29579,12 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const found = try s.caller.lookup(name);
             if (try s.declaredFieldList(found, depth)) |list| return list;
             if (found == .sibling) {
-                if (try s.memberType(p, s.caller.enclosing.?, found.sibling)) |ty| return ty;
+                const member = s.memberType(p, s.caller.enclosing.?, found.sibling) catch |err| {
+                    if (err != error.UnsupportedSignature) return err;
+                    const record = try s.siblingValueRecord(found.sibling) orelse return err;
+                    return .{ .record_type = try s.recordTypeArgument(record) orelse return err };
+                };
+                if (member) |ty| return ty;
                 const decl = p.zir.getDeclaration(found.sibling);
                 if (try s.declaredSequence(found, depth)) |seq| return seq;
                 if (try s.addressConstant(null, decl)) |value| return value;
@@ -40933,6 +40938,14 @@ const OptionalRecordSlot = struct {
     }
 };
 
+fn siblingValueRecord(s: *Sema, index: Inst.Index) !?*const Program.Record {
+    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const record = try params.siblingLayout(index, &reached) orelse return null;
+    try s.visit(reached.items);
+    return record;
+}
+
 fn contextRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     if (s.locals.get(child)) |local| if (local == .record_type) return local.record_type.record;
@@ -40951,11 +40964,7 @@ fn contextRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
         if (err != error.UnsupportedSignature) return err;
         const e = s.caller.enclosing orelse return err;
         const index = try packedOrMember(p, e, child) orelse return err;
-        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = e };
-        var reached: std.ArrayList(Files.Namespace) = .empty;
-        const record = try params.siblingLayout(index, &reached) orelse return err;
-        try s.visit(reached.items);
-        return record;
+        return try s.siblingValueRecord(index) orelse return err;
     };
     if (sibling) |v| return if (v == .record_type) v.record_type.record else null;
     return p.recordType(i);
