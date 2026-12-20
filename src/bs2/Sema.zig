@@ -1506,7 +1506,7 @@ const Local = union(enum) {
     target_address: struct { lane: Program.Lane, ptr: ir.Ref },
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
     // All lanes share the vector address. Only dereference selects a slot.
-    lane_ptr: struct { base: ir.Ref, slot: ScalarPointer },
+    lane_ptr: struct { base: ir.Ref, slot: ScalarPointer, len: u32, index: u32 },
     literal_view: LiteralView,
     comptime_array: InlineArray,
     comptime_element: struct { array: InlineArray, index: usize },
@@ -25016,7 +25016,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
         .elem_ptr_node => {
             if (try s.comptimeAddress(ref)) |addr| return .{ .comptime_address = addr };
             const element = s.elementTarget(ref).?;
-            const slot_address = s.checkedElement(element, depth, .borrow) catch |err| return s.elementFailure(i, element, err);
+            const slot_address = s.checkedElement(ref, element, depth, .borrow) catch |err| return s.elementFailure(i, element, err);
             return switch (slot_address) {
                 .row => |row| arrayAddress(row),
                 .literal_view => |view| .{ .literal_view = view },
@@ -32121,9 +32121,26 @@ fn sequenceUnionSlot(s: *Sema, seq: Sequence) !UnionSlot {
     return slot;
 }
 
-fn laneAddress(s: *Sema, seq: Sequence, lhs: Inst.Ref, index: ir.Ref) !@FieldType(Local, "lane_ptr") {
-    return .{ .base = seq.ptr, .slot = .{
-        .ptr = try s.elementPtr(seq, index),
+fn laneIndex(s: *Sema, access: Inst.Ref, ref: Inst.Ref, depth: u32, len: u32) !struct { u32, ir.Ref } {
+    const operand = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
+    const index = s.knownInt(.typed(usize_type, operand));
+    if (index) |n| if (n < len) return .{ @intCast(n), operand };
+
+    const err = if (index == null) error.RuntimeArgument else error.IndexOutOfBounds;
+    const p = &s.file.program;
+    const node = expression_site.instruction(p.zir, s.baseline, access) orelse return err;
+    if (p.tree.nodeTag(node) != .array_access) return err;
+    const message = if (index) |n| try s.evaluation.scratch.print("index {d} outside vector of length {d}", .{ n, len }) else "vector index not comptime known";
+    s.report(s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[1]), .{ .lowering = message });
+    return err;
+}
+
+fn laneAddress(s: *Sema, seq: Sequence, access: Inst.Ref, target: Inst.Bin, depth: u32) !@FieldType(Local, "lane_ptr") {
+    const len = try seq.fixedLen(s);
+    const index, const operand = try s.laneIndex(access, target.rhs, depth, len);
+    const lhs = target.lhs;
+    return .{ .base = seq.ptr, .len = len, .index = index, .slot = .{
+        .ptr = try s.elementPtr(seq, operand),
         .ty = seq.elem.scalar,
         .writable = s.locals.contains(referenceBase(&s.file.program, lhs)) or writableElement(seq, lhs),
         .local_storage = seq.local_storage,
@@ -32146,7 +32163,7 @@ fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: 
     };
 }
 
-fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
+fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .qualified_address) {
@@ -32160,7 +32177,11 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         if (field.fixed or (field.ty != .scalar and field.ty != .optional_record)) return error.UnsupportedBody;
         return .{ .tuple_field = .{ .ptr = base.record.ptr, .field = field } };
     }
-    if (base == .indirect_vector_slot and use == .borrow) return .{ .lane = try base.indirect_vector_slot.borrow(s, target.rhs, depth) };
+    if (base == .indirect_vector_slot and use == .borrow) return .{ .lane = try base.indirect_vector_slot.borrow(s, access, target.rhs, depth) };
+    if (base == .vector_storage) {
+        const addr = try s.laneAddress(base.vector_storage, access, target, depth);
+        return if (use == .borrow) .{ .lane = addr } else .{ .scalar = addr.slot };
+    }
     if (base == .literal_view) {
         if (use == .store) return error.TypeMismatch;
         return .{ .literal_view = try base.literal_view.element(s, target.rhs, depth) };
@@ -32215,7 +32236,6 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
-        .vector_storage => base.vector_storage,
         else => return error.TypeMismatch,
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
@@ -32247,11 +32267,6 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         if (!slot.writable or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         slot.ptr = try s.elementPtr(seq, index);
         return .{ .union_slot = slot };
-    }
-    if (base == .vector_storage) {
-        if (s.knownInt(operand) == null) return error.RuntimeArgument;
-        const addr = try s.laneAddress(seq, target.lhs, index);
-        return if (use == .borrow) .{ .lane = addr } else .{ .scalar = addr.slot };
     }
     if ((seq.elem == .row and use == .store and seq.elem.row.sentinel == null) or
         (use == .borrow and (seq.elem == .row or seq.elem == .record_row or seq.elem == .packed_row)))
@@ -32450,7 +32465,8 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     if (s.pointerAt(ref)) |ptr| return ptr;
     if (s.variables.get(ref)) |v| if (v.uninitialized_slot) |ptr| return .{ .ty = v.ty.integer, .ptr = ptr, .writable = true, .local_storage = true };
     if (s.elementTarget(ref)) |target| {
-        const addr = try s.checkedElement(target, depth, .borrow);
+        const addr = try s.checkedElement(ref, target, depth, .borrow);
+        if (addr == .lane) s.rejected = .{ .ref = ref, .value = .{ .lane_ptr = addr.lane } };
         if (addr != .integer) return error.TypeMismatch;
         return addr.integer;
     }
@@ -32851,6 +32867,12 @@ fn arrayInitFailure(s: *Sema, node: Ast.Node.Index, src: Program.Array, dst: Pro
 }
 
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
+    if (value == .lane_ptr and to.ptr.kind == .c and cast == null) {
+        const lane = value.lane_ptr;
+        const child = try s.typeSpelling(try scalarTypeValue(lane.slot.ty));
+        const note = try s.evaluation.scratch.print("pointer host size '{d}' cannot cast into pointer host size '0'", .{lane.len});
+        return s.typeDiagnostic(node, "expected type '{s}', found '*align({d}:0:{d}:{d}) {s}{s}'", .{ try to.name(s.arena), lane.slot.ty.layout().alignment, lane.len, lane.index, if (lane.slot.writable) "" else "const ", child }, &.{note});
+    }
     if (to.ptr.kind == .c and cast == null and (value == .integer or value == .wide or value == .wide_int or value == .spill)) {
         const name = try to.name(s.arena);
         const from = typedInteger(value) orelse return s.typeDiagnostic(node, "expected type '{s}', found 'comptime_int'", .{name}, &.{});
@@ -42553,7 +42575,7 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
             } else return error.UnsupportedBody;
         }
         if (s.elementTarget(field.lhs)) |target| {
-            const address = try s.checkedElement(target, depth, .store);
+            const address = try s.checkedElement(field.lhs, target, depth, .store);
             if (address != .integer or !address.integer.writable) return error.UnsupportedBody;
             try s.locals.put(s.arena, field.lhs, .{ .pointer = address.integer });
         } else if (!s.variables.contains(field.lhs) and s.pointerLocal(field.lhs) == null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedBody) != .decl_ref) return error.UnsupportedBody;
@@ -43182,11 +43204,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (ptr.ty.isWordPair()) return s.loadWide(ptr.ptr, ptr.ty);
         return s.loadScalar(ptr.ptr, .{ .integer = ptr.ty });
     }
-    if (base == .vector_storage and op == .elem_ptr_node) {
-        const seq = base.vector_storage;
-        const index = try s.tupleIndex(start_ref, depth, try seq.fixedLen(s));
-        return .{ .lane_ptr = try s.laneAddress(seq, lhs, try s.coerce(.{ .literal = index }, usize_type)) };
-    }
+    if (base == .vector_storage and op == .elem_ptr_node) return .{ .lane_ptr = try s.laneAddress(base.vector_storage, i.toRef(), op.elem_ptr_node, depth) };
     if ((base == .vector_storage or base == .enum_array) and op == .elem_ptr_load) {
         const seq = if (base == .enum_array) base.enum_array.storage else base.vector_storage;
         const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
@@ -43232,7 +43250,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base == .name_rows) return .{ .field_names = base.name_rows[try s.tupleIndex(start_ref, depth, base.name_rows.len)] };
         if (ReflectedList.from(base)) |list| return list.at(s, s.tupleIndex(start_ref, depth, list.len()) catch |err| return s.selectionFailure(i, base, err));
     }
-    if (base == .indirect_vector_slot and op == .elem_ptr_node) return .{ .lane_ptr = try base.indirect_vector_slot.borrow(s, start_ref, depth) };
+    if (base == .indirect_vector_slot and op == .elem_ptr_node) return .{ .lane_ptr = try base.indirect_vector_slot.borrow(s, i.toRef(), start_ref, depth) };
     if ((base == .indirect_vector or base == .indirect_vector_slot) and op == .elem_ptr_load) {
         const v = if (base == .indirect_vector) base.indirect_vector else base.indirect_vector_slot;
         const lane = try v.read(s, try s.tupleIndex(start_ref, depth, v.ty.len));
@@ -45331,7 +45349,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             if (g.ty == .union_storage and !g.read_only) destination = try s.globalLocal(binding, dest);
         };
         if (s.elementTarget(dest)) |target| if (s.locals.get(target.lhs)) |base| {
-            if (base == .union_array) destination = .{ .union_slot = (try s.checkedElement(target, 0, .store)).union_slot };
+            if (base == .union_array) destination = .{ .union_slot = (try s.checkedElement(dest, target, 0, .store)).union_slot };
         };
         if (destination) |local| if (local == .union_slot or local == .union_value) {
             const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
@@ -45362,7 +45380,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             break :blk try s.vectorSlots(slot.payload_ptr.?, slot.ty.error_vector.payload);
         };
         if (s.elementTarget(dest)) |target| {
-            const addr = try s.checkedElement(target, 0, .store);
+            const addr = try s.checkedElement(dest, target, 0, .store);
             if (addr != .vector) return error.UnsupportedBody;
             break :blk addr.vector;
         }
@@ -49347,7 +49365,7 @@ fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {
 
 fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     if (s.elementTarget(ref)) |target| {
-        const addr = try s.checkedElement(target, 0, use);
+        const addr = try s.checkedElement(ref, target, 0, use);
         if (use == .init_record and addr == .packed_ptr) return .{ .packed_ptr = addr.packed_ptr };
         if (use == .init_record and addr == .incomplete_store) return .{ .tagged_field = .{
             .ptr = addr.incomplete_store.ptr,
@@ -50578,7 +50596,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (seq.elem == .wide_integer) return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
             return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
         };
-        const addr = try s.checkedElement(target, 0, .store);
+        const addr = try s.checkedElement(store.lhs, target, 0, .store);
         if (addr == .row) {
             const row = addr.row;
             if (row.writer == .none) return error.TypeMismatch;
@@ -66146,10 +66164,10 @@ const IndirectVector = struct {
         return copy;
     }
 
-    fn borrow(v: IndirectVector, s: *Sema, ref: Inst.Ref, depth: u32) !@FieldType(Local, "lane_ptr") {
+    fn borrow(v: IndirectVector, s: *Sema, access: Inst.Ref, ref: Inst.Ref, depth: u32) !@FieldType(Local, "lane_ptr") {
         if (v.ty.lane != .layout_int) return error.UnsupportedVectorValue;
-        const index = try s.tupleIndex(ref, depth, v.ty.len);
-        return .{ .base = v.ptr, .slot = .{ .ptr = try v.lanePtr(s, index), .ty = .{ .integer = v.ty.lane.layout_int } } };
+        const index, _ = try s.laneIndex(access, ref, depth, v.ty.len);
+        return .{ .base = v.ptr, .len = v.ty.len, .index = index, .slot = .{ .ptr = try v.lanePtr(s, index), .ty = .{ .integer = v.ty.lane.layout_int } } };
     }
 
     fn lanePtr(v: IndirectVector, s: *Sema, index: usize) !ir.Ref {
@@ -77985,7 +78003,7 @@ fn bindSwitchElement(s: *Sema, block: Inst.Index) !void {
         if (by_ref and value == .union_value) try value.union_value.borrow(s, false);
         try s.locals.put(s.arena, ref, value);
     } else if (by_ref) {
-        const address = try s.checkedElement(element, 0, .switch_capture);
+        const address = try s.checkedElement(ref, element, 0, .switch_capture);
         if (address != .union_slot) return error.UnsupportedUnionType;
         try s.locals.put(s.arena, ref, .{ .union_slot = address.union_slot });
     } else if (s.locals.get(referenceBase(p, element.lhs))) |base| {

@@ -649,6 +649,48 @@ test "anytype borrows the selected vector lane at runtime and comptime" {
     , "start", 84);
 }
 
+test "vector lane pointer diagnostics point at the runtime index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ .{ "return read(&v[i]);", 20 }, .{ "write(&v[i]); return 0;", 14 } }) |case| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(error.RuntimeArgument, s.supply(
+            \\export fn f(i: u16) u16 {
+            \\    var v = @Vector(4, u16){ 1, 2, 3, i };
+            \\
+        ++ "    " ++ case[0] ++ "\n" ++
+            \\}
+            \\fn read(p: anytype) u16 { return p.*; }
+            \\fn write(p: anytype) void { p.* = 42; }
+        ));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(3, d.location.line);
+        try testing.expectEqual(case[1], d.location.column);
+        try testing.expectEqualStrings("vector index not comptime known", d.reason.lowering);
+    }
+}
+
+test "vector lane pointer diagnostics keep the lane and host size for C arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn f(i: u16) u16 {
+        \\    var v = @Vector(4, u16){ 1, 2, 3, i };
+        \\    sink(&v[2]); return i;
+        \\}
+        \\extern fn sink([*c]u16) void;
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(10, d.location.column);
+    try testing.expectEqualStrings("expected type '[*c]u16', found '*align(2:0:4:2) u16'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("pointer host size '4' cannot cast into pointer host size '0'", d.notes[0].message);
+    try testing.expectEqualStrings("parameter type declared here", d.notes[1].message);
+    try testing.expectEqual(5, d.notes[1].location.line);
+    try testing.expectEqual(16, d.notes[1].location.column);
+}
+
 test "vector stores and lane borrows require a comptime index" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -680,6 +722,7 @@ test "lane borrows require a comptime index and cannot become plain pointers" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " plain(&v[0]); }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ " load(&v[i]); }", "start"));
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ " load(&v[2]); }", "start"));
+    try testing.expectEqualStrings("index 2 outside vector of length 2", s.diagnostic.?.reason.lowering);
 }
 
 test "comptime vector remainder assignment checks every divisor" {
