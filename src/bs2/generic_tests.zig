@@ -200,6 +200,16 @@ test "a nested extern factory copy preserves a nominal tag" {
     }, "start", 42);
 }
 
+test "a factory record is passed by value to an ordinary function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
+        \\fn read(p: Pair(u16)) u16 { return p.a + p.b; }
+        \\export fn start() u16 { const p: Pair(u16) = .{ .a = 7, .b = 513 }; return read(p); }
+    , "start", 520);
+}
+
 test "a factory method computes a slice with a captured element and a nonzero sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
