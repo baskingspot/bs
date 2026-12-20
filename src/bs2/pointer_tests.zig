@@ -14053,6 +14053,41 @@ test "deferred swap calls the nested receiver method once after evaluating the r
     try tests.checkFiles(&s, &files, "start", 1);
 }
 
+test "entry methods reload captured integer pointers with their mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn update(out: *u32, n: u32) u8 { out.* = n; return 5; }
+        \\inline fn consume(args: anytype) u8 { return update(args[0], args[1]); }
+        \\inline fn put(args: anytype, bytes: []u8) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct {
+        \\        header: usize,
+        \\        args: Args,
+        \\        fn entry(raw: usize) callconv(.c) u8 {
+        \\            const self = @as(*@This(), @ptrFromInt(raw));
+        \\            return consume(self.args);
+        \\        }
+        \\    };
+        \\    const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\    p.* = .{ .header = 9, .args = args };
+        \\    return Instance.entry(@intFromPtr(p));
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [16]u8 align(8) = undefined;
+        \\    var n: u32 = 0;
+        \\    const out: *
+    ;
+    const tail =
+        \\u32 = &n;
+        \\    const result = put(.{ out, @as(u32, 37) }, &bytes);
+        \\    return result + @as(u8, @intCast(n));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "entry methods reload captured tuple pointers and keep the selected callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

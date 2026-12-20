@@ -54941,6 +54941,10 @@ const CapturedRecord = struct {
             if (!std.mem.eql(u8, field.raw.name, name)) continue;
             const slot = Program.generic.captureSlot(s.file.program.zir, field.raw.type_body[0]) orelse return error.UnsupportedExpression;
             const tuple = q.frozenTuple(c.inst, slot) orelse return error.UnsupportedCapture;
+            if (tuple.record) |record| {
+                const source = try s.recordParameter(record, try s.fieldPtr(ptr.ptr, base));
+                return source.tuple_storage.snapshot(s);
+            }
             const pointers = tuple.pointers orelse return error.UnsupportedExpression;
             const values = try s.arena.alloc(Local, pointers.len);
             for (pointers, values) |p, *value| {
@@ -54962,15 +54966,22 @@ const CapturedRecord = struct {
         if (try p.result(p.blockBody(capture)) != operand) return error.TypeMismatch;
         const arg = s.locals.get(operand) orelse return error.UnsupportedCapture;
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return error.TypeMismatch;
-        for (arg.tuple.values, shape.offsets) |value, offset| {
-            if (value == .record and value.record.borrow != .none) {
-                const r = value.record;
-                if (r.local_projection or r.borrows_local or r.writer != null) return error.UnsupportedBody;
-                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = r.ptr } } });
-            } else {
-                const scalar, const ref = try s.localWord(value);
-                if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
-            }
+        const fields = s.locals.get(capture.toRef()).?.struct_type.tuple.fields;
+        for (arg.tuple.values, shape.offsets, 0..) |value, offset, index| {
+            if (fields) |schema| if (schema[index].fixed != null) continue;
+            const scalar, const ref = switch (value) {
+                .pointer => |addr| blk: {
+                    if (addr.record_writer != null or addr.payload_owner != null or addr.undefined_bytes != 0) return error.UnsupportedBody;
+                    break :blk .{ Program.Scalar{ .integer = usize_type }, addr.ptr };
+                },
+                .record => |r| blk: {
+                    if (r.borrow == .none) return error.UnsupportedSignature;
+                    if (r.local_projection or r.borrows_local or r.writer != null) return error.UnsupportedBody;
+                    break :blk .{ Program.Scalar{ .integer = usize_type }, r.ptr };
+                },
+                else => try s.localWord(value),
+            };
+            if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
         }
     }
 
