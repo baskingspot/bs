@@ -29,6 +29,29 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "type factory folds a computed label without retaining a runtime address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(args: anytype) usize { return args[0]; }
+        \\inline fn name(args: anytype) *const [count(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [count(args):0]u8 = undefined;
+        \\        buf[0] = 'x';
+        \\        buf[1] = 'y';
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn Make(comptime n: usize) type {
+        \\    var names: [n][]const u8 = undefined;
+        \\    for (&names) |*item| item.* = name(.{@as(usize, 2)});
+        \\    return @Struct(.@"extern", null, &names, &@splat(u32), &@splat(.{}));
+        \\}
+        \\export fn start() usize { return @sizeOf(Make(1)); }
+    , "start", 4);
+}
+
 test "Struct reads names from a populated comptime array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -72496,9 +72496,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
         // Expansion removes the call frame. Keep its quota charge on the
         // executed path, after the arguments and before the callee body.
-        // A folded projection leaves no IR for the interpreter to charge.
+        // A folded projection or type leaves no IR for the interpreter to charge.
         if (s.query_depth == 0 and !runtime_call) {
-            if (kind == .emitted and s.evaluation.depth != 0 and !folded_projection)
+            if (kind == .emitted and s.evaluation.depth != 0 and !folded_projection and !s.type_result)
                 _ = try s.add(.{ .width = .byte, .kind = .comptime_branch })
             else
                 try s.chargeBranch(i);
@@ -73648,7 +73648,11 @@ fn checkFold(child: *const Sema, parent: *const Sema, body_start: usize) !void {
     if (child.blocks.items.len != parent.blocks.items.len) return error.RuntimeArgument;
     for (child.values.items[body_start..]) |v| switch (v.kind) {
         .constant => {},
-        .data => |slot| if (child.bindings.items[slot].dependency.kind != .string) return error.RuntimeArgument,
+        .data => |slot| switch (child.bindings.items[slot].dependency.kind) {
+            .string => {},
+            .literal_aggregate => |data| if (data.slots.len != 0) return error.RuntimeArgument,
+            else => return error.RuntimeArgument,
+        },
         else => return error.RuntimeArgument,
     };
 }
