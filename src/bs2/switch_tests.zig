@@ -103,6 +103,27 @@ test "switch joins a slice with the result of a catch switch" {
     , "start", 49);
 }
 
+test "inferred switch executes stores before continuing the enclosing loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(bytes: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (bytes) |c| {
+        \\        const n = switch (c) {
+        \\            '0'...'9' => |d| d - '0',
+        \\            '+' => { total += 10; continue; },
+        \\            '!' => return total,
+        \\            else => { total += 20; continue; },
+        \\        };
+        \\        total += n;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return scan("5+x7!8"); }
+    , "start", 42);
+}
+
 test "a switch expression lends the surviving enum payload after an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
