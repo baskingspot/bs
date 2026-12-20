@@ -2604,7 +2604,7 @@ factory_enums: std.StringHashMapUnmanaged(*const Enum) = .empty,
 field_types: std.StringHashMapUnmanaged(Program.TypeValue) = .empty,
 vector_projections: std.AutoHashMapUnmanaged(VectorProjection, Number) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
-anonymous_blocks: std.StringHashMapUnmanaged(Program.Anonymous),
+anonymous_blocks: std.StringHashMapUnmanaged(Comptime.Aggregate),
 comptime_argument: bool,
 comptime_site: ?Ast.Node.Index = null,
 shuffle_mask: ?Ast.Node.Index = null,
@@ -3466,7 +3466,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             inline .tuple, .anonymous => |v| v.inferred,
             else => false,
         };
-        const freeze = inferred and (block_value != null or (initializer and value == .anonymous));
+        const freeze = inferred and (block_value != null or initializer);
         if (freeze) {
             const labels = if (value == .anonymous) value.anonymous.ty.labels else null;
             const values = if (value == .tuple) value.tuple.values else value.anonymous.values;
@@ -6347,44 +6347,67 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
         .sibling => |index| p.zir.getDeclaration(index),
         .missing => return null,
     };
+    const root = try aggregateBlock(p, decl, .struct_init_anon) orelse return null;
+    const owner = if (binding == .file) s.file.declaration(binding.file) else blk: {
+        const e = scope.?;
+        var member: Files.Decl = .init(s.file, decl, try e.memberSymbol(s.symbols, base_name));
+        member.enclosing = e;
+        break :blk member;
+    };
+    const shape = try s.blockAggregate(owner, root);
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    const index = try aggregate.Assignment.namedIndex(shape.labels orelse return error.TypeMismatch, name);
+    const value = try s.tupleDefault(shape.fields[index]);
+    return value;
+}
+
+fn aggregateBlock(p: *const Program, decl: Program.Decl, tag: Inst.Tag) !?Inst.Index {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
-    if (body.len != 2 or p.tag(body[0]) != .block) return null;
-    const root = body[0];
+    if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
+    const literal = (p.result(p.blockBody(body[0])) catch return null).toIndex() orelse return null;
+    return if (p.tag(literal) == tag) body[0] else null;
+}
+
+fn blockAggregate(s: *Sema, owner: Files.Decl, root: Inst.Index) anyerror!Comptime.Aggregate {
     // A comptime expression borrows its enclosing declaration. Keep the
     // frozen fields there so sibling expressions share the initializer.
     var parent = s;
     while (parent.outer) |outer| parent = outer;
-    const key = if (binding == .file) s.file.declaration(binding.file).symbol else try scope.?.memberSymbol(parent.arena, base_name);
-    const shape = parent.anonymous_blocks.get(key) orelse blk: {
-        if (try p.result(body) != root.toRef()) return null;
-        const literal = (p.result(p.blockBody(root)) catch return null).toIndex() orelse return null;
-        if (p.tag(literal) != .struct_init_anon) return null;
-        if (s.replaying) return error.UnsupportedExpression;
-        try p.checkDecl(decl);
-        const node = p.data(root).pl_node.src_node.toAbsolute(decl.src_node);
-        const owner = if (binding == .file) s.file.declaration(binding.file) else blk_owner: {
-            const e = scope.?;
-            var member: Files.Decl = .init(s.file, decl, key);
-            member.enclosing = e;
-            break :blk_owner member;
-        };
-        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-        const value = parent.evaluate(owner, root, node) catch |err| {
-            s.diagnostic = parent.diagnostic;
-            return err;
-        };
-        s.evaluation.budget.restore(saved);
-        if (value.result != .aggregate) return error.TypeMismatch;
-        const result = value.result.aggregate;
-        // Freeze the whole initializer once, but emit only the requested field in each branch.
-        const ty: Program.Anonymous = .{ .labels = result.labels orelse return error.TypeMismatch, .fields = result.fields };
-        try parent.anonymous_blocks.put(parent.arena, key, ty);
-        break :blk ty;
+    const p = &owner.file.program;
+    if (s.replaying) return error.UnsupportedExpression;
+    if (parent.anonymous_blocks.get(owner.symbol)) |cached| return cached;
+    try p.checkDecl(owner.decl);
+    const node = p.data(root).pl_node.src_node.toAbsolute(owner.decl.src_node);
+    const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
+    const value = parent.evaluate(owner, root, node) catch |err| {
+        s.diagnostic = parent.diagnostic;
+        return err;
     };
-    const name = p.zir.nullTerminatedString(field.field_name_start);
-    const field_value = try s.tupleDefault(shape.fields.?[try shape.index(name)]);
-    return field_value;
+    s.evaluation.budget.restore(saved);
+    if (value.result != .aggregate) return error.TypeMismatch;
+    try parent.anonymous_blocks.put(parent.arena, owner.symbol, value.result.aggregate);
+    return value.result.aggregate;
+}
+
+fn projectedArray(s: *Sema, bound: Files.Decl) !?Program.Array {
+    const p = &bound.file.program;
+    const decl = bound.decl;
+    if (bound.enclosing != null or decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if ((body.len != 3 and body.len != 4) or p.tag(body[0]) != .decl_ref) return null;
+    const load = body[body.len - 2];
+    if (p.tag(load) != .elem_ptr_load or try p.result(body) != load.toRef()) return null;
+    const bin = p.storeOperands(load);
+    if (bin.lhs != body[0].toRef() or (body.len == 4 and (p.tag(body[1]) != .int or bin.rhs != body[1].toRef()))) return null;
+    const base = bound.file.declaration(p.decls.getIndex(try p.declName(bin.lhs)) orelse return null);
+    const root = try aggregateBlock(p, base.decl, .array_init_anon) orelse return null;
+    const index = std.math.cast(usize, p.integer(bin.rhs) catch return null) orelse return error.OutOfRange;
+    const shape = try s.blockAggregate(base, root);
+    if (index >= shape.fields.len) return error.OutOfRange;
+    const field = shape.fields[index];
+    if (field.ty != .array or field.ty.array.sentinel != null) return null;
+    return .{ .elem = .{ .scalar = field.ty.array.ty.elem }, .storage = .{ .evaluated = field.fixed.?.bytes }, .sentinel = null };
 }
 
 fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
@@ -6861,9 +6884,9 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         const array: Program.Array = .{ .elem = spec.elem, .storage = .{ .uninitialized = std.math.cast(u32, spec.len) orelse return error.Overflow }, .sentinel = null };
         if (s.evaluations.items.len != before) try s.arrays.put(s.arena, key, array);
         break :blk array;
-    } else null;
+    } else if (scope == .lexical and owner == null) try s.projectedArray(bound) else null;
     const initializer = if (computed == null and str == null) try p.constantArray(decl) else null;
-    if (target.fields.len != 0 and !cell and str == null and block == null and initializer == null) return null;
+    if (target.fields.len != 0 and !cell and str == null and computed == null and initializer == null) return null;
     if (initializer != null and decl.kind == .@"var") {
         if (decl.linkage != .normal) return error.UnsupportedDeclaration;
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
@@ -88682,6 +88705,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 }
                 return s.scalarFailure(err, .{ .integer = to }, cast.operand);
             };
+            if (s.evaluation.depth != 0 and p.tag(i) == .as_node) return .typed(to, try s.intCast(value, to, true));
             return Operand.typed(to, try s.coerce(value, to));
         },
         .block, .loop, .switch_block, .switch_block_err_union => {

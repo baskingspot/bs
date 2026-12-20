@@ -3887,6 +3887,41 @@ test "factory array block resolves the captured integer width" {
     try testing.expectError(error.OutOfRange, s.begin(root ++ "5" ++ end, "start"));
 }
 
+test "imported tuple block projections retain array backing and bounds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\pub const codes = pair[0];
+        \\pub const bits = pair[1];
+        \\const pair = blk: {
+        \\    var codes_buf: [4]u16 = undefined;
+        \\    var bits_buf: [4]u4 = undefined;
+        \\    for (0..4,
+    ;
+    const tail =
+        \\) |i, v| {
+        \\        codes_buf[i] = @bitReverse(@as(u9, v));
+        \\        bits_buf[i] = @intCast(i + 9);
+        \\    }
+        \\    break :blk .{ codes_buf, bits_buf };
+        \\};
+    ;
+    const use =
+        \\const t = @import("table.zig");
+        \\fn view() *const [3]u16 { return t.codes[1..4]; }
+        \\export fn start() u16 { return view()[2] + t.bits[1]; }
+    ;
+    var files = [_]Session.Source{ .{ .path = Files.root, .bytes = use }, .{ .path = "table.zig", .bytes = head ++ "256..260" ++ tail } };
+    try tests.checkFiles(&s, &files, "start", 395);
+    files[1].bytes = head ++ "508..512" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 521);
+    files[1].bytes = head ++ "509..513" ++ tail;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "256..260" ++ tail;
+    files[0].bytes = "export fn start() u16 { return @import(\"table.zig\").codes[4]; }";
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
+}
+
 test "typed array block checks its declared shape before indexing" {
     var s = Session.init(gpa);
     defer s.deinit();
