@@ -647,6 +647,7 @@ pub const Loan = union(enum) { descriptor: Ref, storage: Ref };
 pub const Node = struct {
     body: ?*const Frame,
     allocator_wrapper: ?u8 = null,
+    allocator_input: bool = false,
     library: bool,
     loan_roots: []const Loan = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
@@ -678,6 +679,18 @@ pub const Summary = struct {
 
     pub fn closed(s: Summary) bool {
         return !s.unknown and !s.escapes;
+    }
+
+    // With only a by-value Allocator input, a table in a fresh extent is
+    // private if no pointer leaves the allocations. A return, a publication
+    // or a write through an existing remap input defeats that proof.
+    fn privateAllocations(s: Summary) bool {
+        if (!s.closed()) return false;
+        for (s.effects.items) |e| {
+            if (e.to.allocator != .backing) return false;
+            if (e.from.base != outside and e.from.first == .direct) return false;
+        }
+        return true;
     }
 
     // Substitution can resolve fields of a copied argument that the call
@@ -958,7 +971,8 @@ const Scan = struct {
     }
 
     fn expose(s: *Scan, to: Address, from: Address) !void {
-        if (to.base == outside and from.base == outside) return;
+        // Publishing a fallback allocation also exposes its contents.
+        if (to.base == outside and from.base == outside and from.allocator != .backing) return;
         // Advancing a descriptor in place creates no second copy. Decide
         // while both fields are known, before a caller widens their offsets.
         const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
@@ -1063,7 +1077,7 @@ const Scan = struct {
     // allocations reachable through either word still participate.
     fn backing(p: Address) ?Address {
         if (p.allocator == .handle) return null;
-        if (p.base >= outside) return p;
+        if (p.base > outside) return p;
         var value = p;
         value.allocator = .backing;
         return value;
@@ -1199,7 +1213,8 @@ const Scan = struct {
                         if (targets.len == 0) try s.unknownCall(step.dst, args);
                         if (c.allocator) |op| {
                             if (op == .alloc or op == .remap) {
-                                try s.add(step.dst, .{ .base = outside });
+                                // A remap can also reuse the original extent, added below.
+                                try s.add(step.dst, .{ .base = outside, .allocator = .backing });
                                 s.inputs.clearRetainingCapacity();
                                 for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false);
                                 for (s.inputs.items) |p| try s.add(step.dst, (backing(p) orelse continue).shift(.any));
@@ -1213,13 +1228,14 @@ const Scan = struct {
                                 try s.unknownCall(step.dst, args);
                                 continue;
                             }
+                            const private = args.len == 1 and nodes[target].allocator_input and callee.privateAllocations();
                             // Recursive calls can grow this very summary during substitution.
                             for (0..callee.effects.items.len) |index| {
                                 const e = callee.effects.items[index];
                                 if (c.known) |fact| if (e.requires) |g| {
                                     if (g.slot == fact.slot and g.offset == fact.offset and g.value != fact.value) continue;
                                 };
-                                if (s.repeated(c, args, e)) continue;
+                                if (!private and s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
                                 if (s.inputs.items.len == 0) continue;
                                 // unlockStderr resets this one descriptor. Model it
@@ -1236,6 +1252,9 @@ const Scan = struct {
                                 }
                                 try s.resolve(&s.outputs, e.to, args);
                                 for (s.outputs.items) |to| for (s.inputs.items) |from| {
+                                    // Keep local table writes for later loads. Only the
+                                    // fallback alternative has no surviving reader.
+                                    if (private and to.base == outside and from.base >= local) continue;
                                     // The shadow and the external writer are two
                                     // views of one receiver. Advancing its buffer
                                     // in place cannot publish it to a second one.

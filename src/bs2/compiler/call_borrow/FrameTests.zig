@@ -1307,6 +1307,41 @@ test "Allocator.alloc can return a pointer into the buffer supplied by its calle
     }
 }
 
+test "a private allocation may hold a stack-backed pointer until the table is published" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A handle points at a context containing the caller's stack buffer.
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{3}, 5);
+    for ([_]bool{ false, true }) |publish| {
+        const values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = @offsetOf(Allocator.VTable, "alloc") } } },
+            .{ .width = .qword, .kind = .{ .constant = 16 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 3, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 5 } } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 5 } } },
+        };
+        const helper = try allocatorCall(a, .alloc, values[0..if (publish) values.len else 7], &.{ 1, 4, 4, 4 }, 4);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .{ .body = helper, .library = false, .allocator_input = true, .targets = &.{&.{0}} },
+            .init(root, &.{&.{1}}),
+        });
+        try testing.expectEqual(!publish, actual[2].closed());
+    }
+}
+
 test "a wrapped allocator's buffer and the word read from it have different lifetimes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

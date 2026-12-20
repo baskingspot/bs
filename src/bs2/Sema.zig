@@ -2136,6 +2136,7 @@ pub const Retention = struct {
     lent_inputs: call_borrow.Inputs,
     byte_slice_words: call_borrow.Inputs = .empty,
     allocator_wrapper: ?u8 = null,
+    allocator_input: bool = false,
     check_expanded: ?Location,
 
     pub const empty: Retention = .{
@@ -7916,6 +7917,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         } else if (result == .scalar and result.scalar == .integer and result.storage() == .qword) {
             s.retention.origin = call_borrow.resultOrigin(input, null, s.bindings.items);
         }
+        s.retention.allocator_input = allocators.isSet(0);
         // A validation wrapper around a concrete pool can contain its
         // backing buffer. Only a wrapper around Allocator is all handle.
         if (result == .record and result.record.inst == .main_struct_inst and std.mem.eql(u8, result.record.file, "std:testing/FailingAllocator.zig")) {
@@ -36874,9 +36876,12 @@ const PointerCast = struct {
         }
         const child, const writable, const alignment = switch (target) {
             .single_pointer => |one| if (!one.optional and one.child == .scalar) .{ one.child.scalar, one.writable, one.alignment } else return error.UnsupportedExpression,
-            .array_pointer => |a| if (a.sentinel == null) .{ a.ty.elem, a.mode == .writable, a.alignment } else return error.UnsupportedExpression,
+            .array_pointer => |a| .{ a.ty.elem, a.mode == .writable, a.alignment },
             else => return error.UnsupportedExpression,
         };
+        const allow_zero = if (target == .single_pointer) target.single_pointer.allow_zero else target.array_pointer.allow_zero;
+        const byte_ptr = source == .slice_ptr and source.slice_ptr.elem.same(.byte) and !source.slice_ptr.allow_zero and !allow_zero;
+        if (target == .array_pointer and target.array_pointer.sentinel != null and !byte_ptr) return error.UnsupportedExpression;
         if (target == .single_pointer and child == .void_value) return cast.voidView(s, target.single_pointer, source);
         // Optionals have no defined byte image. A view of the same element
         // type only regroups existing slots, including their presence tags.
@@ -36956,8 +36961,6 @@ const PointerCast = struct {
         // the layout of an enclosing record. Comptime checks the allocation.
         const bytes = target == .single_pointer and source == .sequence and !source.sequence.array and source.sequence.elem.same(.byte);
         const extern_view = target == .single_pointer and source == .record and source.record.ty.kind == .@"extern";
-        const allow_zero = if (target == .single_pointer) target.single_pointer.allow_zero else target.array_pointer.allow_zero;
-        const byte_ptr = source == .slice_ptr and source.slice_ptr.elem.same(.byte) and !source.slice_ptr.allow_zero and !allow_zero;
         const scalar_view = target == .array_pointer and source == .pointer;
         const array_view = target == .array_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.{ .scalar = child });
         const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or (!source.pointer.is_volatile and source.pointer.undefined_bytes == 0));
@@ -36987,6 +36990,7 @@ const PointerCast = struct {
             if (target == .array_pointer) {
                 var seq = view.view(owner, try s.coerce(.{ .literal = target.array_pointer.ty.len }, usize_type));
                 seq.array_ptr = true;
+                seq.sentinel = target.array_pointer.sentinel;
                 return .{ .sequence = seq };
             }
             return .{ .pointer = .{ .ptr = view.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = view.local_storage, .is_volatile = is_volatile } };

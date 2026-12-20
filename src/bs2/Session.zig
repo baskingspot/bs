@@ -1748,6 +1748,7 @@ const Snapshot = struct {
             node.* = .{
                 .body = u.frame,
                 .allocator_wrapper = u.retention.allocator_wrapper,
+                .allocator_input = u.retention.allocator_input,
                 .loan_roots = u.retention.loan_roots.items,
                 .targets = &.{},
                 .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or

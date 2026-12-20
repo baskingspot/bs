@@ -3076,6 +3076,26 @@ test "record pointer reassignment uses the edited target layout" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "a byte allocation can become a sentinel array pointer before initialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn create(comptime T: type, bytes: [*]u8) error{Full}!*T {
+        \\    const p: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 1, 2, 3, 17 };
+        \\    const text = "AZ";
+        \\    const p = create(@TypeOf(text.*), &bytes) catch return 1;
+        \\    p.* = text.*;
+        \\    if (bytes[2] != 0 or bytes[3] != 17) return 2;
+        \\    return p[1] - p[0] + bytes[3];
+        \\}
+    ;
+    try tests.checkSource(&s, body, "start", 42);
+}
+
 test "explicit many pointer casts can promise a zero sentinel without gaining write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
