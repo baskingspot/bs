@@ -216,7 +216,8 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
             const d = try frontendDiagnostic(file_path, syntax, primary, notes).clone(gpa);
             if (n == 0) failure.first.* = d else failure.extra.?.appendAssumeCapacity(d);
         }
-        return if (syntax) error.Syntax else error.Lowering;
+        if (syntax) return error.Syntax;
+        if (zir.loweringFailed() or failure.extra == null or count == Diagnostics.limit) return error.Lowering;
     }
     var p: Program = .{
         .file_path = file_path,
@@ -227,7 +228,9 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .payloads = zir.instructions.items(.data),
         .syntax_allocator = null,
         .std_root_sibling = if (import_path.stdRelative(file_path)) |path| std.mem.findScalar(u8, path, '/') == null else false,
-        .addresses = if (parsed.indexes) |idx| idx.addresses else try pointer.addresses(arena, &zir),
+        // Failed declarations can leave unreachable instructions with
+        // uninitialized payloads. Never scan the whole instruction stream.
+        .addresses = if (parsed.indexes) |idx| idx.addresses else if (zir.hasCompileErrors()) .empty else try pointer.addresses(arena, &zir),
         .decls = .empty,
         .records = .empty,
         .local_records = try arena.create(LocalRecords),

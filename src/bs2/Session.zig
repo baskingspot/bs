@@ -74,6 +74,8 @@ diagnostic: ?Diagnostic,
 /// Object drivers may request up to Program.Diagnostics.limit distinct errors in analysis order.
 collect_object_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
+/// Leading diagnostics in frontend order, before Sema demand order.
+frontend_count: usize = 0,
 /// Optional caller storage for the declaration under analysis when no
 /// precise span exists. An empty or short buffer leaves failed_decl null.
 /// The result borrows this buffer until the next request or cancellation.
@@ -522,6 +524,17 @@ const Snapshot = struct {
         var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
         errdefer queue.work.deinit(queue.gpa);
         try queue.reach(s, 0, .main_struct_inst, null);
+        if (failure.first.* != null) {
+            // Partial ZIR: diagnose bodies with the files in hand, without
+            // emitting data or replacing the frontend's primary error.
+            for (s.files.by_path.values()) |file| {
+                for (file.program.decls.values(), 0..) |decl, i| {
+                    if (decl.linkage == .@"export" and file.program.isFunctionDecl(decl))
+                        try queue.demand(file.declaration(i), 0);
+                }
+            }
+            return queue;
+        }
         // An isolated file lacks the suite's references to its named types.
         // Reach direct containers along the requested path. Computed types
         // still require actual evaluation of the file's comptime code.
@@ -730,7 +743,7 @@ const Snapshot = struct {
             defer _ = temporary.reset(.retain_capacity);
             // A file check may reach more files, but never emits a unit.
             // Advance only after success so a missing file retries this check.
-            var failed_check: ?anyerror = null;
+            var failed_check: ?anyerror = if (session.frontend_count != 0) error.Lowering else null;
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
                 errdefer if (failed_check != null) session.clearDiagnostic();
                 const check = queue.checks.items[queue.checked];
@@ -2178,12 +2191,20 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         .first = &s.diagnostic,
         .extra = if (s.collect_object_errors and d.snapshot.output == .object and d.selection == null) &s.extra_diagnostics else null,
     };
-    files.observe(s.gpa, arena, input, previous, failure) catch |err| {
+    const observed = files.observe(s.gpa, arena, input, previous, failure);
+    if (s.diagnostic != null) s.frontend_count = 1 + s.extra_diagnostics.items.len;
+    observed catch |err| {
         if (err == error.OutOfMemory) s.clearDiagnostic();
         return err;
     };
-    if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
-    if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
+    if (s.frontend_count != 0) {
+        if (files.observed != files.by_path.count() or d.queue != null) return error.Lowering;
+        errdefer s.clearDiagnostic();
+        d.queue = try d.snapshot.roots(null, failure);
+    } else {
+        if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
+        if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
+    }
     // Unchanged Zig sources say nothing about this revision's embedded or ZON bytes.
     if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and
         std.mem.eql(u8, files.root_module, previous.root_module) and
@@ -2295,6 +2316,9 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
         if (sema.diagnostic == null) return false;
     }
     try queue.logs.collect(queue.scratch, sema.evaluation.log);
+    // A use of a failed declaration can only give a fallback expression
+    // or statement error. Keep concrete diagnostics from partial ZIR.
+    if (s.frontend_count != 0 and sema.diagnostic == null) return false;
     const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
     var i: usize = 0;
     while (s.diagnosticAt(i)) |previous| : (i += 1) {
@@ -2306,6 +2330,7 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
 }
 
 fn clearDiagnostic(s: *Session) void {
+    s.frontend_count = 0;
     s.failed_decl = null;
     for (s.extra_diagnostics.items) |extra| extra.deinit(s.gpa);
     s.extra_diagnostics.clearAndFree(s.gpa);

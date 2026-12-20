@@ -78,6 +78,8 @@ pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
     const codes = &files.codes;
     for (files.by_path.values()[files.coded_files..files.observed]) |file| {
         const p = &file.program;
+        // Partial ZIR is safe to follow from declarations, not to scan.
+        if (p.zir.hasCompileErrors()) return error.UnsupportedExpression;
         for (p.zir.instructions.items(.tag), 0..) |tag, index| {
             const i: Inst.Index = @fromBackingInt(@as(u32, @intCast(index)));
             switch (tag) {
@@ -216,6 +218,7 @@ pub const File = struct {
                 continue;
             }
             const resolved = import_path.resolve(a, path, literal) catch |err| {
+                if (failure.first.* != null and err != error.OutOfMemory) return error.Lowering;
                 const message = switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NamedModule => if (std_file != null) continue else try a.print("no module named '{s}' available within module '{s}'", .{
@@ -1559,6 +1562,7 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     files.by_path.keys()[files.observed] = file.path;
     files.by_path.values()[files.observed] = file;
     files.observed += 1;
+    if (failure.first.* != null) return;
     // The main file must keep index zero. Zig claims both roots before
     // following imports breadth-first, std first, so the first conflict
     // identifies the same source even when its dependencies also collide.

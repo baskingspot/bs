@@ -13118,6 +13118,11 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                 operand = try s.selectedScalar(bound.file, i, walk, depth, bound.decl.src_node);
         }
         if (operand.toIndex()) |root| {
+            if (p.tag(root) == .str and init_value.ty != null) {
+                const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse return error.UnsupportedExpression;
+                const bytes = p.data(root).str.get(p.zir);
+                return s.typeDiagnosticAt(bound.file, p.tree.nodeToSpan(node), "expected type '{s}', found '*const [{d}:0]u8'", .{ try s.typeSpelling(init_value.ty.?), bytes.len }, &.{});
+            }
             var buf: [2]Ast.Node.Index = undefined;
             const target_query = p.tag(root) == .field_call and
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
@@ -73187,7 +73192,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const message = if (trace_expansion and s.evaluation.depth != 0) "called at comptime here" else "called inline here";
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), message);
         }
-        if ((err == error.MissingMember or err == error.ArrayLengthMismatch or err == error.ComptimeStore) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
+        const trace_comptime = err == error.MissingMember or err == error.ArrayLengthMismatch or err == error.ComptimeStore or
+            (err == error.ComptimeError and pending.kind == .type_value);
+        if (trace_comptime and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");

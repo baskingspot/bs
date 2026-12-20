@@ -186,7 +186,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
         if (session.diagnostic != null) {
-            for (try revision.diagnostics(&session, err)) |d| try d.write(errors);
+            for (try revision.diagnostics(&session)) |d| try d.write(errors);
         } else if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
         } else if (session.failed_decl) |decl| {
@@ -285,16 +285,17 @@ const Revision = struct {
 
     // Keep AstGen order. Present Sema errors by source location without
     // changing the session's demand order or moving the trailing log.
-    fn diagnostics(r: *Revision, session: *const Session, err: anyerror) ![]const Diagnostic {
+    fn diagnostics(r: *Revision, session: *const Session) ![]const Diagnostic {
         var list: std.ArrayList(Diagnostic) = .empty;
         while (session.diagnosticAt(list.items.len)) |diag| try list.append(r.arena, try r.resolvePaths(diag));
-        if (list.items.len < 2 or err == error.Lowering or err == error.Syntax) return list.items;
+        const start = session.frontend_count;
+        if (list.items.len < start + 2) return list.items;
         const last = &list.items[list.items.len - 1];
         const log = last.compile_log;
         last.compile_log = "";
-        for (1..list.items.len) |end| {
+        for (start + 1..list.items.len) |end| {
             var i = end;
-            while (i != 0 and try list.items[i].order(list.items[i - 1], r.arena) == .lt) : (i -= 1) {
+            while (i != start and try list.items[i].order(list.items[i - 1], r.arena) == .lt) : (i -= 1) {
                 std.mem.swap(Diagnostic, &list.items[i], &list.items[i - 1]);
             }
         }
@@ -485,7 +486,7 @@ const Revision = struct {
         defer wip.deinit();
         var log: []const u8 = "";
         if (session.diagnostic != null) {
-            for (try r.diagnostics(session, err)) |d| {
+            for (try r.diagnostics(session)) |d| {
                 log = d.compile_log;
                 var text: Io.Writer.Allocating = .init(r.arena);
                 try d.writeMessage(&text.writer);

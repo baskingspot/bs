@@ -2979,6 +2979,8 @@ test "mixed frontend errors keep their notes and publish atomically" {
                 \\export fn f(n: u8) void { _ = @intCast(n); }
                 \\export fn g() void { _ = unknown; }
                 \\export fn h() void { var n: u8 = 1; _ = n; }
+                \\export fn k() void { @compileError("body"); }
+                \\comptime { @compileError("check"); }
             ) catch |err| {
                 try testing.expect(s.state == .idle);
                 if (err == error.OutOfMemory) {
@@ -2986,16 +2988,19 @@ test "mixed frontend errors keep their notes and publish atomically" {
                     return err;
                 }
                 try testing.expectEqual(error.Lowering, err);
-                try testing.expect(s.diagnosticAt(2) != null and s.diagnosticAt(3) == null);
+                try testing.expectEqual(3, s.frontend_count);
+                try testing.expect(s.diagnosticAt(4) != null and s.diagnosticAt(5) == null);
                 var buf: [512]u8 = undefined;
                 var w = Io.Writer.fixed(&buf);
-                for (0..3) |i| try s.diagnosticAt(i).?.write(&w);
+                for (0..5) |i| try s.diagnosticAt(i).?.write(&w);
                 try testing.expectEqualStrings(
                     "obj.zig:1:31: error: @intCast must have a known result type\n" ++
                         "obj.zig:1:31: note: use @as to provide explicit result type\n" ++
                         "obj.zig:2:26: error: use of undeclared identifier 'unknown'\n" ++
                         "obj.zig:3:26: error: local variable is never mutated\n" ++
-                        "obj.zig:3:26: note: consider using 'const'\n",
+                        "obj.zig:3:26: note: consider using 'const'\n" ++
+                        "obj.zig:5:12: error: check\n" ++
+                        "obj.zig:4:22: error: body\n",
                     w.buffered(),
                 );
                 return;
@@ -3006,6 +3011,49 @@ test "mixed frontend errors keep their notes and publish atomically" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{});
+}
+
+test "partial ZIR diagnoses demanded constants but never continues past parse errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.Lowering, s.supply(
+        \\const broken = missing;
+        \\const used: i16 = "a\x42cd";
+        \\const unused: u8 = "unused";
+        \\comptime { _ = broken; @compileError("dependent"); }
+        \\comptime { _ = used; @compileError("unreached"); }
+    ));
+    try testing.expectEqualStrings("use of undeclared identifier 'missing'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("expected type 'i16', found '*const [4:0]u8'", s.diagnosticAt(1).?.reason.lowering);
+    try testing.expect(s.diagnosticAt(2) == null);
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.Syntax, s.supply("comptime { @compileError(\"hidden\"); }\nconst broken = ;"));
+    try testing.expect(s.diagnostic.?.reason == .syntax and s.diagnosticAt(1) == null);
+}
+
+test "partial ZIR keeps the comptime call site and skips abandoned switch payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.Lowering, s.supply(
+        \\const T = Build(u8);
+        \\fn Build(comptime E: type) type {
+        \\    const bad = @compileError("inside");
+        \\    _ = E;
+        \\    return struct { field: bad };
+        \\}
+        \\export fn broken() void { switch (0) { else => |*_| {}, } }
+        \\export fn run() void { const x: T = undefined; _ = x; }
+    ));
+    try testing.expectEqual(2, s.frontend_count);
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.diagnosticAt(2).?.write(&w);
+    try testing.expectEqualStrings("obj.zig:3:17: error: inside\nobj.zig:1:16: note: called at comptime here\n", w.buffered());
+    try testing.expect(s.diagnosticAt(3) == null);
 }
 
 test "cast diagnostics keep separate result locations and stop at explicit types" {
