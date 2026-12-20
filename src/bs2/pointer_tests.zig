@@ -202,6 +202,29 @@ test "constant parent recovery cannot precede the containing value" {
     try tests.checkSource(&s, head ++ "const a = S{ .x = 7, .y = 3 }; const p: *const S = @fieldParentPtr(\"y\", &a.y); return p.x; }", "start", 7);
 }
 
+test "comptime parent recovery keeps nominal field identity through a pointer binding" {
+    const head =
+        \\const Pair = struct { a: i32, b: i32 };
+        \\const pair = Pair{ .a = 9, .b = 31 };
+        \\comptime {
+        \\    const member = &pair.b;
+        \\    const parent: *const Pair = @fieldParentPtr(
+    ;
+    const tail =
+        \\ , member);
+        \\    if (parent.a != 9) @compileError("wrong owner");
+        \\}
+        \\export fn start() u8 { return 7; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "\"b\"" ++ tail, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "\"a\"" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expect(std.mem.startsWith(u8, d.reason.lowering, "field 'a' has index '0' but pointer value is index '1'"));
+    try testing.expectEqualStrings("struct declared here", d.notes[0].message);
+}
+
 test "reflecting a lazy pointer field requires a defined child type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

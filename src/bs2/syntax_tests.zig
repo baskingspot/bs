@@ -13,6 +13,7 @@ pub const subscript = @import("compiler/subscript/root.zig");
 pub const switch_cases = @import("compiler/switch_cases/root.zig");
 pub const syscall_asm = @import("compiler/syscall_asm/root.zig");
 pub const union_decl = @import("compiler/union_decl/root.zig");
+pub const zon_values = @import("compiler/zon_values/root.zig");
 pub const test_runner = @import("tooling/test_runner/root.zig");
 
 comptime {

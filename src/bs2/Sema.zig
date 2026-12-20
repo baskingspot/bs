@@ -25,6 +25,7 @@ const error_flow = @import("error_flow");
 const error_sets = @import("error_sets");
 const expression_site = @import("expression_site");
 const extern_type = @import("extern_type");
+const field_parent = @import("field_parent");
 const float_coercion = @import("float_coercion");
 const widerFloat = float_coercion.wider;
 const frontend = @import("frontend");
@@ -1422,7 +1423,7 @@ const Local = union(enum) {
     inline_array_type: InlineArrayType,
     enum_array_type: struct { elem: *const Enum, len: u32, sentinel: ?u64 },
     vector_storage: Sequence,
-    // Target bits in a comptime vector are not interpreter addresses.
+    // Target bits at comptime are not interpreter addresses.
     target_address: struct { lane: Program.Lane, ptr: ir.Ref },
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
     // All lanes share the vector address. Only dereference selects a slot.
@@ -10849,7 +10850,12 @@ const LayoutQuery = struct {
                 }
                 return err;
             };
-            if (elem.record.fields[index].fixed) return error.TypeMismatch;
+            if (elem.record.fields[index].fixed) {
+                const baseline = if (q.scalar) |ctx| ctx.baseline else q.sema.baseline;
+                const node = p.data(i).pl_node.src_node.toAbsolute(baseline);
+                q.sema.report(q.file, p.tree.nodeToSpan(node), .{ .lowering = "no offset available for comptime field" });
+                return error.TypeMismatch;
+            }
             if (self == null) _ = try q.recordLayout(elem.record);
             const bytes: u64 = elem.record.fields[index].offset;
             return if (p.tag(i) == .bit_offset_of) bytes * 8 else bytes;
@@ -11981,7 +11987,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .import => {
             const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
-            return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.zonResultType(p, imp.res_ty), .{ .inst = i, .baseline = baseline });
+            return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.scalarResultType(p, imp.res_ty), .{ .inst = i, .baseline = baseline });
         },
         .decl_val, .field_ptr_load => {
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
@@ -12137,7 +12143,7 @@ fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8, expected: ?
     return value;
 }
 
-fn zonResultType(s: *Sema, p: *const Program, result: Inst.Ref) ?Program.Scalar {
+fn scalarResultType(s: *Sema, p: *const Program, result: Inst.Ref) ?Program.Scalar {
     if (result == .none) return null;
     if (result.toIndex()) |i| switch (p.tag(i)) {
         .ret_type => if (s.body_result) |ret| {
@@ -12440,7 +12446,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
         const value = try s.zonPointer(doc, root, dest.?.elem, target_ty != ty);
         return value;
     }
-    if (s.zonResultType(p, ty)) |scalar| switch (scalar) {
+    if (s.scalarResultType(p, ty)) |scalar| switch (scalar) {
         .boolean, .integer, .float => {
             try site.report(s, s.file, .root, try s.zonExpected(scalar, target_ty != ty, root));
             return error.UnsupportedZonValue;
@@ -13537,7 +13543,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (p.tag(i) == .import) {
         const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
         if (try s.zonValue(i, imp.res_ty)) |value| return value;
-        const observation = try s.observeZonScalar(target, s.next_order, s.zonResultType(p, imp.res_ty), .{ .inst = i, .baseline = s.baseline });
+        const observation = try s.observeZonScalar(target, s.next_order, s.scalarResultType(p, imp.res_ty), .{ .inst = i, .baseline = s.baseline });
         try s.scalars.append(s.arena, observation);
         s.next_order += 1;
         return s.scalarLocal(observation.read.value);
@@ -13971,7 +13977,7 @@ fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
                 try s.evaluation.log.record(s.evaluation.scratch, site, line.written());
                 return true;
             },
-            .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+            .offset_of, .bit_offset_of, .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
             else => return false,
         };
         break :blk try s.infer(operand, 0, null);
@@ -23094,8 +23100,16 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 return (try t.project(s, try TupleStorage.member(proj.obj, proj.name))).value();
             };
             const value = try s.localMemberValue(i, field) orelse {
-                const base = try s.localAt(field.lhs, depth + 1) orelse {
+                const base = try s.localAt(field.lhs, depth + 1) orelse base: {
                     if (try s.siblingTypeRecord(field.lhs, depth)) |obj| return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
+                    if (s.evaluation.depth != 0) if (field.lhs.toIndex()) |lhs| if (p.tag(lhs) == .decl_ref) {
+                        var walk: ScalarWalk = .lexical(s);
+                        const bound = try s.bindConstant(s.file, .decl(try p.declName(field.lhs)), &walk, null);
+                        if (try s.recordConstant(bound, &walk)) |obj| {
+                            try s.locals.put(s.arena, field.lhs, obj);
+                            break :base obj;
+                        }
+                    };
                     if (try s.globalBinding(ref)) |binding| {
                         if (binding.dependency.kind.global.storage == .direct and binding.dependency.kind.global.ty == .record)
                             return .{ .record = .global(binding.dependency.kind.global, try s.dataAddress(binding)) };
@@ -54984,6 +54998,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 break :blk addr.ptr;
             }
             const value = try s.singleOperand(ref, single, depth);
+            // The return register carries interpreter pointers without a provenance tag.
+            if (value == .target_address) return error.RuntimeArgument;
             if (single.child.scalar != .integer) {
                 const addr = try ScalarPointer.coerce(value, single);
                 if (addr.local_storage) return error.UnsupportedBody;
@@ -61416,14 +61432,68 @@ fn embeddedParent(s: *Sema, ty: Inst.Ref, name: []const u8, address: FieldAddres
     return error.MissingMember;
 }
 
+fn parentOrigin(s: *Sema, parent: *const Program.Record, ref: Inst.Ref, value: Local, address: ?FieldAddress) !?field_parent.Origin {
+    if (value == .target_address) return .unrelated;
+    if (value == .symbolic_field) {
+        const field = value.symbolic_field;
+        return .{ .field = .{ .same_parent = field.ty.sameType(parent), .index = field.index } };
+    }
+    if (address == null) return null;
+    if (s.localProjection(ref)) |source| {
+        if (source.obj != .record) return .unrelated;
+        const ty = source.obj.record.ty;
+        return .{ .field = .{ .same_parent = ty.sameType(parent), .index = try ty.fieldIndex(source.name) } };
+    }
+    return if (s.evaluation.depth == 0) .runtime else .unrelated;
+}
+
+fn parentField(s: *Sema, parent: *const Program.Record, name: []const u8, args: Inst.FieldParentPtr, value: Local, address: ?FieldAddress) !Program.Record.Field {
+    _ = try s.observeRecord(parent);
+    const field: ?field_parent.Field = if (parent.fieldIndex(name)) |i| .{ .index = i, .fixed = parent.fields[i].fixed } else |_| null;
+    const origin = try s.parentOrigin(parent, args.field_ptr, value, address);
+    const plan = field_parent.recover(parent.kind == .auto, field, origin);
+    if (plan == .selected) return parent.fields[plan.selected];
+
+    const tree = &s.file.program.tree;
+    const node = args.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
+    if (params.len != 2) return error.TypeMismatch;
+    switch (plan) {
+        .missing => {
+            try s.unknownField(s.recordOwner(parent), tree.nodeToSpan(params[0]), name);
+            return error.MissingMember;
+        },
+        .comptime_field => return s.typeDiagnostic(params[0], "cannot get @fieldParentPtr of a comptime field", .{}, &.{}),
+        .not_pointer => {
+            const ty = if (value == .undefined_value) Program.TypeValue{ .ref = .undefined_type } else try s.projectionOperand(args.field_ptr, value) orelse return error.TypeMismatch;
+            return s.typeDiagnostic(params[1], "expected pointer type, found '{s}'", .{try s.typeSpelling(ty)}, &.{});
+        },
+        .unrelated => return s.typeDiagnostic(params[1], "pointer value not based on parent struct", .{}, &.{}),
+        .wrong_index => {
+            const owner = s.recordOwner(parent) orelse return error.TypeMismatch;
+            const container = try s.containerName(owner.file, owner.index);
+            s.report(s.file, tree.nodeToSpan(node), .{ .lowering = try plan.mismatch(s.evaluation.scratch, name, container) });
+            try s.structNote(owner);
+            return error.TypeMismatch;
+        },
+        .selected => unreachable,
+    }
+}
+
 fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const ext = p.data(i).extended;
     const align_cast: Inst.FullPtrCastFlags = .{ .align_cast = true };
     if (ext.small != 0 and ext.small != @as(u5, @bitCast(align_cast))) return error.UnsupportedExpression;
     const args = p.zir.extraData(Inst.FieldParentPtr, ext.operand).data;
+    const node = args.src_node.toAbsolute(s.baseline);
+    if (s.scalarResultType(p, args.parent_ptr_type)) |ty| {
+        const found = try s.typeSpelling(try scalarTypeValue(ty));
+        return s.typeDiagnostic(node, "expected pointer type, found '{s}'", .{found}, &.{});
+    }
     const name = try s.stringArgument(args.field_name, depth + 1);
-    const value = try s.infer(args.field_ptr, depth + 1, null);
+    const value = if (args.field_ptr == .undef) Local.undefined_value else try s.infer(args.field_ptr, depth + 1, null);
     if (value == .record and value.record.whole_parameter) return error.UnsupportedBody;
     if (value == .packed_ptr) {
         const parent = try s.packedAddressType(args.parent_ptr_type) orelse return error.TypeMismatch;
@@ -61438,14 +61508,15 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     // Recover the parent from the array's address, but keep the extent and
     // sentinel until we have checked them against the declared field.
     const array = if (value == .sequence) value.sequence else null;
-    var address: FieldAddress = if (array) |seq| .{
+    const source_address: ?FieldAddress = if (array) |seq| .{
         .elem = seq.elem,
         .ptr = seq.ptr,
         .alignment = seq.alignment,
         .writable = seq.writer != .none,
         .local = seq.local_storage,
-    } else try FieldAddress.fromLocal(value);
-    if (try s.tupleParent(args.parent_ptr_type, address.ptr, depth)) |parent| {
+    } else FieldAddress.fromLocal(value) catch null;
+    const returning = if (args.parent_ptr_type.toIndex()) |ty| p.tag(ty) == .ret_type else false;
+    if (!returning and source_address != null) if (try s.tupleParent(args.parent_ptr_type, source_address.?.ptr, depth)) |parent| {
         if (array != null) return error.TypeMismatch;
         var obj = parent;
         const t = if (obj == .tuple_storage) &obj.tuple_storage else &obj.anonymous_storage.slots;
@@ -61461,13 +61532,16 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
             if (base.tuple_storage.read_only and try s.tupleIndex(source.rhs, depth, t.fields.len) != index) return error.TypeMismatch;
         };
         const alignment = if (t.alignment) |a| a.toByteUnits() else t.layout.alignment;
-        t.ptr = try s.recoverParent(address, try t.fieldType(index), t.offsets[index], alignment, ext.small != 0);
+        t.ptr = try s.recoverParent(source_address.?, try t.fieldType(index), t.offsets[index], alignment, ext.small != 0);
         return obj;
-    }
-    const dest = (s.addressType(args.parent_ptr_type) catch |err| {
+    };
+    const dest: AddressType = if (returning) blk: {
+        const single = (s.body_result orelse return error.TypeMismatch).singlePayload() orelse return error.TypeMismatch;
+        break :blk .{ .elem = single.child, .writable = single.writable, .alignment = single.alignment };
+    } else (s.addressType(args.parent_ptr_type) catch |err| {
         if (err != error.UnsupportedSignature or array != null) return err;
         if (s.localProjection(args.field_ptr) != null) return error.TypeMismatch;
-        return s.embeddedParent(args.parent_ptr_type, name, address, ext.small != 0, depth);
+        return s.embeddedParent(args.parent_ptr_type, name, source_address orelse return error.TypeMismatch, ext.small != 0, depth);
     }) orelse return error.TypeMismatch;
     const elem = dest.elem;
     const expected, const offset, const alignment, const field_alignment = if (dest.union_type) |u| blk: {
@@ -61479,31 +61553,22 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     } else blk: {
         if (elem != .record) return error.TypeMismatch;
         const parent = elem.record;
-        _ = try s.observeRecord(parent);
-        const field = parent.fields[
-            parent.fieldIndex(name) catch |err| {
-                var buf: [2]Ast.Node.Index = undefined;
-                const params = p.tree.builtinCallParams(&buf, args.src_node.toAbsolute(s.baseline)) orelse return err;
-                if (params.len == 2) try s.unknownField(s.recordOwner(parent), p.tree.nodeToSpan(params[0]), name);
-                return err;
-            }
-        ];
-        if (parent.kind == .auto) if (s.localProjection(args.field_ptr)) |source| {
-            if (source.obj != .record or !source.obj.record.ty.sameType(parent) or !std.mem.eql(u8, source.name, name)) return error.TypeMismatch;
-        };
+        const field = try s.parentField(parent, name, args, value, source_address);
         const child = if (array) |seq| blk_child: {
-            if (!seq.array_ptr or seq.allow_zero or seq.elem != .scalar or field.fixed or field.ty != .array) return error.TypeMismatch;
+            if (!seq.array_ptr or seq.allow_zero or seq.elem != .scalar or field.ty != .array) return error.TypeMismatch;
             const a = field.ty.array;
             if (a.len != try seq.fixedLen(s) or a.sentinel != seq.exactSentinel(s)) return error.TypeMismatch;
             break :blk_child a.elem;
         } else field.ty.addressElement() orelse return error.TypeMismatch;
         break :blk .{ child, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
     };
+    var address = source_address orelse return error.TypeMismatch;
     const incoming = !address.local and !address.borrows_local and s.values.items[address.ptr].kind == .parameter;
     address.ptr = s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0) catch |err| {
         if (err == error.OutOfBounds) {
             var buf: [2]Ast.Node.Index = undefined;
-            const params = p.tree.builtinCallParams(&buf, args.src_node.toAbsolute(s.baseline)).?;
+            const params = p.tree.builtinCallParams(&buf, node) orelse return err;
+            if (params.len != 2) return err;
             s.failed_expr = .{ .file = s.file, .node = params[1] };
         }
         return err;
@@ -61692,7 +61757,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (binding == .incomplete_pointer) return s.incompleteRecordAddress(binding.incomplete_pointer, elem, writable, optional, alignment);
         if (binding == .record) return s.borrowedAddress(binding, elem, writable, alignment);
     };
-    if (p.tag(address) == .optional_payload_unsafe or p.tag(address) == .call or p.tag(address) == .field_call or (cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional)) {
+    if (p.tag(address) == .optional_payload_unsafe or p.tag(address) == .call or p.tag(address) == .field_call or (p.tag(address) == .extended and p.data(address).extended.opcode == .field_parent_ptr) or (cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional)) {
         const value = s.locals.get(arg) orelse blk: {
             if (p.tag(address) == .call) {
                 const call = p.zir.extraData(Inst.Call, p.data(address).pl_node.payload_index).data;
@@ -68076,6 +68141,10 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
             else => return error.UnsupportedSignature,
         }
         const ptr = try s.typedAddressFromInt(op, depth, elem, .{ .kind = .single, .writable = ty.flags.is_mutable, .alignment = alignment, .allow_zero = ty.flags.is_allowzero, .is_volatile = ty.flags.is_volatile });
+        if (s.evaluation.depth != 0 and s.query_depth == 0 and elem == .scalar) return .{ .target_address = .{
+            .ptr = ptr,
+            .lane = .{ .single_pointer = .{ .child = .{ .scalar = elem.scalar }, .writable = ty.flags.is_mutable, .alignment = alignment, .allow_zero = ty.flags.is_allowzero, .is_volatile = ty.flags.is_volatile, .optional = false } },
+        } };
         return (FieldAddress{
             .allow_zero = ty.flags.is_allowzero,
             .elem = elem,
@@ -68118,9 +68187,9 @@ fn inferAddressBits(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
     return s.infer(operand, depth, null);
 }
 
-fn addressBits(s: *Sema, op: Inst.Index, depth: u32) !ir.Ref {
+fn addressBits(s: *Sema, op: Inst.Index, depth: u32, use: enum { address, target_bits }) !ir.Ref {
     // Target integers must never alias an interpreter allocation or symbol.
-    if (s.evaluation.depth != 0 and s.query_depth == 0) {
+    if (use == .address and s.evaluation.depth != 0 and s.query_depth == 0) {
         const p = &s.file.program;
         const cast = s.address_bits.toIndexAllowNone() orelse return error.RuntimeArgument;
         if (p.tag(cast) != .as_node or p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data.operand != op.toRef())
@@ -68131,7 +68200,7 @@ fn addressBits(s: *Sema, op: Inst.Index, depth: u32) !ir.Ref {
 }
 
 fn typedAddressFromInt(s: *Sema, op: Inst.Index, depth: u32, elem: Program.Element, facts: pointer_type.Peers.Peer) !ir.Ref {
-    const address = try s.addressBits(op, depth);
+    const address = try s.addressBits(op, depth, if (facts.kind == .single and elem == .scalar) .target_bits else .address);
     s.checkAddress(address, alignmentBytes(elem, facts.alignment), facts.allow_zero or facts.kind == .c) catch |err| {
         if (err != error.OutOfRange) return err;
         const n = s.knownInt(.typed(usize_type, address)) orelse return err;
@@ -68147,7 +68216,7 @@ fn typedAddressFromInt(s: *Sema, op: Inst.Index, depth: u32, elem: Program.Eleme
 }
 
 fn addressFromInt(s: *Sema, op: Inst.Index, required: usize, depth: u32, allow_zero: bool) !ir.Ref {
-    const address = try s.addressBits(op, depth);
+    const address = try s.addressBits(op, depth, .address);
     try s.checkAddress(address, required, allow_zero);
     return address;
 }
@@ -72544,6 +72613,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .extended => {
             const ext = d.extended;
             if (ext.opcode == .c_va_arg) return s.integerOperand(ref, try s.vaArg(i));
+            if (ext.opcode == .field_parent_ptr) return s.integerOperand(ref, try s.fieldParentPtr(i, depth));
             if (ext.opcode == .int_from_error) {
                 const operand = p.zir.extraData(Inst.UnNode, ext.operand).data.operand;
                 return s.intFromError(try s.infer(operand, depth + 1, null));

@@ -9058,6 +9058,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and ref == body[1].toRef() and ptr.elem == body[0].toRef() and p.tag(body[0]) == .decl_val) {
                     const child = try resolver.pointerIdentity(ptr.elem);
                     if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };
+                    if (decl.linkage == .@"export" and child == .incomplete) {
+                        if (try p.resultRecord(ptr.elem, resolver, context)) |record|
+                            return .{ .single = .init(.{ .record = record }, ptr.passing) };
+                    }
                 }
             }
             if (!ptr.passing.isMany()) return error.UnsupportedSignature;

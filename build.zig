@@ -180,6 +180,7 @@ pub fn build(b: *std.Build) void {
     compile_log.addImport("diagnostic", diagnostic);
     bs2.addImport("compile_log", compile_log);
     bs2.addImport("extern_type", domains.add("compiler/extern_type"));
+    bs2.addImport("field_parent", domains.add("compiler/field_parent"));
     bs2.addImport("module_asm", domains.add("compiler/module_asm"));
     bs2.addImport("value_flow", domains.add("compiler/value_flow"));
     const error_sets = domains.add("compiler/error_sets");
