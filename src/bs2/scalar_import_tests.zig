@@ -6,6 +6,25 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file record literal copies a constant with an empty mutable slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\const Table = struct { apply: *const fn (usize) usize };
+        \\table: *const Table,
+        \\buffer: []u8,
+        \\end: usize = 41,
+        \\fn next(n: usize) usize { return n + 1; }
+        \\pub const empty: Self = .{ .table = &.{ .apply = next }, .buffer = &.{} };
+        \\export fn start() usize {
+        \\    var w: Self = .empty;
+        \\    w.end = w.table.apply(w.end);
+        \\    return w.end + w.buffer.len;
+        \\}
+    , "start", 42);
+}
+
 test "container constant shifts by the reflected integer width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
