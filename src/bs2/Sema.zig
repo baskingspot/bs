@@ -1066,10 +1066,10 @@ const UnionType = struct {
         return .{ .child = elem, .passing = ptr.passing, .nested = false };
     }
 
-    fn slicePayload(ty: *const UnionType, field: Inst.Ref) !?Program.Element {
+    fn slicePayload(ty: *const UnionType, field: Inst.Ref) !?@FieldType(Program.Record.FieldType, "slice") {
         const ptr = try pointer.decode(&ty.file.program.zir, field) orelse return null;
-        if (ptr.passing != .slice) return error.UnsupportedUnionType;
-        return .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
+        if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedUnionType;
+        return .{ .elem = .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } }, .writable = ptr.passing == .mutable_slice };
     }
 
     fn callback(ty: *const UnionType, s: *Sema, field: Inst.Ref) !?*const Program.Signature {
@@ -23742,7 +23742,8 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
             leaf.optional_single.ptr = try s.runtimeValue(leaf.optional_single.ptr);
         } else if (leaf.* == .sequence) {
             leaf.sequence.ptr = try s.add(.{ .width = .qword, .kind = .{ .copy = leaf.sequence.ptr } });
-            leaf.sequence.len = try s.runtimeValue(leaf.sequence.len);
+            // An array's length belongs to its type, even in a runtime union.
+            if (!leaf.sequence.array) leaf.sequence.len = try s.runtimeValue(leaf.sequence.len);
         } else if (leaf.* != .void_value and leaf.* != .union_slice and leaf.* != .tagged_field) {
             const ty, const input = try s.localWord(leaf.*);
             leaf.* = .typed(ty, try s.runtimeValue(input));
@@ -23984,8 +23985,8 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         if (payload.* != .type_value) return error.TypeMismatch;
     } else if (value_type == .layout_int and value_type.layout_int.isWordPair()) {
         payload.* = .{ .wide = try s.wideValue(operand, depth + 1, value_type.layout_int) };
-    } else if (try owner.slicePayload(ty)) |elem| {
-        const seq = try s.sequenceArgument(operand, elem, .slice, depth + 1);
+    } else if (try owner.slicePayload(ty)) |slice| {
+        const seq = try s.sequenceArgument(operand, slice.elem, if (slice.writable) .mutable_slice else .slice, depth + 1);
         if (seq.local_storage) return error.UnsupportedUnionType;
         payload.* = .{ .sequence = seq };
     } else if (owner.arrayPayload(ty)) {
@@ -76826,6 +76827,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (owner.factory) |f| inline_only = inline_only or f.parent != null or borrowsScope(f);
         enclosing = if (owner.factory_parent) |parent| parent.* else null;
     }
+    // A concrete consumer can take the same snapshot pointers as an indirect
+    // call. Keep its own temporaries out of the caller's borrow proof. Mixed
+    // signatures can still require expansion, which omits the union slots.
+    const union_frame = ordinary and expansion == null and !inline_only and spec == null and skip == 0 and
+        (sig.result == .plain_void or sig.result == .error_void) and for (named.unions[0..sig.count], 0..) |param, n|
+    {
+        const u = param orelse break false;
+        if (sig.passing[n] != .value or u.optional or u.fields.kind != .tagged or u.fields.comptime_payload) break false;
+    } else true;
     if (namespace_receiver) |original| {
         var obj = if (sig.passing[0] == .value) switch (original) {
             .packed_ptr => |ptr| if (ptr.slot.ty == .record) try ptr.load(s) else original,
@@ -77376,6 +77386,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
+            if (union_frame) {
+                const slot = try s.unionInput(i, arg, u, depth + 1);
+                if (slot.borrows_local) return error.UnsupportedBody;
+                const span = try sig.place(&frame.layout, index);
+                frame.inputs[span.start] = slot.ptr;
+                continue;
+            }
             u.value = if (sig.passing[index] == .slice)
                 try s.unionSlice(u.fields, arg, null, depth + 1)
             else if (sig.passing[index] == .read_only or sig.passing[index] == .writable)
@@ -79625,6 +79642,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         const expected = try s.sliceName(target.passing, "[]", try s.typeSpelling(try scalarTypeValue(target.elem.scalar)));
         return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ expected, try s.errorUnionName(value.fallible) }, &.{});
     }
+    if (p.tag(i) == .field_ptr and value == .sequence and value.sequence.array_ptr) return value;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
 }
@@ -83299,7 +83317,7 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     if (ty == .void_type) return .{ .scalar = .void_value };
     if (try owner.packedPayload(s, ty)) |r| return .{ .packed_record = .{ .file = owner.file.path, .inst = ty.toIndex().?, .int = r.carrier } };
     if (try owner.aggregatePayload(s, ty)) |member| return member;
-    if (try owner.slicePayload(ty)) |elem| return .{ .slice = .{ .elem = elem, .writable = false } };
+    if (try owner.slicePayload(ty)) |slice| return .{ .slice = slice };
     const p = &owner.file.program;
     if (owner.arrayPayload(ty)) {
         const query: LayoutQuery = .{ .sema = s, .file = owner.file };
@@ -83382,7 +83400,7 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
             .ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset),
             .local_storage = slot.borrows_local,
         });
-        return slot.readActive(s, field, name, .none);
+        return slot.readActive(s, field, name, if (site) |i| i.toRef() else .none);
     }
     if (obj == .union_value) {
         const value = obj.union_value;

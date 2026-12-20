@@ -18,6 +18,7 @@ test {
 }
 
 count: u32,
+repeat_end: Ref = 0,
 steps: []const Step,
 args: []const Ref,
 calls: []const Call,
@@ -127,6 +128,7 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
     const body = try a.create(Frame);
     body.* = .{
         .count = f.count,
+        .repeat_end = f.repeat_end,
         .steps = try a.dupe(Step, f.steps),
         .args = try a.dupe(Ref, f.args),
         .calls = try a.dupe(Call, f.calls),
@@ -313,6 +315,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
     }
     if (cb != indirect.len) return null;
     const exits = steps.items.len;
+    var repeat_end: Ref = 0;
     for (f.blocks) |block| switch (block.exit) {
         .ret => |ref| try steps.append(scratch, .{ .op = .result, .dst = 0, .src = ref }),
         .jump => |j| {
@@ -324,6 +327,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             });
         },
         .enter, .repeat => |j| {
+            if (block.exit == .repeat) repeat_end = block.end;
             const first = f.blocks[j.target - 1].end;
             for (f.arguments[j.start..][0..j.len], 0..) |src, k| try steps.append(scratch, .{ .op = .move, .dst = first + @as(Ref, @intCast(k)), .src = src });
         },
@@ -361,7 +365,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         kept += 1;
     }
     if (!observable) return &empty;
-    const body: Frame = .{ .count = @intCast(f.values.len), .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
+    const body: Frame = .{ .count = @intCast(f.values.len), .repeat_end = repeat_end, .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
     const owned = try body.clone(a);
     return owned;
 }
@@ -576,7 +580,8 @@ pub const Summary = struct {
     loan_escapes: bool,
     guarded_escape: bool,
     store_escape: bool,
-    expanded_copy: bool,
+    first_escaped_alloc: Ref = std.math.maxInt(Ref),
+    expanded_copy_end: Ref = 0,
 
     const empty: Summary = .{
         .effects = .empty,
@@ -585,7 +590,6 @@ pub const Summary = struct {
         .loan_escapes = false,
         .guarded_escape = false,
         .store_escape = false,
-        .expanded_copy = false,
     };
 
     pub fn closed(s: Summary) bool {
@@ -593,7 +597,7 @@ pub const Summary = struct {
     }
 
     pub fn consumes(s: Summary, expanded: bool) bool {
-        return !s.unknown and !s.guarded_escape and !(expanded and s.store_escape) and !(s.escapes and s.expanded_copy);
+        return !s.unknown and !s.guarded_escape and !(expanded and s.store_escape) and s.first_escaped_alloc >= s.expanded_copy_end;
     }
 
     // Updating an input from itself does not publish it to another owner.
@@ -925,6 +929,7 @@ const Scan = struct {
             s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
             s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
             s.summary.escapes = true;
+            s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());
             s.allocations[from.allocation()].reach = .escaped;
             // Saving a local address is a problem for this frame. It does
             // not write the values inside the object to that same slot.
@@ -1081,7 +1086,9 @@ const Scan = struct {
                                     if (c.expanded and e.address_store and e.from.first == .direct and e.from.via != .direct and
                                         e.to.via == .direct and from.base == outside and to.base <= outside)
                                     {
-                                        s.summary.expanded_copy = true;
+                                        // A copy cannot contain a local created later. A
+                                        // back edge can revisit it after that allocation.
+                                        s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, step.dst + 1, f.repeat_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
                                     if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);

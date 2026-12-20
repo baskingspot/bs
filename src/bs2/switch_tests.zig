@@ -1135,6 +1135,32 @@ test "return switch initializes a record or forwards a bare error call" {
     , "run", 42);
 }
 
+test "a separate call frame reads tagged array fields and shares mutable slice storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { stop, text: []u8, chunk: [2]u8 };
+        \\var data = [_]u8{ 2, 40 };
+        \\fn compare(a: []const u8, b: []const u8) !void {
+        \\    if (a.len != b.len or a[1] != b[1]) return error.Bad;
+        \\}
+        \\noinline fn check(v: Item, w: Item) !void {
+        \\    switch (v) {
+        \\        .stop => return error.Bad,
+        \\        .text => |text| { try compare(text, w.text); w.text[1] += text[0]; },
+        \\        .chunk => |chunk| try compare(&chunk, &w.chunk),
+        \\    }
+        \\}
+        \\fn forward(other: anytype, v: Item) !void { try check(v, other); }
+        \\export fn start() u8 {
+        \\    forward(Item{ .chunk = "xb".* }, .{ .chunk = "ab".* }) catch return 0;
+        \\    check(.{ .text = &data }, .{ .text = &data }) catch return 2;
+        \\    check(.stop, .stop) catch return data[1];
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
 test "a terminal tagged switch in an expanded helper propagates payload errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

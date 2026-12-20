@@ -359,6 +359,44 @@ test "scalar transfers need no retained storage and differ from an unknown call"
     try testing.expect(!actual[3].closed());
 }
 
+test "a copy through external storage cannot save a later allocation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // saved = *source
+    const copy = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .data = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 4);
+    const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const call: ir.Value = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } };
+    for ([_]bool{ false, true }) |copy_first| {
+        const store: ir.Value = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = if (copy_first) 2 else 1 } } };
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .data = 0 } },
+                if (copy_first) call else alloc,
+                if (copy_first) alloc else store,
+                if (copy_first) store else call,
+                .{ .width = .qword, .kind = .{ .constant = 0 } },
+            },
+            .arguments = &.{0},
+            .blocks = &.{.{ .end = 5, .exit = .{ .ret = 4 } }},
+            .result = .qword,
+        };
+        try f.validate();
+        const Binding = struct { call_ref: ?ir.Ref, dependency: struct { check_expanded: ?void = {}, check_retention: ?void = null, expanded_borrow: ?void = null } = .{} };
+        const bindings: []const Binding = &.{.{ .call_ref = if (copy_first) 1 else 3 }};
+        const body = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(copy, &.{}), .init(body, &.{&.{0}}) });
+        try testing.expectEqual(copy_first, actual[1].consumes(false));
+        try testing.expect(!actual[1].closed());
+    }
+}
+
 test "a repeated field transfer sees a new pointer in the same receiver" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
