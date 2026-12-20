@@ -207,6 +207,25 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "TypeOf a factory value exposes its specialized child namespace but a pointer does not" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Inner(comptime T: type) type {
+        \\    return struct { item: T, pub const capacity = 42; };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct { const Child = Inner(T); child: Child };
+        \\}
+        \\export fn start() u32 {
+        \\    const t: Table(u32) = .{ .child = .{ .item = 17 } };
+        \\    return @TypeOf(
+    ;
+    const suffix = ").Child.capacity; }";
+    try tests.checkSource(&s, prefix ++ "t" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&t" ++ suffix, "start"));
+}
+
 test "fallible generic method projects a nested factory record through an alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

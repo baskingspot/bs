@@ -30190,6 +30190,16 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             if (try s.localMemberValue(inst, field)) |value| break :blk if (value == .cursor) try s.loadCursor(base, value.cursor) else value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base, .value);
             const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (referenceBase(p, field.lhs).toIndex()) |query| if (p.tag(query) == .typeof_builtin) {
+                const operand = try p.result(p.blockBody(query));
+                if (s.locals.get(s.recordSource(operand))) |local| {
+                    if (local == .record and local.record.borrow == .none and local.record.ty.factory != null) {
+                        if (isAddress(p, operand.toIndex().?)) return error.TypeMismatch;
+                        const ty = try s.recordTypeArgument(local.record.ty) orelse return error.UnsupportedSignature;
+                        return try s.loadLocalMember(inst, field.lhs, .{ .record_type = ty }, name);
+                    }
+                }
+            };
             if (std.mem.eql(u8, name, "param_types") or std.mem.eql(u8, name, "param_attrs") or std.mem.eql(u8, name, "return_type")) {
                 if (try s.infoOwner(field.lhs)) |info| if (info == .function_info) break :blk try s.functionInfoField(info.function_info, name);
             }
@@ -76609,6 +76619,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const decl = owner.zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         try owner.checkDecl(decl);
+        if (f.members.get(name)) |record| if (record.factory) |child| {
+            if (child.parent == null) return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
+        };
         if (decl.value_body) |body| if ((try owner.result(body)).toIndex()) |init_inst| switch (owner.tag(init_inst)) {
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
             .block => if (decl.type_body) |annotation| {
