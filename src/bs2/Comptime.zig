@@ -1356,7 +1356,7 @@ const Graph = struct {
                             if (g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) {
                                 try g.interiors.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..]);
                             }
-                            if (binding.string_descriptors and g.outputs.result == .records) {
+                            if (binding.string_descriptors and (g.outputs.result == .records or g.outputs.result == .record)) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
                                 try g.strings.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..][0 .. len + 1]);
                             }

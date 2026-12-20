@@ -263,6 +263,12 @@ const Sequence = struct {
         return std.math.cast(u32, len) orelse error.Overflow;
     }
 
+    fn recordLiteral(seq: Sequence, s: *const Sema) bool {
+        if (seq.elem != .record or seq.array_ptr or seq.writer != .none) return false;
+        const ptr = s.values.items[seq.ptr].kind;
+        return ptr == .data and s.bindings.items[ptr.data].string_descriptors;
+    }
+
     // A folded length does not make a slice of a runtime variable known.
     fn knownExtent(seq: Sequence, s: *const Sema) !bool {
         if (seq.array or seq.array_ptr) return true;
@@ -4552,8 +4558,10 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
                     return captured_view;
                 }
                 if (kind != .literal_aggregate and !(kind == .string and dep.target == null)) break :literal;
-                if (kind == .literal_aggregate and kind.literal_aggregate.slots.len != 0) return error.RuntimeArgument;
+                const descriptors = outer.bindings.items[base.data].string_descriptors;
+                if (kind == .literal_aggregate and kind.literal_aggregate.slots.len != 0 and !descriptors) return error.RuntimeArgument;
                 const address = try s.captureLiteral(addr.base, kind);
+                if (descriptors) s.bindings.items[s.values.items[address].kind.data].string_descriptors = true;
                 ptr.* = try s.fieldPtr(address, @intCast(addr.offset));
                 if (view) |seq| {
                     seq.len = try s.coerce(.{ .literal = try seq.fixedLen(outer) }, usize_type);
@@ -21251,6 +21259,11 @@ const NamedParams = struct {
                     return .{ .slice = .{ .elem = src.elem, .passing = .forSlice(ptr.attrs.is_const, false), .alignment = ptr.attrs.alignment } };
                 }
             }
+            if (ptr.child == .pointer and ptr.sentinel == null) return .{ .slice = .{
+                .elem = .{ .slice = try .fromInfo(ptr.child.pointer) },
+                .passing = .forSlice(ptr.attrs.is_const, false),
+                .alignment = ptr.attrs.alignment,
+            } };
             if (ptr.child != .optional_many) return error.UnsupportedSignature;
             var slice = try Program.Result.Slice.optionalMany(ptr.child.optional_many, ptr.attrs.is_const, ptr.sentinel);
             slice.alignment = ptr.attrs.alignment;
@@ -36151,7 +36164,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
                 .local_storage = true,
             };
         },
-        .record, .pointer, .field_address, .scalar_ptr => blk: {
+        .record, .pointer, .field_address, .scalar_ptr, .enum_slot => blk: {
             const addr = try FieldAddress.fromLocal(source);
             if (addr.is_volatile and !flags.volatile_cast) return error.TypeMismatch;
             if (addr.elem == .record and addr.elem.record.hasBorrow(.any)) {
@@ -36159,7 +36172,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
                 // pointer. Neither may hide a local record or its descriptors.
                 if (source != .record or addr.local or addr.borrows_local or s.evaluation.depth != 0 or !elem.same(.byte)) return error.TypeMismatch;
             }
-            if (addr.elem == .union_storage) {
+            if (addr.elem == .union_storage or addr.elem == .enumeration) {
                 if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.UnsupportedExpression;
             } else if (addr.elem != .record and addr.elem != .scalar) return error.UnsupportedExpression;
             break :blk .{
@@ -41345,6 +41358,43 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         }
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
+    }
+    if (s.evaluation.depth == 0 and elem == .record and elem.record.hasBorrow(.slice) and array.sentinel == null and array.len() != 0) {
+        // Keep the descriptors and anonymous strings together. Only the checked
+        // constant stores can move out of the frame, never a borrowed pointer.
+        const bindings = s.bindings.items.len;
+        var value = try s.initArray(array, null, depth);
+        const seq = &value.sequence;
+        if (!try seq.knownArrayStores(s)) return value;
+        var tree: LiteralTree = .{};
+        const layout = try array.layout();
+        _ = try tree.reserve(s.arena, layout.size, layout.alignment);
+        for (s.values.items[seq.ptr + 1 .. seq.len], seq.ptr + 1..) |v, i| {
+            if (v.kind == .data or v.kind == .constant) continue;
+            if (v.kind != .store or v.kind.store.ptr != seq.ptr) return value;
+            const store = v.kind.store;
+            const input = s.values.items[store.value].kind;
+            if (input == .data) {
+                const dep = s.bindings.items[input.data].dependency;
+                if (dep.target != null or input.data != bindings + tree.slots.items.len or !store.nonlocal_pointer) return value;
+                // writeSliceField emits the length immediately after the pointer.
+                const next = s.values.items[i + 1].kind;
+                if (next != .store or next.store.offset != store.offset + 8 or next.store.ptr != seq.ptr) return value;
+                if (s.values.items[next.store.value].kind.constant != dep.kind.string.literal.len) return value;
+                try tree.stringDescriptor(s.arena, store.offset, dep.kind.string.literal);
+            } else {
+                constant_data.writeBits(tree.bytes.items[store.offset..][0 .. @backingInt(v.width) / 8], input.constant);
+            }
+        }
+        if (tree.slots.items.len == 0 or bindings + tree.slots.items.len != s.bindings.items.len) return value;
+        try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+        s.bindings.shrinkRetainingCapacity(bindings);
+        s.values.shrinkRetainingCapacity(seq.ptr);
+        seq.ptr = try tree.address(s);
+        seq.len = try s.coerce(.{ .literal = array.len() }, usize_type);
+        s.bindings.items[s.values.items[seq.ptr].kind.data].string_descriptors = true;
+        seq.local_storage = false;
+        return value;
     }
     if (s.evaluation.depth == 0 and elem.same(string_element) and array.sentinel == null and array.len() != 0) {
         // The descriptors themselves must outlive the frame, just like the strings.
@@ -65443,6 +65493,10 @@ const PointerPeer = struct {
             const addr = peer.elem.address;
             if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(addr.child orelse return error.UnsupportedSignature, addr.passing, null) };
+        } else if (peer.elem == .slice) blk: {
+            const slice = peer.elem.slice;
+            if (peer.facts.len != null or slice.optional or slice.child != .integer) return error.UnsupportedSignature;
+            break :blk .{ .pointer = try pointer.Info.init(slice.child.integer, .slice, .{ .is_const = !slice.writable, .is_volatile = false, .allow_zero = false }, slice.sentinel) };
         } else blk: {
             if (peer.elem != .scalar or peer.elem.scalar == .optional) return error.UnsupportedSignature;
             if (peer.facts.len) |len| break :blk .{ .array = .{ .ty = .{ .len = len, .elem = peer.elem.scalar }, .sentinel = peer.facts.sentinel } };
@@ -65944,7 +65998,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return try s.localShape(local) orelse error.UnsupportedSignature;
         }
-        if (index == 0 and args.len > 1 and local == .record and local.record.borrow != .none) {
+        if (index == 0 and local == .record and local.record.borrow != .none and (args.len > 1 or local.record.ty.factory != null)) {
             var peer = try FieldAddress.fromLocal(local);
             for (args[1..]) |other| {
                 const next = try FieldAddress.fromLocal(try s.queryOperand(other));
@@ -66544,9 +66598,15 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
             // Outside the parent there is no member symbol. A by-value
             // argument can still carry the exact record into an expansion.
             const scope = s.caller.enclosing orelse return null;
-            if (scope.factory != f.parent) return null;
-            const member = try scope.factoryMember(s.symbols, record);
-            return member;
+            if (scope.factory == f.parent) return try scope.factoryMember(s.symbols, record);
+            // A method may have rebound the enclosing factory. Recover the
+            // member only if its declaration and all captures still match.
+            const factory = scope.factory orelse return null;
+            if (scope.factory_file != file or factory.owner != f.parent.?.owner) return null;
+            var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope };
+            const member = try factory.memberRecord(s.symbols, &file.program, record.name, &params) orelse return null;
+            if (!member.sameType(record)) return null;
+            return try scope.factoryMember(s.symbols, member);
         }
         break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
     } else if (record.fileOwned()) identity: {
@@ -74404,6 +74464,7 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (param.is_comptime and value != .tuple) {
+            if (value == .sequence and value.sequence.recordLiteral(s)) return named.inlineLocal(index, value);
             if (value.arrayValue() and value.sequence.elem == .record) {
                 const seq = value.sequence;
                 if (seq.writer != .none or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
@@ -74686,13 +74747,14 @@ const ArgumentBinding = struct {
                 return named.inlineArray(index, arg, value, frame);
             }
             const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
-            if (!seq.array and !seq.array_ptr and (optional_many or (seq.elem == .scalar and seq.elem.scalar == .optional_context))) {
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or (seq.elem == .scalar and seq.elem.scalar == .optional_context))) {
                 try s.includeSequence(frame, arg, seq);
                 return named.inlineLocal(index, value);
             }
             if ((seq.elem == .record or seq.elem == .union_storage or seq.elem == .enumeration) and !seq.array_ptr and !seq.array) {
                 // Expansion borrows the typed slice. It does not
                 // reconstruct elements from untyped storage.
+                if (seq.recordLiteral(s)) return named.inlineLocal(index, value);
                 if (seq.elem == .record and seq.elem.record.hasBorrow(.any) and seq.local_storage) return error.UnsupportedBody;
                 if (seq.elem == .union_storage) {
                     if (seq.elem.union_storage.tagged == null) return error.UnsupportedSignature;

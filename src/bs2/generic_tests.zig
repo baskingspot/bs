@@ -3673,6 +3673,13 @@ test "comptime record arrays capture strings and enum tags but reject runtime fi
         \\    return pick(rows);
         \\}
     , "start", 'x');
+    try tests.checkSource(&s, source ++
+        \\fn read(rows: anytype) u8 { return rows[0].@"0"[1]; }
+        \\export fn start() u8 {
+        \\    const rows: []const Row = &.{ .{ "hi", .b }, .{ "x", .a } };
+        \\    return pick(rows) - read(rows);
+        \\}
+    , "start", 'x' - 'i');
     try testing.expectError(error.RuntimeArgument, s.compile(source ++
         \\fn read(key: []const u8) u8 {
         \\    const rows = [_]Row{ .{ "hi", .b }, .{ key, .a } };
