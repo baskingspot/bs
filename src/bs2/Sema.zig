@@ -58247,7 +58247,18 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     };
     if (p.tree.nodeTag(p.data(block).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch") try s.checkPayloadTest(condition);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
-    if (unwrap.source == .expression and p.tag(unwrap.operand) == .switch_block and unwrap.trap != null and !unwrap.capture) {
+    if (unwrap.source == .expression and p.tag(unwrap.operand) == .switch_block and !unwrap.capture) {
+        if (unwrap.trap == null) {
+            const key, var sw = try s.decodeSwitch(unwrap.operand, depth, .inferred);
+            try s.switchReturns(unwrap.operand, key, &sw, depth, null);
+            var join: CaughtIntegers = .{};
+            const word = try s.switchValue(key, sw, depth, .{ .caught_integer = &join });
+            if (!join.fallible or word != .integer or word.integer != .value) return error.TypeMismatch;
+            return s.catchBranch(unwrap.payload, null, .{
+                .ty = try .errorScalar(.{ .integer = join.peer.? }, null),
+                .value = word.integer.value.ref,
+            });
+        }
         var caught: CaughtRecords = .{ .unwrap = unwrap };
         const value = try caught.value(s, unwrap.operand.toRef(), depth);
         if (!caught.fallible) return error.TypeMismatch;
@@ -89577,8 +89588,33 @@ const CaughtRecords = struct {
     }
 };
 
+// An uncaptured catch only tests the low status byte. Narrow unsigned
+// payloads already have the same zero extension in every producer's word.
+const CaughtIntegers = struct {
+    peer: ?Int = null,
+    fallible: bool = false,
+
+    fn arm(join: *CaughtIntegers, s: *Sema, input: Local) !Local {
+        const ty, const word = switch (input) {
+            .fallible => |call| blk: {
+                if (call.ty != .error_scalar or call.nominalPayload() or call.result_ptr != null) return error.UnsupportedExpression;
+                const payload = call.ty.error_scalar.payload;
+                if (payload != .integer) return error.UnsupportedExpression;
+                join.fallible = true;
+                break :blk .{ payload.integer, call.value };
+            },
+            .integer => |n| if (n == .value) .{ n.value.ty, try s.packPayload(n.value.ref) } else return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        };
+        if (ty.signedness() != .unsigned or ty.bits() > 32) return error.UnsupportedExpression;
+        join.peer = if (join.peer) |prev| try prev.peer(ty) else ty;
+        return .{ .integer = .typed(usize_type, word) };
+    }
+};
+
 const ArmContext = union(enum) {
     caught: *CaughtRecords,
+    caught_integer: *CaughtIntegers,
     scalar: ?Program.Scalar,
     slice: Program.Result.Slice,
     optional_pointer: Program.Result.OptionalSingle,
@@ -89588,6 +89624,7 @@ const ArmContext = union(enum) {
 
     fn value(ctx: ArmContext, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
         if (ctx == .caught) return ctx.caught.value(s, ref, depth);
+        if (ctx == .caught_integer) return ctx.caught_integer.arm(s, try s.conditionalOperand(ref, depth, null, null));
         if (ctx == .optional_pointer) return .{ .optional_single = try s.optionalSingleValue(ctx.optional_pointer, s.armOperand(ref), depth) };
         if (ctx == .scalar) return s.conditionalOperand(ref, depth, ctx.scalar, null);
         if (ctx == .slice) {

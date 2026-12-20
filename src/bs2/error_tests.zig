@@ -9674,6 +9674,35 @@ test "catch calls the fallback exactly once and only on an error" {
     }, scratch, 3));
 }
 
+test "catch return joins plain bytes and fallible switch arms with distinct errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(b: [2]u8) error{Short}!u21 {
+        \\    if (b[1] == 0) return error.Short;
+        \\    return 65536 + @as(u21, b[1]);
+        \\}
+        \\fn triple(b: [3]u8) error{Invalid}!u21 {
+        \\    if (b[2] == 0) return error.Invalid;
+        \\    return b[2];
+        \\}
+        \\fn decode(n: u3, b: []const u8) u21 {
+        \\    const v = switch (n) {
+        \\        1 => b[0],
+        \\        2 => pair(b[0..2].*),
+        \\        3 => triple(b[0..3].*),
+        \\        else => unreachable,
+        \\    } catch return 17;
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    if (decode(1, "a") != 97 or decode(2, "ab") != 65634) return 1;
+        \\    if (decode(3, "abc") != 99 or decode(2, "a\x00") != 17) return 2;
+        \\    return @intCast(decode(3, "ab\x00"));
+        \\}
+    , "start", 17);
+}
+
 test "a fallible switch preserves sub-byte payloads through catch return" {
     var s = Session.init(gpa);
     defer s.deinit();
