@@ -1664,10 +1664,10 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    // A scalar computation can read borrowed backing bytes without
-                    // forwarding the table's identity into a returned record.
+                    // A direct result can read a borrowed table, including its
+                    // interior pointers, without forwarding it into a record.
                     .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice or
-                        (g.outputs.result == .direct and !binding.returned_storage and literal.slots.len == 0)) and
+                        (g.outputs.result == .direct and !binding.returned_storage)) and
                         (literal.slots.len == 0 or literal.slots[0].target == .interior))
                     blk: {
                         if (binding.named_record != null) {

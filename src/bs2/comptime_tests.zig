@@ -2421,6 +2421,10 @@ test "a comptime loop reads the lengths returned by a nested constant's method" 
         \\    };
         \\}
         \\const Outer = struct { const table = Box(void).init(.{ "aa", "three", "x" }); };
+        \\comptime {
+        \\    const words = Outer.table.words();
+        \\    if (words.len != 3 or words[1][2] != 'r') @compileError("wrong table");
+        \\}
         \\export fn start() usize {
         \\    const length = comptime blk: {
         \\        var longest = 0;
