@@ -20567,6 +20567,39 @@ test "method takes a sibling factory call alias with specialized fields" {
     try tests.checkSource(&s, source ++ "u16;", "start", 15);
 }
 
+test "sibling factory signature projects a captured grid width across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { height: u8, width: u8 };
+        \\fn Row(comptime n: u8) type { return struct { cells: [n]u8 }; }
+        \\fn Grid(comptime opts: Options) type {
+        \\    return struct {
+        \\        const Line = Row(opts.width);
+        \\        const Sheet = struct {
+        \\            line: Line,
+        \\            fn width(line: Line) u8 { return @sizeOf(@TypeOf(line)); }
+        \\        };
+        \\        const View = struct { sheet: *const Sheet };
+        \\        fn measure() u8 {
+        \\            const sheet: Sheet = undefined;
+        \\            const view: View = .{ .sheet = &sheet };
+        \\            return @sizeOf(@TypeOf(view.sheet.*));
+        \\        }
+        \\    };
+        \\}
+        \\const A = Grid(.{ .height = 9, .width = 2 });
+        \\export fn start() u8 {
+        \\    if (A.Sheet.width(undefined) != A.measure()) return 1;
+        \\    if (B.Sheet.width(undefined) != B.measure()) return 2;
+        \\    return 10 * A.measure() + B.measure();
+        \\}
+        \\const B = Grid(.{ .height = 9, .width =
+    ;
+    try tests.checkSource(&s, source ++ "3 });", "start", 23);
+    try tests.checkSource(&s, source ++ "5 });", "start", 25);
+}
+
 test "nested method takes a sibling record sized by the outer factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

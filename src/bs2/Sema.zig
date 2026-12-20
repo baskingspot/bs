@@ -22058,25 +22058,30 @@ pub const NamedParams = struct {
             };
         }
         const decl = p.zir.getDeclaration(member);
-        var scope = params.enclosing orelse return null;
+        var scope = params.enclosing;
         // A returned receiver keeps its original parent, while factoryMethodScope
         // copies that specialization. Follow both chains at the same depth.
-        var factory: ?*const Program.Factory = scope.factory;
-        while (scope.factory != outer and factory != outer) {
-            factory = if (factory) |f| f.parent else null;
-            scope = (scope.factory_parent orelse return null).*;
+        if (scope) |*e| {
+            var factory: ?*const Program.Factory = e.factory;
+            while (e.factory != outer and factory != outer) {
+                factory = if (factory) |f| f.parent else null;
+                e.* = (e.factory_parent orelse return null).*;
+            }
         }
         const child = try Program.Factory.structDecl(p, decl, .layout_only) orelse {
             if (!try Program.Factory.canAliasType(p, decl)) return null;
             const body = decl.value_body orelse return null;
             const call = Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], try p.result(body)) catch return null;
-            const value = try params.sema.scopedTypeCall(params.file, scope, decl, call.inst, 0) orelse return null;
+            // Lazy pointee layout has the specialized parent but no method scope.
+            const owner = scope orelse try params.sema.factoryMethodScope(params.file, outer.*, call.inst);
+            const value = try params.sema.scopedTypeCall(params.file, owner, decl, call.inst, 0) orelse return null;
             if (value != .factory) return null;
             const record = try params.sema.factoryLayout(value.factory);
             return record;
         };
+        if (scope == null) return null;
         const parent = try params.sema.arena.create(Program.Enclosing);
-        parent.* = scope;
+        parent.* = scope.?;
         const record = try params.sema.factoryLayout(try params.sema.armScope(parent, decl, child));
         return record;
     }

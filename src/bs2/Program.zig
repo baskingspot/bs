@@ -6587,7 +6587,10 @@ pub const Factory = struct {
         const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
         if (item != .decl_val) return null;
         const name = p.zir.nullTerminatedString(item.decl_val);
-        const inst = try parent.memberStruct(p, name) orelse return null;
+        const inst = try parent.memberStruct(p, name) orelse {
+            if (@TypeOf(resolver) == @TypeOf(null)) return null;
+            return resolver.siblingFieldRecord(parent, name);
+        };
         const record = try parent.childRecord(arena, p, inst, name, resolver);
         return record;
     }
