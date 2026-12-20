@@ -29043,7 +29043,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         .alignment = cell.ptr.field_alignment,
                     } };
                 }
-                if (member.ty == .layout_only and ty.factory == null) resolve: {
+                if ((member.ty == .layout_only or (member.ty == .tagged and !member.ty.tagged.captured)) and ty.factory == null) resolve: {
                     // Taking an embedded address needs its identity, not its default.
                     const storage = try PointerLayout.recordMember(s, ty, index);
                     if (storage.underaligned) return error.TypeMismatch;
@@ -78078,9 +78078,9 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     // type and local storage even when the projection has no writer.
     if (p.tag(address) == .elem_ptr and obj != .record and obj != .incomplete_pointer) return error.TypeMismatch;
     if (obj == .union_slot or obj == .union_value) {
-        // A const local's ref borrows its saved value. A slot already
-        // denotes an address, so another ref would add a pointer level.
-        if (obj == .union_slot and base != arg) return error.TypeMismatch;
+        // A by-value parameter owns a snapshot. Other slots already
+        // denote addresses, so another ref would add a pointer level.
+        if (obj == .union_slot and base != arg and p.tag(base.toIndex().?) != .param) return error.TypeMismatch;
         if (obj == .union_value and writable) return error.TypeMismatch;
         const slot = if (obj == .union_slot) obj.union_slot else obj.union_value.address orelse return error.TypeMismatch;
         return slot.argument(elem, writable, alignment);

@@ -3762,6 +3762,24 @@ test "explicit many pointer casts can promise a zero sentinel without gaining wr
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return read(@as([*:0]u8, @ptrCast(p + n)));" ++ suffix, "start"));
 }
 
+test "a tagged union field and its by-value parameter both lend their address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Addr = union(enum) { v4: u16, v6: u32 };
+        \\const Socket = struct { handle: u64, address: Addr };
+        \\fn read(address: *const Addr) u16 { return address.v4; }
+        \\fn forward(dest: Addr) !void {
+        \\    if (read(&dest) != 42) return error.Bad;
+        \\}
+        \\export fn start() u16 {
+        \\    const local: Socket = .{ .handle = 7, .address = .{ .v4 = 42 } };
+        \\    forward(local.address) catch return 0;
+        \\    return read(&local.address);
+        \\}
+    , "start", 42);
+}
+
 test "extern union field addresses keep the declared child and const access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
