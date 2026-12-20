@@ -73980,6 +73980,11 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local == .tuple_storage) return .{ .tuple = local.tuple_storage.fields };
     if (local == .tuple) return .{ .tuple = local.tuple.fields orelse return error.UnsupportedSignature };
     if (local == .sequence and local.sequence.array) {
+        if (local.sequence.elem == .record) {
+            const record = local.sequence.elem.record;
+            if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+            return .{ .record_array = .{ .elem = record, .len = try local.sequence.fixedLen(s) } };
+        }
         const ty = (try s.aggregateLoadType(local)).?;
         return if (ty == .address_array) .{ .address_array = ty.address_array } else .{ .array = ty.array };
     }
@@ -74853,6 +74858,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
                 .address_array => |array| .{ .type_value = .{ .address_array = array } },
+                .record_array => |array| blk: {
+                    const r = array.elem;
+                    if (r.factory != null or r.reified != null) return error.UnsupportedSignature;
+                    break :blk .{ .type_value = .{ .record_array = .{ .file = r.file, .inst = r.inst, .len = array.len } } };
+                },
                 .vector => |v| .{ .type_value = try vectorTypeValue(v.len, v.elem) },
                 .exact_vector => |v| .{ .type_value = .{ .vector = v } },
                 .record => (try s.localShape(local)).?,
@@ -99151,7 +99161,7 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
     const ty = switch (p.tag(i)) {
         .load => blk: {
             const local = s.locals.get(p.data(i).un_node.operand) orelse return error.TypeMismatch;
-            if (local.hasLanes()) return (try s.aggregatePeer(local)).?;
+            if (local.hasLanes() or local.arrayValue()) return (try s.aggregatePeer(local)).?;
             break :blk try s.aggregateLoadType(local) orelse return error.TypeMismatch;
         },
         .array_init => try s.boundType(try p.typeOperand((try p.arrayInit(i)).ty)),
@@ -99178,7 +99188,7 @@ const AggregateJoin = struct {
         const p = &s.file.program;
         var i = ref.toIndex() orelse return false;
         if (p.tag(i) == .as_node) i = p.storeOperands(i).rhs.toIndex() orelse return false;
-        return error_flow.isCall(p.tag(i)) or p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load;
+        return error_flow.isCall(p.tag(i)) or p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load or p.tag(i) == .block;
     }
 
     fn checkedArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {
@@ -99195,7 +99205,7 @@ const AggregateJoin = struct {
     fn resolve(s: *Sema, peers: []const Program.AggregatePeer) !AggregateJoin {
         const peer = try Program.AggregatePeer.resolve(peers, s.evaluation.scratch);
         return switch (peer) {
-            .array, .address_array, .vector, .tuple => .{ .peer = peer },
+            .array, .address_array, .record_array, .vector, .tuple => .{ .peer = peer },
             else => error.UnsupportedExpression,
         };
     }
@@ -99214,7 +99224,7 @@ const AggregateJoin = struct {
             return (try s.storeFields(j.peer.tuple, tuple.tuple.values, .tuple)).ptr;
         }
         // A load already snapshots a mutable array in its own arm.
-        if (j.peer == .address_array) return if (value.arrayValue()) value.sequence.ptr else error.TypeMismatch;
+        if (j.peer == .address_array or j.peer == .record_array) return if (value.arrayValue()) value.sequence.ptr else error.TypeMismatch;
         if (value.arrayValue() and j.peer == .array) return value.sequence.ptr;
         const shape = if (j.peer == .vector) j.peer.vector else j.peer.array.ty;
         const elem = shape.elem;
@@ -99240,10 +99250,12 @@ const AggregateJoin = struct {
             return slots.snapshot(s);
         }
         if (j.peer == .vector) return s.loadLanes(ptr, j.peer.vector.elem, j.peer.vector.len, false);
-        const array: LayoutQuery.ArraySpec = if (j.peer == .address_array)
-            .{ .elem = .{ .address = j.peer.address_array.elem }, .len = j.peer.address_array.len, .sentinel = null }
-        else
-            .{ .elem = .{ .scalar = j.peer.array.ty.elem }, .len = j.peer.array.ty.len, .sentinel = j.peer.array.sentinel };
+        const array: LayoutQuery.ArraySpec = switch (j.peer) {
+            .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
+            .record_array => |a| .{ .elem = .{ .record = a.elem }, .len = a.len, .sentinel = null },
+            .array => |a| .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
+            else => unreachable,
+        };
         // No arm's length definition dominates the join.
         return .{ .sequence = .{
             .ptr = ptr,
@@ -100825,8 +100837,8 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return value;
         };
         const loop = p.tree.fullFor(effect) != null or p.tree.fullWhile(effect) != null;
-        const discarded_try = p.tree.nodeTag(discardRhs(p.tree, effect) orelse effect) == .@"try";
-        if (binding or discarded_try or p.tree.nodeTag(effect) == .if_simple or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or trailingValueGuard(p.tree, stmts) or (arg_type != null and arg_type.? == .boolean))
+        const effect_tag = p.tree.nodeTag(discardRhs(p.tree, effect) orelse effect);
+        if (binding or effect_tag == .@"try" or effect_tag == .@"catch" or p.tree.nodeTag(effect) == .if_simple or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or trailingValueGuard(p.tree, stmts) or (arg_type != null and arg_type.? == .boolean))
             return s.scopedValueBlock(i, all, depth);
         const prefix = stmts[0 .. stmts.len - 2];
         for (prefix) |stmt| {

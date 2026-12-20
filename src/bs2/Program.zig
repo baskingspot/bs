@@ -5370,6 +5370,7 @@ pub const TupleField = struct {
 pub const AggregatePeer = union(enum) {
     array: ArrayType,
     address_array: TypeValue.AddressArray,
+    record_array: struct { elem: *const Record, len: u32 },
     vector: FixedArray,
     exact_vector: Vector,
     record: *const Record,
@@ -5381,6 +5382,13 @@ pub const AggregatePeer = union(enum) {
         // A vector takes precedence and reconciles all non-tuple lanes.
         var merged = operands[0];
         for (operands) |operand| {
+            if (operand == .record_array) {
+                const array = operand.record_array;
+                for (operands) |peer| {
+                    if (peer != .record_array or peer.record_array.len != array.len or !array.elem.sameType(peer.record_array.elem)) return error.TypeMismatch;
+                }
+                return operand;
+            }
             if (operand == .address_array) {
                 var array = operand.address_array;
                 for (operands) |peer| {
@@ -5412,7 +5420,7 @@ pub const AggregatePeer = union(enum) {
             var vectors: scalar_peers.VectorPeers = .{};
             for (operands) |peer| {
                 const shape = switch (peer) {
-                    .record, .exact_vector, .address_array => return error.TypeMismatch,
+                    .record, .exact_vector, .address_array, .record_array => return error.TypeMismatch,
                     .tuple, .tuple_len => {
                         const count = if (peer == .tuple) peer.tuple.len else peer.tuple_len;
                         if (len != count) return error.TypeMismatch;

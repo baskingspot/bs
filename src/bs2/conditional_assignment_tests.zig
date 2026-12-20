@@ -7,6 +7,51 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional record array selects a constant or a labeled local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u32,
+        \\    fn make(n: u32) [2]Item { return .{ .{ .n = 7 }, .{ .n = n } }; }
+        \\    const table = init: { break :init make(35); };
+        \\    fn check(item: Item) error{Zero}!void { if (item.n == 0) return error.Zero; }
+        \\    fn pick(use_table: bool, n: u32) error{Invalid}!u32 {
+        \\        const selected = if (use_table) table else build: {
+        \\            const local = make(n);
+        \\            local[1].check() catch return error.Invalid;
+        \\            break :build local;
+        \\        };
+        \\        return sum(&selected);
+        \\    }
+        \\};
+        \\fn sum(a: *const [2]Item) u32 { return a[0].n + a[1].n; }
+        \\export fn start() u32 {
+        \\    if ((Item.pick(true, 0) catch return 4) != 42) return 2;
+        \\    if ((Item.pick(false, 9) catch return 5) != 16) return 3;
+        \\    return Item.pick(false, 0) catch 1;
+        \\}
+    , "start", 1);
+}
+
+test "conditional record arrays require matching declarations and lengths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u8 };
+        \\fn left() [1]A { return .{.{ .n = 42 }}; }
+        \\fn pick(flag: bool) u8 {
+        \\    const a = if (flag) left() else right();
+        \\    return a[0].n;
+        \\}
+        \\export fn start() u8 { return pick(true); }
+    ;
+    try tests.checkSource(&s, head ++ "fn right() [1]A { return .{.{ .n = 3 }}; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn right() [1]B { return .{.{ .n = 3 }}; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn right() [2]A { return .{ .{ .n = 3 }, .{ .n = 4 } }; }", "start"));
+}
+
 test "conditional array initializer snapshots the selected value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
