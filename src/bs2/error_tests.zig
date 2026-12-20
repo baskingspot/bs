@@ -5060,6 +5060,28 @@ test "generic fallible results use the bound tuple layout" {
     , "start", 42);
 }
 
+test "a local result record captures the inline iteration's slice type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(out: anytype) void { out.* = "A"; }
+        \\fn make(T: type) error{Bad}!T {
+        \\    var r: T = undefined;
+        \\    set(&@field(r, "text"));
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (.{ []const u8, [:0]const u8 }, 0..) |String, i| {
+        \\        const R = struct { text: String };
+        \\        const r = make(R) catch return 1;
+        \\        if (@TypeOf(r.text) != String) return 2 + i;
+        \\        if (r.text[0] != 'A') return 4;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results use the specialized slice, array and vector layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5079,6 +5101,9 @@ test "generic fallible results use the specialized slice, array and vector layou
         \\    const bad = read([3]u8, true);
         \\    if (get(bad) != 1 or get(good) != 42) return 7;
         \\    const a = good catch return 3;
+        \\    const terminated = read([3:17]u8, false) catch return 8;
+        \\    if (terminated.len != 3 or terminated[3] != 17) return 9;
+        \\    if (get(read([3:17]u8, true)) != 1) return 10;
         \\    const v = read(@Vector(3, u8), false) catch return 4;
         \\    if (a[1] != 2 or v[0] != 1) return 5;
         \\    _ = bad catch return v[2];

@@ -48155,8 +48155,12 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             .writable = obj.record.writable(base),
             .alignment = member.alignment,
         } };
-        if (!member.fixed and member.ty == .slice) {
-            const slice = member.ty.slice;
+        const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
+        if (!member.fixed and (member.ty == .slice or terminated)) {
+            const slice: @FieldType(Program.Record.FieldType, "slice") = if (terminated)
+                .{ .elem = .byte, .writable = false, .optional = member.ty.sentinel_slice.optional }
+            else
+                member.ty.slice;
             const child: @FieldType(Program.Element.Slice, "child") = switch (slice.elem) {
                 .scalar => |scalar| if (scalar == .integer) .{ .integer = scalar.integer } else return error.UnsupportedSignature,
                 .slice => |row| blk: {
@@ -48168,7 +48172,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             };
             return .{ .descriptor = .{
                 .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
-                .child = .{ .child = child, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment },
+                .child = .{ .child = child, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment, .sentinel = if (terminated) 0 else null },
                 .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, 8, member.alignment),
                 .writable = obj.record.writable(base),
                 .ownership = .field,
@@ -70379,6 +70383,7 @@ fn finishInferredCall(s: *Sema, call: *Emitted, codes: *ErrorNames) !void {
         .error_record => |*r| r.errors = set,
         .error_tagged => |*r| r.errors = set,
         .error_vector => |*r| r.errors = set,
+        .error_array => |*r| r.errors = set,
         .error_single => |*r| r.errors = set,
         else => return error.UnsupportedSignature,
     }
@@ -83734,7 +83739,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         return .{ .captured_enum = .{ .owner = owner, .member = ty.fields.keys()[field] } };
     }
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
-    if (value == .type_value and value.type_value == .pointer and value.type_value.pointer.size == .many) return .{ .type_arg = value.type_value };
+    if (value == .type_value and value.type_value == .pointer and (value.type_value.pointer.size == .many or value.type_value.pointer.size == .slice)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
     if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .vector or value.type_value == .small or value.type_value == .layout_int)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
@@ -84963,7 +84968,12 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     else if (p.tag(i) == .block_comptime or p.tag(i) == .elem_ptr_node or p.tag(i) == .field_ptr_load or p.tag(i) == .as_node or p.tag(i) == .add or p.tag(i) == .sub or p.tag(i) == .array_cat or p.tag(i) == .switch_block_err_union)
         try s.infer(arg, depth, null)
     else
-        try s.localAt(arg, depth) orelse return error.TypeMismatch;
+        try s.localAt(arg, depth) orelse blk: {
+            if (p.tag(i) != .ref) return error.TypeMismatch;
+            const base = referenceBase(p, arg);
+            if (p.tag(base.toIndex() orelse return error.TypeMismatch) != .struct_init_empty_result) return error.TypeMismatch;
+            break :blk try s.infer(base, depth + 1, null);
+        };
     if (target.passing.isSlice()) {
         if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
         if (value == .enum_array and address) return arrayAddress(value.enum_array.sequence());

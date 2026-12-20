@@ -4465,6 +4465,15 @@ test "zero stride does not bypass bounds or checked stores" {
     }
 }
 
+test "references to explicitly cast arrays coerce to slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(a: []const u8) u8 { return if (a.len == 0) 1 else a[0]; }
+        \\export fn start() u8 { return read(&@as([0]u8, .{})) + read(&@as([1]u8, .{41})); }
+    , "start", 42);
+}
+
 test "anonymous array references take the element and sentinel from the result location" {
     var s = Session.init(gpa);
     defer s.deinit();

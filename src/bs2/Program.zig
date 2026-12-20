@@ -6384,7 +6384,14 @@ pub const Factory = struct {
                 }
             }
         }
-        if (try f.memberSlice(p, body, resolver)) |slice| return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
+        if (try f.memberSlice(p, body, resolver)) |slice| {
+            if (slice.passing.allowZero()) return error.UnsupportedSignature;
+            if (slice.sentinel()) |end| {
+                if (end != 0 or slice.passing != .slice_z or !slice.elem.same(.byte) or slice.alignment != null) return error.UnsupportedSignature;
+                return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
+            }
+            return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
+        }
         if (body.len == 4 and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .switch_block and field.ty == body[2].toRef()) {
             const block = p.zir.getSwitchBlock(body[2]);
             if (block.main_operand != body[0].toRef()) return error.UnsupportedSignature;
@@ -9052,9 +9059,8 @@ pub const Signature = struct {
                     sig.result.error_vector.optional = spec.optional_payload;
                 },
                 .array => |a| {
-                    if (a.sentinel != null) return error.UnsupportedSignature;
                     sig.result = .{ .error_array = .{
-                        .payload = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len },
+                        .payload = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
                         .errors = set,
                         .wrapper = if (spec.optional_payload) .optional else .plain,
                     } };
