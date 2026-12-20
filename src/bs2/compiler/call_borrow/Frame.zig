@@ -258,7 +258,7 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
 }
 
 // The pinned Io.async expansion passes its tuple and result separately.
-// Group.async passes the group instead of a result, and may run in a loop.
+// Group.async and Group.concurrent pass the group instead of a result.
 // Retain only binding and value indices. Session checks the actual dispatch
 // targets again before substituting the task for the scheduler call.
 pub const Future = struct {
@@ -266,26 +266,63 @@ pub const Future = struct {
     entry: u32,
     slot: Ref,
     completions: u32,
-    group: bool,
+    method: Method,
+
+    const Method = enum { async, groupAsync, groupConcurrent };
 
     pub const Launch = struct {
         slot: Ref,
         start: usize,
         end: usize,
-        group: bool = false,
+        method: Method = .async,
+
+        // Check call arguments separately. Only the Io permits field reads:
+        // the scheduler must stay the same through completion.
+        fn privateSlot(f: ir.Function, ref: Ref, start: usize, allow_load: bool) bool {
+            for (f.values[start..]) |v| switch (v.kind) {
+                .alloc, .data, .constant, .merge, .loop_param, .trace_save => {},
+                .load => |a| if (!allow_load and a.ptr == ref) return false,
+                .store => |a| if (a.ptr == ref or a.value == ref) return false,
+                .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
+                .copy_bytes => |a| if (a.src == ref or a.dst == ref) return false,
+                .narrow => |a| if (a.operand == ref) return false,
+                .shift => |a| if (a.operand == ref or a.count == ref) return false,
+                .trace_restore, .trace_push, .widen, .copy => |a| if (a == ref) return false,
+                .call => |c| if (c.target == ref or c.abi.extended_result != null) return false,
+                else => return false,
+            };
+            for (f.blocks) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == ref) return false;
+            return true;
+        }
 
         pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype) !?Future {
             if (l.end > f.values.len or l.slot >= l.end or f.values[l.slot].kind != .alloc) return null;
             // A pre-existing result slot might already have aliases.
-            if (!l.group and l.slot + 1 < l.start) return null;
+            const group = l.method != .async;
+            if (!group and l.slot + 1 < l.start) return null;
             const producer: Ref = for (f.values[l.start..l.end], l.start..) |v, i| {
                 if (v.kind == .call) break @intCast(i);
             } else return null;
             const method = borrow.Handles.methodCall(f, producer) orelse return null;
-            const offset: u32 = if (l.group) @offsetOf(std.Io.VTable, "groupAsync") else @offsetOf(std.Io.VTable, "async");
-            if (method.offset != offset or f.values[method.handle].kind != .parameter) return null;
+            const offset: u32 = switch (l.method) {
+                inline else => |m| @offsetOf(std.Io.VTable, @tagName(m)),
+            };
+            if (method.offset != offset) return null;
+            const local_io = f.values[method.handle].kind != .parameter;
+            if (local_io) {
+                if (!group or method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
+                const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
+                if (!std.mem.eql(u8, bindings[binding].decl.symbol, "std:Io/Threaded.zig:io")) return null;
+                // The aggregate return aliases its hidden result slot. Only
+                // the factory may receive that fresh storage directly.
+                const factory = f.values[method.handle].kind.call;
+                if (factory.len != 2 or factory.target != null) return null;
+                const storage = f.arguments[factory.start + 1];
+                if (storage + 1 != method.handle or f.values[storage].kind != .alloc or std.mem.countScalar(Ref, f.arguments, storage) != 1) return null;
+                if (!privateSlot(f, storage, method.handle, true) or !privateSlot(f, method.handle, method.handle + 1, true)) return null;
+            }
             const call = f.values[producer].kind.call;
-            if (call.len != @as(u8, if (l.group) 6 else 8)) return null;
+            if (call.len != @as(u8, if (group) 6 else 8)) return null;
             const entry = f.values[f.arguments[call.start + call.len - 1]].kind;
             if (entry != .data) return null;
             const block: Ref = for (f.blocks, 0..) |b, i| {
@@ -297,7 +334,7 @@ pub const Future = struct {
 
             // No handle copy, overwrite, projection or alias is allowed after
             // the expansion. Only completion may receive the private slot.
-            const after = if (l.group) init: {
+            const after = if (group) init: {
                 if (f.arguments[call.start + 1] != l.slot or l.slot + 5 > producer or f.values[f.arguments[call.start + 2]].kind != .alloc) return null;
                 for (0..2) |i| {
                     const v = f.values[l.slot + 2 + 2 * i];
@@ -308,42 +345,34 @@ pub const Future = struct {
                 }
                 break :init l.slot + 5;
             } else l.end;
+            if (!privateSlot(f, l.slot, after, false)) return null;
             var completions: u32 = 0;
-            for (f.values[after..]) |v| switch (v.kind) {
-                .alloc, .data, .constant, .merge, .loop_param, .trace_save => {},
-                .load => |a| if (a.ptr == l.slot) return null,
-                .store => |a| if (a.ptr == l.slot or a.value == l.slot) return null,
-                .binary => |a| if (a.lhs == l.slot or a.rhs == l.slot) return null,
-                .copy_bytes => |a| if (a.src == l.slot or a.dst == l.slot) return null,
-                .narrow => |a| if (a.operand == l.slot) return null,
-                .shift => |a| if (a.operand == l.slot or a.count == l.slot) return null,
-                .trace_restore, .trace_push, .widen, .copy => |a| if (a == l.slot) return null,
-                .call => |c| {
-                    if (c.target == l.slot or c.abi.extended_result != null) return null;
-                    if (c.len == 0 or f.arguments[c.start] != l.slot) continue;
-                    if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
-                    completions += 1;
-                },
-                else => return null,
+            for (f.values[after..]) |v| if (v.kind == .call) {
+                const c = v.kind.call;
+                if (c.len == 0 or f.arguments[c.start] != l.slot) continue;
+                if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
+                completions += 1;
             };
-            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + @as(usize, @intFromBool(l.group))) return null;
+            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + @as(usize, @intFromBool(group))) return null;
+            if (local_io and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
             for (f.blocks) |b| switch (b.exit) {
                 // Repeating a group submission is fine, reinitializing its
                 // token before completing the previous tasks is not.
-                .repeat => |r| if (l.group and b.end > producer and f.blocks[r.target - 1].end <= l.slot) return null,
-                .jump => |j| if (j.len == 1 and j.value == l.slot) return null,
+                .repeat => |r| if (group and b.end > producer and f.blocks[r.target - 1].end <= l.slot) return null,
                 .ret => |r| if (r == l.slot) return null,
                 .branch => |br| if (br.lhs == l.slot or br.rhs == l.slot) return null,
                 else => {},
             };
+            // Start before the status branch: a rejected submission still
+            // leaves earlier iterations' tasks outstanding.
             const scope: Scope = .{
                 .success = block,
                 .after = @intCast(l.end - 1),
                 .receiver = l.slot,
-                .kind = if (l.group) .group else .future,
+                .kind = if (group) .group else .future,
             };
             if (!try scope.released(scratch, f, bindings)) return null;
-            return .{ .producer = producer, .entry = entry.data, .slot = l.slot, .completions = completions, .group = l.group };
+            return .{ .producer = producer, .entry = entry.data, .slot = l.slot, .completions = completions, .method = l.method };
         }
     };
 };
@@ -1096,7 +1125,7 @@ pub const Node = struct {
     allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
-    group_context: ?Ref = null,
+    group_context: ?struct { tuple: Ref, slot: Ref } = null,
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -2019,9 +2048,20 @@ const Scan = struct {
             if (!s.progress) {
                 // A group can span several loop iterations. A copy of a
                 // loop-local address could outlive that iteration's slot.
-                if (node.group_context) |ctx| for (s.memory[ctx].items) |entry| {
-                    if (entry.from.base >= local) return error.TooComplex;
-                };
+                if (node.group_context) |ctx| {
+                    const visited = try s.scratch.alloc(bool, s.memory.len);
+                    @memset(visited, false);
+                    var work: std.ArrayList(Ref) = .empty;
+                    try work.append(s.scratch, ctx.tuple);
+                    while (work.pop()) |i| for (s.memory[i].items) |entry| {
+                        if (entry.from.base < local) continue;
+                        const child = entry.from.allocation();
+                        if (child >= ctx.slot) return error.TooComplex;
+                        if (visited[child]) continue;
+                        visited[child] = true;
+                        try work.append(s.scratch, child);
+                    };
+                }
                 // A non-inline expansion ends before its caller does. A stack
                 // address in its result escapes even if the caller discards it.
                 for (node.loan_roots) |root| switch (root) {

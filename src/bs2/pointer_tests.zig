@@ -14000,6 +14000,88 @@ test "an expanded setter receives only incoming bytes while a sibling can publis
     }
 }
 
+test "a fallible group launch needs completion even when a later submission fails" {
+    const io =
+        \\const Io = @This();
+        \\const Pool = @import("Io/Threaded.zig");
+        \\userdata: ?*anyopaque,
+        \\vtable: *const Table,
+        \\pub const Alignment = enum(u6) { eight = 3, _ };
+        \\pub const Failure = error{Busy};
+        \\const Table = struct {
+        \\    a: usize, b: usize, c: usize, d: usize, e: usize, f: usize,
+        \\    groupConcurrent: *const fn (?*anyopaque, *Group, []const u8, Alignment, *const fn (*const anyopaque) void) Failure!void,
+        \\    groupCancel: *const fn (?*anyopaque, *Group) void,
+        \\};
+        \\pub fn instance() Io {
+        \\    return .{ .userdata = null, .vtable = &.{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0, .f = 0,
+        \\        .groupConcurrent = Pool.groupConcurrent, .groupCancel = Pool.groupCancel } };
+        \\}
+        \\fn Params(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\pub const Group = struct {
+        \\    token: usize, pad: usize,
+        \\    pub fn concurrent(g: *Group, io: Io, function: anytype, args: Params(@TypeOf(function))) Failure!void {
+        \\        const Args = @TypeOf(args);
+        \\        const Entry = struct {
+        \\            fn start(src: *const anyopaque) void {
+        \\                const in: *const Args = @ptrCast(@alignCast(src));
+        \\                @call(.auto, function, in.*);
+        \\            }
+        \\        };
+        \\        return io.vtable.groupConcurrent(io.userdata, g, @ptrCast(&args), .eight, Entry.start);
+        \\    }
+        \\    pub fn cancel(g: *Group, io: Io) void { io.vtable.groupCancel(io.userdata, g); }
+        \\};
+    ;
+    const pool =
+        \\const Io = @import("../Io.zig");
+        \\pub fn groupConcurrent(_: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) Io.Failure!void {
+        \\    if (g.token != 0) return error.Busy;
+        \\    const word: *const usize = @ptrCast(@alignCast(in.ptr));
+        \\    g.pad = word.*;
+        \\    g.token = @intFromPtr(task);
+        \\}
+        \\pub fn groupCancel(_: ?*anyopaque, g: *Io.Group) void {
+        \\    if (g.token == 0) return;
+        \\    const task: *const fn (*const anyopaque) void = @ptrFromInt(g.token);
+        \\    task(&g.pad);
+        \\    g.token = 0;
+        \\}
+    ;
+    const head =
+        \\const Io = @import("std").Io;
+        \\const Item = struct { n: u32 };
+        \\var result: u32 = 0;
+        \\fn add(item: *Item) void { result = item.n + 2; }
+        \\export fn start() u32 { run(Io.instance()) catch return result; return 1; }
+        \\fn run(io: Io) Io.Failure!void {
+        \\    var item = Item{ .n = 40 };
+        \\    var group: Io.Group = .{ .token = 0, .pad = 0 };
+    ;
+    const submit = "for (0..2) |_| { try group.concurrent(io, add, .{&item}); }";
+    const safe = head ++ "defer group.cancel(io);" ++ submit ++ "}";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = safe },
+        .{ .path = "std:std.zig", .bytes = "pub const Io = @import(\"Io.zig\");" },
+        .{ .path = "std:Io.zig", .bytes = io },
+        .{ .path = "std:Io/Threaded.zig", .bytes = pool },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ submit ++ "group.cancel(io); }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "defer group.cancel(io); for (0..2) |_| { item.n += 1; var copy = item; try group.concurrent(io, add, .{&copy}); } }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = safe;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a scoped future rechecks completion and task publication on replay" {
     const io =
         \\const Io = @This();

@@ -1919,9 +1919,12 @@ const Snapshot = struct {
         } else return;
         const targets = node.targets[producer];
         const pool = "std:Io/Threaded.zig:";
-        const submit = if (future.group) pool ++ "groupAsync" else pool ++ "async";
-        const wait = if (future.group) pool ++ "groupAwait" else pool ++ "await";
-        const cancel_task = if (future.group) pool ++ "groupCancel" else pool ++ "cancel";
+        const group = future.method != .async;
+        const submit = switch (future.method) {
+            inline else => |method| pool ++ @tagName(method),
+        };
+        const wait = if (group) pool ++ "groupAwait" else pool ++ "await";
+        const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
         if (targets.len != 1 or !std.mem.eql(u8, names[targets[0]], submit)) return;
         var count: usize = 0;
         for (body.calls, node.targets) |call, choices| {
@@ -1930,7 +1933,7 @@ const Snapshot = struct {
             const dep = u.bindings()[call.binding orelse return];
             if (dep.kind != .call or (dep.kind.call.result != .error_void and dep.kind.call.result != .plain_void)) return;
             const name = names[choices[0]];
-            if (future.group) {
+            if (group) {
                 if (!std.mem.eql(u8, name, "std:Io.zig:Group:await") and !std.mem.eql(u8, name, "std:Io.zig:Group:cancel")) return;
             } else if (!std.mem.startsWith(u8, name, ":generic:17:std:Io.zig:Future!") or
                 !(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
@@ -1953,9 +1956,9 @@ const Snapshot = struct {
         const calls = try scratch.dupe(@TypeOf(body.calls[0]), body.calls);
         const args = try scratch.dupe(ir.Ref, body.args);
         const launch = &calls[producer];
-        args[launch.start] = args[launch.start + @as(u32, if (future.group) 2 else 4)];
-        if (future.group) node.group_context = args[launch.start];
-        launch.len = if (future.group) 1 else 2;
+        args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
+        if (group) node.group_context = .{ .tuple = args[launch.start], .slot = future.slot };
+        launch.len = if (group) 1 else 2;
         launch.known = null;
         copy.calls = calls;
         copy.args = args;

@@ -83888,8 +83888,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         return failure;
     };
-    if (s.query_depth == 0 and s.evaluation.depth == 0 and frame.words().len != 0 and std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:async")) {
-        s.group_loan = .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .group = true };
+    if (s.query_depth == 0 and s.evaluation.depth == 0 and frame.words().len != 0) {
+        const concurrent = std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:concurrent");
+        if (concurrent or std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:async")) {
+            s.group_loan = .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .method = if (concurrent) .groupConcurrent else .groupAsync };
+        }
     }
     if (budget) |saved| s.evaluation.budget.restore(saved);
     // Nested folds spend branches during expansion. Transfer that cost to

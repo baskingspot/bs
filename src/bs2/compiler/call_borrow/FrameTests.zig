@@ -50,23 +50,26 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
-test "a group can copy a static pointer but cannot keep an iteration's stack slot" {
+test "a group can borrow an older record unless it reaches an iteration's stack slot" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]ir.Ref{ 1, 2 }) |source| {
+    for ([_]ir.Ref{ 0, 1, 3 }) |source| {
         const body = try analyze(a, &.{
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .data = 0 } },
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 0 } } },
             .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = source } } },
             .{ .width = .qword, .kind = .{ .constant = 0 } },
-        }, &.{}, 4);
+        }, &.{}, 7);
         var group: Frame.Node = .init(body, &.{});
-        group.group_context = 0;
+        group.group_context = .{ .tuple = 4, .slot = 2 };
         const summaries = try Frame.solve(a, testing.allocator, &.{ .init(body, &.{}), group });
         try testing.expect(summaries[0].closed());
-        try testing.expectEqual(source == 1, summaries[1].closed());
+        try testing.expectEqual(source != 3, summaries[1].closed());
     }
 }
 
