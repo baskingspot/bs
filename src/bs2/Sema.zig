@@ -41283,6 +41283,7 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
         return params.incompleteType(.init(s.files.by_path.getIndex(u.file.path).?, u.inst, try fileContainerName(u.file, u.inst)));
     }
     if (field.local_child) |child| {
+        if (!field.optional) if (try s.factoryRecordLink(record, field)) |link| return link.child;
         const file = s.files.by_path.get(record.file).?;
         const zir = &file.program.zir;
         if (file == s.file) {

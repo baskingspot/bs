@@ -6938,6 +6938,11 @@ pub const Factory = struct {
                         .captured = parent.record orelse return error.UnsupportedSignature,
                         .writable = ptr.passing == .writable,
                     } };
+                    if (try structDecl(p, p.zir.getDeclaration(member), .probe)) |child| return .{ .record_pointer = .{
+                        .target = null,
+                        .local_child = child,
+                        .writable = ptr.passing == .writable,
+                    } };
                 }
             };
             if (ptr.passing == .writable or ptr.passing == .read_only) {

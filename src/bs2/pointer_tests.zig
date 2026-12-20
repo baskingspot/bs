@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned factory view points to a sibling record with methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        pub const View = struct { item: *const Item };
+        \\        pub const Item = struct {
+        \\            value: T,
+        \\            pub fn init(value: T) Item { return .{ .value = value }; }
+        \\            pub fn view(self: *const Item) !View { return .{ .item = self }; }
+        \\        };
+        \\    };
+        \\}
+        \\const Rows = Table(u16);
+        \\export fn start() u16 {
+        \\    var row = Rows.Item.init(17);
+        \\    const view = row.view() catch return 1;
+        \\    row.value = 513;
+        \\    return view.item.value;
+        \\}
+    , "start", 513);
+}
+
 test "specialized function takes a pointer to a fixed array of records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
