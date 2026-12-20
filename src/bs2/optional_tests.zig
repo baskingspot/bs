@@ -1992,6 +1992,20 @@ test "indexed stores through an optional many pointer follow its current payload
     , "start", 42);
 }
 
+test "anytype keeps a full word optional's presence separate from its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(n: usize) ?usize { return if (n == 1) null else n; }
+        \\fn read(value: anytype) usize { return value orelse 17; }
+        \\export fn start() usize {
+        \\    if (read(get(0)) != 0 or read(get(1)) != 17) return 99;
+        \\    return read(get(0x800000000000002a)) >>
+    ;
+    try tests.checkSource(&s, source ++ " 63; }", "start", 1);
+    try tests.checkSource(&s, source ++ " 1; }", "start", 0x4000000000000015);
+}
+
 test "forwarding an optional pointer through anytype retains its type and borrow" {
     var s = Session.init(gpa);
     defer s.deinit();

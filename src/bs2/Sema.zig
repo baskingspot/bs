@@ -62480,6 +62480,8 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         };
         if (!param.is_comptime and value == .error_identity) return named.inlineLocal(index, value);
+        // A full-width payload leaves no room for the presence bit in a scalar argument.
+        if (!param.is_comptime and value == .optional and value.optional.status != null) return named.inlineLocal(index, value);
         if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
             return named.inlineLocal(index, value);
         }
