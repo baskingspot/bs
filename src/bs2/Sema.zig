@@ -38057,7 +38057,7 @@ fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
         }
         return .{ .sequence = seq };
     }
-    if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value or multiwordType(input) != null)) {
+    if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value or input.extendedType() != null or multiwordType(input) != null)) {
         const lanes = try s.castLanes(input, elem.scalar, len);
         return .{ .sequence = try s.vectorArray(lanes) };
     }

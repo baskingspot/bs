@@ -1061,6 +1061,20 @@ test "floatCast moves runtime lanes between scalar and extended vectors" {
     , "start", 42);
 }
 
+test "bitCast splits an extended float payload into little-endian array elements" {
+    try checkFloatProgram(
+        \\fn check(x: f128) u8 {
+        \\    const words: [4]u32 = @bitCast(x);
+        \\    if (words[0] != 0x89abcdef or words[1] != 0x01234567) return 1;
+        \\    if (words[2] != 0x3210fedc or words[3] != 0xffff8123) return 2;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    return check(@bitCast(@as(u128, 0xffff8123_3210fedc_01234567_89abcdef)));
+        \\}
+    );
+}
+
 test "runtime widening to f128 preserves f32 bits after rounding" {
     try checkFloatProgram(
         \\fn bits(x: f32) u128 {
