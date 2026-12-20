@@ -8107,7 +8107,7 @@ pub const Signature = struct {
             };
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .slice = slice },
-                .optional => if (spec.result == .slice and spec.result.slice.parameter == null) .{ .optional_slice = slice } else return error.UnsupportedSignature,
+                .optional => if (slice.passing.isMany()) return error.UnsupportedSignature else .{ .optional_slice = slice },
                 .fallible => .{ .error_slice = .{ .payload = slice, .errors = set, .optional = spec.optional_payload } },
             };
             return;

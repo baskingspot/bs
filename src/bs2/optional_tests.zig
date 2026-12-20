@@ -5076,6 +5076,21 @@ test "optional slices preserve sentinel requirements and reject escaping borrows
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ?[]const u8 { return null; }" ++ main, "start"));
 }
 
+test "optional slice results specialize the element and distinguish empty from absent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tail(comptime T: type, x: []const T) ?[]const T {
+        \\    return if (x.len > 0) x[1..] else null;
+        \\}
+        \\export fn start() u16 {
+        \\    if (tail(u8, "") != null) return 1;
+        \\    if (tail(u8, "x").?.len != 0) return 2;
+        \\    return tail(u16, &.{ 9, 513 }).?[0];
+        \\}
+    , "start", 513);
+}
+
 test "generic optional slices distinguish a zero sentinel from null and plain slices" {
     var s = Session.init(gpa);
     defer s.deinit();
