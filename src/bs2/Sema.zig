@@ -17529,7 +17529,7 @@ const NamedParams = struct {
         return @intCast(arg.inline_struct.len());
     }
 
-    pub fn factoryArray(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
+    pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
         const null_splat = if (field.default_body) |body| blk: {
             const value = try p.result(body);
@@ -17540,10 +17540,10 @@ const NamedParams = struct {
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
         const ty = try params.sema.selectedTypeOperand(params.file, try p.scalarBody(field.type_body), &walk, 0, query.scalar.?.baseline);
-        if (ty == .void_type) {
+        if (ty.toIndex() == null) {
             if (null_splat) return error.TypeMismatch;
             try params.sema.visit(walk.reached.items);
-            return .void_value;
+            return if (ty == .void_type) .void_value else .{ .scalar = try Program.Scalar.fromElementRef(ty) };
         }
         const array = try p.arrayType(ty);
         if (array.sentinel != .none) return error.UnsupportedSignature;

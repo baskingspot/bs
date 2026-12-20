@@ -58,6 +58,28 @@ test "factory nested header stores many pointers to captured records" {
     , "start", 168);
 }
 
+test "factory nested fields select scalar or void storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime enabled: bool) type {
+        \\    return struct {
+        \\        const Entry = struct {
+        \\            size: if (enabled) usize else void,
+        \\            flag: if (enabled) bool else void,
+        \\            tag: u8,
+        \\        };
+        \\        fn measure(_: @This()) usize { return @sizeOf(Entry); }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const a: Table(true) = .{};
+        \\    const b: Table(false) = .{};
+        \\    return a.measure() * 10 + b.measure();
+        \\}
+    , "start", 161);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

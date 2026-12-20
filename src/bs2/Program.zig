@@ -1161,7 +1161,7 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
     return std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, ref, depth) catch return null);
 }
 
-fn dependentArray(p: *const Program, field: aggregate.Field) bool {
+fn dependentField(p: *const Program, field: aggregate.Field) bool {
     switch (p.tag(field.ty.toIndex() orelse return false)) {
         .block => return true,
         .array_type => {},
@@ -1469,13 +1469,13 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 .len = len,
                 .sentinel = @intCast(end & storageWidth(int).mask()),
             } };
-        } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))
-            try resolver.factoryArray(context.?, f)
+        } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentField(f))
+            try resolver.dependentField(context.?, f)
         else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type and f.type_body.len >= 4 and p.tag(f.type_body[f.type_body.len - 3]) == .ptr_type) blk: {
             const array = p.storeOperands(f.ty.toIndex().?);
             const ptr = (pointer.decode(&p.zir, array.rhs) catch return null) orelse return null;
             if (@TypeOf(resolver) != @TypeOf(null) and context != null and (ptr.passing == .many or ptr.passing == .mutable_many))
-                break :blk try resolver.factoryArray(context.?, f);
+                break :blk try resolver.dependentField(context.?, f);
             if (ptr.passing != .writable or !names.isThis(&p.zir, ptr.elem) or f.default_body != null) return null;
             const len = try p.fieldDimension(value, array.lhs, resolver) orelse return null;
             break :blk .{ .array = .{ .elem = .{ .record_address = record }, .len = len } };
