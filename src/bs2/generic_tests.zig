@@ -1192,6 +1192,31 @@ test "factory slice fields accept reflected array elements from another file" {
     }, "start", 42);
 }
 
+test "factory @TypeOf selects a record constant without losing nominal identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Lock = extern struct { state: u32, const init: Lock = .{ .state = 43 }; };
+        \\const Other = extern struct { state: u32, const init: Other = .{ .state = 17 }; };
+        \\fn Guard(comptime enabled: bool) type {
+        \\    return struct {
+        \\        const initial = if (enabled) Lock.init else {};
+        \\        lock: @TypeOf(initial) =
+    ;
+    const run =
+        \\; }
+        \\export fn start() u8 {
+        \\    const g = Guard(true){};
+        \\    return @intCast(g.lock.state);
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "initial, }" ++ run, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "Other.init, }" ++ run, "start"));
+    try tests.checkSource(&s, body ++ "initial, }; }\n" ++
+        \\export fn start() u8 { const g = Guard(false){}; return @sizeOf(@TypeOf(g)); }
+    , "start", 0);
+}
+
 test "factory @TypeOf fields follow sibling defaults across specializations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
