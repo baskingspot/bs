@@ -62654,7 +62654,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     }
                     try s.bindConst(ref, .{ .record = call.recordValue() });
                 } else if (result == .error_single or result == .error_optional_single) {
-                    if (call.ty != .single and !(result == .error_optional_single and call.ty == .optional_single)) return error.TypeMismatch;
+                    switch (call.ty) {
+                        .single => {},
+                        .optional_single => if (result != .error_optional_single) return error.TypeMismatch,
+                        .descriptor_ptr => if (result.descriptorPayload() == null) return error.TypeMismatch,
+                        else => return error.TypeMismatch,
+                    }
                     try s.bindConst(ref, try s.singleResult(ref, call));
                 } else if (result == .error_slice) {
                     if (call.ty != .slice and !(result.error_slice.optional and call.ty == .optional_slice)) return error.TypeMismatch;
@@ -62790,12 +62795,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (result == .scalar) return s.endReturn(tag);
         return s.endReturn(try s.successWord(s.return_ptr, tag, byte));
     }
-    if (result == .descriptor_ptr) {
+    if (result.descriptorPayload()) |child| {
         const value = try s.infer(ref, depth + 1, null);
         if (value != .descriptor) return error.TypeMismatch;
         const slot = value.descriptor;
-        if (!slot.writable or !std.meta.eql(slot.child, result.descriptor_ptr)) return error.TypeMismatch;
+        if (!slot.writable or !std.meta.eql(slot.child, child)) return error.TypeMismatch;
         if (slot.local_storage) return error.UnsupportedBody;
+        if (result == .error_single) return s.returnIndirectWord(slot.ptr);
         return s.endReturn(slot.ptr);
     }
     if (result.singlePayload()) |single| {
@@ -67391,6 +67397,12 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     });
     const indirect = if (call.result_ptr) |slot| try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } }) else null;
     const ptr = if (call.ty.fallible()) indirect.? else call.value;
+    if (call.ty.descriptorPayload()) |child| return .{ .descriptor = .{
+        .ptr = ptr,
+        .child = child,
+        .ownership = .returned,
+        .local_storage = call.borrows_local,
+    } };
     const ty = if (call.ty == .optional_single) blk: {
         const one = call.ty.optional_single;
         if (one.child == .row and one.passing.isSingle()) {
@@ -67726,13 +67738,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (call.ty == .callback) return .{ .function_pointer = .{ .ptr = call.value, .signature = call.ty.callback } };
     if (call.ty == .optional_callback) return .{ .optional_callback = .{ .ptr = call.value, .signature = call.ty.optional_callback } };
     if (call.ty == .slice or call.ty == .optional_slice) return s.sliceResult(i.toRef(), call);
-    if (call.ty == .single or call.ty == .optional_single) return s.singleResult(i.toRef(), call);
-    if (call.ty == .descriptor_ptr) return .{ .descriptor = .{
-        .ptr = call.value,
-        .child = call.ty.descriptor_ptr,
-        .ownership = .returned,
-        .local_storage = call.borrows_local,
-    } };
+    if (call.ty == .single or call.ty == .optional_single or call.ty == .descriptor_ptr) return s.singleResult(i.toRef(), call);
     return s.scalarResult(call);
 }
 
@@ -72419,7 +72425,7 @@ const CallArguments = struct {
         var owns_table = false;
         // An escaped alias may receive unrelated descriptors after a copy
         // back. Only a unique local table proves record ownership.
-        if (exposes_table or (result != null and result.? == .descriptor_ptr)) for (a.writable_tables.items) |entry| {
+        if (exposes_table or (result != null and result.?.descriptorPayload() != null)) for (a.writable_tables.items) |entry| {
             const table = entry orelse continue;
             const scratch = s.scratch_tables.getPtr(table) orelse continue;
             try scratch.write(null);

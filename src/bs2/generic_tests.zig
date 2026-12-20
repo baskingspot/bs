@@ -13108,6 +13108,50 @@ test "only empty array pointers can strengthen alignment through a tuple" {
     try tests.checkSource(&s, prefix ++ "\"\"}); }", "start", 0);
 }
 
+test "factory methods return pointers to aligned slice descriptors through error unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pool = struct { const Error = error{Full}; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items:
+    ;
+    const body =
+        \\,
+        \\        fn at(self: *Self) *T { return &self.items[0]; }
+        \\        fn get(self: *Self, fail: bool) Pool.Error!*T {
+        \\            if (fail) return error.Full;
+    ;
+    const tail =
+        \\        }
+        \\        fn put(self: *Self, item: T, fail: bool) Pool.Error!void {
+        \\            const slot = try self.get(fail);
+        \\            slot.* = item;
+        \\        }
+        \\    };
+        \\}
+        \\fn run(comptime T: type, bytes: T) u8 {
+        \\    var rows: [1]T = undefined;
+        \\    var box: Box(T) = .{ .items = &rows };
+        \\    box.put(bytes, false) catch return 1;
+        \\    box.put(bytes, true) catch return rows[0][0];
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [1]u8 align(16) = .{42};
+        \\    return run([]align(16) u8, &bytes);
+        \\}
+    ;
+    const mutable = head ++ " []T" ++ body;
+    const direct = " return &self.items[0];" ++ tail;
+    try tests.checkSource(&s, mutable ++ " return self.at();" ++ tail, "start", 42);
+    try tests.checkSource(&s, mutable ++ direct, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " []const T" ++ body ++ direct, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(mutable ++ " var temp: [1]T = undefined; _ = self; return &temp[0];" ++ tail, "start"));
+}
+
 test "factory methods return scalar slice element pointers through error unions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

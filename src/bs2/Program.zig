@@ -4269,6 +4269,13 @@ pub const Result = union(enum) {
         };
     }
 
+    pub fn descriptorPayload(r: Result) ?Element.Slice {
+        if (r == .descriptor_ptr) return r.descriptor_ptr;
+        if (r != .error_single) return null;
+        const ptr = r.error_single.payload;
+        return if (ptr.array_len == null and ptr.child == .slice) ptr.child.slice else null;
+    }
+
     fn optionalDescriptor(child: Element.Slice) Result {
         return .{ .optional_single = .{ .child = .{ .slice = child }, .passing = .writable, .nested = false } };
     }
@@ -10107,8 +10114,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (ptr.passing.isSingle()) {
                 if (ptr.elem.toIndex()) |elem| if (generic.captureSlot(p.zir, elem) != null) {
                     const payload = try (context orelse return error.UnsupportedSignature).factory.capturedPointer(p, elem, ty.payload, resolver);
-                    if (payload != .single) return error.UnsupportedSignature;
-                    break :blk .{ .error_single = .{ .payload = payload.single, .errors = set } };
+                    const single: Result.Single = switch (payload) {
+                        .single => |single| single,
+                        .descriptor_ptr => |child| .init(.{ .slice = child }, ptr.passing),
+                        else => return error.UnsupportedSignature,
+                    };
+                    break :blk .{ .error_single = .{ .payload = single, .errors = set } };
                 };
                 break :blk try p.errorSingle(ptr, set, resolver, null);
             }
