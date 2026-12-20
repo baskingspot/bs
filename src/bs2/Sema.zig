@@ -72317,7 +72317,9 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         .elem_ptr_node => true,
         .block => if (s.locals.get(arg)) |v| v == .record and v.record.borrow != .none else false,
         .decl_ref, .field_ptr, .field_ptr_named_load, .as_node, .param_anytype, .call, .field_call => elem == .record,
-        .extended => elem == .record and !extendedAlloc(p, address),
+        // A labeled switch binds the payload to a placeholder, even when
+        // the parameter knows only the record's nominal identity.
+        .extended => p.data(address).extended.opcode == .value_placeholder or (elem == .record and !extendedAlloc(p, address)),
         else => false,
     };
     if (projected) {

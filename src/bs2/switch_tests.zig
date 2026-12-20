@@ -4364,6 +4364,50 @@ test "a labeled switch reloads a record field and lends the replacement payload"
     , "start", 50);
 }
 
+test "a labeled switch passes the replacement record address to a mutating call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = union(enum) {
+        \\    first: Count, next: Count,
+        \\    const Extra = struct { delta: u32 };
+        \\    const Count = struct { n: u32, extra: Extra };
+        \\};
+        \\const Box = struct { state: State };
+    ;
+    const mutation =
+        \\fn bump(c: *State.Count) void { c.n += 2; }
+        \\fn step(a: *Box, b: *Box) void {
+        \\    again: switch (a.state) {
+        \\        .first => |*c| { bump(c); continue :again b.state; },
+        \\        .next => |*c| bump(c),
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var a: Box = .{ .state = .{ .first = .{ .n = 1, .extra = .{ .delta = 4 } } } };
+        \\    var b: Box = .{ .state = .{ .next = .{ .n = 6, .extra = .{ .delta = 5 } } } };
+        \\    step(&a, &b);
+        \\    return a.state.first.n * 10 + b.state.next.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ mutation, "start", 38);
+    const escape =
+        \\fn pass(c: *State.Count) *State.Count { return c; }
+        \\fn leak(a: *Box) *State.Count {
+        \\    var b: Box = .{ .state = .{ .next = .{ .n = 6, .extra = .{ .delta = 5 } } } };
+        \\    again: switch (a.state) {
+        \\        .first => continue :again b.state,
+        \\        .next => |*c| return pass(c),
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var a: Box = .{ .state = .{ .first = .{ .n = 1, .extra = .{ .delta = 4 } } } };
+        \\    return leak(&a).n;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ escape, "start"));
+}
+
 test "a single constant break leaves every switch loop write live" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
