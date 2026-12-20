@@ -29,18 +29,22 @@ test "tagged union payloads pass each outer specialization to a sibling factory"
         \\}
     ;
     const pair =
-        \\fn Inner(comptime T: type) type { return struct { pub const Item = T; }; }
         \\fn Outer(comptime T: type) type {
         \\    return struct { const A = Inner(T); value: A.Item };
         \\}
         \\pub const Small = union(enum) { data: Outer(u8), none };
         \\pub const Large = union(enum) { data: Outer(u32), none };
     ;
-    const image = try s.compileFiles(&.{
-        .{ .path = "root.zig", .bytes = root },
-        .{ .path = "pair.zig", .bytes = pair },
-    }, "start");
-    defer gpa.free(image);
+    inline for (.{
+        "fn Inner(comptime T: type) type { return struct { pub const Item = T; }; }",
+        "fn Inner(comptime T: type) type { return union { item: T, other: u16, pub const Item = T; }; }",
+    }) |inner| {
+        const image = try s.compileFiles(&.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "pair.zig", .bytes = inner ++ "\n" ++ pair },
+        }, "start");
+        defer gpa.free(image);
+    }
 }
 
 test "imported tagged union sizes record factory payloads in the declaring file" {

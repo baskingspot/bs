@@ -60811,7 +60811,8 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     try reached.appendSlice(s.arena, probe.items);
     try p.checkDecl(decl);
     const args = try PointerLayout.mixedArguments(s, source, container, decl.src_node, call, wrapper, null, outer, reached);
-    const factory = try callee.returnedStruct(target.index, args) orelse evaluated: {
+    const owner = callee.returnedOwner(info) orelse callee.returnedContainer(info, .union_decl);
+    const factory = if (owner) |index| Program.Factory.init(.{ .file = target.index }, index, info.param_body[0..args.len], args) else evaluated: {
         // The wrapper supplies fixed arguments, but the returned struct owns the method.
         if (args.len == 1) if (PointerLayout.tailCall(callee, info) catch null) |inner| {
             _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
