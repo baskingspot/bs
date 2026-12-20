@@ -86892,7 +86892,9 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     child.folded_return = &returned;
     if (kind == .comptime_record) child.folded_record_owner = p.comptimeRecordOwner(try p.result(info.ret_ty_body), decl.enclosing);
     const fallible_number = (kind == .literal or kind == .float_literal) and payload != null and payload.?.wrapper == .fallible;
-    if (!try child.lowerStatements(statements, info.body, if (fallible_number) sig.result else .plain_void, 0)) return error.UnsupportedBody;
+    // A selected switch arm may lower a block after the outer return is folded.
+    child.body_result = if (fallible_number) sig.result else .plain_void;
+    if (!try child.lowerStatements(statements, info.body, child.body_result.?, 0)) return error.UnsupportedBody;
     if (kind == .inline_vector and child.inline_result != null) {
         try child.joinReturns(0);
         const v = child.vector_result.?;

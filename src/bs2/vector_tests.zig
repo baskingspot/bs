@@ -11,6 +11,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a folded vector result can select a block with a local array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, n: u32) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        inline .array, .vector => |a| arr: {
+        \\            var values: [a.len]a.child = undefined;
+        \\            for (&values) |*v| v.* = n;
+        \\            break :arr values;
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    return make(@Vector(3, u32), 42)[2];
+        \\}
+    , "start", 42);
+}
+
 test "bitwise vector results replace an entire array field of matching length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
