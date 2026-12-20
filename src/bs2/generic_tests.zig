@@ -15,12 +15,15 @@ test "anytype pointers distinguish imported file structs" {
         .{ .path = "root.zig", .bytes =
         \\const A = @import("a.zig");
         \\const B = @import("b.zig");
-        \\fn read(p: anytype) u8 { return p.n; }
+        \\fn read(p: anytype) u8 {
+        \\    if (@TypeOf(p.*) == A) return p.n;
+        \\    return p.n + p.pad;
+        \\}
         \\fn size(comptime T: type) usize { return @sizeOf(T); }
         \\export fn start() u8 {
         \\    if (size(A) != 1 or size(B) != 2) return 1;
         \\    var a = A{ .n = 11 };
-        \\    var b = B{ .pad = 3, .n = 31 };
+        \\    var b = B{ .pad = 3, .n = 28 };
         \\    return read(&a) + read(&b);
         \\}
         },

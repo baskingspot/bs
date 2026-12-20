@@ -52326,7 +52326,13 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
-        if (try s.inlineDeclaration(ref)) |fields| return .{ .struct_type = fields };
+        // Only commit the walk for a struct. Other types have their own
+        // replayable observations in the ordinary operand path below.
+        var walk: ScalarWalk = .lexical(s);
+        if (try s.nominalType(s.file, ref, &walk)) |ty| if (ty.structDeclaration() != null) {
+            if (walk.named_type) try s.visit(walk.reached.items);
+            return .{ .nominal_type = ty };
+        };
     };
     const value = try s.packedOperand(ref, depth);
     if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
