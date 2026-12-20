@@ -4988,6 +4988,7 @@ pub const TupleField = struct {
 
     pub const Constant = union(enum) {
         bits: Int.Literal,
+        spill: wide_literal.Spill,
         bytes: []const u8,
         record: []const u64,
         type_value: TypeValue,
@@ -4995,6 +4996,7 @@ pub const TupleField = struct {
         pub fn eql(a: Constant, b: Constant) bool {
             return switch (a) {
                 .bits => |bits| b == .bits and bits == b.bits,
+                .spill => |n| b == .spill and n.eql(b.spill),
                 .bytes => |bytes| b == .bytes and std.mem.eql(u8, bytes, b.bytes),
                 .record => |words| b == .record and std.mem.eql(u64, words, b.record),
                 .type_value => |ty| b == .type_value and std.meta.eql(ty, b.type_value),
@@ -5134,6 +5136,7 @@ pub const AggregatePeer = union(enum) {
             try peers.add(if (int) |ty| .{ .integer = ty } else .int_literal, field.fixed != null);
             if (peers.widest != previous) resolved.ty = field.ty;
             // Compare mathematical values, not differently sized sign extensions.
+            if (field.fixed) |fixed| if (fixed == .spill) return error.OutOfRange;
             const value = if (field.fixed) |fixed| if (int != null and int.?.signedness() == .signed)
                 storageWidth(int.?).signedValue(@intCast(fixed.bits))
             else

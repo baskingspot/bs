@@ -4764,7 +4764,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .union_fields or local == .union_attrs or local == .union_info or local == .container_layout) return local;
     if (local == .record_pointer_type or local == .optional_pointer_type or local == .reflected_pointer or local == .indirect_type) return local;
     if (local == .function_type or local == .function_pointer_type or local == .convention or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
-    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_union_type or local == .error_literal) return local;
+    if (local == .record_type or local == .optional_record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_union_type or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
@@ -18036,9 +18036,8 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     if (use == .implicit and s.folded_return != null and (local.* == .boolean or local.* == .float)) return;
     if (local.* == .tuple or local.* == .anonymous) {
         const fields = (if (local.* == .tuple) local.tuple.fields else local.anonymous.ty.fields) orelse return;
-        // A reference in a discarded generic branch doesn't require a
-        // scalar backing slot for a vector. Keep the inline snapshot.
-        for (fields) |field| if (field.ty == .vector) return;
+        // Keep non-scalar snapshots inline for references in discarded branches.
+        for (fields) |field| if (field.ty == .vector or field.ty == .optional_schema) return;
         const slots = try s.arena.create(TupleStorage);
         slots.* = if (local.* == .tuple) try s.storeFields(fields, local.tuple.values, .tuple) else try s.storeFields(fields, local.anonymous.values, .auto);
         slots.read_only = true;
@@ -41887,6 +41886,14 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
         return .{ .anonymous = .{ .ty = a, .values = values } };
     }
     const type_ref = try p.typeOperand(literal.ty);
+    if (type_ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+        const child = try p.typeOperand(p.data(idx).un_node.operand);
+        if (try s.optionalAggregateType(child)) |binding| if (binding == .optional_record_type) {
+            if (declared) |dest| if (try p.typeOperand(dest) != type_ref) return error.TypeMismatch;
+            const value = try s.recordInitAt(site, .{ .record = binding.optional_record_type }, literal.fields, stores, depth);
+            return .{ .optional_record = value.record };
+        };
+    };
     if (type_ref.toIndex()) |idx| if (error_flow.isCall(p.tag(idx))) try s.bindLocal(type_ref);
     const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     if (try params.parentSelfScope(type_ref)) |parent| if (isPacked(p, parent.owner.toRef())) {
@@ -69190,6 +69197,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         return s.compare(op, left.slice_ptr.ptr, right.slice_ptr.ptr, usize_type);
     }
     if (op == .eq or op == .neq) {
+        if (left == .null_value and right == .null_value) return .{ .known = op == .eq };
         if (left == .optional_noreturn and right == .optional_noreturn) return .{ .known = op == .eq };
         if (left == .single_payload and right == .single_payload) {
             const a = left.single_payload;
@@ -69215,7 +69223,8 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const rhs = b.tuple.fields orelse return error.UnsupportedExpression;
             return .{ .known = TupleField.same(lhs, rhs) == (op == .eq) };
         }
-        if (left == .struct_type and right == .struct_type and left.struct_type == .anonymous and right.struct_type == .anonymous) {
+        if (left == .struct_type and right == .struct_type and (left.struct_type == .anonymous or right.struct_type == .anonymous)) {
+            if (left.struct_type != .anonymous or right.struct_type != .anonymous) return .{ .known = op == .neq };
             const equal = try left.struct_type.anonymous.sameType(right.struct_type.anonymous);
             return .{ .known = equal == (op == .eq) };
         }
@@ -69271,6 +69280,14 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return .{ .known = a.sameType(b) == (op == .eq) };
         }
         if (left == .optional_record_type and right == .optional_record_type) return .{ .known = left.optional_record_type.sameType(right.optional_record_type) == (op == .eq) };
+        if (left == .optional_record_type or right == .optional_record_type) {
+            const r = if (left == .optional_record_type) left.optional_record_type else right.optional_record_type;
+            const other = if (left == .optional_record_type) right else left;
+            if (other == .type_value and other.type_value == .optional_schema) {
+                const schema = s.optionalRecordSchema(r) orelse return error.UnsupportedExpression;
+                return s.scalarComparison(cmp, op, .{ .type_value = schema }, other);
+            }
+        }
         if (left == .record_type and right == .record_type) return .{ .known = std.mem.eql(u8, left.record_type.symbol, right.record_type.symbol) == (op == .eq) };
         if (left == .type_address and right == .type_address) return .{ .known = std.mem.eql(u8, left.type_address.symbol, right.type_address.symbol) == (op == .eq) };
         if (left == .reflected_pointer or right == .reflected_pointer) {
@@ -71897,6 +71914,11 @@ fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?
     return .{ .optional_schema = .{ .file = file, .owner = owner, .child = child } };
 }
 
+fn optionalRecordSchema(s: *Sema, r: *const Program.Record) ?Program.TypeValue {
+    if (r.factory != null or r.reified != null or r.kind == .tuple) return null;
+    return .{ .optional_schema = .{ .file = s.files.by_path.get(r.file).?, .owner = null, .child = r.inst.toRef() } };
+}
+
 fn schemaChild(s: *Sema, schema: @FieldType(Program.TypeValue, "optional_schema")) !Local {
     var walk: ScalarWalk = .{};
     if (schema.owner) |owner| walk.container = .{ .owner = owner, .scope = .file };
@@ -73176,6 +73198,7 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     if (value == .void_value or value == .null_value) return .{ .bits = 0 };
     if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
     if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
+    if (value == .spill and value.spill.ty == null) return .{ .spill = try value.spill.number.clone(s.symbols) };
     if (value == .wide_int) return .{ .bits = value.wide_int.number };
     if (value == .float_literal) return .{ .bits = @as(u128, @bitCast(value.float_literal)) };
     if (value == .extended_float) return .{ .bits = value.extended_float.bits() };
@@ -73285,6 +73308,7 @@ fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
     if (ty.is(.type_type)) return if (value == .type_value) value else error.TypeMismatch;
     if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
     if (ty.is(.comptime_int_type)) {
+        if (value == .spill and value.spill.ty == null) return value;
         if (value != .integer) return error.TypeMismatch;
         return .{ .integer = .{ .literal = s.knownInt(value.integer) orelse return error.RuntimeArgument } };
     }
@@ -73330,6 +73354,7 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
         return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(output), .frozen = output } };
     }
     if (fixed == .type_value) return .{ .type_value = fixed.type_value };
+    if (fixed == .spill) return numberLocal(.{ .spill = fixed.spill });
     if (field.ty.is(.enum_literal_type)) return .{ .enum_literal = fixed.bytes };
     if (field.ty == .tuple_enum) return s.enumConstantValue(field.ty.tuple_enum, decode(field.ty.tuple_enum.tag, @intCast(fixed.bits)));
     if (fixed == .bytes and field.ty == .array) {
@@ -73537,6 +73562,11 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 continue;
             },
             .record => |r| if (r.borrow == .none and r.ty.factory == null and r.ty.reified == null and !r.ty.hasBorrow(.any)) .tupleRecord(r.ty) else return null,
+            .optional_record => |r| {
+                if (r.borrow != .none or r.ty.hasBorrow(.any)) return null;
+                field.* = .{ .ty = s.optionalRecordSchema(r.ty) orelse return null };
+                continue;
+            },
             .comptime_address => |addr| {
                 if (addr != .variable) return null;
                 const variable = s.variables.get(addr.variable) orelse return null;
@@ -73585,6 +73615,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 continue;
             },
             .integer => |n| if (n == .literal) .{ .ref = .comptime_int_type } else try scalarTypeValue(.{ .integer = n.value.ty }),
+            .spill => |n| if (n.ty == null) .{ .ref = .comptime_int_type } else return null,
             .float_literal => .{ .ref = .comptime_float_type },
             .boolean => .{ .ref = .bool_type },
             .float => |ref| try scalarTypeValue(.{ .float = s.values.items[ref].width }),
@@ -73811,7 +73842,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (v.borrows_local) frame.local.data = true;
             needs_expansion = true;
         },
-        .record => |r| {
+        .record, .optional_record => |r| {
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
             if (r.borrow == .none) {
@@ -73884,7 +73915,8 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         .wide, .extended_pair, .wide_int, .extended_float => {
             if (try s.tupleConstant(element) != null) needs_expansion = true else if (is_comptime) return error.RuntimeArgument;
         },
-        .void_value, .spill => {},
+        .spill => needs_expansion = true,
+        .void_value => {},
         else => {
             if (!is_comptime or literalNumber(element) != null) continue;
             _, const ref = try s.localWord(element);
@@ -86502,6 +86534,7 @@ fn structSchema(s: *Sema, fields: Program.StructFields) !Program.StructFields {
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
     if (try s.resolveErrorSet(binding)) |set| return .{ .error_set_info = set };
+    if (binding == .optional_record_type) return .{ .optional_info = s.optionalRecordSchema(binding.optional_record_type) orelse return error.UnsupportedExpression };
     if (binding == .pair_array_type or binding == .inline_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };

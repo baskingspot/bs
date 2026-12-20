@@ -26,6 +26,53 @@ test "dependent overflow tuples pass multiword vectors at runtime" {
     , "start", 7);
 }
 
+test "dependent null arguments compare as the singleton null value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: anytype, b: @TypeOf(a)) bool {
+        \\    return a == b and !(a != b);
+        \\}
+        \\export fn start() u8 {
+        \\    return if (same(null, null)) 7 else 0;
+        \\}
+    , "start", 7);
+}
+
+test "anonymous fields carry present and absent optional local records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: anytype) u8 {
+        \\    const types = @typeInfo(@TypeOf(v)).@"struct".field_types;
+        \\    if (types[0] != types[1] or types[0] != @TypeOf(v.a)) unreachable;
+        \\    if (v.b != null) unreachable;
+        \\    return v.a.?.x;
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct { x: u8 };
+        \\    return read(.{ .a = @as(?S, .{ .x = 7 }), .b = @as(?S, null) });
+        \\}
+    , "start", 7);
+}
+
+test "anonymous comptime integer fields preserve signed spills and reflected defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(v)).@"struct";
+        \\    if (info.field_types[0] != comptime_int) unreachable;
+        \\    const a: *const comptime_int = @ptrCast(@alignCast(info.field_attrs[0].default_value_ptr.?));
+        \\    if (a.* != (1 << 130) + 11 or v.neg != -((1 << 130) + 4)) unreachable;
+        \\    return v.pos + v.neg;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .pos = 1361129467683753853853498429727072845835, .neg = -1361129467683753853853498429727072845828 });
+        \\}
+    , "start", 7);
+}
+
 test "dependent enum literal arguments compare their names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

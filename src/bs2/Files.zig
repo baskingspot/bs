@@ -400,7 +400,12 @@ pub const Decl = struct {
                         const r = field.ty.tuple_record;
                         try name.writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
                     } else try writeType(&name.writer, field.ty);
-                    if (field.fixed) |fixed| try name.writer.print("={d}", .{fixed.bits});
+                    if (field.fixed) |fixed| {
+                        if (fixed == .spill) {
+                            try name.writer.writeAll("=L");
+                            try fixed.spill.writeKey(&name.writer);
+                        } else try name.writer.print("={d}", .{fixed.bits});
+                    }
                     try name.writer.writeByte(';');
                 };
                 if (tuple.pointers) |fields| for (fields) |field| {
