@@ -1167,6 +1167,11 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
 fn dependentField(p: *const Program, field: aggregate.Field) bool {
     switch (p.tag(field.ty.toIndex() orelse return false)) {
         .block => return true,
+        .ptr_type => {
+            const body = field.type_body;
+            return body.len == 6 and p.tag(body[1]) == .field_ptr_load and p.tag(body[3]) == .array_type and
+                generic.captureSlot(p.zir, body[0]) != null and generic.captureSlot(p.zir, body[2]) != null;
+        },
         .array_type => {},
         else => return false,
     }

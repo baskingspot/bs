@@ -2386,6 +2386,35 @@ test "nested factory arrays take their length from the parent specialization" {
     , "start", 68);
 }
 
+test "nested array pointers capture both the index factory and the value alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime E: type) type {
+        \\    const n = @typeInfo(E).@"enum".field_names.len;
+        \\    return struct { pub const count: comptime_int = n; };
+        \\}
+        \\fn Map(comptime E: type, comptime T: type) type {
+        \\    return struct {
+        \\        const Indexer = Index(E);
+        \\        const Value = T;
+        \\        values: [Indexer.count]Value,
+        \\        const Iter = struct {
+        \\            values: *[Indexer.count]Value,
+        \\            fn last(it: @This()) u16 { return it.values[2]; }
+        \\        };
+        \\        fn iter(self: *@This()) Iter { return .{ .values = &self.values }; }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    const E = enum { a, b, c };
+        \\    var table: Map(E, u16) = .{ .values = .{ 1, 2, 42 } };
+        \\    const it = table.iter();
+        \\    return it.last();
+        \\}
+    , "start", 42);
+}
+
 test "factory fields use the full stride of a captured array row" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

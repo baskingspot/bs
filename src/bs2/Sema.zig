@@ -12616,14 +12616,20 @@ fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Fact
     return s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = factory.owner }, walk, depth + 1);
 }
 
-fn nestedMember(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32) !?struct { file: *const Files.File, factory: Program.Factory, decl: Program.Decl } {
+const NestedMember = struct { file: *const Files.File, factory: Program.Factory, decl: Program.Decl };
+
+fn nestedMember(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32) !?NestedMember {
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.readLexical(&file.program.zir, ref, null, &fields);
     if (path.explicit_container or path.start != .decl or path.fields.len != 1) return null;
-    const target = try s.nestedFactory(file, path.start.decl, walk, depth) orelse return null;
+    return s.factoryMemberNamed(file, path.start.decl, path.fields[0], walk, depth);
+}
+
+fn factoryMemberNamed(s: *Sema, file: *const Files.File, alias: []const u8, name: []const u8, walk: *ScalarWalk, depth: u32) !?NestedMember {
+    const target = try s.nestedFactory(file, alias, walk, depth) orelse return null;
     const inner = target.factory;
     const callee = &target.file.program;
-    const member = try names.findMember(&callee.zir, inner.scope, callee.zir.typeDecls(inner.owner), path.fields[0]) orelse return error.MissingMember;
+    const member = try names.findMember(&callee.zir, inner.scope, callee.zir.typeDecls(inner.owner), name) orelse return error.MissingMember;
     const found = callee.zir.getDeclaration(member);
     if (target.file != file and !found.is_pub) return error.PrivateFunction;
     try callee.checkDecl(found);
@@ -18320,6 +18326,26 @@ const NamedParams = struct {
 
     pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
+        if (try pointer.decode(&p.zir, field.ty)) |ptr| {
+            const body = field.type_body;
+            if (field.default_body != null or (ptr.passing != .writable and ptr.passing != .read_only) or ptr.elem != body[3].toRef()) return error.UnsupportedSignature;
+            const array = try p.arrayType(ptr.elem);
+            const projection = p.zir.extraData(Inst.Field, p.data(body[1]).pl_node.payload_index).data;
+            if (projection.lhs != body[0].toRef() or array.len != body[1].toRef() or array.elem_type != body[2].toRef()) return error.UnsupportedSignature;
+            const parent = f.parent orelse return error.UnsupportedSignature;
+            const captures = namespace.captures(&p.zir, f.owner);
+            const base = captures[Program.generic.captureSlot(p.zir, body[0]).?].unwrap();
+            if (base != .decl_ref) return error.UnsupportedSignature;
+            const alias = Program.generic.capturedName(p.zir, captures, body[2]) orelse return error.UnsupportedSignature;
+            const elem = try params.factoryAlias(parent, alias);
+            const s = params.sema;
+            var scope: ScalarWalk = .specialization(params.file, parent);
+            const target = try s.factoryMemberNamed(params.file, p.zir.nullTerminatedString(base.decl_ref), p.zir.nullTerminatedString(projection.field_name_start), &scope, 0) orelse return error.UnsupportedSignature;
+            const count = try s.factoryScalar(target.file, &target.factory, target.decl, &scope, 0);
+            if (count != .integer) return error.TypeMismatch;
+            try s.visit(scope.reached.items);
+            return .{ .record_pointer = .{ .target = null, .array_len = std.math.cast(u32, count.integer.number) orelse return error.Overflow, .array_scalar = try elem.scalar(), .writable = ptr.passing == .writable } };
+        }
         const splat: ?Inst.Ref = if (field.default_body) |body| blk: {
             const value = try p.result(body);
             if (body.len == 1 and value == .undef) break :blk null;
@@ -69949,8 +69975,9 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                             parent.* = caller;
                             break :blk parent;
                         };
-                        if (outer.parent != null or outer.origin == .local or borrowsScope(outer)) break :blk null;
-                        parent.* = try s.factoryScope(file, outer.*);
+                        if (outer.parent != null or outer.origin == .local) break :blk null;
+                        if (borrowsScope(outer) and !borrowsEnum(outer.args)) break :blk null;
+                        parent.* = try s.factoryMethodScope(file, outer.*, i);
                         break :blk parent;
                     } else null;
                     e.* = .{
