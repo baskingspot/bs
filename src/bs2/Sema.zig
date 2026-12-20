@@ -15283,6 +15283,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         // Leave other types to bitCastOperand, including its invalid-type diagnostics.
         if (source != .undef) return null;
         const from = source.undef.integer() catch return null;
+        if (try s.enumTarget(cast.lhs) != null) return null;
         const target = (try s.boundType(cast.lhs)).integer() catch return null;
         try BitCastType.checkAt(.{ .integer = target }, s, s.file, s.baseline, i, .{ .integer = from });
         return .{ .undef = try scalarTypeValue(.{ .integer = target }) };
@@ -15409,7 +15410,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (source == null and binding == .function_pointer_type) return .{ .undef_callback = binding.function_pointer_type };
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
-    if (source == null and (target.extendedFloat() or target.is(.enum_literal_type) or target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
+    if (source == null and (target.extendedFloat() or target.is(.enum_literal_type) or target.is(.comptime_int_type) or target.is(.comptime_float_type) or target.is(.type_type) or target.is(.void_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
         // *T to *[1]T changes the type without reading the address.
@@ -16280,7 +16281,7 @@ fn bitCastConstant(value: ScalarValue) ?BitCastType {
     };
 }
 
-fn bitCastSource(s: *Sema, input: Local) ?BitCastType {
+fn bitCastSource(s: *Sema, input: Local) !?BitCastType {
     if (input.hasLanes()) {
         const ty = vectorTypeValue(vectorLen(input), s.vectorElement(input).scalar) catch return null;
         return .{ .vector = ty.vector };
@@ -16298,9 +16299,14 @@ fn bitCastSource(s: *Sema, input: Local) ?BitCastType {
         .packed_value => |v| bitCastRecord(v.ty),
         .packed_words => |v| if (v.ty == .record) bitCastRecord(v.ty.record) else .{ .integer = v.ty.intType() },
         .record => |v| .{ .container = .{ .file = s.files.by_path.get(v.ty.file) orelse return null, .index = v.ty.inst, .bits = null } },
+        .union_slot => |v| .{ .container = .{ .file = v.ty.file, .index = v.ty.owner, .bits = null } },
         .pointer => |ptr| .{ .pointer = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = ptr.ty } }, .writable = ptr.writable, .is_volatile = ptr.is_volatile, .alignment = ptr.field_alignment, .optional = false } } },
         .optional => |v| .{ .pointer = .{ .optional = v.ty } },
-        .sequence => |seq| if (seq.array or seq.array_ptr)
+        .sequence => |seq| if (seq.array and seq.elem == .record) blk: {
+            const record = seq.elem.record;
+            const name = try s.containerName(s.files.by_path.get(record.file).?, record.inst);
+            break :blk .{ .unrepresented = try s.arena.print("[{d}]{s}", .{ try seq.fixedLen(s), name }) };
+        } else if (seq.array or seq.array_ptr)
             .{ .array = seq.arrayInfo(s) catch return null }
         else
             .{ .pointer = .{ .pointer = seq.sliceInfo(s) catch return null } },
@@ -16309,7 +16315,18 @@ fn bitCastSource(s: *Sema, input: Local) ?BitCastType {
         .enum_literal => .{ .invalid = .enum_literal_type },
         .null_value => .{ .invalid = .null_type },
         .undefined_value => .{ .invalid = .undefined_type },
-        .undef => |ty| BitCastType.invalidType(ty) orelse switch (ty.valueScalar() catch return null) {
+        .undef_error => |set| .{ .unrepresented = try s.errorSetName(set) },
+        .undef_function => |f| .{ .unrepresented = try s.functionName(f) },
+        .undef_union => |u| blk: {
+            const payload: Program.Scalar = switch (u) {
+                .error_scalar => |v| v.payload,
+                .error_void => .void_value,
+                else => return null,
+            };
+            const set = if (u.errors()) |set| set.explicit() else error_sets.Set.all;
+            break :blk .{ .unrepresented = try s.arena.print("{s}!{s}", .{ try s.errorSetName(set), try s.typeSpelling(try scalarTypeValue(payload)) }) };
+        },
+        .undef => |ty| if (ty.is(.void_type)) .void_value else BitCastType.invalidType(ty) orelse switch (ty.valueScalar() catch return null) {
             .integer => |int| .{ .integer = int },
             .float => |width| .{ .float = width },
             .boolean => .boolean,
@@ -16320,9 +16337,62 @@ fn bitCastSource(s: *Sema, input: Local) ?BitCastType {
     };
 }
 
+fn invalidBitCastTarget(s: *Sema, target: Inst.Ref, depth: u32) !?BitCastType {
+    const p = &s.file.program;
+    var ref = try p.typeOperand(target);
+    // The outer coercion wraps the result in one optional or error union.
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .optional_type => ref = try p.typeOperand(p.data(i).un_node.operand),
+        .error_union_type => ref = try p.typeOperand(p.storeOperands(i).rhs),
+        else => {},
+    };
+    if (ref.toIndex() == null) return BitCastType.invalidType(p.typeValue(ref));
+    if (try s.errorSetType(ref)) |set| return .{ .unrepresented = try s.errorSetName(set) };
+    const i = ref.toIndex().?;
+    switch (p.tag(i)) {
+        .block_inline => return .{ .unrepresented = try s.prototypeName(i, depth) },
+        .error_union_type => {
+            const bin = p.storeOperands(i);
+            const set = try s.errorSetType(bin.lhs) orelse return null;
+            return .{ .unrepresented = try s.arena.print("{s}!{s}", .{ try s.errorSetName(set), try s.typeNameBytes(bin.rhs, depth) }) };
+        },
+        .optional_type => return BitCastType.invalidType(try s.boundType(ref)),
+        .array_type, .decl_val, .extended => {},
+        else => return null,
+    }
+    const array = if (p.tag(i) == .array_type) try p.arrayType(ref) else null;
+    const local = try s.nominalLocal(if (array) |a| try p.typeOperand(a.elem_type) else ref) orelse return null;
+    const t = local.nominal_type;
+    if (t.pointer_mutable != null) return null;
+    const owner = &t.file.program;
+    switch (owner.data(t.index).extended.opcode) {
+        .struct_decl, .union_decl => if (isPacked(owner, t.index.toRef())) return null,
+        .enum_decl => if (owner.zir.getEnumDecl(t.index).tag_type_body != null) return null,
+        .opaque_decl => {},
+        else => return null,
+    }
+    if (array) |a| {
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        return .{ .unrepresented = try s.arena.print("[{d}]{s}", .{ try query.length(a.len, depth), try s.containerName(t.file, t.index) }) };
+    }
+    return .{ .container = .{ .file = t.file, .index = t.index, .bits = null } };
+}
+
+fn enumBitCast(s: *Sema, i: Inst.Index, depth: u32, ty: *const Enum) !Local {
+    const key = ty.key;
+    const p = &key.file.program;
+    const explicit = p.data(key.index).extended.opcode == .enum_decl and p.zir.getEnumDecl(key.index).tag_type_body != null;
+    const input = try s.bitCastOperand(i, depth, .{ .container = .{ .file = key.file, .index = key.index, .bits = if (explicit) ty.tag.bits() else null } });
+    if (input == .undef and !ty.nonexhaustive) return s.undefinedConstructorArg(s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline), 0);
+    const bits = try s.integerBits(input, try ty.runtimeTag());
+    const value: Local = .{ .enum_value = .{ .ty = ty, .ref = bits.value.ref } };
+    if (!ty.nonexhaustive) try s.checkNamedTag(i, depth, ty, value);
+    return value;
+}
+
 fn bitCastOperand(s: *Sema, i: Inst.Index, depth: u32, to: BitCastType) !Local {
     const input = try s.bitCastInput(s.file.program.storeOperands(i).rhs, depth);
-    const from = s.bitCastSource(input);
+    const from = try s.bitCastSource(input);
     try to.checkAt(s, s.file, s.baseline, i, from);
     if (to == .void_value and from == null) return error.UnsupportedExpression;
     return input;
@@ -16358,6 +16428,7 @@ fn bitCastInput(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     // A direct load can borrow storage for the cast. A named copy has
     // already snapshotted the array, even though it shares the ZIR ref.
     if (s.locals.get(ref)) |local| return local;
+    if (try s.undefinedValue(ref, depth)) |value| return value;
     if (ref.toIndex()) |i| if (p.tag(i) == .deref and s.pointerAt(p.data(i).un_node.operand) == null) {
         const local = try s.infer(p.data(i).un_node.operand, depth + 1, null);
         if (local == .packed_ptr) return local.packed_ptr.load(s);
@@ -24269,6 +24340,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .float, .float128 => return .{ .float_literal = try floatMagnitude(p, i) },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            if (tag == .bitcast) if (try s.enumTarget(cast.lhs)) |ty| return s.enumBitCast(i, depth + 1, ty);
             const target = target: {
                 if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .declaration) {
                     const body = p.zir.getDeclaration(dest).type_body orelse return error.UnsupportedExpression;
@@ -24330,7 +24402,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
                 if (tag == .bitcast) {
-                    try BitCastType.checkAt(.{ .extended = target.ref }, s, s.file, s.baseline, i, s.bitCastSource(operand));
+                    try BitCastType.checkAt(.{ .extended = target.ref }, s, s.file, s.baseline, i, try s.bitCastSource(operand));
                     return s.extendedBits(target.ref, operand);
                 }
                 try s.checkNumericCast(i, target, operand);
@@ -24346,7 +24418,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const value = try s.infer(cast.rhs, depth + 1, null);
             if (tag != .bitcast) try s.checkNumericCast(i, .{ .ref = floatRef(width) }, value);
             if (tag == .float_from_int) return .{ .float = try s.floatFromInteger(value, width, true) };
-            if (tag == .bitcast) try BitCastType.checkAt(.{ .float = width }, s, s.file, s.baseline, i, s.bitCastSource(value));
+            if (tag == .bitcast) try BitCastType.checkAt(.{ .float = width }, s, s.file, s.baseline, i, try s.bitCastSource(value));
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
         },
         .int_big => return numberLocal(try p.integerLiteral(s.arena, ref)),
@@ -25526,6 +25598,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
         },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast and !s.locals.contains(cast.operand) and p.storeOperands(op).lhs == cast.dest_type) {
+                if (try s.invalidBitCastTarget(cast.dest_type, depth)) |to| return s.bitCastOperand(op, depth + 1, to);
+            };
             if (cast.dest_type == .noreturn_type) return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "cannot cast to noreturn", .{}, &.{});
             errdefer s.castPayloadRange(i);
             if (try s.recordCast(cast.dest_type, cast.operand, p.data(i).pl_node.src_node.toAbsolute(s.baseline), depth)) |value| return value;
@@ -27806,7 +27881,7 @@ fn localTypeName(s: *Sema, owner: Inst.Index) ![]const u8 {
     return namespace.localName(&p.zir, s.arena, try s.lexicalTypePrefix(), decl, func, owner);
 }
 
-fn containerNote(s: *Sema, file: *const Files.File, i: Inst.Index) !void {
+pub fn containerNote(s: *Sema, file: *const Files.File, i: Inst.Index) !void {
     const p = &file.program;
     const decl, const message = switch (p.data(i).extended.opcode) {
         .struct_decl => .{ p.zir.getStructDecl(i).src_node, "struct declared here" },
@@ -34388,7 +34463,7 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
         .sentinel = null,
         .alignment = null,
         .allow_zero = false,
-    } }, s, s.file, s.baseline, i, s.bitCastSource(input));
+    } }, s, s.file, s.baseline, i, try s.bitCastSource(input));
     const value = try s.castArray(input, array.elem, array.len);
     return value;
 }
@@ -43495,10 +43570,8 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.Cmpxchg, p.data(inst).extended.operand).data;
     const coercion = atomicCast(p, args.expected_value);
-    if (coercion) |as| {
-        if (Program.floatWidth(as.dest_type)) |width| return s.invalidAtomic(args.node, 0, try s.evaluation.scratch.print("expected bool, integer, enum, packed struct, or pointer type; found 'f{d}'", .{@backingInt(width)}));
-        try s.checkAtomicPointer(args.node, args.ptr, as.dest_type, false);
-    }
+    const elem = if (coercion) |as| as.dest_type else atomicInitializerType(p, args.expected_value) orelse .none;
+    if (elem != .none) try s.checkAtomicPointer(args.node, args.ptr, elem, .exchange);
     const success = try s.atomicEnum(std.lang.AtomicOrder, args.success_order, args.node, 4, depth);
     const failure = try s.atomicEnum(std.lang.AtomicOrder, args.failure_order, args.node, 5, depth);
     if (atomic_rules.cmpxchg(success, failure)) |issue| return switch (issue) {
@@ -43591,7 +43664,39 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     return .{ .optional = .{ .ty = payload, .ref = merged } };
 }
 
-fn checkAtomicPointer(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, elem: Inst.Ref, load: bool) !void {
+// For a contextual .{ ... } AstGen puts the element type on the fields
+// instead of wrapping the operand in an as_node.
+fn atomicInitializerType(p: *const Program, ref: Inst.Ref) ?Inst.Ref {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) == .struct_init_empty_result) return p.data(i).un_node.operand;
+    if (p.tag(i) != .struct_init) return null;
+    const header = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index);
+    const field = p.zir.extraData(Inst.StructInit.Item, header.end).data.field_type;
+    return p.zir.extraData(Inst.FieldType, p.data(field).pl_node.payload_index).data.container_type;
+}
+
+fn checkAtomicElement(s: *Sema, node: Ast.Node.Offset, elem: Inst.Ref, exchange: bool) !void {
+    const ref = try s.file.program.typeOperand(elem);
+    const set = try s.errorSetType(ref);
+    var record: ?NominalType = null;
+    const kind: atomic_rules.Element = if (set != null) .error_set else if (Program.floatWidth(ref) != null) .float else blk: {
+        const local = try s.nominalLocal(ref) orelse return;
+        const t = local.nominal_type;
+        const p = &t.file.program;
+        if (t.pointer_mutable != null or p.data(t.index).extended.opcode != .struct_decl) return;
+        record = t;
+        break :blk if (isPacked(p, t.index.toRef())) .packed_struct else .other_struct;
+    };
+    const expected = kind.expected(exchange) orelse return;
+    const name = if (record) |t| try s.containerName(t.file, t.index) else if (set) |errors| try s.errorSetName(errors) else try s.typeSpelling(s.file.program.typeValue(ref));
+    const err = s.invalidAtomic(node, 0, try s.evaluation.scratch.print("expected {s} type; found '{s}'", .{ expected, name }));
+    if (record) |t| try s.containerNote(t.file, t.index);
+    return err;
+}
+
+fn checkAtomicPointer(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, elem: Inst.Ref, access: enum { load, write, exchange }) !void {
+    try s.checkAtomicElement(node, elem, access == .exchange);
+    const load = access == .load;
     const ptr = s.pointerAt(ref);
     const actual = if (ptr) |address| address.ty else blk: {
         const operand = s.referencedInteger(ref) orelse return;
@@ -43656,8 +43761,8 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     const data = p.data(inst).pl_node;
     const args = p.zir.extraData(Args, data.payload_index).data;
     const coercion = if (Args != Inst.AtomicLoad) atomicCast(p, args.operand) else null;
-    const elem = if (Args == Inst.AtomicLoad) args.elem_type else if (coercion) |cast| cast.dest_type else .none;
-    if (elem != .none) try s.checkAtomicPointer(data.src_node, args.ptr, elem, Args == Inst.AtomicLoad);
+    const elem = if (Args == Inst.AtomicLoad) args.elem_type else if (coercion) |cast| cast.dest_type else atomicInitializerType(p, args.operand) orelse .none;
+    if (elem != .none) try s.checkAtomicPointer(data.src_node, args.ptr, elem, if (Args == Inst.AtomicLoad) .load else .write);
     const order_index = if (Args == Inst.AtomicLoad) 2 else 3;
     const order = if (Args != Inst.AtomicRmw) try s.atomicEnum(std.lang.AtomicOrder, args.ordering, data.src_node, order_index, depth) else {};
     const invalid: ?[]const u8 = switch (Args) {

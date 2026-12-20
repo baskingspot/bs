@@ -36,6 +36,22 @@ pub fn cmpxchg(success: Order, failure: Order) ?ExchangeIssue {
 
 pub const Cell = enum { integer, boolean, enumeration, float };
 
+pub const Element = enum {
+    float,
+    packed_struct,
+    other_struct,
+    error_set,
+
+    /// Return the expected types only when the element is invalid.
+    pub fn expected(elem: Element, exchange: bool) ?[]const u8 {
+        return switch (elem) {
+            .float => if (exchange) "bool, integer, enum, packed struct, or pointer" else null,
+            .packed_struct => null,
+            .other_struct, .error_set => "bool, integer, float, enum, packed struct, or pointer",
+        };
+    }
+};
+
 pub fn rmw(cell: Cell, operation: Op) ?ir.AtomicRmw {
     if (operation == .Xchg) return .Xchg;
     return switch (cell) {

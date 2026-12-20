@@ -1144,6 +1144,8 @@ test "bitCast blames the operand for invalid sources and the call for invalid de
     const packed_decl = "const P = packed struct { x: u7 }; ";
     for ([_]struct { [:0]const u8, []const u8 }{
         .{ "export fn start() u8 { return @bitCast(1); }", "root.zig:1:40: error: cannot @bitCast from 'comptime_int'\n" },
+        .{ "export fn start() u8 { const x: error{} = undefined; return @bitCast(x); }", "root.zig:1:70: error: cannot @bitCast from 'error{}'\n" },
+        .{ "export fn start() u8 { const x: void = undefined; return @bitCast(x); }", "root.zig:1:58: error: @bitCast size mismatch: destination type 'u8' has 8 bits but source type 'void' has 0 bits\n" },
         .{ "export fn start() void { _ = @as(comptime_int, @bitCast(@as(u8, 1))); }", "root.zig:1:48: error: cannot @bitCast to 'comptime_int'\n" },
         .{ "export fn start(x: *u8) usize { return @bitCast(x); }", "root.zig:1:49: error: cannot @bitCast from '*u8'\nroot.zig:1:49: note: use @intFromPtr to cast to 'usize'\n" },
         .{ "export fn start(x: usize) void { const p: *u8 = @bitCast(x); _ = p; }", "root.zig:1:49: error: cannot @bitCast to '*u8'\nroot.zig:1:49: note: use @ptrFromInt to cast from 'usize'\n" },
@@ -1158,6 +1160,18 @@ test "bitCast blames the operand for invalid sources and the call for invalid de
         try testing.expectEqualStrings(case[1], w.buffered());
     }
     try tests.checkSource(&s, packed_decl ++ "export fn start() u8 { const p: P = @bitCast(@as(u7, 71)); return @as(u7, @bitCast(p)); }", "start", 71);
+}
+
+test "bitCast checks explicit enum tags only on reached paths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const E = enum(u8) { a = 1, b = 9 }; export fn start() u8 { ";
+    try testing.expectError(error.InvalidEnumTag, s.begin(head ++ "const e: E = @bitCast(@as(u8, 0)); return @backingInt(e); }", "start"));
+    try testing.expectEqualStrings("enum 'root.E' has no tag with value '0'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "const e: E = @bitCast(@as(u8, undefined)); return @backingInt(e); }", "start"));
+    try testing.expectEqual(head.len + "const e: E = @bitCast(".len + 1, s.diagnostic.?.location.column);
+    try tests.checkSource(&s, head ++ "if (false) { _ = @as(E, @bitCast(@as(u8, 0))); } const e: E = @bitCast(@as(u8, 9)); return @backingInt(e); }", "start", 9);
+    try tests.checkSource(&s, "const E = enum(u8) { a = 1, _ }; export fn start() u8 { const e: E = @bitCast(@as(u8, 31)); return @backingInt(e); }", "start", 31);
 }
 
 test "bitCast checks the nominal destination and lowers the same operand once" {

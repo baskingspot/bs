@@ -20,6 +20,7 @@ pub const BitCastType = union(enum) {
     container: struct { file: *const Files.File, index: Inst.Index, bits: ?u16 },
     extended: Inst.Ref,
     invalid: Inst.Ref,
+    unrepresented: []const u8,
     pointer: Program.TypeValue,
     array: Program.ArrayInfo,
     vector: Program.Vector,
@@ -44,6 +45,7 @@ pub const BitCastType = union(enum) {
             .void_value => .void_value,
             .container => |c| .{ .record = c.bits },
             .invalid => |ref| if (ref == .comptime_int_type) .comptime_int else .invalid,
+            .unrepresented => .invalid,
             .pointer => |ty| if (ty == .optional or (ty == .single_pointer and ty.single_pointer.optional)) .optional else .pointer,
             .array => |a| if (a.mode != .value) .pointer else .{ .array = .{ .len = a.ty.len, .sentinel = a.sentinel != null, .elem_bits = switch (a.ty.elem) {
                 .integer => |ty| ty.bits(),
@@ -64,6 +66,7 @@ pub const BitCastType = union(enum) {
             .boolean => "bool",
             .void_value => "void",
             .container => |c| s.containerName(c.file, c.index),
+            .unrepresented => |text| text,
             .invalid => |ref| switch (ref) {
                 .null_type => "@TypeOf(null)",
                 .enum_literal_type => "@EnumLiteral()",
@@ -82,13 +85,7 @@ pub const BitCastType = union(enum) {
     fn note(t: BitCastType, s: *Sema) !void {
         if (t != .container) return;
         const c = t.container;
-        const p = &c.file.program;
-        if (p.tag(c.index) != .extended) return;
-        switch (p.data(c.index).extended.opcode) {
-            .struct_decl => try s.addNote(&s.diagnostic.?, c.file, p.tree.nodeToSpan(p.zir.getStructDecl(c.index).src_node), "struct declared here"),
-            .union_decl => try s.addNote(&s.diagnostic.?, c.file, p.tree.nodeToSpan(p.zir.getUnionDecl(c.index).src_node), "union declared here"),
-            else => {},
-        }
+        if (c.file.program.tag(c.index) == .extended) try s.containerNote(c.file, c.index);
     }
 
     pub fn checkAt(to: BitCastType, s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, from: ?BitCastType) !void {
