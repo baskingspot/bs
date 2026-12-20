@@ -38257,13 +38257,13 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     if (p.tag(init_inst) != .struct_init and p.tag(init_inst) != .struct_init_empty_result and p.tag(init_inst) != .struct_init_ref) return null;
     const record = if (named) |n| n.record else try s.bodyRecord(owner) orelse return null;
     const initializer = if (address) null else try s.readStruct(p, init_inst);
-    // Fold calls in the member's namespace, never in the caller's frame.
+    // Resolve qualified values and calls in the member's namespace.
     var calls: std.ArrayList(Inst.Index) = .empty;
-    var inferred = false;
+    var needs_scope = false;
     var receiver: Inst.Ref = .none;
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .int, .negate, .float, .float128 => {},
-        .splat_op_result_ty, .splat => if (address) return error.UnsupportedExpression,
+        .validate_array_init_result_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat => if (address) return error.UnsupportedExpression,
         .as_node => if (address or p.splatOperand(inst.toRef()) == inst.toRef()) return error.UnsupportedExpression,
         .validate_ref_ty, .struct_init_empty_ref_result, .elem_type, .struct_init_ref => {},
         .decl_val => if (address or owner != .main_struct_inst) return error.UnsupportedExpression,
@@ -38271,9 +38271,12 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
             if (address or named == null or receiver != .none) return error.UnsupportedExpression;
             receiver = inst.toRef();
         },
-        .field_ptr => {
+        .field_ptr, .field_ptr_load => {
             if (p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data.lhs != receiver) return error.UnsupportedExpression;
-            receiver = inst.toRef();
+            if (p.tag(inst) == .field_ptr_load) {
+                receiver = .none;
+                needs_scope = true;
+            } else receiver = inst.toRef();
         },
         .dbg_stmt => {},
         .decl_literal, .decl_literal_no_coerce => if (address or named == null) return error.UnsupportedExpression,
@@ -38285,7 +38288,7 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
                 if (record.fields[try record.fieldIndex(field.name)].ty != .layout_only) return error.UnsupportedExpression;
                 break;
             } else return error.UnsupportedExpression;
-            inferred = true;
+            needs_scope = true;
         },
         .field_call => {
             if (p.zir.extraData(Inst.FieldCall, p.data(inst).pl_node.payload_index).data.obj_ptr != receiver) return error.UnsupportedExpression;
@@ -38298,7 +38301,7 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     if (address) return .{ .record = .{ .ty = record, .ptr = try s.staticRecordAddress(record, false, rhs, 0), .borrow = .immutable_data } };
     const literal = initializer.?;
     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) return error.TypeMismatch;
-    const value = if (file == s.file and calls.items.len == 0 and !inferred)
+    const value = if (file == s.file and calls.items.len == 0 and !needs_scope)
         try s.recordInit(.{ .record = record }, literal.fields, null, 0)
     else blk: {
         var source: Files.Decl = .init(file, decl, named.?.symbol);

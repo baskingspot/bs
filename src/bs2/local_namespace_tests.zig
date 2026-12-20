@@ -811,6 +811,31 @@ test "nested record constants bind the self type and observe the outer declarati
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Batch = .{ .head = .none, .tail = .other" ++ tail, "start"));
 }
 
+test "record declaration literals preserve ordered array elements across imported edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const offsets = @import("offsets.zig");
+        \\const Decode = struct {
+        \\    entries: [3]u32,
+        \\    const init: Decode = .{ .entries = .{ offsets.first, offsets.next, offsets.last } };
+        \\};
+        \\const State = struct { decode: Decode };
+        \\export fn start() u32 {
+        \\    const s: State = .{ .decode = .init };
+        \\    return s.decode.entries[0] * 100 + s.decode.entries[1] * 10 + s.decode.entries[2];
+        \\}
+    ;
+    const prefix = "pub const first = 1; pub const last = 8; pub const next = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "offsets.zig", .bytes = prefix ++ "4;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 148);
+    files[1].bytes = prefix ++ "7;";
+    try tests.checkFiles(&s, &files, "start", 178);
+}
+
 test "nested declaration literals fold qualified calls in the defining file" {
     var s = Session.init(gpa);
     defer s.deinit();
