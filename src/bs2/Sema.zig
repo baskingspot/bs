@@ -57683,9 +57683,8 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
     if (s.locals.get(ref)) |local| if (local == .record_list) return local;
     if (unroll and s.evaluation.depth != 0 and !elem.by_ref) {
         if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
-            const result = try s.comptimeResult(i);
-            if (result == .frozen_slice) return .{ .sequence = result.frozen_slice };
-            return error.UnsupportedBody;
+            // Unrolling needs the returned elements before the loop body is lowered.
+            return s.callLocal(i, .{}, try s.comptimeResult(i));
         };
     }
     if (unroll or s.comptime_argument) return s.infer(elem.iterable, 0, null);

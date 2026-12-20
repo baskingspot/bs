@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a one-element slice borrows an enum payload through its union pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { x = 1, y = 42 };
+        \\const Item = union(enum) { e: E, other: u32 };
+        \\fn read(values: []const E) u32 { return @backingInt(values[0]); }
+        \\fn selected(item: *const Item) u32 { return read((&item.e)[0..1]); }
+        \\export fn start() u32 {
+        \\    const item = Item{ .e = .y };
+        \\    return selected(&item);
+        \\}
+    , "start", 42);
+}
+
 test "destructure into an enum array element and a new binding" {
     var s = Session.init(gpa);
     defer s.deinit();

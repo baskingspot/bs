@@ -1047,8 +1047,6 @@ const Graph = struct {
     const global_base = memory.Memory.runtime_start;
     const table_base = global_base + (1 << 62);
 
-    // Only complete immutable records with a stable symbol can escape.
-    // Both the slots and the records' interior string pointers relocate.
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
         if (len > max_values / 16) return error.NoSpaceLeft;
         var storage: FrozenStorage = .{};
@@ -1071,6 +1069,8 @@ const Graph = struct {
         };
     }
 
+    // Only complete immutable records with a stable symbol can escape.
+    // Both the slots and the records' interior string pointers relocate.
     fn freezeNamedSlice(g: *const Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
         const slots = try parent.arena.alloc(constant_data.Table.Slot, len);
         const bytes = try parent.arena.alloc(u8, len * 8);
