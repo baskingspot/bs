@@ -33163,7 +33163,8 @@ fn typedAggregateAt(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.St
     else
         false;
     if (is_tag) if (try s.localUnion(ty)) |u| {
-        return try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, castOperandNode(s.file.program.tree, site));
+        const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, castOperandNode(s.file.program.tree, site));
+        return value;
     };
     return s.typedAggregate(ty, rhs, stores);
 }
@@ -33217,7 +33218,8 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     const i = rhs.toIndex() orelse return null;
     if (p.tag(i) == .import and !s.locals.contains(rhs)) return s.zonValue(i, ty);
     if (p.tag(i) == .field_ptr_load) if (try s.localUnion(ty)) |u| {
-        return try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, s.memberNode(i));
+        const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, s.memberNode(i));
+        return value;
     };
     const local_rhs = s.locals.get(rhs);
     if (local_rhs) |v| {
