@@ -226,6 +226,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             nested.outer_block = null;
             var child = Body.loop(loop);
             child.root = updates.root orelse updates.block;
+            // Only a continue to the loop being summarized prevents
+            // lowering its terminal return as a single guard.
+            child.continue_block = updates.continue_block;
             _ = try w.walk(&nested, child, bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
                 var handler = child;

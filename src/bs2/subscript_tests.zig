@@ -62,6 +62,28 @@ test "a cast enum tuple address keeps the original slice backing" {
     , "start", 42);
 }
 
+test "inner for continues a counting while after decrement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(text: []const u8, skip: []const u8) ?usize {
+        \\    var i = text.len;
+        \\    outer: while (i != 0) {
+        \\        i -= 1;
+        \\        for (skip) |c| {
+        \\            if (text[i] == c) continue :outer;
+        \\        }
+        \\        return i;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (scan("abba", "ab") != null) return 0;
+        \\    return @intCast(scan("abcba", "ab").?);
+        \\}
+    , "start", 2);
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();
