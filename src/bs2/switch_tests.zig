@@ -666,6 +666,33 @@ test "inline switch passes a selected imported namespace as a type argument" {
     }
 }
 
+test "a returned switch checks each labeled record pointer after its writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const Choice = enum { first, second };
+        \\fn pick(which: Choice, a: *Item, b: *
+    ;
+    const tail =
+        \\ Item) *Item {
+        \\    return switch (which) {
+        \\        .first => x: { a.n += 1; break :x a; },
+        \\        .second => y: { a.n += 2; break :y b; },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Item{ .n = 4 };
+        \\    var b = Item{ .n = 30 };
+        \\    pick(.first, &a, &b).n += 2;
+        \\    pick(.second, &a, &b).n += 3;
+        \\    return a.n + b.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "switch joins record pointers without copying or dropping const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

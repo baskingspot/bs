@@ -67552,7 +67552,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth);
                 }
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
+            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);

@@ -1297,7 +1297,7 @@ const Reader = struct {
                 for (nested) |child| {
                     const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
                     const terminal = value == .void_value and (tag == .switch_block or tag == .ensure_result_used);
-                    if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                    if (tag == .store_node or tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
                 }
             }
             // A discarded call still runs before the break on this edge.
