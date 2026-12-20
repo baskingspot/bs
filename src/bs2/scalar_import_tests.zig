@@ -770,7 +770,23 @@ test "projected enum follows qualified mode default and root override" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 19);
-    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .level = .quiet };";
+    const alias =
+        \\const lib = @import("lib.zig");
+        \\const level = lib.settings.level;
+        \\const enabled = level != .quiet;
+        \\export fn start() u8 { return if (enabled) @backingInt(level) else 0; }
+    ;
+    files[0].bytes = alias;
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[2].bytes =
+        \\pub const Level = enum(u8) { quiet = 3, normal = 7, verbose = 19 };
+        \\pub const default_level = .normal;
+    ;
+    try tests.checkFiles(&s, &files, "start", 7);
+    const override = "pub const custom: lib.Settings = .{ .level = .quiet };";
+    files[0].bytes = alias ++ override;
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[0].bytes = root ++ override;
     try tests.checkFiles(&s, &files, "start", 3);
     files[2].bytes =
         \\pub const Level = enum(u8) { quiet = 3, normal = 7, verbose = 19 };

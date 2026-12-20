@@ -14341,6 +14341,10 @@ const Projection = union(enum) {
     tag: struct { ty: *const Enum, number: Literal },
     function: *const Files.Decl,
     optional_function: *const Files.Decl,
+
+    fn scalarValue(projection: Projection) !ScalarValue {
+        return if (projection == .scalar) projection.scalar else error.UnsupportedExpression;
+    }
 };
 
 fn prototypeParameter(p: *const Program, param: Inst.Index) !Inst.Ref {
@@ -14613,10 +14617,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 }
 
 fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
-    return switch (try s.bindingProjection(bound, walk, depth, unwrap)) {
-        .scalar => |value| value,
-        .optional_int, .records, .aggregate, .tag, .function, .optional_function => error.UnsupportedExpression,
-    };
+    return (try s.bindingProjection(bound, walk, depth, unwrap)).scalarValue();
 }
 
 fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!Projection {
@@ -14818,7 +14819,10 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                 break :blk scalar;
             }
         }
-        break :blk try s.scalarExpr(bound.file, operand, walk, depth, bound.decl.src_node);
+        // An inferred alias keeps the field's enum identity, not just its backing integer.
+        const projection = try s.scalarProjection(bound.file, operand, walk, depth, bound.decl.src_node);
+        if (init_value.ty == null and projection == .tag) return projection;
+        break :blk try projection.scalarValue();
     };
     return .{ .scalar = if (init_value.ty) |ty| try s.coerceScalarType(value, ty) else value };
 }
@@ -15299,11 +15303,59 @@ fn scalarEnumEqual(s: *Sema, file: *const Files.File, value: Inst.Index, literal
 }
 
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
+    return (try s.scalarProjection(file, ref, walk, depth, baseline)).scalarValue();
+}
+
+fn scalarProjection(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!Projection {
     errdefer s.expressionFailure(file, baseline, ref);
     if (walk.layout_depth + depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const p = &file.program;
-    if (walk.payload) |payload| if (payload.file == file and payload.capture == ref) return payload.value;
+    if (walk.payload) |payload| if (payload.file == file and payload.capture == ref) return .{ .scalar = payload.value };
+    // Builtin fields are platform queries, not ordinary imported declarations.
+    if (ref.toIndex()) |i| if (s.files.platformComparison(p, i, null)) |comparison| {
+        return .{ .scalar = .{ .boolean = (try comparison.resolve(.builtin)).? } };
+    };
+    if (ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
+        if (depth + 1 >= 64) return error.ExpressionTooDeep;
+        if (p.tag(i) == .field_ptr_load) if (try s.scalarField(file, i, walk, depth, baseline)) |value| return .{ .scalar = value };
+        return s.bindingProjection(try s.scalarName(file, i, walk, baseline), walk, depth + 1, false);
+    };
+    return .{ .scalar = try s.scalarOperandExpr(file, ref, walk, depth, baseline) };
+}
+
+fn scalarField(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !?ScalarValue {
+    const p = &file.program;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const member = p.zir.nullTerminatedString(field.field_name_start);
+    if (Program.generic.typeInfoMember(p.zir, i, "int", member)) |operand| {
+        const value = try intInfoField(try s.scalarExpr(file, operand, walk, depth + 1, baseline), member);
+        return value;
+    }
+    if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
+    if (!std.mem.eql(u8, member, "len")) return null;
+    if (fieldCountOperand(p, i, "enum")) |operand| {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, operand, null, &fields);
+        var origin: Files.Origin = .empty;
+        const def = try s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin);
+        const idx = def.ref.toIndex() orelse return error.TypeMismatch;
+        if (def.file.program.tag(idx) != .extended) return error.TypeMismatch;
+        const ty = try s.fileEnum(def.file, idx, null);
+        return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
+    }
+    const name = p.declName(field.lhs) catch return null;
+    const bound = try s.bindConstant(file, .decl(name), walk, null);
+    const str = try p.constantString(bound.decl) orelse return null;
+    const bytes = switch (str) {
+        .literal, .array, .slice => |data| data,
+        .embed => return null,
+    };
+    return .{ .integer = .{ .number = bytes.len, .ty = usize_type } };
+}
+
+fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
+    const p = &file.program;
     if (ref == .void_value) return .void_value;
     if (ref == .null_value) return .null_value;
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
@@ -15323,10 +15375,6 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         if (binding != .sibling) return error.UnsupportedExpression;
         const n = try s.tagDeclaration(file, ty, binding.sibling, walk, depth + 1);
         return .{ .integer = .{ .number = n, .ty = ty.tag } };
-    };
-    // Scalar replay resolves the binding again in its declaring file.
-    if (ref.toIndex()) |i| if (s.files.platformComparison(p, i, null)) |comparison| {
-        return .{ .boolean = (try comparison.resolve(.builtin)).? };
     };
     if (ref.toIndex()) |i| if (try p.fileCpuQuery(i, walk.container)) |query| {
         return .{ .boolean = try query.resolve(p, s.files.cpu) };
@@ -15633,37 +15681,6 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         .import => {
             const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
             return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.scalarResultType(p, imp.res_ty), .{ .inst = i, .baseline = baseline });
-        },
-        .decl_val, .field_ptr_load => {
-            if (depth + 1 >= 64) return error.ExpressionTooDeep;
-            if (p.tag(i) == .field_ptr_load) string: {
-                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-                const member = p.zir.nullTerminatedString(field.field_name_start);
-                if (Program.generic.typeInfoMember(p.zir, i, "int", member)) |operand| {
-                    return intInfoField(try s.scalarExpr(file, operand, walk, depth + 1, baseline), member);
-                }
-                if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
-                if (!std.mem.eql(u8, member, "len")) break :string;
-                if (fieldCountOperand(p, i, "enum")) |operand| {
-                    var fields: [names.max_fields][]const u8 = undefined;
-                    const path = try names.read(&p.zir, operand, null, &fields);
-                    var origin: Files.Origin = .empty;
-                    const def = try s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin);
-                    const idx = def.ref.toIndex() orelse return error.TypeMismatch;
-                    if (def.file.program.tag(idx) != .extended) return error.TypeMismatch;
-                    const ty = try s.fileEnum(def.file, idx, null);
-                    return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
-                }
-                const name = p.declName(field.lhs) catch break :string;
-                const bound = try s.bindConstant(file, .decl(name), walk, null);
-                const str = try p.constantString(bound.decl) orelse break :string;
-                const bytes = switch (str) {
-                    .literal, .array, .slice => |data| data,
-                    .embed => break :string,
-                };
-                return .{ .integer = .{ .number = bytes.len, .ty = usize_type } };
-            }
-            return s.resolveScalar(try s.scalarName(file, i, walk, baseline), walk, depth + 1);
         },
         .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting
