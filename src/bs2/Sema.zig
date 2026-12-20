@@ -34183,10 +34183,14 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 }
                 if (member.ty == .optional_storage) {
                     const info = try PointerLayout.recordMember(s, ty, index);
-                    if (info.optional_child != null) member.ty = if (obj.record.writable(field.lhs))
-                        try info.optionalRecord(s)
-                    else
-                        .{ .optional_record = try info.optionalPayload(s) };
+                    if (info.optional_child != null) {
+                        member.ty = if (obj.record.writable(field.lhs))
+                            try info.optionalRecord(s)
+                        else
+                            .{ .optional_record = try info.optionalPayload(s) };
+                    } else if (try info.optionalFactoryRecord(s, ty)) |record| {
+                        member.ty = .{ .optional_record = record };
+                    }
                 }
                 if (member.ty == .optional_record) return .{ .optional_record_storage = .{
                     .ty = member.ty.optional_record,
@@ -52989,6 +52993,21 @@ const PointerLayout = struct {
             return .{ .optional_record = child };
         }
 
+        fn optionalFactoryRecord(f: Field, s: *Sema, parent: *const Program.Record) !?*const Program.Record {
+            const file = s.files.by_path.get(parent.file).?;
+            const p = &file.program;
+            const opt = f.raw.ty.toIndex() orelse return null;
+            if (p.tag(opt) != .optional_type) return null;
+            const call = LayoutQuery.optionalFactory(p, opt) orelse return null;
+            if (f.underaligned) return error.UnsupportedSignature;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const scope: ?names.Container = if (parent.inst == .main_struct_inst) null else .{ .owner = parent.inst, .scope = .file };
+            const record = try factoryCallRecord(s, s.evaluation.symbols, file, scope, call, &reached);
+            if (record.layout.size != f.value.optional_storage.presence) return error.UnsupportedSignature;
+            try s.visit(reached.items);
+            return record;
+        }
+
         fn optionalSlices(f: Field, p: *const Program) !?@FieldType(Program.Record.FieldType, "array") {
             const opt = f.raw.ty.toIndex() orelse return null;
             if (p.tag(opt) != .optional_type) return null;
@@ -55309,10 +55328,20 @@ const PointerLayout = struct {
             factory.record = try layout.materialize(s, ns, .global);
             return factory.record.?;
         }
-        const args = try arena.alloc(Program.Argument, 1);
         const factory = try arena.create(Program.Factory);
-        factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
-        args[0] = .{ .type_arg = try factoryArgument(s, arena, file, scope, i, target.argument, reached, factory) };
+        const body = target.argument;
+        if (body.len >= 2 and file.program.tag(body[body.len - 2]) == .error_union_type) {
+            const union_type = body[body.len - 2];
+            if (try Program.generic.operand(file.program.zir, i, body[body.len - 1]) != union_type.toRef()) return error.UnsupportedSignature;
+            const result = try errorStorage(s, file, scope, union_type, 0, reached);
+            if (result.child != .void_type) return error.UnsupportedSignature;
+            const args = try Program.Argument.clone(arena, &.{.{ .explicit_error_void = result.set }});
+            factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
+        } else {
+            const args = try arena.alloc(Program.Argument, 1);
+            factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
+            args[0] = .{ .type_arg = try factoryArgument(s, arena, file, scope, i, body, reached, factory) };
+        }
         return factory.layout(arena, callee);
     }
 

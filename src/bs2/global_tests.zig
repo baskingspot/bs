@@ -6,6 +6,38 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer capture of an optional factory field on a global" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const E = error{Failed};
+        \\const Self = @This();
+        \\worker: ?api.Job(E!void),
+        \\marker: u8,
+        \\var state: Self = .{ .worker = null, .marker = 42 };
+        \\export fn start() u8 {
+        \\    if (state.worker) |*worker| {
+        \\        worker.cancel() catch return 1;
+        \\        return 2;
+        \\    }
+        \\    return state.marker;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Handle = opaque {};
+        \\pub fn Job(Result: type) type {
+        \\    return struct {
+        \\        handle: ?*Handle,
+        \\        result: Result,
+        \\        pub fn cancel(self: *@This()) Result { return self.result; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "record arrays distinguish omitted, null and present optional integers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
