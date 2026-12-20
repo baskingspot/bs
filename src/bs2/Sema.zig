@@ -21505,6 +21505,10 @@ pub const NamedParams = struct {
         // no alias to follow, but denotes the same namespace as a named one.
         if (role == .pointer) if (ref.toIndex()) |i| {
             const owner = &params.file.program;
+            // A sibling integer alias depends on the callee's factory arguments.
+            if (owner.tag(i) == .decl_val) if (params.enclosing) |scope| if (scope.factory) |f| {
+                if (try params.memberInteger(f, ref)) |int| return .{ .scalar = .{ .integer = int } };
+            };
             if (params.file == s.file and owner.tag(i) == .decl_val) {
                 if (try s.localUnion(ref)) |u| {
                     const elem = try params.incompleteType(.init(s.files.by_path.getIndex(params.file.path).?, u.owner, try owner.declName(ref)));

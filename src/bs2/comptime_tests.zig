@@ -11,6 +11,32 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an initializer calls a sibling helper through a specialized integer pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Counter(comptime bits: usize) type {
+        \\    return struct {
+        \\        const Count = @Int(.unsigned, bits);
+        \\        fn add(n: *Count, comptime delta: u8) void { n.* +%= delta; }
+        \\        fn update(n: *Count) void { add(n, 10); }
+        \\        const table = blk: {
+        \\            var n: Count = 250;
+        \\            update(&n);
+        \\            var out: [1]u8 = undefined;
+        \\            out[0] = if (n > 250) 19 else 7;
+        \\            break :blk out;
+        \\        };
+        \\        fn read() u8 { return table[0]; }
+        \\    };
+        \\}
+        \\const Small = Counter(8);
+        \\const Large = Counter(16);
+        \\export fn start() u8 { return Small.read() * 2 + Large.read(); }
+    ;
+    try tests.checkSource(&s, source, "start", 33);
+}
+
 test "a comptime initializer breaks past both loop tails only on a match" {
     var s = Session.init(gpa);
     defer s.deinit();
