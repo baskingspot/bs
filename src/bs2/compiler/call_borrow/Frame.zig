@@ -398,9 +398,11 @@ const Address = struct {
     prefix: u16 = 0,
     child_prefix: u16 = 0,
     grandchild_prefix: u16 = 0,
-    // On a local, the projected field. On an input, the field required
-    // by recovery at prefix. Zero loses the distinction conservatively.
+    // An input can both require a parent and project a different field.
+    // Keep the required key through offsets, the projected key only on
+    // the field address itself. Zero leaves either identity unknown.
     field_key: u8 = 0,
+    projected: u8 = 0,
     data: bool = false,
     numeric_field: bool = false,
     fragment_only: bool = false,
@@ -420,7 +422,9 @@ const Address = struct {
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
-        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and p.field_key == q.field_key and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only and p.allocator == q.allocator;
+        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
+            p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
+            p.fragment_only == q.fragment_only and p.allocator == q.allocator;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -428,7 +432,7 @@ const Address = struct {
     fn requirePrefix(p: Address, bytes: u16, field_key: u8) ?Address {
         if (bytes == 0 or @backingInt(p.offset) >= 0x10000 or p.via == .deep or p.via == .deeper) return p;
         if (p.base >= local and p.offset.residue() < bytes) return null;
-        if (p.base >= local and p.offset.residue() == bytes and field_key != 0 and p.field_key != 0 and p.field_key != field_key) return null;
+        if (field_key != 0 and p.projected != 0 and p.projected != field_key) return null;
         var value = p;
         if (p.base < outside and p.offset == .zero) {
             if (p.via == .direct and bytes >= p.prefix) value.field_key = field_key;
@@ -453,7 +457,7 @@ const Address = struct {
     fn shift(p: Address, off: Offset) Address {
         if (off == .zero or p.base == outside) return p;
         var shifted = p;
-        if (p.base >= local) shifted.field_key = 0;
+        shifted.projected = 0;
         shifted.offset = p.offset.plus(off);
         return shifted;
     }
@@ -1068,7 +1072,7 @@ const Scan = struct {
                         var p = s.values[step.src].items[idx];
                         if (step.refinement == .parent and step.offset != .any) p = p.requirePrefix(@intCast(@abs(step.offset.residue())), step.field_key) orelse continue;
                         var value = p.transfer(step.offset, step.refinement == .checked_byte) orelse continue;
-                        if (p.base >= local and p.offset == .zero and step.refinement != .parent and step.field_key != 0) value.field_key = step.field_key;
+                        if (p.offset == .zero and step.refinement != .parent and step.field_key != 0 and p.base != outside) value.projected = step.field_key;
                         try s.add(step.dst, value);
                     },
                     .load => {

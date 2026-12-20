@@ -46037,11 +46037,16 @@ fn tupleMember(s: *Sema, obj: Local, name: []const u8) !Local {
     return s.tupleElement(obj, try aggregate.Tuple.memberIndex(len, name));
 }
 
-fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, name: []const u8, auto: bool) !ir.Ref {
     const before = s.values.items.len;
-    const ptr = try s.fieldPtr(record.ptr, member.offset);
+    const ptr = try s.fieldPtr(owner, offset);
     const projection = &s.values.items[ptr].kind;
-    if (record.ty.kind == .auto and ptr >= before and projection.* == .binary and projection.binary.op == .add) projection.binary.field_key = fieldKey(member.name);
+    if (auto and ptr >= before and projection.* == .binary and projection.binary.op == .add) projection.binary.field_key = fieldKey(name);
+    return ptr;
+}
+
+fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    const ptr = try s.memberPtr(record.ptr, member.offset, member.name, record.ty.kind == .auto);
     return (FieldAddress{
         .ptr = ptr,
         .elem = member.ty.addressElement() orelse return error.TypeMismatch,
@@ -54280,7 +54285,8 @@ const PointerField = struct {
 
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
         const elem = try f.field.embeddedElement(s, f.file) orelse return null;
-        return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
+        const auto = f.file.program.zir.getStructDecl(f.owner.container).layout == .auto;
+        return recordBorrow(elem, try s.memberPtr(ptr.ptr, f.offset, f.field.raw.name, auto), ptr.writable, ptr.local);
     }
 
     fn loadRecordPointer(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {

@@ -158,10 +158,10 @@ test "only parent recovery requires a matching field and room before a callback 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]u32{ 8, 16, 16, 16 }, [_]u8{ 0, 0, 1, 2 }) |prefix, field| {
+    for ([_]u32{ 8, 16, 16, 16, 24, 24 }, [_]u8{ 0, 0, 1, 2, 0, 2 }) |prefix, field| {
         const values = [_]ir.Value{
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
-            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = prefix - 8, .value = 0 } } },
             .{ .width = .qword, .kind = .{ .constant = prefix } },
             .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3, .field_key = field } } },
@@ -185,6 +185,19 @@ test "only parent recovery requires a matching field and room before a callback 
             }, &.{}, 3);
             const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{1}}), .init(leaf, &.{}) });
             try testing.expectEqual(parent and (prefix < 16 or field == 2), summaries[0].closed());
+            // The method can also project its receiver from an argument
+            // before the caller supplies the concrete stack allocation.
+            if (prefix >= 16) {
+                const caller = try analyze(a, &values, &.{1}, 7);
+                const method = try analyze(a, &.{
+                    .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                    values[3],
+                    .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1, .field_key = field } } },
+                    values[7],
+                }, &.{2}, 3);
+                const forwarded = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(method, &.{&.{2}}), .init(leaf, &.{}) });
+                try testing.expectEqual(parent and field == 2, forwarded[0].closed());
+            }
             if (field != 0) continue;
             const forward = try analyze(a, &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
