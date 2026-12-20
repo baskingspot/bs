@@ -61277,7 +61277,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (each == null or value != null) return error.UnsupportedBody;
             captures.unroll = true;
         }
-        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or p.tree.nodeTag(ungroup(p.tree, node)) != .@"return")) return error.UnsupportedExpression;
+        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or !iteration.returnsOnExhaustion(p.tree, node))) return error.UnsupportedExpression;
     }
     var flow: iteration.Flow = .{
         .kind = if (transfer != null) .transfer else if (each != null) .counter else .poll,
@@ -62415,7 +62415,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
     } else if (range != null and updates.exhaustion.len != 0) {
         const last = updates.exhaustion[updates.exhaustion.len - 1];
         const handler = range.?.handler.?;
-        if (tree.nodeTag(handler) == .@"return") {
+        if (iteration.returnsOnExhaustion(tree, handler)) {
             if (!exitsFunction(s.file.program.tag(last))) return error.UnsupportedBody;
             if (loop.pending.items.len == 0) {
                 try s.lowerReturn(last, result);

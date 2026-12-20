@@ -4946,6 +4946,28 @@ test "nested breaks to the same inline for join before the next iteration" {
     , "start", 32);
 }
 
+test "inline for returns an error from the else block only on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn find(n: usize) error{UnknownField}!usize {
+        \\    var seen: usize = 0;
+        \\    inline for (0..3) |i| {
+        \\        seen += 1;
+        \\        if (i == n) break;
+        \\    } else {
+        \\        return error.UnknownField;
+        \\    }
+        \\    return seen;
+        \\}
+        \\export fn start() usize {
+        \\    if ((find(0) catch return 1) != 1) return 2;
+        \\    if ((find(2) catch return 3) != 3) return 4;
+        \\    return find(3) catch |err| switch (err) { error.UnknownField => 42 };
+        \\}
+    , "start", 42);
+}
+
 test "inline for runs the else block only on exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

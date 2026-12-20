@@ -155,7 +155,7 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var exhaustion: []const Inst.Index = &.{};
     if (syntax.ast.else_expr.unwrap()) |other| {
         fallback = valueFallback(tree, zir, other, loop, exit);
-        if (unroll and fallback == null and !z.voidBreak(exit, loop) and tree.nodeTag(ungroup(tree, other)) != .@"return" and !continuesOuter(tree, other)) return error.UnsupportedBody;
+        if (unroll and fallback == null and !z.voidBreak(exit, loop) and !returnsOnExhaustion(tree, other) and !continuesOuter(tree, other)) return error.UnsupportedBody;
         exhaustion = no;
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
@@ -860,6 +860,11 @@ pub fn fallbackTag(tree: Ast, node: Node) ?Ast.Node.Tag {
     if (tree.nodeTag(node) != .@"orelse" and tree.nodeTag(node) != .@"catch") return null;
     const action = singleAction(tree, tree.nodeData(node).node_and_node[1]) orelse return null;
     return tree.nodeTag(action);
+}
+
+pub fn returnsOnExhaustion(tree: Ast, other: Node) bool {
+    const action = singleAction(tree, other) orelse return false;
+    return tree.nodeTag(action) == .@"return";
 }
 
 pub fn continuesOuter(tree: Ast, other: Node) bool {
