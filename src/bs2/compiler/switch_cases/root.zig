@@ -1704,6 +1704,31 @@ test "catch switch partitions private codes before choosing a default" {
     const head = "fn get() !u8 { return 0; } fn f() !u8 { return get() catch |e| switch (e) { error.A => 7, ";
     const tail = " }; }";
     const labels: Labels = .{ .names = &.{ "C", "A", "B" } };
+    const retry = try Fixture.init(a,
+        \\const Entry = struct { id: u32 };
+        \\fn get() error{A,B,C}!Entry { return error.A; }
+        \\fn f() !?Entry {
+        \\    return done: {
+        \\        again: while (true) {
+        \\            break :done get() catch |e| switch (e) {
+        \\                error.A => continue :again,
+        \\                error.B => return null,
+        \\                error.C => |err| return err,
+        \\            };
+        \\        }
+        \\    };
+        \\}
+    );
+    const block = retry.zir.getSwitchBlock(retry.index);
+    const first = retry.zir.bodySlice(block.end, block.prong_infos[0].body_len);
+    const transfer = retry.zir.instructions.get(@backingInt(first[first.len - 1]));
+    try testing.expectEqual(Inst.Tag.@"break", transfer.tag);
+    const step = retry.zir.extraData(Inst.Break, transfer.data.@"break".payload_index).data.block_inst;
+    const plan = try decodeCases(a, retry.zir, retry.index, 3, labels, .{ .catch_record = .{ .exit = null, .step = step } });
+    try testing.expect(plan.select(2).?.terminal_statements);
+    try testing.expectEqualStrings("C", plan.select(1).?.forwarded_error.?);
+    try testing.expectError(error.UnsupportedExpression, decodeCases(a, retry.zir, retry.index, 3, labels, .{ .catch_record = null }));
+
     const grouped = try Fixture.init(a,
         \\fn f(e: error{C,A,B,D}) void {
         \\    switch (e) {

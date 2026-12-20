@@ -29784,7 +29784,10 @@ fn bodyRecord(s: *Sema, owner: Inst.Index) anyerror!?*const Program.Record {
     if (try p.recordType(owner)) |record| return record;
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(owner);
-    if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) return null;
+    if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) {
+        // A named local can still need the body's resolver for file aliases.
+        _ = s.localOrdinal(owner) catch return null;
+    }
     if (s.observedRecord(owner)) |record| return record;
     if (s.laying_out.items.len >= 64 or std.mem.findScalar(Inst.Index, s.laying_out.items, owner) != null) return error.UnsupportedSignature;
     try s.laying_out.append(s.arena, owner);
@@ -45696,7 +45699,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (use == .discard and known_success) return false;
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
-        const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and s.armOperand(try p.result(success.body)) == ref;
+        const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and s.recordCatchOperand(try p.result(success.body)) == ref;
         const record_value = record_arg and call.ty.error_record.wrapper == .plain and !success.operand_is_ref;
         const value_binding = binds and (call.ty == .error_scalar or (call.ty == .error_slice and !call.ty.error_slice.optional) or record_value);
         if (binds and !value_binding and !record_arg and success.body.len != 1) return error.UnsupportedBody;
@@ -46555,6 +46558,7 @@ const LoopValue = struct {
     optional_address: bool = false,
     optional_errors: ?*ErrorNames = null,
     tagged: ?*const Program.Record.Tagged = null,
+    aggregate: ?*const Program.Record = null,
     ty: ?Program.Scalar = null,
     record: ?PackedType = null,
     enumeration: ?*const Enum = null,
@@ -46563,6 +46567,7 @@ const LoopValue = struct {
     literals: std.ArrayList(struct { ref: ir.Ref, n: Literal }) = .empty,
 
     fn result(v: *const LoopValue) Local {
+        if (v.aggregate) |ty| return .{ .record = .{ .ty = ty, .ptr = v.ref } };
         if (v.tagged) |ty| return .{ .tagged_field = .{ .ptr = v.ref, .ty = ty, .borrows_local = false } };
         if (v.optional_errors) |codes| return .{ .optional_error = .{ .names = codes, .ref = v.ref } };
         if (v.address) |a| {
@@ -46609,6 +46614,20 @@ const LoopValue = struct {
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
+        if (local == .record and v.outer != null) {
+            const src = local.record;
+            // Only the snapshot address survives the loop, not the source's borrow metadata.
+            if (src.ty.publishesBorrow()) return error.UnsupportedBody;
+            if (v.aggregate) |prior| {
+                if (!prior.sameType(src.ty)) return error.TypeMismatch;
+            } else {
+                if (v.ty != null or v.literals.items.len != 0) return error.TypeMismatch;
+                v.aggregate = src.ty;
+                v.ty = .{ .integer = usize_type };
+            }
+            return (try s.recordCopy(src)).record.ptr;
+        }
+        if (v.aggregate != null) return error.TypeMismatch;
         if (local == .tagged_field and v.outer != null) {
             const src = local.tagged_field;
             if (v.ty != null or v.literals.items.len != 0 or src.borrows_local) return error.UnsupportedBody;
@@ -46762,7 +46781,7 @@ const LoopValue = struct {
                 slice.borrow_slot = null;
                 return;
             }
-            if (v.record != null or v.enumeration != null or v.tagged != null or v.address != null) return error.UnsupportedExpression;
+            if (v.record != null or v.enumeration != null or v.tagged != null or v.aggregate != null or v.address != null) return error.UnsupportedExpression;
             v.ty = .{ .optional = try Program.Payload.fromScalar(ty) };
             if (ty.storage() == .qword) {
                 v.status = active;
@@ -54779,7 +54798,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         const record = if (scope.factory != null)
             try s.factoryLayout(&scope)
         else
-            try p.recordType(owner) orelse return error.UnsupportedSignature;
+            try s.bodyRecord(owner) orelse return error.UnsupportedSignature;
         return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
     }
     if (namespace.projection(&p.zir, ref)) |field| {
@@ -70423,8 +70442,8 @@ const ArmContext = union(enum) {
             if (sw.non_err_case.?.operand_is_ref) {
                 try s.locals.put(s.arena, c.block, try payloadPointer(c.call.*, p.tag(sw.main_operand.toIndex().?)));
             } else try s.bindPayload(c.block, c.call.*);
-            // Let the argument or field check the joined payload's type and access.
-            return s.infer(s.armOperand(ref), depth, null);
+            const operand = if (c.call.ty == .error_record) s.recordCatchOperand(ref) else s.armOperand(ref);
+            return s.infer(operand, depth, null);
         }
         if (ctx == .enum_type) return .{ .integer = .typed(ctx.enum_type.tag, try s.enumFieldValue(ctx.enum_type, ref, depth)) };
         // Snapshot the selected bytes before writing the destination, which
@@ -71156,6 +71175,12 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
     const distance = try s.binary(.sub_wrap, carrier, .{ .value = key }, first);
     const span = try s.coerce(.{ .literal = range.last - range.first }, unsigned);
     return (try s.compare(.lte, distance.value.ref, span, unsigned)).runtime;
+}
+
+// A break to a returned label inherits the return coercion inside the
+// success arm. The enclosing return wraps the record after the join.
+fn recordCatchOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
+    return returnOperand(&s.file.program, s.armOperand(ref));
 }
 
 fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {

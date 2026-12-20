@@ -827,9 +827,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         const set = try ErrorSet.literal(p, body[0]);
         return .{ .bare_error = try set.fieldCodes(arena) };
     }
-    if (@TypeOf(resolver) != @TypeOf(null) and (container == .main_struct_inst or anonymous)) {
+    if (@TypeOf(resolver) != @TypeOf(null) and (container == .main_struct_inst or prefix.len == 0)) {
         if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import or
-            (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl))
+            (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl) or
+            (container != .main_struct_inst and try p.isThisBody(body)))
         {
             if (try resolver.fileRecord(f.ty, .value)) |r| return .{ .record = r };
             return resolver.namedField(arena, f);

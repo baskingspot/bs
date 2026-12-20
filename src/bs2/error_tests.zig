@@ -27,6 +27,39 @@ test "a labeled loop returns a named error only on exhaustion" {
     , "start", 37);
 }
 
+test "a returned label retries a failed record catch before publishing the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { id: u32 };
+        \\fn open(n: u8) error{Retry, Missing, Denied}!Entry {
+        \\    if (n == 0) return error.Retry;
+        \\    if (n == 1) return error.Missing;
+        \\    if (n == 2) return error.Denied;
+        \\    return .{ .id = n };
+        \\}
+        \\fn find(n: u8) !?Entry {
+        \\    return found: {
+        \\        var first = true;
+        \\        again: while (true) {
+        \\            if (first) {
+        \\                break :found open(n) catch |err| switch (err) {
+        \\                    error.Retry => { first = false; continue :again; },
+        \\                    error.Missing => return null,
+        \\                    error.Denied => |e| return e,
+        \\                };
+        \\            } else return .{ .id = 3 };
+        \\        }
+        \\    };
+        \\}
+        \\fn check(n: u8) u32 {
+        \\    const entry = find(n) catch return 7;
+        \\    return if (entry) |e| e.id else 5;
+        \\}
+        \\export fn start() u32 { return check(0)*1000 + check(1)*100 + check(2)*10 + check(9); }
+    , "start", 3579);
+}
+
 test "a labeled break before a catch binding skips the rest of the branch" {
     var s = Session.init(gpa);
     defer s.deinit();

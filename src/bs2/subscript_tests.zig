@@ -3239,6 +3239,24 @@ test "static rows preserve full-width cells and each axis across edits" {
     , "main", 5);
 }
 
+test "local record arrays resolve fields of the enclosing file type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Parent = @This();
+        \\id: u32,
+        \\fn read(comptime T: type, items: []const T) u32 {
+        \\    return items[1].parent.id + items[1].tag;
+        \\}
+        \\export fn main() u32 {
+        \\    const Item = struct { parent: Parent, tag: u8 };
+        \\    var items: [2]Item = undefined;
+        \\    items[1] = .{ .parent = .{ .id = 39 }, .tag = 3 };
+        \\    return read(Item, &items);
+        \\}
+    , "main", 42);
+}
+
 test "local records take nested array rows by value" {
     var s = Session.init(gpa);
     defer s.deinit();
