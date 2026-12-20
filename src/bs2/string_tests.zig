@@ -29,6 +29,38 @@ test "target switch selects an imported string alias for concatenation" {
     }
 }
 
+test "slice literal defaults survive a record return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail =
+        \\fn make() R { return .{}; }
+        \\export fn start() u8 {
+        \\    const r = make();
+        \\    if (r.empty.len != 0 or r.text.len != 2) return 1;
+        \\    return r.text[1];
+        \\}
+    ;
+    const head = "const R = struct { empty: []const u8 = \"\", text: []const u8 = ";
+    try tests.checkSource(&s, head ++ "\"ab\" };" ++ tail, "start", 98);
+    try tests.checkSource(&s, head ++ "\"ac\" };" ++ tail, "start", 99);
+}
+
+test "slice literal union local returns through an error union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = union(enum) { done, text: []const u8 };
+        \\fn make(bytes: []const u8) error{Bad}!T {
+        \\    const t = T{ .text = bytes };
+        \\    return t;
+        \\}
+        \\export fn start() u8 {
+        \\    const t = make("xyz") catch return 1;
+        \\    return t.text[1];
+        \\}
+    , "start", 121);
+}
+
 test "imported namespace string members rebind bytes and sentinel lengths across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

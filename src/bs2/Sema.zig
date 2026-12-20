@@ -38986,6 +38986,15 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
             } })
         else
             try s.infer(source, depth + 1, null);
+        if (value == .union_value and value.union_value.payload.* == .sequence) {
+            const u = value.union_value;
+            const seq = u.payload.sequence;
+            if (!seq.array) {
+                const slot = try u.destination(s, tagged, try s.fieldPtr(ptr, offset));
+                try s.storeUnion(slot, value);
+                return seq.local_storage;
+            }
+        }
         // Expansion keeps a known variant as its active payload. Its argument
         // snapshot precedes the store, so clearing padding cannot erase it.
         if (value == .union_value and value.union_value.payload.* == .record) {
@@ -40304,9 +40313,17 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) {
                 if (field.ty == .optional_context) {
                     _ = try s.storeContext(ptr, offset + field.offset, field.ty.optional_context, true, .null_value, depth);
+                } else if (field.ty == .slice and !field.ty.slice.optional) {
+                    const owner = &s.files.by_path.get(record.file).?.program;
+                    const body = field.default_body orelse return error.UnsupportedBody;
+                    if (body.len != 2 or owner.tag(body[0]) != .str or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
+                    const slice = field.ty.slice;
+                    if (slice.writable or !slice.elem.same(.byte) or alignmentBytes(slice.elem, slice.alignment) != 1) return error.TypeMismatch;
+                    // Layout replay cannot detect edits to the literal bytes.
+                    try s.visit(&.{});
+                    const bytes = owner.data(body[0]).str.get(owner.zir);
+                    try s.writeSliceField(ptr, offset + field.offset, (try s.comptimeBytes(bytes)).sequence);
                 } else if (field.ty == .slice) {
-                    // Copying an existing slice doesn't evaluate its default.
-                    if (!field.ty.slice.optional) return error.UnsupportedBody;
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
                 } else try s.storeField(ptr, offset + field.offset, record, field.ty, .null_value, depth);
                 initialized += 1;
