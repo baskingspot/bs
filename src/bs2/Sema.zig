@@ -4762,8 +4762,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .enum_table => |a| .{ .sequence = try s.enumTable(.{ .ty = f.args[a.param].inline_enum, .len = a.len, .bytes = a.bytes }) },
             inline .array_arg, .vector_array_arg => |a, tag| blk: {
                 const elem: Program.Element = if (tag == .array_arg) .{ .scalar = a.ty.elem } else a.ty.element();
-                const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
-                break :blk .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.ty.len }, usize_type), .array = true } };
+                break :blk try s.frozenArray(elem, a.ty.len, a.bytes);
             },
             .record_type => |ty| .{ .record_type = ty },
             .record_pointer_type => |ty| .{ .record_pointer_type = ty },
@@ -8966,7 +8965,8 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_enum => |ty| .{ .enum_type = ty },
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
-            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
+            .array_arg => |a| try s.frozenArray(.{ .scalar = a.ty.elem }, a.ty.len, a.bytes),
+            .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -19653,14 +19653,19 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     return .{ .emitted = try s.materializeWord(value) };
 }
 
-fn materializeArray(s: *Sema, a: @FieldType(Comptime.Result, "array")) !Emitted {
+fn frozenArrayBytes(s: *Sema, a: @FieldType(Comptime.Result, "array")) ![]const u8 {
     const elem = a.elem;
     const stride = elem.layout().size;
     const used = if (elem == .vector) elem.vector.len * (try elem.vector.storageLane()).layout().size else stride;
     const bytes = try s.symbols.alloc(u8, a.bytes.len);
     // A vector's trailing ABI padding need not have been written.
     for (a.bytes, bytes, 0..) |cell, *b, j| b.* = cell orelse if (j % stride >= used) 0 else return error.Uninitialized;
-    const ptr = try s.frozenArrayAddress(elem, bytes);
+    return bytes;
+}
+
+fn materializeArray(s: *Sema, a: @FieldType(Comptime.Result, "array")) !Emitted {
+    const elem = a.elem;
+    const ptr = try s.frozenArrayAddress(elem, try s.frozenArrayBytes(a));
     return .{ .ty = .{ .array = .{ .elem = elem, .len = a.len, .sentinel = a.sentinel } }, .value = ptr };
 }
 
@@ -19669,6 +19674,11 @@ fn enumTable(s: *Sema, a: @FieldType(Comptime.Result, "enum_slice")) !Sequence {
     const ptr = try s.frozenArrayAddress(elem, a.bytes);
     const len = try s.coerce(.{ .literal = a.len }, usize_type);
     return .{ .elem = elem, .ptr = ptr, .len = len, .array = false };
+}
+
+fn frozenArray(s: *Sema, elem: Program.Element, len: u32, bytes: []const u8) !Local {
+    const ptr = try s.frozenArrayAddress(elem, bytes);
+    return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .array = true } };
 }
 
 fn frozenArrayAddress(s: *Sema, elem: Program.Element, bytes: []const u8) !ir.Ref {
@@ -85348,6 +85358,16 @@ const ArgumentBinding = struct {
                 break :blk .{ .source_location = value.source_location };
             }
             const expected = resolved.value;
+            if (!param.optional and expected == .array and g.result == .ref and g.result.ref == .type_type) {
+                const root = arg.toIndex() orelse return error.TypeMismatch;
+                // Program.factoryArguments handles named array constants directly.
+                if (p.tag(root) != .call and p.tag(root) != .field_call) return error.TypeMismatch;
+                const value = try s.evaluate(s.caller, root, op.node(s));
+                if (value.result != .array) return error.TypeMismatch;
+                const a = value.result.array;
+                if (a.sentinel != null or a.len != expected.array.len or !a.elem.same(.{ .scalar = expected.array.elem })) return error.TypeMismatch;
+                break :blk .{ .array_arg = .{ .ty = expected.array, .bytes = try s.frozenArrayBytes(a) } };
+            }
             if (param.optional and expected == .integer) {
                 const payload = try Program.Payload.fromScalar(.{ .integer = expected.integer });
                 const value = try s.optionalValue(payload, arg, depth + 1);

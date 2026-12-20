@@ -3625,6 +3625,24 @@ test "factory captures the selected local struct across edits" {
     try tests.checkSource(&s, head ++ "true); const shelf: S = .{}; return @intFromEnum(shelf.state.mode); }", "start", 1);
 }
 
+test "factory captures a computed fixed array by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = [2]u64;
+        \\fn row(n: comptime_int) Row {
+        \\    return Row{ n, n + 7 };
+        \\}
+        \\fn Table(comptime values: Row, index: comptime_int) type {
+        \\    return struct {
+        \\        fn get() u8 { return @intCast(values[index]); }
+        \\    };
+        \\}
+        \\const T = Table(row(35), 1);
+        \\export fn start() u8 { return T.get(); }
+    , "start", 42);
+}
+
 test "factory method returns its captured array through an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

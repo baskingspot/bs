@@ -8812,6 +8812,12 @@ pub const Signature = struct {
             if (!namedComptime(p, param)) return error.UnsupportedSignature;
             return;
         }
+        if (arg == .array_arg) {
+            if (@TypeOf(resolver) == @TypeOf(null) or param.optional or !namedComptime(p, param)) return error.UnsupportedSignature;
+            const ty = try resolver.namedComptimeType(param.ty.ref);
+            if (ty != .value or ty.value != .array or !std.meta.eql(ty.value.array, arg.array_arg.ty)) return error.TypeMismatch;
+            return;
+        }
         if (arg == .enum_arg) {
             if (param.isEnumLiteralArgument()) return;
             if (p.pointerSizeParameter(param)) {
