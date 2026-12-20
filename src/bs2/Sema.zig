@@ -9889,8 +9889,10 @@ const LayoutQuery = struct {
             const source = if (q.scalar) |ctx| ctx.owner else if (q.file == q.sema.file) &q.sema.caller else null;
             if (source) |decl| if (decl.enclosing) |scope| if (scope.factory) |f| {
                 var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = scope };
-                if (try params.memberInteger(f, ty.elem_type)) |int|
-                    return .{ .elem = .{ .scalar = .{ .integer = int } }, .len = len, .sentinel = null };
+                if (try params.memberInteger(f, ty.elem_type)) |int| {
+                    const elem: Program.Element = if (int.isWordPair()) q.wideElement(int) else .{ .scalar = .{ .integer = int } };
+                    return .{ .elem = elem, .len = len, .sentinel = null };
+                }
             };
         };
         if (q.scalar) |ctx| if (ctx.owner) |source| {
@@ -14131,6 +14133,30 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 else => {},
             }
         }
+        // A type-valued call keeps its enclosing specialization when
+        // copied into a local, just as for a direct method call.
+        if (bound.index != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
+            const result = (ref orelse break :probe).toIndex() orelse break :probe;
+            switch (owner.tag(result)) {
+                .call, .block, .block_inline, .switch_block => {},
+                else => break :probe,
+            }
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const selected = s.files.selectedBody(s.arena, owner, body, &reached) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => break :probe,
+            };
+            const factory = s.files.bindFactory(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => break :probe,
+            } orelse break :probe;
+            try owner.checkDecl(bound.decl);
+            try s.visit(walk.reached.items);
+            try s.visit(reached.items);
+            const scope = try s.arena.create(Program.Enclosing);
+            scope.* = try s.factoryAliasScope(factory.file, factory.value);
+            return .{ .factory = scope };
+        }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {
                 return .{ .function = .{ .returned = try s.functionArgument(i.toRef(), 0) } };
@@ -17778,6 +17804,7 @@ const NamedParams = struct {
             return p.typeValue(rhs);
         };
         switch (p.tag(result)) {
+            .block, .extended => if (role != .array) return f.memberType(p, member) else return null,
             .reify_int => if (role == .array) return null,
             .array_type => if (role == .integer) return null,
             .field_ptr_load => {

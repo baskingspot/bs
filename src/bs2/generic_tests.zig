@@ -62,6 +62,49 @@ test "a returned callback cannot substitute a different enum with the same tags"
     try testing.expectError(error.ComptimeError, s.begin(prefix ++ reject ++ method ++ "K" ++ suffix, "start"));
 }
 
+test "local aliases retain imported factory options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+            \\const lib = @import("lib.zig");
+            \\export fn start() u8 {
+            \\    const A = lib.Small;
+            \\    const B = lib.Other;
+            \\    return @as(u8, A.get()) * 10 + B.get();
+            \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+            \\pub const Small = Make(u3, .{ .n = 5, .flag = true });
+            \\pub const Other = if (false) @compileError("unselected") else Make(u3, .{ .n = 5, .flag = false });
+            \\fn Config(comptime T: type) type { return struct { n: T, flag: bool }; }
+            \\fn Make(comptime T: type, comptime cfg: Config(T)) type {
+            \\    return struct { pub fn get() T { return if (cfg.flag) cfg.n else 2; } };
+            \\}
+        },
+    }, "start", 52);
+}
+
+test "factory width selection preserves nonbuiltin integer types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const I = if (@bitSizeOf(T) < 8) u8 else T;
+        \\        value: I,
+        \\        pub fn read(x: I) I {
+        \\            const b: @This() = .{ .value = x };
+        \\            return b.value +% 1;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Box(u3);
+        \\const B = Box(u11);
+        \\export fn start() u8 { return A.read(20) + @as(u8, @intCast(B.read(2047))); }
+    , "start", 21);
+}
+
 test "a nested parameter copy preserves defaulted factory fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

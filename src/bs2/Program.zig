@@ -5784,7 +5784,10 @@ pub const Factory = struct {
                     if (ptr.child == .scalar and field.default_body == null) return .{ .single = try ptr.address() };
                 }
             }
-            if (try f.capturedType(p, body)) |ref| return if (ref == .void_type) .void_value else .{ .scalar = try Scalar.fromElementRef(ref) };
+            if (try f.capturedFieldType(p, body)) |ty| {
+                if (ty.wordPair()) |int| return .{ .wide = int };
+                return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
+            }
             if (p.tag(body[0]) == .optional_type) return p.autoField(arena, field, f.owner, "", null);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
@@ -5999,21 +6002,30 @@ pub const Factory = struct {
     }
 
     fn capturedType(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Inst.Ref {
+        const ty = try f.capturedFieldType(p, body) orelse return null;
+        return portableRef(ty);
+    }
+
+    // Nonbuiltin widths have no portable ZIR reference. The named
+    // signature resolver consumes the full type in that case.
+    fn portableRef(ty: TypeValue) ?Inst.Ref {
+        if (ty.wordPair()) |int| if (int.bits() == 128) return if (int.signedness() == .signed) .i128_type else .u128_type;
+        return if (ty == .ref) ty.ref else null;
+    }
+
+    fn capturedFieldType(f: *const Factory, p: *const Program, body: []const Inst.Index) !?TypeValue {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         if (p.tag(body[0]) == .decl_val) {
             const member = try f.signatureMember(p, body[0].toRef()) orelse return null;
-            return f.boundType(p, try memberInitializer(p, member) orelse return null);
+            return f.memberType(p, member);
         }
-        return f.typeCapture(p, body[0]);
+        return f.capturedValueType(p, body[0]);
     }
 
     pub fn memberType(f: *const Factory, p: *const Program, idx: Inst.Index) !?TypeValue {
         const init_inst = try memberInitializer(p, idx) orelse return null;
-        if (generic.captureSlot(p.zir, init_inst)) |slot| {
-            const arg = try f.capture(p, slot);
-            if (arg == .type_arg and arg.type_arg == .layout_int and f.pointee == null) return arg.type_arg;
-        }
-        return p.typeValue(try f.boundType(p, init_inst) orelse return null);
+        if (p.tag(init_inst) == .block) return f.boundType(p, init_inst);
+        return f.capturedValueType(p, init_inst);
     }
 
     pub fn memberInitializer(p: *const Program, idx: Inst.Index) !?Inst.Index {
@@ -6032,9 +6044,14 @@ pub const Factory = struct {
         return if (arg == .function) arg.function else error.ExpectedFunction;
     }
 
-    fn boundType(f: *const Factory, p: *const Program, block: Inst.Index) !?Inst.Ref {
-        if (p.tag(block) != .block) return f.typeCapture(p, block);
+    fn capturedValueType(f: *const Factory, p: *const Program, inst: Inst.Index) !?TypeValue {
+        const slot = generic.captureSlot(p.zir, inst) orelse return null;
+        const arg = try f.capture(p, slot);
+        if (arg != .type_arg or f.pointee != null or arg.type_arg == .pointer) return null;
+        return arg.type_arg;
+    }
 
+    fn boundType(f: *const Factory, p: *const Program, block: Inst.Index) !?TypeValue {
         // Only fold a pure width comparison. No other work in the condition
         // or selected arm may disappear when resolving a signature.
         const seq = p.blockBody(block);
@@ -6049,29 +6066,21 @@ pub const Factory = struct {
         if (seq.len == 5) {
             if (p.tag(seq[2]) != .int or bin.rhs != seq[2].toRef()) return null;
         } else if (bin.rhs.toIndex() != null) return null;
-        const ty = try f.typeCapture(p, seq[0]) orelse return null;
-        const bits = (try intType(ty)).bits();
+        const ty = try f.capturedValueType(p, seq[0]) orelse return null;
+        const bits = (ty.wordPair() orelse try ty.integer()).bits();
         const arm = if (std.math.compare(@as(i128, bits), op, try p.integer(bin.rhs))) branch.yes else branch.no;
         if (try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedSignature;
         const ref = try p.result(arm);
         if (arm.len == 1 and ref.toIndex() == null) {
             _ = try Scalar.fromRef(ref);
-            return ref;
+            return p.typeValue(ref);
         }
         if (arm.len != 2 or ref != arm[0].toRef()) return null;
-        return f.typeCapture(p, arm[0]);
+        return f.capturedValueType(p, arm[0]);
     }
 
     fn typeCapture(f: *const Factory, p: *const Program, inst: Inst.Index) !?Inst.Ref {
-        const slot = generic.captureSlot(p.zir, inst) orelse return null;
-        const arg = try f.capture(p, slot);
-        if (arg == .value_arg) return null;
-        if (arg == .type_arg and (arg.type_arg == .pointer or f.pointee != null)) return null;
-        // These pairs have builtin ZIR references independent of the caller's file.
-        if (arg == .type_arg and arg.type_arg == .layout_int and arg.type_arg.layout_int.bits() == 128)
-            return if (arg.type_arg.layout_int.signedness() == .signed) .i128_type else .u128_type;
-        if (arg != .type_arg or arg.type_arg != .ref) return error.UnsupportedSignature;
-        return arg.type_arg.ref;
+        return portableRef(try f.capturedValueType(p, inst) orelse return null);
     }
 
     // A sibling alias may erase a context parameter. Keep the selected
