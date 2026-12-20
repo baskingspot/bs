@@ -20948,6 +20948,13 @@ pub const NamedParams = struct {
         return pointer.byteAlignment(layout.alignment);
     }
 
+    pub fn inlineArrayLength(params: *NamedParams, slot: usize) !u64 {
+        const value = params.inline_locals[slot].*;
+        if (value != .sequence or (!value.sequence.array and !value.sequence.array_ptr)) return error.UnsupportedSignature;
+        const len = try value.sequence.fixedLen(params.sema);
+        return len;
+    }
+
     pub fn memberDimension(params: *NamedParams, arg: Program.Argument, name: []const u8) anyerror!u64 {
         const s = params.sema;
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
@@ -22322,6 +22329,7 @@ pub const NamedParams = struct {
             if (err != error.ExpectedNamespace) return err;
             var fields: [names.max_fields][]const u8 = undefined;
             const target = try names.read(&p.zir, ref, null, &fields);
+            if (try params.projectedArray(target)) |array| return .{ .array = array };
             return .{ .record = try PointerLayout.factoryMember(s, params.file, target) orelse return err };
         };
         const scope = params.enclosing orelse return error.UnsupportedSignature;
@@ -23331,6 +23339,33 @@ pub const NamedParams = struct {
         if (scope.factory == null) if (scope.parent) |parent| if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot|
             return namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, slot);
         return names.isThis(&p.zir, ref);
+    }
+
+    // An imported alias can name a row on a specialized namespace. Resolve
+    // the projection in the exporting file, where the namespace may be private.
+    fn projectedArray(params: *NamedParams, target: names.Path) !?Program.FixedArray {
+        const s = params.sema;
+        var walk: ScalarWalk = .{};
+        var origin: Files.Origin = .empty;
+        const alias = s.files.bind(.scalar, s.arena, params.file, target, &walk.reached, &origin) catch |err| switch (err) {
+            error.ExpectedNamespace => return null,
+            else => return err,
+        };
+        if (alias.index == null or alias.decl.kind != .@"const" or alias.decl.type_body != null) return null;
+        const p = &alias.file.program;
+        const body = alias.decl.value_body orelse return null;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = SetWalk.path(p, body[0 .. body.len - 1], try p.result(body), &fields) catch return null;
+        if (path.start != .decl or path.fields.len != 1) return null;
+        const factory = try s.files.factoryAtPath(s.arena, alias.file, .decl(path.start.decl), &walk.reached) orelse return null;
+        const scope = try s.resolvedFactoryScope(factory, &walk.reached) orelse return null;
+        const file = scope.factory_file.?;
+        const member = try factoryMemberDecl(alias.file, file, scope.factory.?, path.fields[0]);
+        const value = try s.factoryScalar(file, scope.factory.?, member, &walk, 0);
+        if (value != .type_value or value.type_value != .array or value.type_value.array.sentinel != null) return null;
+        try p.checkDecl(alias.decl);
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        return value.type_value.array.ty;
     }
 
     pub fn siblingArray(params: *NamedParams, ref: Inst.Ref) !?Program.TypeValue {

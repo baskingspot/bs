@@ -8231,7 +8231,9 @@ pub const Signature = struct {
                     }
                     if (p.tag(owner) != .ref) return error.UnsupportedSignature;
                     const param = p.data(owner).un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
-                    const arg = instance[std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature];
+                    const slot = std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature;
+                    const arg = instance[slot];
+                    if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_local) return resolver.inlineArrayLength(slot);
                     if (arg != .inferred_array) return error.UnsupportedSignature;
                     return arg.inferred_array.ty.len;
                 }
@@ -8283,13 +8285,19 @@ pub const Signature = struct {
     }
 
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
-        const elem = try arrayElement(instance, p, array.params, array.elem, resolver);
+        const elem: Element = elem: {
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingArray(array.elem)) |ty| {
+                if (ty == .array) break :elem .{ .row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel } };
+            };
+            break :elem try arrayElement(instance, p, array.params, array.elem, resolver);
+        };
         if (elem == .vector) return .vectors(elem.vector, std.math.cast(u32, len) orelse return error.UnsupportedSignature);
         if (elem == .scalar) switch (elem.scalar) {
             .integer => |int| return .fixed(try .init(int, len)),
             .boolean, .float => {},
             else => return error.UnsupportedSignature,
         };
+        if (elem == .row) try elem.row.validate();
         _ = try elem.layout().array(len);
         return .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
     }
@@ -8324,6 +8332,13 @@ pub const Signature = struct {
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
             if (ty == .integer) return sig.arrayParameter(index, try .init(ty.integer, len), array.mode);
+            if (ty == .array) {
+                const shape: NestedArray = .{ .len = len, .elem = .{ .row = .{ .leaf = ty.array, .rows = null } } };
+                sig.arrayParameter(index, .{ .elem = ty.array.elem, .len = len }, array.mode);
+                sig.nested_arrays.set(index);
+                sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                return;
+            }
             if (ty == .vector and array.mode == .value) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = null, .vector = ty.vector }, .value);
             if (ty != .enum_type) return error.UnsupportedSignature;
             const backing = try ty.enum_type.runtimeTag();

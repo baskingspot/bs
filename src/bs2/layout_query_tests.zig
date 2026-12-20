@@ -5,6 +5,54 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory method returns one row per input record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Item = struct { n: u8 };
+        \\fn Table(comptime cols: usize) type {
+        \\    return struct {
+        \\        const Row = [cols]u8;
+        \\        fn fill(items: anytype) [items.len]Row {
+        \\            var rows: [items.len]Row = undefined;
+        \\            inline for (items, 0..) |item, i| rows[i] = @splat(item.n);
+        \\            return rows;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]Item{ .{ .n = 7 }, .{ .n = 19 } };
+        \\    const rows = Table(3).fill(items);
+        \\    return rows[1][2];
+        \\}
+    ;
+    try tests.checkSource(&s, root, "start", 19);
+}
+
+test "a generic array pointer uses an imported row from a private factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const grid = @import("grid.zig");
+        \\fn read(comptime n: usize, items: *const [n + 1]grid.Line) u8 {
+        \\    return items[n][1];
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [3][2]u8{ .{ 1, 2 }, .{ 3, 5 }, .{ 7, 11 } };
+        \\    return read(2, &items);
+        \\}
+    ;
+    const grid =
+        \\fn Cell(comptime cols: usize) type { return struct { const Row = [cols]u8; }; }
+        \\const Pair = Cell(2);
+        \\pub const Line = Pair.Row;
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "grid.zig", .bytes = grid },
+    }, "start", 11);
+}
+
 test "a factory result method divides a sibling constant for its array parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
