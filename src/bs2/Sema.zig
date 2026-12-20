@@ -23264,16 +23264,16 @@ pub const NamedParams = struct {
     pub fn unionElementType(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
         const s = params.sema;
         const arena = s.evaluation.symbols;
-        const name = fileContainerName(file, inst) catch "";
+        var parts: [64][]const u8 = undefined;
+        const name = fileContainerName(file, inst) catch nested: {
+            const path = namespace.containerPath(&file.program.zir, inst, &parts) catch break :nested "";
+            break :nested try std.mem.join(arena, ":", path.names);
+        };
         const tagged = file.program.declaredVariants(arena, name, inst, Variants{ .sema = s, .file = file, .slice_element = true }) catch |err| blk: {
             // A recursive factory payload may expose only its storage. That
             // still determines the element stride and discriminant offset.
-            if (err != error.UnsupportedSignature) return err;
-            const declared = if (name.len != 0) name else nested: {
-                var parts: [64][]const u8 = undefined;
-                const path = namespace.containerPath(&file.program.zir, inst, &parts) catch return err;
-                break :nested path.names[path.names.len - 1];
-            };
+            if (err != error.UnsupportedSignature or name.len == 0) return err;
+            const declared = if (std.mem.cutScalarLast(u8, name, ':')) |pair| pair[1] else name;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             break :blk try params.taggedStorage(file, inst, declared, &reached);
         };
@@ -56370,9 +56370,13 @@ const PointerLayout = struct {
         }
 
         fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) anyerror!?Program.Record.FieldType {
-            if (f.value != .layout_only or f.underaligned) return null;
             const file = s.files.by_path.getIndex(record.file).?;
-            const owner = s.files.by_path.values()[file];
+            return f.declaredSlice(s, .init(file, record.inst, record.name));
+        }
+
+        fn declaredSlice(f: Field, s: *Sema, ns: Files.Namespace) anyerror!?Program.Record.FieldType {
+            if (f.value != .layout_only or f.underaligned) return null;
+            const owner = s.files.by_path.values()[ns.file];
             const view = try pointer.decode(&owner.program.zir, f.raw.ty) orelse return null;
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
             const child = view.elem.toIndex() orelse return null;
@@ -56382,7 +56386,6 @@ const PointerLayout = struct {
                 if (elem != .row) return null;
                 return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
             }
-            const ns: Files.Namespace = .init(file, record.inst, record.name);
             const elem = try namedElement(s, ns, view.elem, .slice) orelse return null;
             if (elem != .record and elem != .enumeration and elem != .union_storage) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
@@ -60438,14 +60441,19 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 if (identity.extended.opcode != .struct_decl) return error.UnsupportedSignature;
                 const member = try s.pointerField(identity, name);
                 if (member.field.raw.fixed or member.field.underaligned) return error.TypeMismatch;
-                const value = try member.sliceType(s);
+                const value = try member.field.declaredSlice(s, member.owner) orelse try member.sliceType(s);
                 if (value != .record and value != .scalar and !(value == .slice and !value.slice.optional)) return error.UnsupportedBody;
                 return .{ .base = target.base, .ptr = ptr, .offset = member.offset, .record = null, .ty = value };
             }
             if (elem != .record) return error.UnsupportedSignature;
             const ty = elem.record;
-            const f = ty.fields[try ty.fieldIndex(name)];
+            const index = try ty.fieldIndex(name);
+            var f = ty.fields[index];
             if (f.fixed) return error.UnsupportedBody;
+            if (!intermediate and f.ty == .layout_only) {
+                const member = try PointerLayout.recordMember(s, ty, index);
+                f.ty = try member.recordSlice(s, ty) orelse return error.UnsupportedBody;
+            }
             if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or (f.ty != .slice and f.ty != .tag and f.ty != .record))) return error.UnsupportedBody;
             return .{ .base = target.base, .ptr = ptr, .offset = f.offset, .record = ty, .ty = f.ty };
         }

@@ -1091,6 +1091,31 @@ test "a slice stored through a pointer field belongs to the pointee" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn write(e: Entry, _: []u8) void { var tmp = [_]u8{ 0, 1 }; e.v.bytes = &tmp; }", "start"));
 }
 
+test "a slice of tagged unions keeps its element type through an indirect store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Context = struct { state: *State };
+        \\const State = struct {
+        \\    marker: usize,
+        \\    items: []Action,
+        \\    const Action = union(enum) { write: usize, close };
+        \\};
+        \\const Other = union(enum) { write: usize, close };
+        \\export fn start() usize {
+        \\    var state: State = undefined;
+        \\    state.marker = 40;
+        \\    var buf: [32]u8 align(8) = undefined;
+        \\    install(.{ .state = &state }, &buf);
+        \\    return state.marker + state.items.len;
+        \\}
+        \\fn install(c: Context, buf: []align(8) u8) void {
+    ;
+    try tests.checkSource(&s, head ++ "const items: []State.Action = @ptrCast(buf); c.state.items = items; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "_ = buf; var a: [32]u8 align(8) = undefined; const items: []State.Action = @ptrCast(&a); c.state.items = items; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const items: []Other = @ptrCast(buf); c.state.items = items; }", "start"));
+}
+
 test "a nested pointer store replaces a whole record without borrowing its parent" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
