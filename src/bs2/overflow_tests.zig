@@ -235,6 +235,26 @@ fn checkOverflow(comptime T: type, comptime op: enum { add, sub, mul, shl }) !vo
     };
 }
 
+test "overflow tuple assignment reads the old flag before replacing both lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: u64, extra: u1) struct { u64, u1 } {
+        \\    return .{ n + extra, 1 - extra };
+        \\}
+        \\fn check(x: u64) u8 {
+        \\    var p = @subWithOverflow(x, 2);
+        \\    const saved = p[0];
+        \\    p = next(10, p[1]);
+        \\    if (p[0] != 11 or p[1] != 0) return 1;
+        \\    p = next(23, p[1]);
+        \\    if (p[0] != 23 or p[1] != 1) return 2;
+        \\    return if (saved == 0xffffffffffffffff) 42 else 3;
+        \\}
+        \\export fn start() u8 { return check(1); }
+    , "start", 42);
+}
+
 test "wide overflow fields can be destructured and updated independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -247,6 +267,8 @@ test "wide overflow fields can be destructured and updated independently" {
         \\    if (p[1] != 1) return 2;
         \\    p[1] ^= 1;
         \\    if (p[0] != 36893488147419103229 or p[1] != 0) return 3;
+        \\    p = @addWithOverflow(p[0], 4);
+        \\    if (p[0] != 1 or p[1] != 1) return 4;
         \\    return 42;
         \\}
         \\export fn start() u8 { return check(36893488147419103231); }

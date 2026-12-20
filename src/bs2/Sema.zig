@@ -60073,6 +60073,21 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         return;
     };
     if (s.locals.get(base_ref)) |dest| switch (dest) {
+        .mutable_overflow => |pair| {
+            var fields: [2]TupleField = undefined;
+            for (&fields, pair) |*field, slot| field.* = .{ .ty = (try integerTypeValue(slot.ty)).type_value };
+            // The RHS can read either lane. Snapshot both before writing either slot.
+            const source = try s.coerceTuple(&fields, try s.infer(store.rhs, 0, null));
+            for (pair, source.tuple.values) |slot, value| {
+                if (slot.ty.isWordPair()) {
+                    try s.storeIntegerSlot(.{ .ptr = slot.ptr, .ty = slot.ty }, value);
+                } else {
+                    const scalar, const ref = try s.localWord(value);
+                    _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = 0, .value = ref } } });
+                }
+            }
+            return;
+        },
         .union_value => |v| return s.replaceUnion(base_ref, v, try s.unionRhs(v.ty, store.rhs)),
         .union_slot => |slot| {
             if (!slot.writable) return error.TypeMismatch;
