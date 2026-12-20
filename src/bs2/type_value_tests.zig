@@ -11,6 +11,38 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tagged union payloads pass each outer specialization to a sibling factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("pair.zig");
+        \\export fn start() usize {
+        \\    var x: lib.Small = undefined;
+        \\    var y: lib.Large = undefined;
+        \\    _ = &x;
+        \\    _ = &y;
+        \\    const a: [2]u8 = @splat(0);
+        \\    const b: [8]u8 = @splat(0);
+        \\    const c: [@sizeOf(lib.Small)]u8 = a;
+        \\    const d: [@sizeOf(lib.Large)]u8 = b;
+        \\    return c.len + d.len;
+        \\}
+    ;
+    const pair =
+        \\fn Inner(comptime T: type) type { return struct { pub const Item = T; }; }
+        \\fn Outer(comptime T: type) type {
+        \\    return struct { const A = Inner(T); value: A.Item };
+        \\}
+        \\pub const Small = union(enum) { data: Outer(u8), none };
+        \\pub const Large = union(enum) { data: Outer(u32), none };
+    ;
+    const image = try s.compileFiles(&.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "pair.zig", .bytes = pair },
+    }, "start");
+    defer gpa.free(image);
+}
+
 test "imported tagged union sizes record factory payloads in the declaring file" {
     var s = Session.init(gpa);
     defer s.deinit();

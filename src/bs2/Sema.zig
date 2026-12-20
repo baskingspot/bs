@@ -6709,10 +6709,10 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
 }
 
 // A computed scalar alias needs its declaring scope for the call arguments.
-fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.TypeValue {
+fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, factory: ?*const Program.Factory, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.TypeValue {
     if (path.fields.len == 1) if (try namespace.siblingDecl(&file.program.zir, scope, path)) |index| {
         const alias = file.program.zir.getDeclaration(index);
-        if (try s.siblingFactoryScope(file, scope.?, null, alias, reached)) |e| {
+        if (try s.siblingFactoryScope(file, scope.?, factory, alias, reached)) |e| {
             const owner = e.factory_file.?;
             const zir = &owner.program.zir;
             const member = try names.findMember(zir, e.factory.?.scope, zir.typeDecls(e.owner), path.fields[0]) orelse return error.MissingMember;
@@ -22733,7 +22733,7 @@ pub const NamedParams = struct {
         var origin: Files.Origin = .empty;
         const member = s.files.memberType(s.arena, params.file, outer, path, &reached, &origin) catch |err| {
             if (err != error.ExpectedNamespace) return err;
-            const ty = try s.computedMemberType(params.file, outer, path, &reached, 0) orelse return err;
+            const ty = try s.computedMemberType(params.file, outer, scope.factory, path, &reached, 0) orelse return err;
             try s.visit(reached.items);
             return .{ .integer = try ty.integer() };
         };
@@ -57988,7 +57988,7 @@ const PointerLayout = struct {
             const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
                 if (err != error.ExpectedNamespace) return err;
                 if (path.fields.len == 0) return try importedFactoryField(s, file, scope, alias, field, reached) orelse err;
-                const computed = try s.computedMemberType(file, scope, path, reached, depth) orelse return err;
+                const computed = try s.computedMemberType(file, scope, factory, path, reached, depth) orelse return err;
                 const scalar = try computed.scalar();
                 if (field) |f| f.value = .{ .scalar = scalar };
                 return scalar.layout();
