@@ -5,6 +5,60 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "omitted else only contributes void on reachable paths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn pick(b: bool) u8 {\n    const x";
+    const tail = "; _ = x; return 7; } export fn start() u8 { return pick(true); }";
+    inline for (.{
+        .{ ": u16 = if (b) 9", "expected type 'u16', found 'void'", 0 },
+        .{ " = if (b) @as(u16, 9)", "incompatible types: 'u16' and 'void'", 1 },
+        .{ " = if (b) if (false) 2 else @as(u16, 4)", "incompatible types: 'u16' and 'void'", 1 },
+        .{ " = inline for (0..3) |_| { if (b) break @as(u16, 9); }", "incompatible types: 'u16' and 'void'", 0 },
+    }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ case[0] ++ tail, "start"));
+        const d = s.diagnostic orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(case[1], d.reason.lowering);
+        try testing.expectEqual(case[2], d.notes.len);
+        if (d.notes.len != 0) try testing.expectEqualStrings("type 'u16' here", d.notes[0].message);
+    }
+    try tests.checkSource(&s, head ++ " = if (b) {}" ++ tail, "start", 7);
+    try tests.checkSource(&s, head ++ " = if (b) null; return if (x == null) 1 else 3; } export fn start() u8 { return pick(true) + pick(false); }", "start", 4);
+    try tests.checkSource(&s, head ++ " = inline for (0..2) |_| { if (b) break @as(u8, 9); break @as(u8, 3); }; return x; } export fn start() u8 { return pick(true) + pick(false); }", "start", 12);
+    try tests.checkSource(&s, "export fn start() u8 { const x: u8 = if (true) 9; return x; }", "start", 9);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime var i: u8 = 0;
+        \\    const x = inline while (i < 3) : (i += 1) {
+        \\        if (i == 2) break @as(u8, 11);
+        \\    };
+        \\    return x;
+        \\}
+    , "start", 11);
+}
+
+test "inline iteration keeps imported runtime predicates separate from exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const predicate: Session.Source = .{ .path = "match.zig", .bytes =
+        \\pub fn starts(name: []const u8, key: u8) bool { return name[0] == key; }
+    };
+    const head =
+        \\const match = @import("match.zig");
+        \\const E = enum { red, green };
+        \\fn pick(key: u8) u8 {
+        \\    const found = inline for (@typeInfo(E).@"enum".field_names) |name| {
+        \\        if (match.starts(name, key)) break name;
+        \\    }
+    ;
+    const tail = "; return found[0]; } export fn start() u8 { return pick('g') + pick('x'); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = head ++ tail }, predicate }, "start"));
+    const d = s.diagnostic orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("incompatible types: '[:0]const u8' and 'void'", d.reason.lowering);
+    try testing.expectEqual(0, d.notes.len);
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ " else @as([:0]const u8, \"none\")" ++ tail }, predicate }, "start", 'g' + 'n');
+}
+
 test "ignored statement results retain the expression and both discard notes across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

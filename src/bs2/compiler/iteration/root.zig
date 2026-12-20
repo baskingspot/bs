@@ -204,7 +204,8 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
         buf[0] = expr;
         break :blk buf[0..1];
     };
-    const tail = try terminalExit(tree, zir, statements, body, loop, step, syntax.ast.else_expr != .none);
+    // A terminal inline break can supply the only value, without an else.
+    const tail = try terminalExit(tree, zir, statements, body, loop, step, unroll or syntax.ast.else_expr != .none);
     return .{
         .continue_block = step,
         .ends_break = tail.ends_break,
@@ -277,6 +278,33 @@ pub fn voidPeer(tree: Ast, zir: Zir, baseline: Node, action: Inst.Index) ?struct
         if (cond.condition == .bool_true) return null;
     } else return null;
     return .{ .loop = node, .operand = (br.operand_src_node.unwrap() orelse return null).toAbsolute(baseline) };
+}
+
+/// A missing arm may store void into the initializer's result pointer
+/// instead of returning an as_node operand to the conditional.
+pub fn missingResult(zir: Zir, branch: Branch, target: Inst.Index) ?Inst.Index {
+    const z: Reader = .{ .zir = zir };
+    const no = branch.no;
+    if (no.len == 2 and z.tag(no[0]) == .store_node and z.voidBreak(no[1], target) and voidDestination(zir, no[0]) != null) return no[0];
+    return z.voidCast(no, target);
+}
+
+pub fn voidDestination(zir: Zir, inst: Inst.Index) ?Inst.Ref {
+    const z: Reader = .{ .zir = zir };
+    switch (z.tag(inst)) {
+        .store_node => {
+            const store = z.bin(inst);
+            if (store.rhs != .void_value) return null;
+            const ptr = store.lhs.toIndex() orelse return null;
+            if (z.tag(ptr) != .alloc_mut and z.tag(ptr) != .alloc) return null;
+            return z.data(ptr).un_node.operand;
+        },
+        .as_node => {
+            const as = zir.extraData(Inst.As, z.data(inst).pl_node.payload_index).data;
+            return if (as.operand == .void_value) as.dest_type else null;
+        },
+        else => return null,
+    }
 }
 
 /// AstGen emits an explicit coercion even when a bare break carries no
@@ -961,8 +989,7 @@ const Reader = struct {
                 if (live.len != 1 or !z.voidBreak(live[0], i)) return null;
             },
             .as_node => {
-                const as = z.zir.extraData(Inst.As, z.data(i).pl_node.payload_index).data;
-                if (as.operand != .void_value) return null;
+                if (voidDestination(z.zir, i) == null) return null;
                 cast = i;
             },
             .@"break" => return if (z.breakTarget(i) == target) cast else null,
@@ -1046,6 +1073,20 @@ test "a while guard controls only the checked inline step" {
     try testing.expect(runtimeTest(f.zir, check.condition));
     try testing.expect(!runtimeTest(f.zir, .bool_true));
     try testing.expect(whileContinue(f.zir, loop, baseline, loop) == null);
+}
+
+test "only a void cast or store to this conditional supplies a missing result" {
+    inline for (.{ "const x: u16 = if (b) 3; _ = x;", "var x: u16 = if (b) 3; _ = &x;", "const x = if (b) 3; _ = x;", "const x: u16 = if (b) 3 else 7; _ = x;" }, 0..) |stmt, n| {
+        var f = try Fixture.init("fn run(b: bool) void { " ++ stmt ++ " }");
+        defer f.deinit();
+        const tags = f.zir.instructions.items(.tag);
+        const block: Inst.Index = @fromBackingInt(@intCast(std.mem.findScalar(Inst.Tag, tags, .block).?));
+        const cond = try Branch.read(f.zir, block);
+        const result = missingResult(f.zir, cond, block);
+        try testing.expectEqual(n < 2, result != null);
+        if (result) |inst| try testing.expect(voidDestination(f.zir, inst) != null);
+        try testing.expect(missingResult(f.zir, cond, .main_struct_inst) == null);
+    }
 }
 
 test "a captured break must target this value block" {

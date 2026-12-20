@@ -57184,6 +57184,11 @@ const LoopValue = struct {
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
+        if (local == .void_value) {
+            if ((v.ty != null and v.ty.? != .void_value) or v.literals.items.len != 0) return error.TypeMismatch;
+            v.ty = .void_value;
+            return s.coerce(.{ .literal = 0 }, byte);
+        }
         // The loop carries one word. Keep a snapshot of both halves until
         // the exhaustion handler has ruled out the empty seed.
         if (local == .wide and v.allow_descriptor and v.outer == null) {
@@ -57404,20 +57409,47 @@ const LoopValue = struct {
 fn checkVoidResult(s: *Sema, target: Inst.Index, stmt: Ast.Node.Index) !void {
     const p = &s.file.program;
     const decl = p.tree.fullVarDecl(stmt) orelse return;
-    if (decl.ast.type_node == .none or ungroup(p.tree, decl.ast.init_node.unwrap() orelse return) != p.data(target).pl_node.src_node.toAbsolute(s.baseline)) return;
+    const node = p.data(target).pl_node.src_node.toAbsolute(s.baseline);
+    if (decl.ast.type_node == .none or ungroup(p.tree, decl.ast.init_node.unwrap() orelse return) != node) return;
+    if (p.tree.nodeTag(node) == .if_simple) {
+        // A result-pointer initializer can require a layout before lowering
+        // either arm. Check a known missing store before asking for it.
+        const cond = iteration.Branch.read(p.zir, target) catch return;
+        const store = iteration.missingResult(p.zir, cond, target) orelse return;
+        if (p.tag(store) == .as_node) {
+            const dest = try p.typeOperand(iteration.voidDestination(p.zir, store) orelse return);
+            if (namespace.structIndex(&p.zir, dest) == null) return;
+        }
+        if (cond.condition != .bool_false and !iteration.runtimeTest(p.zir, cond.condition)) {
+            const test_value = s.locals.get(cond.condition) orelse return;
+            if (test_value != .boolean or s.evaluation.depth != 0 or s.values.items[test_value.boolean].kind == .constant) return;
+        }
+        return s.checkVoidCast(store);
+    }
     const cast = iteration.voidResult(p.zir, target) orelse return;
+    try s.checkVoidCast(cast);
+}
+
+fn checkVoidCast(s: *Sema, cast: Inst.Index) !void {
+    const p = &s.file.program;
+    const dest = try p.typeOperand(iteration.voidDestination(p.zir, cast) orelse return);
     const data = p.data(cast).pl_node;
-    const dest = p.zir.extraData(Inst.As, data.payload_index).data.dest_type;
     const ty = p.typeValue(dest);
-    _ = ty.integer() catch return;
-    const name = try s.typeSpelling(ty);
+    const owner = namespace.structIndex(&p.zir, dest);
+    const name = if (owner) |o| try s.containerName(s.file, o) else blk: {
+        const scalar = ty.scalar() catch return;
+        if (scalar == .void_value or (scalar == .optional and scalar.optional == .void_value)) return;
+        break :blk try s.typeSpelling(ty);
+    };
     s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found 'void'", .{name}) });
+    if (owner) |o| try s.containerNote(s.file, o);
     return error.TypeMismatch;
 }
 
 fn loopValue(s: *Sema, block: Inst.Index, initial: LoopValue) !Local {
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var value = initial;
+    if (s.file.program.tag(block) == .block_inline) value.allow_descriptor = true;
     if (try s.lowerLoop(node, block, s.body_result orelse .plain_void, .{ .value = &value })) return error.UnsupportedExpression;
     if (value.union_slot) |source| {
         var slot = source.*;
@@ -59324,7 +59356,22 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             try loop.terminate(s, if (updates.exhaustion.len == 0) null else updates.exhaustion[updates.exhaustion.len - 1], result);
             return false;
         }
-        v.ref = try v.arm(s, updates.fallback orelse return error.UnsupportedExpression);
+        // Only an expansion that reaches the limit has an exhaustion peer.
+        if (updates.fallback == null and loop.pending.items.len != 0 and (v.ty == null or v.ty.? != .void_value)) {
+            const name = if (v.slice) |cursor|
+                try s.sliceValueName(.{ .cursor = cursor }) orelse return error.UnsupportedExpression
+            else if (v.wide) |wide|
+                try s.typeSpelling(.{ .layout_int = wide })
+            else if (v.enumeration) |e|
+                try s.switchEnumName(e)
+            else if (v.ty) |ty|
+                try s.typeSpelling(try scalarTypeValue(ty))
+            else
+                "comptime_int";
+            const node = s.file.program.data(updates.block).pl_node.src_node.toAbsolute(s.baseline);
+            return s.missingPeer(node, null, name);
+        }
+        v.ref = try v.arm(s, updates.fallback orelse .void_value);
     } else if (range != null and updates.exhaustion.len != 0) {
         const last = updates.exhaustion[updates.exhaustion.len - 1];
         const handler = range.?.handler.?;
@@ -59520,10 +59567,25 @@ fn voidBreakOperand(s: *Sema, action: Inst.Index) !void {
     };
     const value = try s.infer(operand, 0, null);
     if (value == .void_value) return;
-    const name = try s.typeSpelling(try s.projectionOperand(operand, value) orelse return error.TypeMismatch);
+    return s.missingPeer(peer.loop, peer.operand, try s.voidPeerName(operand, value));
+}
+
+fn voidPeerName(s: *Sema, ref: Inst.Ref, value: Local) ![]const u8 {
+    if (try s.projectionOperand(ref, value)) |ty| return s.typeSpelling(ty);
+    if (value == .enum_value) return s.switchEnumName(value.enum_value.ty);
+    if (value == .record and value.record.borrow == .none) {
+        const owner = s.recordOwner(value.record.ty) orelse return error.UnsupportedExpression;
+        return s.recordName(owner, value.record.ty);
+    }
+    if (value == .optional) return s.typeSpelling(.{ .optional = value.optional.ty });
+    return s.operandSpelling(value);
+}
+
+fn missingPeer(s: *Sema, node: Ast.Node.Index, operand: ?Ast.Node.Index, name: []const u8) anyerror {
+    const p = &s.file.program;
     const scratch = s.evaluation.scratch;
-    s.report(s.file, p.tree.nodeToSpan(peer.loop), .{ .lowering = try scratch.print("incompatible types: '{s}' and 'void'", .{name}) });
-    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(peer.operand), try scratch.print("type '{s}' here", .{name}));
+    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try scratch.print("incompatible types: '{s}' and 'void'", .{name}) });
+    if (operand) |site| try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(site), try scratch.print("type '{s}' here", .{name}));
     return error.TypeMismatch;
 }
 
@@ -88477,6 +88539,9 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
             if (flow.no == .exit) try s.valueExit(i, node, edge, cond.no, false, depth);
             if (arm == .yes) try value_branch.bindSuccess(s);
             const selected = if (arm == .yes) try p.result(cond.yes) else try value_branch.fallback(p, cond.no);
+            if (arm == .no and p.tree.nodeTag(node) == .if_simple) {
+                if (selected.toIndex()) |cast| try s.checkVoidCast(cast);
+            }
             if (edge == .known) {
                 if (namespace.structIndex(&p.zir, selected)) |owner| {
                     try s.checkLocal(owner);
@@ -88549,6 +88614,28 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
     const unused = if (attempt) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
     try first_arm.bind(s);
     var first = try s.conditionalOperand(first_arm.ref, depth + 1, arg_type, slice);
+    if (first_arm.success != null and p.tag(i) == .block) {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        if (p.tree.nodeTag(node) == .if_simple) {
+            if (second.ref.toIndex()) |cast| try s.checkVoidCast(cast);
+        }
+        const needs_peer = switch (first) {
+            .void_value, .error_literal, .captured_error, .fallible => false,
+            .optional => |opt| opt.ty != .void_value,
+            else => true,
+        };
+        if (second.ref == .void_value and needs_peer) if (p.tree.fullIf(node)) |conditional| {
+            const name = try s.voidPeerName(first_arm.ref, first);
+            const then_expr = conditional.ast.then_expr;
+            const fallback = conditional.ast.else_expr.unwrap() orelse return s.missingPeer(node, then_expr, name);
+            try s.incompatiblePeers(node, .{ then_expr, fallback }, .{ name, "void" });
+            return error.TypeMismatch;
+        };
+    }
+    if (first == .void_value) {
+        if (second.ref == .null_value) first = .typed(.{ .optional = .void_value }, try s.optionalOperand(.void_value, first));
+        if (second.ref == .undef) second.ref = .void_value;
+    }
     // A block can change an outer binding as well as supply the condition's
     // value. Its definitions do not dominate the other arm or the join.
     if (scoped and first == .boolean and second.ref != .null_value and second.ref != .undef) {
@@ -88711,7 +88798,15 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const operand = s.blocks.items[split].exit.branch.lhs;
         const yes = try s.endArm(operand);
         try second.beginElse(s, split);
-        if (try s.conditionalOperand(else_ref, depth + 1, arg_type, slice) != .void_value) return error.TypeMismatch;
+        const other = try s.conditionalOperand(else_ref, depth + 1, arg_type, slice);
+        if (other != .void_value) {
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            if (p.tree.fullIf(node)) |conditional| if (conditional.ast.else_expr.unwrap()) |fallback| {
+                const name = try s.voidPeerName(else_ref, other);
+                try s.incompatiblePeers(node, .{ conditional.ast.then_expr, fallback }, .{ "void", name });
+            };
+            return error.TypeMismatch;
+        }
         _ = try s.merge(split, yes, try s.endArm(operand), s.values.items[operand].width);
         return .void_value;
     }

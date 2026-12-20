@@ -12131,11 +12131,12 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
         } else if (unroll and !produces_value) return error.UnsupportedBody else exhaustion = cond.no;
     } else {
         if (poll != null or try p.exitTarget(exit, exit_tag) != i) return error.UnsupportedBody;
-        // With an explicit result type AstGen can coerce even the implicit
-        // void on this unreachable edge. Only the breaks supply values.
-        if (produces_value) {
-            if (cond.condition != .bool_true) return error.UnsupportedBody;
-        } else if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
+        // A constant true poll never runs the implicit coercion. For an
+        // inline poll, expansion decides whether exhaustion supplies void.
+        if (!produces_value or cond.condition != .bool_true) {
+            if (produces_value and !unroll) return error.UnsupportedBody;
+            if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
+        }
     }
     // The continue expression appears before the body in source order,
     // but its instructions follow the body block on the true edge.
