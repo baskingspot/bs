@@ -3096,6 +3096,28 @@ test "generic result storage lends a reflected field to an indirect writer" {
     }
 }
 
+test "an erased writer calls a void callback without writing to its result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var count: u8 = 0;
+        \\fn work() void { count += 1; }
+        \\fn run(f: anytype) u8 {
+        \\    const Result = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\    const C = struct {
+        \\        fn invoke(out: *anyopaque) void {
+        \\            const ptr: *Result = @ptrCast(@alignCast(out));
+        \\            ptr.* = f();
+        \\        }
+        \\    };
+        \\    var word: u8 = 41;
+        \\    C.invoke(&word);
+        \\    return word + count;
+        \\}
+        \\export fn start() u8 { return run(work); }
+    , "start", 42);
+}
+
 test "an erased writer stores the reflected void error result" {
     const source =
         \\fn run(f: anytype) u16 {

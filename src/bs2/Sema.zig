@@ -76150,6 +76150,12 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         const child = (try p.typeOperand(ptr.elem)).toIndex() orelse break :captured;
         const slot = Program.generic.captureSlot(p.zir, child) orelse break :captured;
         const arg = try factory.capture(p, slot);
+        if (arg == .type_arg and arg.type_arg.is(.void_type)) return .{ .field_address = .{
+            .elem = .{ .scalar = .void_value },
+            .ptr = ctx.ptr,
+            .local = ctx.local,
+            .writable = ptr.passing == .writable,
+        } };
         if (arg == .inferred_error_void or arg == .explicit_error_void) {
             try s.requireAlignment(ctx.ptr, Program.ErrorSet.layout.alignment);
             return .{ .error_void_address = .{
