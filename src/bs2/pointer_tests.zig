@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a computed array field on a recursive pointer lends its records to a writable slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { value: u16 };
+        \\const Node = struct { next: ?*Node, left_buf: [2]Row, right_buf: [3]Row };
+        \\fn fill(rows: []Row) error{Short}!void {
+        \\    if (rows.len < 3) return error.Short;
+        \\    rows[2].value = 42;
+        \\}
+        \\fn update(p: *Node, comptime side: []const u8) error{Small}!void {
+        \\    fill(&@field(p, side ++ "_buf")) catch return error.Small;
+        \\}
+        \\export fn start() u16 {
+        \\    var n: Node = undefined;
+        \\    update(&n, "right") catch return 1;
+        \\    update(&n, "left") catch return n.right_buf[2].value;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "discarded addresses check child reads and writes without loading the slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

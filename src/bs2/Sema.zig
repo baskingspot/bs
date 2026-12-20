@@ -33032,24 +33032,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         .pointer_local = ptr.local,
                     } };
                 };
-                if (f.value == .array and p.tag(inst) == .field_ptr and ptr.alignment == null and !f.field.underaligned) {
-                    if (ptr.optional) return error.TypeMismatch;
-                    const a = f.value.array;
-                    return .{ .sequence = .{
-                        .elem = a.elem,
-                        .array = true,
-                        .sentinel = a.sentinel,
-                        .ptr = try s.fieldPtr(ptr.ptr, f.offset),
-                        .len = try s.coerce(.{ .literal = a.len }, usize_type),
-                        .alignment = f.field.array_alignment,
-                        .writer = if (ptr.writable) base else .none,
-                        .local_storage = ptr.local,
-                    } };
-                }
-                if (f.value == .array_storage and p.tag(inst) == .field_ptr and ptr.alignment == null) {
-                    if (ptr.optional) return error.TypeMismatch;
-                    return f.field.namedArrayField(s, f.owner, ptr.ptr, f.offset, ptr.local, if (ptr.writable) base else .none);
-                }
+                if (p.tag(inst) == .field_ptr) if (try f.arrayAddress(s, ptr, base)) |array| return array;
                 if (f.value == .many) {
                     if (ptr.optional) return error.TypeMismatch;
                     if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
@@ -54066,6 +54049,25 @@ const PointerField = struct {
     file: *const Files.File,
     enumeration: ?*const Enum,
     field: *const PointerLayout.Field,
+
+    fn arrayAddress(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
+        if (ptr.alignment != null or (f.value != .array_storage and f.value != .array)) return null;
+        if (f.value == .array and f.field.underaligned) return null;
+        if (ptr.optional) return error.TypeMismatch;
+        const writer = if (ptr.writable) ref else Inst.Ref.none;
+        if (f.value == .array_storage) return f.field.namedArrayField(s, f.owner, ptr.ptr, f.offset, ptr.local, writer);
+        const a = f.value.array;
+        return .{ .sequence = .{
+            .elem = a.elem,
+            .array = true,
+            .sentinel = a.sentinel,
+            .ptr = try s.fieldPtr(ptr.ptr, f.offset),
+            .len = try s.coerce(.{ .literal = a.len }, usize_type),
+            .alignment = f.field.array_alignment,
+            .writer = writer,
+            .local_storage = ptr.local,
+        } };
+    }
 
     fn packedAddress(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !Local {
         if (ptr.alignment != null or f.field.underaligned or ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
@@ -84035,6 +84037,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.typeDiagnostic(node, "type '*{s}{s}' does not support field access", .{ if (ptr.writable) "" else "const ", child }, &.{});
         }
         const f = try s.pointerField(ptr.identity, name);
+        if (s.file.program.tag(i) == .field_ptr_named) if (try f.arrayAddress(s, ptr, i.toRef())) |array| return array;
         if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
