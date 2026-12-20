@@ -3735,7 +3735,7 @@ pub fn recordGlobal(p: *const Program, record: *const Record, init: []const Inst
     return .{ .ty = .{ .record = record }, .storage = .direct, .operand = value.operand, .owner = owner, .alignment = null, .read_only = read_only, .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
 }
 
-fn fileType(p: *const Program, ty: Inst.Ref) !bool {
+pub fn fileType(p: *const Program, ty: Inst.Ref) !bool {
     if (names.isThis(&p.zir, ty)) return true;
     return p.thisAliasDecl(p.decls.get(try p.declName(ty)) orelse return false);
 }

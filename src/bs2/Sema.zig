@@ -76265,10 +76265,60 @@ fn borrowedAddress(s: *Sema, obj: Local, elem: Program.Element, writable: bool, 
     return .{ .ptr = r.ptr, .base = r.writer, .local = r.local_projection or r.borrows_local };
 }
 
+// A file record can publish a pointer to a private singleton. The declaration
+// supplies access, but the relocation must name the original storage.
+fn singletonAddress(s: *Sema, elem: Program.Element, name: []const u8, writable: bool, alignment: ?std.mem.Alignment) !RecordAddress {
+    const file = switch (elem) {
+        .record => |r| if (r.inst == .main_struct_inst) s.files.by_path.get(r.file).? else return error.TypeMismatch,
+        .incomplete => |id| blk: {
+            const ns = s.incomplete_types.get(id orelse return error.TypeMismatch) orelse return error.TypeMismatch;
+            if (ns.container != .main_struct_inst) return error.TypeMismatch;
+            break :blk s.files.by_path.values()[ns.file];
+        },
+        else => return error.TypeMismatch,
+    };
+    const p = &file.program;
+    const decl = p.decls.get(name) orelse return error.MissingMember;
+    if (file != s.file and !decl.is_pub) return error.PrivateFunction;
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+    const ty = decl.type_body orelse return error.TypeMismatch;
+    if (ty.len != 3 or try p.result(ty) != ty[1].toRef()) return error.TypeMismatch;
+    const ptr = try pointer.decode(&p.zir, ty[1].toRef()) orelse return error.TypeMismatch;
+    if (ptr.elem != ty[0].toRef() or !try p.fileType(ptr.elem)) return error.TypeMismatch;
+    if (ptr.passing != .writable and ptr.passing != .read_only) return error.TypeMismatch;
+    if (writable and ptr.passing != .writable) return error.TypeMismatch;
+
+    const body = decl.value_body orelse return error.TypeMismatch;
+    if (body.len == 3 and p.tag(body[1]) == .extended and try p.result(body) == body[1].toRef()) {
+        const ext = p.data(body[1]).extended;
+        if (ext.opcode != .ptr_cast_no_dest or ext.small != @as(u5, @bitCast(Inst.FullPtrCastFlags{ .const_cast = true }))) return error.TypeMismatch;
+        if (p.zir.extraData(Inst.UnNode, ext.operand).data.operand != body[0].toRef()) return error.TypeMismatch;
+    } else if (ptr.passing != .read_only or body.len != 2 or try p.result(body) != body[0].toRef()) return error.TypeMismatch;
+    if (p.tag(body[0]) != .decl_ref) return error.TypeMismatch;
+    const target = try p.declName(body[0].toRef());
+    const index = p.decls.getIndex(target) orelse return error.MissingMember;
+    const init_body = try p.fileInitializer(index);
+    const storage = file.declaration(index);
+    if (storage.decl.align_body != null or storage.decl.is_threadlocal) return error.UnsupportedSignature;
+    var walk: ScalarWalk = .{};
+    const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = storage.decl.src_node, .owner = &storage } };
+    const record = try query.globalRecord(.main_struct_inst, null);
+    if (record.layout.size == 0) return error.UnsupportedSignature;
+    try checkAlignment(.{ .record = record }, null, alignment);
+    const global = try p.recordGlobal(record, init_body, null, null, true, query);
+    try s.visit(walk.reached.items);
+    var binding = s.inlineData(.{ .global = global });
+    binding.decl = storage;
+    binding.dependency.target = .decl(target);
+    return .{ .ptr = try s.dataAddress(binding) };
+}
+
 fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, optional: bool, alignment: ?std.mem.Alignment, depth: u32) !RecordAddress {
     if (optional and arg == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(address) == .decl_literal) return s.singletonAddress(elem, try literalName(p, arg), writable, alignment);
     if (!writable and elem == .incomplete and elem.incomplete != null and p.tag(address) == .field_ptr_named) {
         const field = try p.namedField(address);
         const obj = try s.localAt(field.object, depth + 1) orelse return error.TypeMismatch;

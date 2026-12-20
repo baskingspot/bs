@@ -17400,6 +17400,36 @@ test "passing a returned record pointer preserves access and evaluates the call 
     try tests.checkSource(&s, head ++ body, "start", 437);
 }
 
+test "a returned pointer literal selects a file record's static instance" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("R.zig");
+        \\fn get() *R { return .ending; }
+        \\export fn start() usize { return get().n; }
+        },
+        .{ .path = "R.zig", .bytes = undefined },
+    };
+    const head =
+        \\const Self = @This();
+        \\n: usize,
+        \\pub const ending: *Self = @constCast(&instance);
+        \\const instance: Self = .{ .n =
+    ;
+    files[1].bytes = head ++ "42 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "17 };";
+    try tests.checkFiles(&s, &files, "start", 17);
+    const base = "const Self = @This(); n: usize, const instance: Self = .{ .n = 42 }; ";
+    files[1].bytes = base ++ "pub const ending: *const Self = &instance;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = base ++ "pub const ending: *Self = &instance;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = base ++ "const ending: *Self = @constCast(&instance);";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "a recursive pointer parameter supplies the namespace of a declaration literal call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
