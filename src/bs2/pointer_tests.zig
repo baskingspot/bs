@@ -451,6 +451,46 @@ test "pointer captures update both words of wide array elements" {
     , "start", 0);
 }
 
+test "const pointer diagnostics distinguish a borrowed slot, contextual literals and a C fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\comptime { const a: [][]const u8 = &.{"x"}; _ = a; }
+        \\const R = struct { n: u8 };
+        \\comptime { const r: *R = &.{ .n = 1 }; _ = r; }
+        \\fn take(p: *[]const u8) void { _ = p; }
+        \\export fn a1() void { const s: []const u8 = "x"; take(&s); }
+        \\export fn a2(p: [*c]u8) void { var q: [*c]u8 = p; q = q orelse "abc"; }
+    ));
+    const messages = [_][]const u8{
+        "expected type '[][]const u8', found '*const [1][]const u8'",
+        "expected type '*obj.R', found '*const obj.R'",
+        "expected type '*[]const u8', found '*const []const u8'",
+        "expected type '[*c]u8', found '*const [3:0]u8'",
+    };
+    for (messages, 0..) |message, i| {
+        const d = s.diagnosticAt(i) orelse return error.MissingDiagnostic;
+        try testing.expectEqualStrings(message, d.reason.lowering);
+        try testing.expectEqualStrings("cast discards const qualifier", d.notes[0].message);
+    }
+    try testing.expectEqualStrings("parameter type declared here", s.diagnosticAt(2).?.notes[1].message);
+}
+
+test "a const C pointer result accepts an array fallback on the null edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: [*c]const u8) u8 {
+        \\    var q: [*c]const u8 = p;
+        \\    q = q orelse "!";
+        \\    return q[0];
+        \\}
+        \\export fn start() u8 { return read(null) + read("\x09"); }
+    , "start", 42);
+}
+
 test "array pointer diagnostics preserve child notes and check exports after comptime failures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

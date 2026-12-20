@@ -28160,7 +28160,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 };
                 return s.sliceConversion(i, cast.operand, dst, depth + 1);
             }
-            if (try s.referenceLiteral(cast.dest_type, cast.operand, depth)) |value| return value;
+            if (try s.referenceLiteral(i, cast.dest_type, cast.operand, depth)) |value| return value;
             if (cast.operand.toIndex()) |op| if (try aggregate.referenceOperands(&p.zir, op)) |items| {
                 if (try types.singlePointer(cast.dest_type, depth)) |one| if (try s.tupleType(one.child)) |fields| {
                     if (one.writable or one.is_volatile or one.alignment != null) return error.TypeMismatch;
@@ -35395,6 +35395,12 @@ fn optionalCastFailure(s: *Sema, cast: Inst.As, opt: OptionalSingle) anyerror {
 
 fn conversionType(s: *Sema, elem: Program.Element, facts: pointer_type.Peers.Peer) !Conversion.Type {
     if (facts.kind == .array and facts.len == null) return error.UnsupportedSignature;
+    if (elem == .slice) {
+        const slice = elem.slice.sequenceType();
+        var child = try s.conversionType(slice.elem, viewFacts(slice, null));
+        child.ptr.optional = elem.slice.optional;
+        return .{ .ptr = facts, .elem = try child.name(s.arena), .natural = elem.layout().alignment, .child_allows_zero = elem.slice.optional };
+    }
     if (elem == .row) {
         const row = elem.row;
         const child = try s.conversionType(row.element(), .{ .kind = .array, .writable = false, .len = row.len(), .sentinel = row.sentinel });
@@ -71083,13 +71089,24 @@ fn initialPayload(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, owner: ?Inst.Index,
     }
 }
 
-fn referenceLiteral(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, depth: u32) anyerror!?Local {
+fn referenceLiteral(s: *Sema, site: Inst.Index, ty: Inst.Ref, operand: Inst.Ref, depth: u32) anyerror!?Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (literalAddressIndex(p, operand)) |initializer| {
         if (try s.wrappedReference(try p.typeOperand(ty), operand, depth)) |value| return value;
         const dest = try s.addressType(ty) orelse return error.TypeMismatch;
-        if (dest.writable or dest.elem != .record) return error.TypeMismatch;
+        if (dest.elem != .record) return error.TypeMismatch;
+        if (dest.writable) {
+            if (p.tag(initializer) != .struct_init_ref) return error.TypeMismatch;
+            const owner = s.recordOwner(dest.elem.record) orelse return error.TypeMismatch;
+            const name = s.recordName(owner, dest.elem.record) catch |err| return mismatchFallback(err);
+            const node = p.data(site).pl_node.src_node.toAbsolute(s.baseline);
+            const from: Conversion.Type = .{ .ptr = .{ .kind = .single, .writable = false }, .elem = name, .natural = dest.elem.layout().alignment };
+            var to = from;
+            to.ptr.writable = true;
+            to.ptr.alignment = dest.alignment;
+            return s.explainPointer(node, .{ .from = from, .to = to }, null, error.TypeMismatch);
+        }
         const address = try s.literalAddress(initializer, dest.elem.record, depth);
         return address;
     }
@@ -71100,7 +71117,7 @@ fn referenceLiteral(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, depth: u32) anyer
     if (tag != .ref and tag != .struct_init_ref) return null;
     const dest = try pointer.decode(&p.zir, ty) orelse return null;
     if (dest.passing != .read_only) return null;
-    const value = try s.referenceLiteral(dest.elem, inner, depth + 1) orelse return null;
+    const value = try s.referenceLiteral(site, dest.elem, inner, depth + 1) orelse return null;
     const payload = try s.arena.create(Local);
     payload.* = value;
     return .{ .constant_pointer = payload };
@@ -73531,7 +73548,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return err;
     }) |result| return result;
     if (s.prepareCall(i, depth, call_context, &args, &storage, &resolved) catch |err| {
-        if ((err == error.TypeMismatch or err == error.UnsupportedSignature) and try PointerMismatch.call(s, i)) return error.TypeMismatch;
+        if ((err == error.TypeMismatch or err == error.UnsupportedSignature or err == error.ExpectedName) and try PointerMismatch.call(s, i)) return error.TypeMismatch;
         return err;
     }) |result| return result;
     const pending = &storage.pending;
@@ -78985,6 +79002,14 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if (PointerCast.read(p, arg)) |cast| return cast.contextual(s, arg, target, depth);
     if (passing.isC()) {
         if (elem != .record and elem != .row and elem != .address and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedSignature;
+        // A typed orelse coerces both arms before joining. Without the
+        // result type a C pointer and an array pointer have no common peer.
+        if (arg.toIndex()) |i| if (p.tag(i) == .block and try s.findLocal(arg) == null and p.tree.nodeTag(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) == .@"orelse") {
+            if (depth >= 64) return error.ExpressionTooDeep;
+            const result = try s.conditionalValue(i, depth, null, target);
+            if (result != .slice_ptr) return error.TypeMismatch;
+            return result;
+        };
     }
     const integer = if (passing.isC()) try s.cInteger(arg, depth) else null;
     if (integer == null) if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int) {
@@ -88213,6 +88238,7 @@ fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scal
         }
     }
     const target = slice orelse return s.infer(if (scalar == null) s.armOperand(ref) else s.file.program.splatOperand(ref), depth, scalar);
+    if (target.passing.isC()) return s.manyArgument(s.armOperand(ref), target, depth);
     return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target, depth) };
 }
 
@@ -89327,7 +89353,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const a = try pointers.arm(s, arm_value);
         const yes = try s.endArm(a.ptr);
         try second.beginElse(s, split);
-        var other = try s.conditionalOperand(else_ref, depth + 1, null, slice);
+        var other = s.conditionalOperand(else_ref, depth + 1, null, slice) catch |err| {
+            if (slice) |target| if (target.passing.isC()) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (p.tree.nodeTag(node) == .@"orelse") return s.viewFailureAt(p.tree.nodeData(node).node_and_node[1], s.armOperand(else_ref), target, null, err);
+            };
+            return err;
+        };
         if (other == .slice_success) {
             const success = other.slice_success;
             success_set = if (success_set) |prev| try s.peerSet(&.{ prev, success.set }) else success.set;

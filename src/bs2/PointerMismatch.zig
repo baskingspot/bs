@@ -130,6 +130,8 @@ fn mismatch(s: *Sema, node: Ast.Node.Index, dest: Inst.Ref, arg: Inst.Ref) !bool
         break :blk message;
     } else blk: {
         if (to.inner) |inner| {
+            // A const slot cannot be written even if its stored type is identical.
+            if (c.issue(null) == .constant) break :blk try c.explain(arena, null) orelse return false;
             const nested: Conversion = .{ .from = from.inner orelse return false, .to = inner };
             switch (nested.stored(c.to.ptr.writable) orelse return false) {
                 .nullable, .representation => {},
