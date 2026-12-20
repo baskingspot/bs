@@ -1877,6 +1877,18 @@ const Snapshot = struct {
         return found;
     }
 
+    fn joinedThread(s: *const Snapshot, u: *const Unit, frame: call_borrow.Frame.Summary, frames: []const call_borrow.Frame.Summary) bool {
+        const proof = u.retention.joined orelse return false;
+        if (frame.unknown or frame.loan_escapes or frame.guarded_escape or frame.escape_destination != proof.packet) return false;
+        const clone = u.relocations[proof.clone];
+        const join = u.relocations[proof.join];
+        const entry = u.relocations[proof.entry];
+        if (clone.kind != .call or !std.mem.eql(u8, clone.target, "std:os/linux.zig:clone") or
+            join.kind != .call or !std.mem.eql(u8, join.target, "std:Thread.zig:join") or entry.kind != .code_address) return false;
+        const target = s.units.getIndex(entry.target) orelse return false;
+        return frames[target].consumesPacket();
+    }
+
     // Recheck the resolved graph, including reused callers. A body edit
     // can turn a consumer into a setter without changing its signature.
     fn checkRetention(s: *Snapshot, session: *Session, scratch: Allocator, queue: *const Queue) !void {
@@ -1899,7 +1911,7 @@ const Snapshot = struct {
                 if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
-                const closed = if (u.retention.check_frame != null) frame.containsLoans() else !frame.unknown and !frame.loan_escapes;
+                const closed = if (u.retention.check_frame != null) frame.containsLoans() or s.joinedThread(u, frame, frames.?) else !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts).intersectWith(lent);
                 if (!closed or published.count() != 0) {

@@ -2126,6 +2126,7 @@ pub const Retention = struct {
     hidden_result: ?u8,
     linux_body: linux_calls.Body,
     require_wait: ?linux_calls.Requirement,
+    joined: ?linux_calls.Joined = null,
     outputs: []const call_borrow.Output = &.{},
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
@@ -2535,6 +2536,7 @@ runtime_loop: ?struct { node: Ast.Node.Index, depth: u32 } = null,
 in_loop: bool,
 loop_address: ?struct { block: usize, cast: Failure } = null,
 status_read: ?linux_calls.Read,
+spawn_loan: ?linux_calls.Joined.Spawn = null,
 external_fields: std.ArrayList(struct { projection: call_borrow.Projection, site: Location }),
 snapshot_loop: bool,
 type_result: bool,
@@ -63596,6 +63598,7 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
         } else binding.stderr_loan = null;
     };
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
+    if (s.spawn_loan) |spawn| s.retention.joined = spawn.prove(f, s.bindings.items, s.retention.loan_roots.items);
     s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
         s.retention.require_wait = read.prove(f, s.bindings.items) orelse {
@@ -77943,6 +77946,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if ((sig.result != .record and sig.result != .error_record) or s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
                 const slot = expanded.emitted.result_ptr orelse return error.UnsupportedBody;
                 if (s.values.items[slot].kind != .alloc) return error.UnsupportedBody;
+                if (std.mem.eql(u8, pending.decl.symbol, "std:Thread.zig:spawn")) s.spawn_loan = .{ .slot = slot, .status = expanded.emitted.value };
                 if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
                 try s.retention.loan_roots.append(s.symbols, .{ .expanded_result = slot });
                 expanded.emitted.borrows_local = false;
@@ -81831,6 +81835,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.snapshot_loop = from.snapshot_loop;
     s.loop_address = from.loop_address;
     s.status_read = from.status_read;
+    s.spawn_loan = from.spawn_loan;
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;

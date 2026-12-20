@@ -752,6 +752,8 @@ pub const Summary = struct {
     guarded_escape: bool,
     store_escape: bool,
     first_escaped_alloc: Ref = std.math.maxInt(Ref),
+    // Only a single direct destination can be discharged by a scoped owner.
+    escape_destination: ?Ref = null,
     expanded_copy_end: Ref = 0,
 
     const empty: Summary = .{
@@ -771,6 +773,17 @@ pub const Summary = struct {
     // transfer the loan to another owner. Other escapes set the minimum.
     pub fn containsLoans(s: Summary) bool {
         return !s.unknown and s.first_escaped_alloc == std.math.maxInt(Ref);
+    }
+
+    // The entry point may update the value behind an argument but cannot
+    // publish the packet or copy an address to a different owner.
+    pub fn consumesPacket(s: Summary) bool {
+        if (!s.closed()) return false;
+        for (s.effects.items) |e| {
+            if (e.from.base == outside) continue;
+            if (e.from.base != 0 or e.from.first == .direct or !e.advancesInPlace()) return false;
+        }
+        return true;
     }
 
     // With only a by-value Allocator input, a table in a fresh extent is
@@ -1199,6 +1212,11 @@ const Scan = struct {
             if (self_store) {
                 s.arenaUse(from.allocation(), .stored_handle);
             } else {
+                if (s.current.op != .store or to.base != outside or to.data or s.current.src != from.allocation() or
+                    (s.summary.escape_destination orelse s.current.dst) != s.current.dst)
+                {
+                    s.summary.escape_destination = std.math.maxInt(Ref);
+                } else s.summary.escape_destination = s.current.dst;
                 s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
                 s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
                 s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());
@@ -1459,6 +1477,7 @@ const Scan = struct {
                     for (s.memory[slot].items) |entry| if (entry.from.base >= local) {
                         const allocation = entry.from.allocation();
                         s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
+                        s.summary.escape_destination = std.math.maxInt(Ref);
                         s.summary.escapes = true;
                         s.allocations[allocation].reach = .escaped;
                     };

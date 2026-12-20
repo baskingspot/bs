@@ -10,6 +10,127 @@ const Location = @import("source").Location;
 pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, sendmsg: u32, sendmmsg: u32, futex: u32, wait4: u32, decoder };
 pub const Requirement = struct { wait: u32, decoder: u32, site: Location };
 
+// An expanded Thread.spawn publishes a packet before returning the handle.
+// Only success owes a join. Keep the binding ordinals for replay, not names
+// or pointers into this revision's IR.
+pub const Joined = struct {
+    packet: ir.Ref,
+    entry: u32,
+    clone: u32,
+    join: u32,
+
+    pub const Spawn = struct {
+        slot: ir.Ref,
+        status: ir.Ref,
+
+        pub fn prove(spawn: Spawn, f: ir.Function, bindings: anytype, roots: []const call_borrow.Frame.Loan) ?Joined {
+            // A second loan needs its own proof. Never pair a saved status
+            // with another expansion's result or a storage/descriptor loan.
+            if (roots.len != 1 or roots[0] != .expanded_result or roots[0].expanded_result != spawn.slot) return null;
+            return Joined.prove(f, bindings, spawn.slot, spawn.status);
+        }
+    };
+
+    fn prove(f: ir.Function, bindings: anytype, slot: ir.Ref, status: ir.Ref) ?Joined {
+        if (slot >= status or status >= f.values.len) return null;
+        var block: usize = 0;
+        while (f.blocks[block].end <= status) block += 1;
+        const check = f.blocks[block];
+        if (check.exit != .branch) return null;
+        const b = check.exit.branch;
+        if (b.lhs != status or !constant(f, b.rhs, 0)) return null;
+        const success = switch (b.op) {
+            .eq => b.yes,
+            .neq => b.no,
+            else => return null,
+        };
+        for (f.values[status + 1 .. check.end]) |v| if (v.kind != .constant) return null;
+
+        // Track the actual handle through a private by-value receiver copy.
+        // Stop at any unaccounted write, call or onward control transfer.
+        // Function.validate requires both branch targets to be strictly forward.
+        const start = f.blocks[success - 1].end;
+        var receiver = slot;
+        var initialized = start;
+        const join = for (f.values[start..f.blocks[success].end], start..) |v, i| switch (v.kind) {
+            .alloc, .constant, .data, .tls_address, .load, .binary, .copy => {},
+            .store => |st| {
+                if (st.ptr < start or f.values[st.ptr].kind != .alloc or st.offset != 0 or v.width != .qword) return null;
+                const source = f.values[st.value].kind;
+                if (source != .load or source.load.ptr != receiver or source.load.offset != 0 or st.value < initialized) return null;
+                receiver = st.ptr;
+                initialized = @intCast(i + 1);
+            },
+            .call => {
+                const ref: ir.Ref = @intCast(i);
+                const args = arguments(f, ref, 1) orelse return null;
+                if (args[0] != receiver) return null;
+                break call_borrow.bindingIndex(bindings, ref) orelse return null;
+            },
+            else => return null,
+        } else return null;
+        for (bindings, 0..) |binding, index| {
+            const ref = binding.call_ref orelse continue;
+            if (ref <= slot or ref >= status) continue;
+            const args = arguments(f, ref, 7) orelse continue;
+            const entry = f.values[args[0]].kind;
+            if (entry != .data or args[3] <= slot) continue;
+            return .{ .packet = args[3], .entry = entry.data, .clone = @intCast(index), .join = join };
+        }
+        return null;
+    }
+};
+
+test "thread join follows the success edge and private handle copy" {
+    const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const zero: ir.Value = .{ .width = .qword, .kind = .{ .constant = 0 } };
+    var values = [_]ir.Value{
+        alloc, // spawn result slot
+        .{ .width = .qword, .kind = .{ .data = 2 } },
+        .{ .width = .qword, .kind = .{ .data = 3 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
+        .{ .width = .qword, .kind = .{ .copy = 3 } },
+        zero,
+        alloc,
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        zero, // unrelated work between load and store
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 6, .value = 7, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 7, .len = 1 } } },
+    };
+    var args = [_]ir.Ref{ 1, 2, 2, 2, 2, 2, 2, 6 };
+    var blocks = [_]ir.Block{
+        .{ .end = 6, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 4, .rhs = 5, .yes = 1, .no = 2 } } },
+        .{ .end = 6, .exit = .{ .ret = 4 } },
+        .{ .end = 11, .exit = .{ .ret = 5 } },
+    };
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &blocks, .result = .qword };
+    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 10 }, .{ .call_ref = 3 } };
+    try f.validate();
+    const spawn: Joined.Spawn = .{ .slot = 0, .status = 4 };
+    const root: call_borrow.Frame.Loan = .{ .expanded_result = 0 };
+    try std.testing.expectEqual(Joined{ .packet = 2, .entry = 2, .clone = 1, .join = 0 }, spawn.prove(f, &bindings, &.{root}).?);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ root, .{ .expanded_result = 6 } }) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ root, .{ .storage = 6 } }) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{.{ .storage = 0 }}) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{.{ .expanded_result = 6 }}) == null);
+    blocks[0].exit.branch.no = 0;
+    try std.testing.expectError(error.InvalidRef, f.validate());
+    blocks[0].exit.branch.no = 2;
+    blocks[0].exit.branch.op = .eq;
+    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    blocks[0].exit.branch.op = .neq;
+    args[7] = 2;
+    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    args[7] = 6;
+    values[7].kind.load.ptr = 2;
+    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    values[7].kind.load.ptr = 0;
+    values[8] = values[9];
+    values[9].kind.store.value = 5;
+    try f.validate();
+    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+}
+
 fn constant(f: ir.Function, ref: ir.Ref, n: u64) bool {
     const k = f.values[ref].kind;
     return k == .constant and k.constant == n;
