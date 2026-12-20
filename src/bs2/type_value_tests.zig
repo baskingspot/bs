@@ -15,12 +15,13 @@ test "integer type width from a fallible comptime call" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn size(comptime T: type, n: T) T { return n + 1; }
         \\fn chunks(comptime T: type, n: T, d: T) !T {
         \\    if (d == 0) return error.Zero;
         \\    return @divCeil(n, d);
         \\}
         \\export fn start() u8 {
-        \\    const Word = @Int(.unsigned, @min(chunks(comptime_int, 33, 8) catch unreachable, 7) * 8);
+        \\    const Word = @Int(.unsigned, @min(chunks(comptime_int, size(usize, 32), 8) catch unreachable, 7) * 8);
         \\    return @bitSizeOf(Word);
         \\}
     , "start", 40);

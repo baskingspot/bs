@@ -28057,6 +28057,9 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                             break :width try s.evaluateDimension(s.caller, root, op.src_node.toAbsolute(s.baseline));
                     };
                 };
+                const previous = s.comptime_argument;
+                defer s.comptime_argument = previous;
+                s.comptime_argument = true;
                 break :width s.knownInt(try s.expression(operand, depth + 1, null)) orelse return error.RuntimeArgument;
             };
             const bits = std.math.cast(u16, width) orelse return error.OutOfRange;
