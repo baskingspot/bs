@@ -7,6 +7,25 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported concatenation follows both string declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() usize {
+        \\    const text: [:0]const u8 = api.text;
+        \\    return text.len + text[1] + text[text.len];
+        \\}
+    };
+    inline for (.{ "A", "BC" }, .{ 68, 70 }) |suffix, expected| {
+        const api: Session.Source = .{ .path = "api.zig", .bytes =
+            \\pub const text = prefix ++ suffix;
+            \\const prefix = "a";
+        ++ "const suffix = \"" ++ suffix ++ "!\";" };
+        try tests.checkFiles(&s, &.{ root, api }, "start", expected);
+    }
+}
+
 test "target switch selects an imported string alias for concatenation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

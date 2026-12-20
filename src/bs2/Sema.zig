@@ -5955,11 +5955,33 @@ fn needsEvaluation(p: *const Program, array: Program.Array) bool {
     return false;
 }
 
-fn conditionalString(s: *Sema, bound: Files.Decl, walk: *ScalarWalk) !?Program.StringInit {
+fn appendStringPart(p: *const Program, ref: Inst.Ref, parts: *std.ArrayList([]const u8), arena: Allocator, depth: u32) !bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const i = ref.toIndex() orelse return false;
+    if (p.tag(i) == .array_cat) {
+        const bin = p.storeOperands(i);
+        return try appendStringPart(p, bin.lhs, parts, arena, depth + 1) and try appendStringPart(p, bin.rhs, parts, arena, depth + 1);
+    }
+    const value = (p.unalias(ref, null) catch return false).toIndex() orelse return false;
+    if (p.tag(value) != .str) return false;
+    try parts.append(arena, p.data(value).str.get(p.zir));
+    return true;
+}
+
+fn computedString(s: *Sema, bound: Files.Decl, walk: *ScalarWalk) !?Program.StringInit {
     const p = &bound.file.program;
     const decl = bound.decl;
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or bound.enclosing != null) return null;
     const body = decl.value_body orelse return null;
+    if (body.len >= 2 and p.tag(body[body.len - 2]) == .array_cat) {
+        for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+            .str, .decl_val, .array_cat => {},
+            else => return null,
+        };
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (!try appendStringPart(p, try p.result(body), &parts, s.arena, 0)) return null;
+        return .{ .literal = try std.mem.concat(s.symbols, u8, parts.items) };
+    }
     if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
     // Data lookup also probes non-string declarations. Don't run their conditions.
     const cond = p.conditional(body[0]) catch return null;
@@ -5979,7 +6001,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const p = &bound.file.program;
     const decl = bound.decl;
     if (decl.kind == .@"var" and !s.replaying) try comptime_reference.check(s, bound.file, decl);
-    const str = try p.constantString(decl) orelse try s.conditionalString(bound, &walk);
+    const str = try p.constantString(decl) orelse try s.computedString(bound, &walk);
     const block = if (scope == .lexical) p.arrayBlock(decl) else null;
     const cell = p.hasStorage(decl);
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
