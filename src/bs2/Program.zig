@@ -1693,7 +1693,7 @@ pub const Scalar = union(enum) {
         return ty == .void_value or (ty == .integer and ty.integer == zero_bit);
     }
 
-    fn fromElementRef(ref: Inst.Ref) !Scalar {
+    pub fn fromElementRef(ref: Inst.Ref) !Scalar {
         return if (floatWidth(ref)) |width| .{ .float = width } else fromRef(ref);
     }
 
@@ -5614,6 +5614,10 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+                if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union and field.ty == body[0].toRef()) {
+                    const u = arg.inline_union;
+                    return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
+                }
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
@@ -5687,7 +5691,7 @@ pub const Factory = struct {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
             const name = try p.declName(ptr.elem);
-            _ = try f.memberStruct(p, name) orelse return error.UnsupportedSignature;
+            _ = try f.memberStruct(p, name) orelse return p.namedPointerField(arena, f.owner, ptr);
             return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable } };
         }
         if (body.len == 3) {
@@ -7636,7 +7640,11 @@ pub const Signature = struct {
             };
             sig.result = switch (spec.wrapper) {
                 .plain => payload,
-                .fallible => if (payload == .slice) .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } } else return error.UnsupportedSignature,
+                .fallible => switch (payload) {
+                    .slice => .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } },
+                    .record => .{ .error_record = .{ .payload = payload.record, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },
+                    else => return error.UnsupportedSignature,
+                },
                 .optional => switch (payload) {
                     .slice => .{ .optional_slice = payload.slice },
                     .record => .{ .optional_record = payload.record },

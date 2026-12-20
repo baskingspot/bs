@@ -16631,7 +16631,7 @@ const NamedParams = struct {
             .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
             .inline_local => {
                 const value = params.inline_locals[i].*;
-                if ((value == .anonymous and value.anonymous.types_only) or
+                if (value == .union_type or (value == .anonymous and value.anonymous.types_only) or
                     (p.tag(call.params[i]) == .param_comptime and value == .enum_value and s.knownEnumTag(value) != null))
                     try child.locals.put(s.arena, call.params[i].toRef(), value);
             },
@@ -41319,6 +41319,7 @@ const PointerLayout = struct {
             if ((try seen.getOrPut(s.arena, variant.name)).found_existing) return error.DuplicateName;
             var ref = try s.selectedTypeOperand(file, variant.payload, &walk, depth + 1, p.zir.getUnionDecl(owner).fields_baseline_src_node);
             var record: ?Files.Namespace = null;
+            var factory_layout: ?Layout = null;
             if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
                 if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref))) |member| {
                     const alias = p.zir.getDeclaration(member);
@@ -41332,9 +41333,14 @@ const PointerLayout = struct {
                         var alias_depth: u32 = 0;
                         break :blk try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
                     };
-                } else {
+                } else named: {
                     var origin: Files.Origin = .empty;
-                    const def = try s.files.memberType(s.arena, file, null, .decl(try p.declName(ref)), reached, &origin);
+                    const def = s.files.memberType(s.arena, file, null, .decl(try p.declName(ref)), reached, &origin) catch |err| {
+                        if (err != error.ExpectedNamespace) return err;
+                        ref = try s.resolveUnionPayload(file, owner, ref, &factory_layout);
+                        if (factory_layout == null) return err;
+                        break :named;
+                    };
                     if (namespace.containerIndex(&def.file.program.zir, def.ref)) |inst| {
                         record = def.container(s.files, inst);
                     } else {
@@ -41357,7 +41363,16 @@ const PointerLayout = struct {
                 var origin: Files.Origin = .empty;
                 record = try s.files.bind(.alias, s.arena, file, path, reached, &origin) orelse return error.UnsupportedUnionType;
             }
-            const layout = if (ref == .anyerror_type or (ref.toIndex() != null and p.tag(ref.toIndex().?) == .error_set_decl)) blk: {
+            const layout = if (factory_layout) |storage_layout| blk: {
+                // A recursive factory can store a slice of the unfinished union.
+                // Keep its storage opaque and conservatively track borrows.
+                borrowed_record = true;
+                record_pointer = true;
+                only_byte_views = false;
+                only_const_views = false;
+                if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                break :blk storage_layout;
+            } else if (ref == .anyerror_type or (ref.toIndex() != null and p.tag(ref.toIndex().?) == .error_set_decl)) blk: {
                 // An inactive error set needs the error slot, not a scalar code.
                 if (variants) |items| items[seen.count() - 1].layout_only = Program.ErrorSet.layout;
                 break :blk Program.ErrorSet.layout;
@@ -41410,7 +41425,7 @@ const PointerLayout = struct {
                     } else item.layout_only = storage_layout;
                 }
                 break :blk storage_layout;
-            } else (try Program.Scalar.fromRef(ref)).layout();
+            } else (try Program.Scalar.fromElementRef(ref)).layout();
             payload.add(layout, null);
         }
         try reached.appendSlice(s.arena, walk.reached.items);
@@ -54567,6 +54582,7 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
         }
         break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
     } else if (record.fileOwned()) identity: {
+        if (record.inst == .main_struct_inst) break :identity file.path;
         if (try file.recordTypeArgument(record.name)) |ty| break :identity ty.symbol;
         // A qualified field can require Sema's layout. The file still owns
         // the specialization symbol if the declaration is this exact struct.
@@ -62097,7 +62113,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         sig.instance = instance;
     }
     if (kind == .type_value and decl.enclosing == null and slots == 0) factory_call: {
-        if (inline_only and !call_context.name_only and !borrowsEnum(instance)) break :factory_call;
+        // A union type borrows the caller's declaration just like an enum.
+        // Keep it in the checked namespace, out of persistent factory keys.
+        if (inline_only and !call_context.name_only and !borrowsEnum(instance)) {
+            for (instance, 0..) |arg, n| {
+                if (arg == .inline_local and named.inline_locals[n].* == .union_type) break;
+            } else break :factory_call;
+        }
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
         var returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
         // A runtime extern wrapper needs the nominal capture frozen by expand.

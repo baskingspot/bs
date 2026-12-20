@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype pointers distinguish imported file structs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const A = @import("a.zig");
+        \\const B = @import("b.zig");
+        \\fn read(p: anytype) u8 { return p.n; }
+        \\export fn start() u8 {
+        \\    var a = A{ .n = 11 };
+        \\    var b = B{ .pad = 3, .n = 31 };
+        \\    return read(&a) + read(&b);
+        \\}
+        },
+        .{ .path = "a.zig", .bytes = "n: u8," },
+        .{ .path = "b.zig", .bytes = "pad: u8, n: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "an anytype parameter preserves a forwarded enum type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6521,6 +6541,28 @@ test "direct factory literals resolve qualified union fields across edits" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[2].bytes = "pub const State = union(enum) { idle, other: u64, code: u8 };";
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "fallible factory results carry a union argument and a file-level pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Owner = struct { n: u8 };
+        \\const Item = union(enum) { float: f64, extra: Owner, code: u8 };
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn Owned(comptime T: type) type { return struct { owner: *Owner, value: T }; }
+        \\fn missing(comptime T: type) error{Bad}!Owned(T) { return error.Bad; }
+        \\fn make(comptime T: type, fail: bool) error{Bad}!Box(T) {
+        \\    if (fail) return error.Bad;
+        \\    return .{ .value = .{ .code = 42 } };
+        \\}
+        \\export fn start() u8 {
+        \\    if (missing(Item)) |_| return 4 else |err| if (err != error.Bad) return 5;
+        \\    const b = make(Item, false) catch return 1;
+        \\    if (make(Item, true)) |_| return 2 else |err| if (err != error.Bad) return 3;
+        \\    return b.value.code;
+        \\}
+    , "start", 42);
 }
 
 test "factory slice elements keep their stride and child type across edits" {

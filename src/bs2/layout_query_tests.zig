@@ -2155,8 +2155,23 @@ test "a recursive tagged union follows its list factory's layout across edits" {
     try tests.checkFiles(&s, &files, "start", 32);
     files[2].bytes = list ++ " guard: bool, }; }";
     try tests.checkFiles(&s, &files, "start", 40);
+    const guarded = files[2].bytes;
     files[2].bytes = list ++ " comptime { @compileError(\"active\"); } }; }";
     try testing.expectError(error.UnsupportedDeclaration, s.beginFiles(&files, "start"));
+
+    files[2].bytes = guarded;
+    files[0].bytes =
+        \\const Value = @import("tree.zig").Value;
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn make(comptime T: type) error{Bad}!Box(T) { return .{ .value = .none }; }
+        \\export fn start() usize {
+        \\    const b = make(Value) catch return 1;
+        \\    return @sizeOf(@TypeOf(b));
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[2].bytes = list ++ " }; }";
+    try tests.checkFiles(&s, &files, "start", 32);
 }
 
 test "a union payload forwards its type alongside the wrapper's fixed arguments" {
