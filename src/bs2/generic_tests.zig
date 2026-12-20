@@ -1686,6 +1686,37 @@ test "a forwarded factory alias binds its static constructor without a receiver"
     , "start", 37);
 }
 
+test "factory slice alias selects the optional enum alignment for fields and results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = enum(u6) {
+        \\    four = 2,
+        \\    fn bytes(a: A) usize { return @as(usize, 1) << @intFromEnum(a); }
+        \\};
+        \\fn F(comptime T: type, comptime alignment: ?A) type {
+        \\    return struct {
+        \\        const Slice = if (alignment) |a| ([]align(a.bytes()) T) else []T;
+        \\        items: Slice,
+        \\        fn init() @This() { return .{ .items = &[_]T{} }; }
+        \\        fn get(self: *@This()) Slice { return self.items; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+    ;
+    const init = " = .{ 3, 42 }; var f = F(u8, ";
+    const get = ").init(); f.items = &b; const x: []";
+    const end = "u8 = f.get(); return x[1]; }";
+    const aligned = init ++ ".four" ++ get ++ "align(4) " ++ end;
+    const plain = init ++ "null" ++ get ++ end;
+    try tests.checkSource(&s, head ++ "var b: [2]u8 align(4)" ++ aligned, "start", 42);
+    try tests.checkSource(&s, head ++ "var b: [2]u8" ++ plain, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "var b: [2]u8 align(1)" ++ aligned, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const b: [2]u8 align(4)" ++ aligned, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const b: [2]u8" ++ plain, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "var b: [2]u8 align(4)" ++ init ++ "null" ++ get ++ "align(4) " ++ end, "start"));
+}
+
 test "a forwarded slice exposes its union element outside the factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -5918,7 +5918,7 @@ pub const Factory = struct {
                 }
             }
         }
-        if (try f.memberSlice(p, body)) |slice| return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice } };
+        if (try f.memberSlice(p, body, resolver)) |slice| return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
         if (body.len == 4 and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .switch_block and field.ty == body[2].toRef()) {
             const block = p.zir.getSwitchBlock(body[2]);
             if (block.main_operand != body[0].toRef()) return error.UnsupportedSignature;
@@ -6177,16 +6177,16 @@ pub const Factory = struct {
         return record;
     }
 
-    pub fn memberSlice(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Result.Slice {
+    pub fn memberSlice(f: *const Factory, p: *const Program, body: []const Inst.Index, resolver: anytype) !?Result.Slice {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         if (generic.captureSlot(p.zir, body[0])) |slot| {
             const arg = try f.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .pointer) return Result.fromSlice(arg.type_arg.pointer).slice;
         }
-        return f.sliceAlias(p, body[0].toRef());
+        return f.sliceAlias(p, body[0].toRef(), resolver);
     }
 
-    fn sliceAlias(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Result.Slice {
+    fn sliceAlias(f: *const Factory, p: *const Program, ref: Inst.Ref, resolver: anytype) !?Result.Slice {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const idx = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(idx);
@@ -6206,10 +6206,31 @@ pub const Factory = struct {
             };
             if (expr.len == 0 or try p.breakTarget(expr[expr.len - 1]) != block) return null;
         }
-        if (expr.len != 3 or p.tag(expr[1]) != .ptr_type or try p.result(expr) != expr[1].toRef()) return null;
+        if (expr.len < 3) return null;
+        const last = expr[expr.len - 2];
+        if (p.tag(last) != .ptr_type or try p.result(expr) != last.toRef()) return null;
         try p.checkDecl(decl);
-        const slice = try f.capturedSlice(p, expr[0], expr[1].toRef());
-        return slice;
+        const ty = p.data(last).ptr_type;
+        if (!ty.flags.has_align) {
+            if (expr.len != 3) return null;
+            return try f.capturedSlice(p, expr[0], last.toRef());
+        }
+        const ptr = try pointer.aligned(&p.zir, ty);
+        if (ptr.size != .slice or ptr.allow_zero) return null;
+        const child = ptr.child.toIndex() orelse return null;
+        const slot = generic.captureSlot(p.zir, child) orelse return null;
+        for (expr[0 .. expr.len - 2]) |step| switch (p.tag(step)) {
+            .optional_payload_unsafe, .ref, .dbg_stmt => {},
+            .field_call, .int => if (step.toRef() != ptr.alignment) return null,
+            else => if (step != child) return null,
+        };
+        const alignment = if (p.simpleAlignment(ptr.alignment)) |a|
+            try a.get()
+        else if (@TypeOf(resolver) != @TypeOf(null))
+            try resolver.sema.aliasAlignment(resolver.file, f, decl, last)
+        else
+            return error.UnsupportedSignature;
+        return .{ .elem = try capturedElement(try f.capture(p, slot)), .passing = ptr.passing(), .alignment = alignment };
     }
 
     fn capturedOptionalRecord(f: *const Factory, p: *const Program, body: []const Inst.Index) !?*const Record {
@@ -9447,7 +9468,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and body.len == 3 and p.tag(body[1]) == .ptr_type) {
         if (try p.resolveCallback(body[0], body, resolver, resolver.sema.symbols, null)) |callback| return .{ .callback = callback };
     }
-    if (context) |c| if (!info.inferred_error_set) if (try c.factory.memberSlice(p, body)) |slice| {
+    if (context) |c| if (!info.inferred_error_set) if (try c.factory.memberSlice(p, body, resolver)) |slice| {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         return .{ .slice = slice };
     };
@@ -9793,7 +9814,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 else => return error.UnsupportedSignature,
             }
         };
-        if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
+        if (context) |c| if (try c.factory.sliceAlias(p, ty.payload, resolver)) |slice| {
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
         };
         if (context) |c| if (c.factory.nominal == null) if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
@@ -10496,7 +10517,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         }
-        if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body)) |slice| {
+        if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body, resolver)) |slice| {
             passing = slice.passing;
             sig.alignments[index] = slice.alignment;
             nested = slice.elem;

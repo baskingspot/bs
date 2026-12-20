@@ -2924,9 +2924,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
     const p = &s.file.program;
     const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
     if (array_dimension or (p.tag(root) == .ptr_type and p.data(root).ptr_type.flags.has_align and (s.caller.instance.len != 0 or s.caller.context(s.symbols) != null))) {
-        // A factory method can depend on its enclosing scope without having
-        // any comptime parameters of its own.
-        s.beginFunction();
+        // AstGen makes a method's offsets relative to its prototype, but a
+        // factory alias's offsets are relative to the declaration itself.
+        if (p.tree.nodeTag(s.caller.decl.src_node) != .fn_decl) {
+            s.baseline = s.caller.decl.src_node;
+            s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
+        } else s.beginFunction();
         if (s.caller.instance.len != 0) {
             const info = p.zir.getFnInfo((try p.result(s.caller.decl.value_body.?)).toIndex().?);
             const sig: Program.Signature = try .init(s.arena, s.caller.instance.len, undefined, s.caller.instance);
@@ -17569,6 +17572,11 @@ fn parameterUnion(s: *Sema, param: Inst.Index, arg: Program.Argument.UnionArg, e
         .type_value => |v| .{ .type_value = v },
     };
     return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
+}
+
+pub fn aliasAlignment(s: *Sema, file: *const Files.File, f: *const Program.Factory, decl: Program.Decl, index: Inst.Index) anyerror!std.mem.Alignment {
+    var scope: NamedParams = .{ .sema = s, .file = file, .enclosing = try s.factoryScope(file, f.*) };
+    return scope.resultAlignment(decl, index, &.{});
 }
 
 fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local {
@@ -36880,6 +36888,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
             }
             if (p.tag(target) == .ptr_type) {
+                if (p.data(target).ptr_type.size == .slice) return null;
                 if (try pointer.decode(&p.zir, type_ref)) |ptr| if (try s.namedPointerCall(ptr, i)) |value| return value;
                 if (try s.literalOwner(type_ref)) |record| {
                     const value = try s.infer(rhs, 0, null);
@@ -50174,9 +50183,9 @@ const PointerLayout = struct {
             f.ty = try fieldType(q, f.*, depth);
             if (f.fixed) return error.UnsupportedDeclaration;
             field.* = .{ .raw = f };
-            if (factory) |fac| if (try fac.memberSlice(p, f.type_body)) |slice| {
+            if (factory) |fac| if (try fac.memberSlice(p, f.type_body, q)) |slice| {
                 if (f.align_body != null or f.default_body != null or order != .auto) return error.UnsupportedSignature;
-                field.value = .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice } };
+                field.value = .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
                 layout.* = (try LayoutQuery.pointerShape(true, false)).layout;
                 continue;
             };
