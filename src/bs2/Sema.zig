@@ -55208,7 +55208,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
     if (result.taggedPayload()) |tagged| {
         if (result == .optional_tagged and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
-        if (try s.initVariant(s.return_ptr.?, 0, tagged, ref, null, depth, null)) return error.UnsupportedBody;
+        if (try s.initVariant(s.return_ptr.?, 0, tagged, ref, null, depth, null)) {
+            // A by-value argument predates the expansion. The call already
+            // carries its borrow onto the result, never past the caller.
+            if (s.inline_parent == null or p.tag(ref.toIndex().?) != .param or s.values.items[s.return_ptr.?].kind != .alloc) return error.UnsupportedBody;
+            const arg = s.locals.get(ref) orelse return error.UnsupportedBody;
+            if (arg != .tagged_field or arg.tagged_field.writable) return error.UnsupportedBody;
+        }
         return s.endAggregateReturn(result);
     }
     if (result.recordPayload()) |ty| {

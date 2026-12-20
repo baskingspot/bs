@@ -565,6 +565,30 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\    return @intFromBool(v == .array);
         \\}
     , "start", 1);
+    const forward = head ++ "A" ++ aliases ++
+        \\fn pass(n: anytype, v: Value) !?Value {
+        \\    if (n == 0) return null;
+        \\    return v;
+        \\}
+    ;
+    try tests.checkSource(&s, forward ++
+        \\fn run() !u8 {
+        \\    var a = A.init();
+        \\    a.put(Value{ .array = A.init() });
+        \\    const v = try pass(@as(u8, 1), a.pop().?) orelse return 2;
+        \\    return @intFromBool(v == .array);
+        \\}
+        \\export fn start() u8 { return run() catch 3; }
+    , "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.begin(forward ++
+        \\fn escape() !Value {
+        \\    var a = A.init();
+        \\    a.put(Value{ .array = A.init() });
+        \\    const v = try pass(@as(u8, 1), a.pop().?) orelse return error.Empty;
+        \\    return v;
+        \\}
+        \\export fn start() u8 { const v = escape() catch return 3; return @intFromBool(v == .array); }
+    , "start"));
 }
 
 test "a generic method takes a writable slice of its captured enum" {
