@@ -182,17 +182,71 @@ pub fn explainErasure(c: Conversion, arena: Allocator) !?Message {
     };
 }
 
-pub const Stored = enum { representation, nullable, sentinel, child };
+pub const Stored = enum { representation, nullable, sentinel, child, constant, volatile_, alignment };
 
-// A pointer read through a mutable slot must also be safe to write back.
+// For pointers of the same shape and child type, a read may weaken the
+// guarantees. A writable slot must also allow the reverse conversion.
+pub fn storedQualifier(c: Conversion, writable: bool) ?Stored {
+    const src = c.from.ptr;
+    const dst = c.to.ptr;
+    if (src.writable != dst.writable and (writable or dst.writable)) return .constant;
+    if (src.is_volatile != dst.is_volatile and (writable or src.is_volatile)) return .volatile_;
+    const src_zero = src.optional or src.allow_zero or src.kind == .c;
+    const dst_zero = dst.optional or dst.allow_zero or dst.kind == .c;
+    if (src_zero != dst_zero and (writable or src_zero)) return .nullable;
+    if (c.from.alignment() != c.to.alignment() and (writable or c.from.alignment() < c.to.alignment())) return .alignment;
+    return null;
+}
+
 pub fn stored(c: Conversion, writable: bool) ?Stored {
     const src = c.from.ptr;
     const dst = c.to.ptr;
     if ((src.kind == .slice) != (dst.kind == .slice)) return .representation;
-    if (writable and dst.optional and !src.optional and !src.allow_zero and src.kind != .c) return .nullable;
-    if (src.kind != dst.kind) return null;
+    if (src.kind != dst.kind) {
+        if (writable and dst.optional and !src.optional and !src.allow_zero and src.kind != .c) return .nullable;
+        return null;
+    }
     if (writable and src.kind == .array and src.len == dst.len and src.sentinel != null and dst.sentinel == null) return .sentinel;
-    return if (c.issue(null) == .child) .child else null;
+    if (c.issue(null) == .child) return .child;
+    return c.storedQualifier(writable);
+}
+
+pub fn qualifierNote(c: Conversion, arena: Allocator, reason: Stored) !?[]const u8 {
+    // The enclosing pointer already explains a write of a possible null.
+    if (reason == .nullable and !c.from.ptr.optional and !c.from.ptr.allow_zero and c.from.ptr.kind != .c) return null;
+    return switch (reason) {
+        .alignment => try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ c.from.alignment(), c.to.alignment() }),
+        .constant, .volatile_ => if (reason == .constant and !c.from.ptr.writable)
+            "cast discards const qualifier"
+        else if (reason == .volatile_ and c.from.ptr.is_volatile)
+            "cast discards volatile qualifier"
+        else
+            try arena.print("mutable '{s}' would allow illegal {s} pointers stored to type '{s}'", .{ try c.to.name(arena), if (reason == .constant) "const" else "volatile", try c.from.name(arena) }),
+        .nullable => try arena.print("'{s}' could have null values which are illegal in type '{s}'", .{ try c.from.name(arena), try c.to.name(arena) }),
+        .representation, .sentinel, .child => unreachable,
+    };
+}
+
+test "stored qualifiers permit weakening on reads only" {
+    const base: Type = .{ .elem = "u32", .natural = 4, .ptr = .{ .kind = .single, .writable = true } };
+    for ([_]Stored{ .constant, .volatile_, .nullable, .alignment }) |reason| {
+        var weak = base;
+        switch (reason) {
+            .constant => weak.ptr.writable = false,
+            .volatile_ => weak.ptr.is_volatile = true,
+            .nullable => weak.ptr.allow_zero = true,
+            .alignment => weak.ptr.alignment = .@"2",
+            else => unreachable,
+        }
+        const forward: Conversion = .{ .from = base, .to = weak };
+        const reverse: Conversion = .{ .from = weak, .to = base };
+        const same: Conversion = .{ .from = weak, .to = weak };
+        try std.testing.expectEqual(null, forward.stored(false));
+        try std.testing.expectEqual(reason, forward.stored(true).?);
+        try std.testing.expectEqual(reason, reverse.stored(false).?);
+        try std.testing.expectEqual(reason, reverse.stored(true).?);
+        try std.testing.expectEqual(null, same.stored(true));
+    }
 }
 
 test "erasure checks the immediate child, stored pointers preserve writable invariants" {

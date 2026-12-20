@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "discarded addresses check child reads and writes without loading the slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var p: *u16 = undefined;
+        \\    _ = @as(*const *const u16, &p);
+        \\    _ = @as(**align(2) u16, &p);
+        \\    var e: error{B,A}!u32 = undefined;
+        \\    _ = @as(*const anyerror!u32, &e);
+        \\    _ = @as(*error{A,B}!u32, &e);
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var e: error{A}!u32 = undefined;
+        \\    _ = @as(*error{B,A}!u32, &e);
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("'error.B' not a member of destination error set", s.diagnostic.?.notes[1].message);
+}
+
 test "record with a sibling length constant bounds an array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

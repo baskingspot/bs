@@ -32,6 +32,14 @@ pub const Set = struct {
         return dest.missing(src.members orelse return false) == null;
     }
 
+    pub const Mismatch = struct { from: Set, to: Set };
+
+    pub fn storedMismatch(src: Set, dest: Set, writable: bool) ?Mismatch {
+        if (!src.subsetOf(dest)) return .{ .from = src, .to = dest };
+        if (writable and !dest.subsetOf(src)) return .{ .from = dest, .to = src };
+        return null;
+    }
+
     /// On a failed subset check Zig lists every missing name in source
     /// order, even though the type in the primary diagnostic is sorted.
     pub fn mismatchNotes(src: Set, dest: Set, arena: Allocator) ![]const []const u8 {
@@ -125,6 +133,8 @@ test "only explicit narrowing needs a membership guard" {
     const empty: Set = .{ .members = &.{} };
     for ([_]Set{ empty, a, ab, .all }, 0..) |src, i| {
         for ([_]Set{ empty, a, ab, .all }, 0..) |dest, j| {
+            try testing.expectEqual(i > j, src.storedMismatch(dest, false) != null);
+            try testing.expectEqual(i != j, src.storedMismatch(dest, true) != null);
             try testing.expectEqual(i > j, try Conversion.explicit.needsGuard(src, dest, .payload_or_error));
             if (i > j) try testing.expectError(error.TypeMismatch, Conversion.implicit.needsGuard(src, dest, .payload_or_error)) else try testing.expect(!try Conversion.implicit.needsGuard(src, dest, .payload_or_error));
             if (i == 0 or j == 0) try testing.expectError(error.TypeMismatch, Conversion.explicit.needsGuard(src, dest, .bare)) else try testing.expectEqual(i > j, try Conversion.explicit.needsGuard(src, dest, .bare));

@@ -1,10 +1,11 @@
-//! Recover a rejected pointer conversion from ZIR when a slot or parameter
+//! Check a pointer conversion from ZIR when a slot or parameter
 //! has no runtime representation. Never evaluate the initializer a second time.
 
 const std = @import("std");
 
 const aggregate = @import("aggregate");
 const backend = @import("backend");
+const Set = @import("error_sets").Set;
 const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
@@ -12,6 +13,7 @@ const Inst = frontend.Zir.Inst;
 const namespace = @import("local_namespace");
 const Conversion = @import("pointer_type").Conversion;
 const Peer = @import("pointer_type").Peers.Peer;
+const declaredAlignment = @import("types").declaredAlignment;
 
 const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
@@ -21,9 +23,18 @@ const Shape = struct {
     outer: ?Conversion.Type = null,
     inner: ?Conversion.Type = null,
     leaf: Inst.Ref,
+    errors: ?Set = null,
     owner: ?Inst.Index = null,
 
     fn wrap(child: Shape, s: *Sema, facts: Peer) !Shape {
+        if (child.errors) |set| {
+            if (child.outer != null or facts.kind != .single) return error.UnsupportedSignature;
+            const name = try s.errorSetName(set);
+            const bare = child.leaf == .none;
+            const elem = if (bare) name else try s.evaluation.scratch.print("{s}!{s}", .{ name, try s.typeSpelling(.{ .ref = child.leaf }) });
+            const natural = if (bare or child.leaf == .void_type) @alignOf(anyerror) else @max(@alignOf(anyerror), (try Program.intType(child.leaf)).abiAlignment(&backend.target(s.files.abi, s.files.cpu)));
+            return .{ .outer = .{ .ptr = facts, .elem = elem, .natural = natural }, .errors = set, .leaf = child.leaf };
+        }
         const inner = child.outer orelse {
             const elem = if (child.owner) |owner| try s.containerName(s.file, owner) else try s.typeSpelling(.{ .ref = child.leaf });
             const natural = if (child.owner != null or child.leaf == .anyopaque_type) 1 else (try Program.intType(child.leaf)).abiAlignment(&backend.target(s.files.abi, s.files.cpu));
@@ -49,7 +60,19 @@ fn describe(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
     const p = &s.file.program;
     if (depth > 3) return error.UnsupportedSignature;
     const ty = try p.typeOperand(ref);
+    if (depth != 0) if (try s.errorSetType(ty)) |set| return .{ .errors = set, .leaf = .none };
+    var alignment: ?std.mem.Alignment = null;
+    var aligned: ?pointer.Type = null;
     if (ty.toIndex()) |i| switch (p.tag(i)) {
+        .ptr_type => if (p.data(i).ptr_type.flags.has_align) {
+            const a = try pointer.aligned(&p.zir, p.data(i).ptr_type);
+            alignment = try declaredAlignment(try literal(p, a.alignment));
+            aligned = .{ .elem = a.child, .passing = a.passing() };
+        },
+        .error_union_type => {
+            const pair = p.storeOperands(i);
+            return .{ .errors = try s.errorSetType(pair.lhs) orelse return error.UnsupportedSignature, .leaf = try p.typeOperand(pair.rhs) };
+        },
         .optional_type => {
             var result = try describe(s, p.data(i).un_node.operand, depth + 1);
             if (result.outer == null or result.outer.?.ptr.optional) return error.UnsupportedSignature;
@@ -64,13 +87,14 @@ fn describe(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
         },
         else => {},
     };
-    const ptr = try pointer.decode(&p.zir, ty) orelse return .{ .leaf = ty };
+    const ptr = aligned orelse try pointer.decode(&p.zir, ty) orelse return .{ .leaf = ty };
     const mode = ptr.passing;
     var facts: Peer = .{
         .kind = if (mode.isSingle()) .single else if (mode.isSlice()) .slice else if (mode.isC()) .c else .many,
         .writable = mode.writableAddress() or mode.isMutableSlice(),
         .allow_zero = mode.allowZero(),
         .is_volatile = mode.isVolatile(),
+        .alignment = alignment,
         .sentinel = if (mode.terminated()) 0 else null,
     };
     var elem = try p.typeOperand(ptr.elem);
@@ -107,7 +131,7 @@ fn source(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
             const child = if (p.tag(i) == .ref)
                 try source(s, aggregate.pointerInitializer(&p.zir, p.data(i).un_tok.operand), depth + 1)
             else
-                try describe(s, p.data(i).un_node.operand, 0);
+                try describe(s, p.data(i).un_node.operand, 1);
             const facts: Peer = .{ .kind = .single, .writable = p.tag(i) == .alloc_mut };
             return child.wrap(s, facts);
         },
@@ -115,26 +139,47 @@ fn source(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
     }
 }
 
+// A direct address has no side effects and a discarded pointer needs no
+// runtime representation. Only accept shapes whose full type we checked.
+pub fn discardAddress(s: *Sema, dest: Inst.Ref, arg: Inst.Ref) !bool {
+    if (s.file.program.tag(arg.toIndex() orelse return false) != .alloc_mut) return false;
+    const to = describe(s, dest, 0) catch |err| return if (err == error.OutOfMemory) err else false;
+    const outer = to.outer orelse return false;
+    if (outer.ptr.kind != .single or outer.ptr.alignment != null or outer.ptr.optional) return false;
+    const from = source(s, arg, 0) catch |err| return if (err == error.OutOfMemory) err else false;
+    if (from.leaf != to.leaf) return false;
+    if (to.errors) |set| return (from.errors orelse return false).storedMismatch(set, outer.ptr.writable) == null;
+    const c: Conversion = .{ .from = from.inner orelse return false, .to = to.inner orelse return false };
+    if (c.from.ptr.kind != .single or c.to.ptr.kind != .single or c.from.ptr.optional or c.to.ptr.optional) return false;
+    return c.storedQualifier(outer.ptr.writable) == null;
+}
+
 fn mismatch(s: *Sema, node: Ast.Node.Index, dest: Inst.Ref, arg: Inst.Ref) !bool {
     const p = &s.file.program;
     const arena = s.evaluation.scratch;
     const to = describe(s, dest, 0) catch |err| return if (err == error.OutOfMemory) err else false;
-    if (to.outer == null or (to.inner == null and to.owner == null and to.leaf != .anyopaque_type)) return false;
+    if (to.outer == null or (to.inner == null and to.errors == null and to.owner == null and to.leaf != .anyopaque_type)) return false;
     const from = source(s, arg, 0) catch |err| return if (err == error.OutOfMemory) err else false;
     const c: Conversion = .{ .from = from.outer orelse return false, .to = to.outer.? };
     var detail: ?[]const u8 = null;
     var last: ?[]const u8 = null;
+    var missing: []const []const u8 = &.{};
     const msg = if (to.inner == null and to.leaf == .anyopaque_type) blk: {
         const message = try c.explainErasure(arena) orelse return false;
         if (c.erasure() == .optional) last = try arena.print("'{s}' could have null values which are illegal in type '{s}'", .{ try c.from.name(arena), try c.to.name(arena) });
         break :blk message;
     } else blk: {
-        if (to.inner) |inner| {
-            // A const slot cannot be written even if its stored type is identical.
-            if (c.issue(null) == .constant) break :blk try c.explain(arena, null) orelse return false;
+        // A const slot cannot be written even if its stored type is identical.
+        if (c.issue(null) == .constant) break :blk try c.explain(arena, null) orelse return false;
+        if (to.errors) |set| {
+            if (from.leaf != to.leaf) return false;
+            const problem = (from.errors orelse return false).storedMismatch(set, c.to.ptr.writable) orelse return false;
+            missing = try problem.from.mismatchNotes(problem.to, arena);
+        } else if (to.inner) |inner| {
             const nested: Conversion = .{ .from = from.inner orelse return false, .to = inner };
             switch (nested.stored(c.to.ptr.writable) orelse return false) {
-                .nullable, .representation => {},
+                .representation => {},
+                .nullable, .constant, .volatile_, .alignment => |problem| detail = try nested.qualifierNote(arena, problem),
                 .sentinel, .child => |reason| {
                     detail = try arena.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ try nested.from.child(arena), try inner.child(arena) });
                     if (reason == .sentinel) {
@@ -152,8 +197,9 @@ fn mismatch(s: *Sema, node: Ast.Node.Index, dest: Inst.Ref, arg: Inst.Ref) !bool
     const span = p.tree.nodeToSpan(node);
     var d = Sema.sourceDiagnostic(s.file, span, .{ .lowering = msg.text });
     if (msg.note) |note| try s.addNote(&d, s.file, span, note);
-    if (msg.hint orelse detail) |note| try s.addNote(&d, s.file, span, note);
+    if (detail orelse msg.hint) |note| try s.addNote(&d, s.file, span, note);
     if (last) |note| try s.addNote(&d, s.file, span, note);
+    for (missing) |note| try s.addNote(&d, s.file, span, note);
     s.diagnostic = d;
     if (to.owner) |owner| try s.containerNote(s.file, owner);
     return true;

@@ -16344,6 +16344,7 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     var discarded_type: ?Inst.Ref = null;
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+        if (try PointerMismatch.discardAddress(s, cast.dest_type, cast.operand)) return;
         if (cast.operand == .undef) {
             const ty = try p.typeOperand(cast.dest_type);
             const owner = if (ty.toIndex()) |idx| switch (p.tag(idx)) {
@@ -24196,7 +24197,7 @@ fn probeErrorSet(s: *Sema, path: names.Path) !?error_sets.Set {
     };
 }
 
-fn errorSetName(s: *Sema, set: error_sets.Set) ![]const u8 {
+pub fn errorSetName(s: *Sema, set: error_sets.Set) ![]const u8 {
     const members = (try set.sorted(s.arena)).members orelse return "anyerror";
     return s.arena.print("error{{{s}}}", .{try std.mem.join(s.arena, ",", members)});
 }
@@ -67492,7 +67493,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     };
 }
 
-fn errorSetType(s: *Sema, child: Inst.Ref) !?error_sets.Set {
+pub fn errorSetType(s: *Sema, child: Inst.Ref) !?error_sets.Set {
     if (child == .anyerror_type) return .all;
     const i = child.toIndex() orelse return null;
     const p = &s.file.program;
