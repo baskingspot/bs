@@ -9,6 +9,57 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional tuple peers retain their type through generic arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn split(comptime T: type, ok: bool, text: []const T) ?struct { []const T, []const T } {
+        \\    if (!ok) return null;
+        \\    return .{ text[0..1], text[1..] };
+        \\}
+        \\fn read(pair: struct { []const u8, []const u8 }, left: bool) u8 {
+        \\    const first = pair[0];
+        \\    const second = pair[1];
+    ;
+    const tail =
+        \\    return if (left) first[0] else second[0];
+        \\}
+        \\fn score(comptime T: type, a: T, b: T) u8 {
+        \\    if (a) |x| return read(x, true);
+        \\    if (b) |x| return read(x, false);
+        \\    return 3;
+        \\}
+        \\inline fn compare(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return score(T, a, b);
+        \\}
+        \\export fn start() u8 {
+        \\    const present = split(u8, true, "AB");
+        \\    return compare(null, split(u8, false, "abc")) + compare(null, present) + compare(present, null);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ tail, "start", 134);
+    try testing.expectError(error.UnsupportedBody, s.compile(source ++ "second[0] = 0;" ++ tail, "start"));
+}
+
+test "tuple arguments distinguish static slice storage from a local loan" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\var saved: usize = 0;
+        \\fn publish(pair: struct { []const u8, []const u8 }) u8 {
+        \\    const second = pair[1];
+        \\    saved = @intFromPtr(second.ptr);
+        \\    return second[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var unrelated = [_]u8{10};
+        \\    saved = @intFromPtr(&unrelated);
+    ;
+    try tests.checkSource(&s, prefix ++ "return publish(.{ \"abc\", \"*\" }); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var bytes = [_]u8{42}; return publish(.{ \"abc\", &bytes }); }", "start"));
+}
+
 test "indexed writes preserve presence in an array of optional qualified scalars" {
     var s = Session.init(gpa);
     defer s.deinit();

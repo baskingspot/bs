@@ -66041,6 +66041,10 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
 
 fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
     if (ty == .tuple_record) return if (value == .record and value.record.borrow == .none and (try s.tupleFieldRecord(ty)).sameType(value.record.ty)) value else error.TypeMismatch;
+    if (ty == .pointer and ty.pointer.size == .slice and ty.pointer.attrs.is_const) {
+        if (value != .sequence or value.sequence.array) return error.TypeMismatch;
+        return .{ .sequence = try s.coerceSequence(.none, value.sequence, Program.Result.fromSlice(ty.pointer).slice) };
+    }
     if (ty == .vector) return s.coerceVector(value, ty.vector);
     if (ty.indirectInt()) |int| return indirectLocal(ty, try s.wordPointer(.{ .integer = int }, value));
     if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
@@ -66221,9 +66225,11 @@ fn typedTuple(s: *Sema, fields: []const TupleField, literal: TupleInit, declared
     return result;
 }
 
-fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
-    if (source == .record and source.record.borrow == .none and source.record.ty.kind == .tuple)
-        return s.coerceTuple(fields, try s.recordParameter(source.record.ty, source.record.ptr));
+fn coerceTuple(s: *Sema, fields: []const TupleField, original: Local) !Local {
+    const source = if (original == .record and original.record.borrow == .none and original.record.ty.kind == .tuple)
+        try s.recordParameter(original.record.ty, original.record.ptr)
+    else
+        original;
     if (source == .tuple) {
         if (source.tuple.fields) |types| if (TupleField.same(types, fields)) return source;
     } else if (source != .overflow and source != .tuple_storage) return error.TypeMismatch;
@@ -66232,6 +66238,7 @@ fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
     for (fields, values, 0..) |field, *value, index| {
         const input = if (source == .overflow) try s.overflowField(source, index) else try s.tupleElement(source, index);
         value.* = try s.tupleCoercion(field.ty, input);
+        if (value.* == .sequence and original == .record) value.sequence.local_storage = original.record.borrows_local;
         s.checkTupleField(field, value.*) catch |err| {
             if (err == error.TypeMismatch) s.reason = .{ .lowering = fixed_mismatch };
             return err;
@@ -69589,7 +69596,14 @@ const CallArguments = struct {
                 a.inputs[slot] = (try s.storeFields(fields, values, .tuple)).ptr;
                 // All fields share one ABI slot. Follow the snapshot through the
                 // resolved call graph, including after edits to a reused callee.
-                if (ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) try s.lendStorage(.{ .descriptor = a.inputs[slot] });
+                if (ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) {
+                    // A tuple of nonlocal slices lends only its argument slot.
+                    // No backing allocation in this frame needs to be found.
+                    const backing = for (values) |v| {
+                        if (v != .sequence or v.sequence.local_storage) break true;
+                    } else false;
+                    try s.lendStorage(if (backing) .{ .descriptor = a.inputs[slot] } else .{ .storage = a.inputs[slot] });
+                }
             }
             return null;
         }
