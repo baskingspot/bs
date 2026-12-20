@@ -45749,6 +45749,16 @@ const PointerLayout = struct {
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
+            // A pointer to an anonymous tuple needs only descriptor storage.
+            // The field's own type body names the alias, not its element.
+            if (body.len >= 3 and body[body.len - 2] == call and p.tag(call) == .ptr_type) {
+                const tuple = body[body.len - 3];
+                if (!p.isTupleDecl(tuple) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 3], .file)) break :alias;
+                const ptr = try pointer.decode(&p.zir, call.toRef()) orelse return error.UnsupportedSignature;
+                if (ptr.elem != tuple.toRef()) return error.UnsupportedSignature;
+                try p.checkDecl(decl);
+                return (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
+            }
             if (p.tag(call) == .call) {
                 try p.checkDecl(decl);
                 const record = try directFactoryRecord(s, file, body, call, reached);

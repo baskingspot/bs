@@ -1454,6 +1454,25 @@ test "a named aggregate array keeps the field access on the caller's line" {
     , "start", 42);
 }
 
+test "tuple pointer aliases reserve one word for an address and two for a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Row = struct { rows: Rows, marker: u8 };
+        \\fn put(memory: []u8) void {
+        \\    const p: *Row = @ptrCast(@alignCast(memory.ptr));
+        \\    p.marker = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = @splat(3);
+        \\    put(&bytes);
+        \\    return bytes[16] + 2 * bytes[8];
+        \\}
+    ;
+    try tests.checkSource(&s, "const Rows = []const struct { []const u8, []const u8 };" ++ body, "start", 48);
+    try tests.checkSource(&s, "const Rows = *const struct { []const u8, []const u8 };" ++ body, "start", 87);
+}
+
 test "forwarded factory fields bind the caller's recursive pointer and the wrapper's fixed arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
