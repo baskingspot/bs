@@ -59176,6 +59176,26 @@ fn errorUnionArgument(s: *Sema, arg: Inst.Ref, ty: Program.Scalar, depth: u32, o
     return .{ .union_success = payload };
 }
 
+fn indirectErrorArgument(s: *Sema, arg: Inst.Ref, dest: Program.Result, depth: u32, ordinary: bool) !Local {
+    const payload = dest.error_scalar.payload;
+    const set = dest.errors() orelse return error.UnsupportedSignature;
+    var value = try s.errorUnionArgument(arg, payload, depth, ordinary);
+    if (value == .union_success) {
+        const bits = try s.payloadBits(try .fromScalar(payload), value.union_success.*);
+        return .{ .fallible = .{
+            .ty = dest,
+            .value = try s.coerce(.{ .literal = 0 }, byte),
+            .result_ptr = try s.stackScalar(payload, bits, payload.layout().alignment),
+        } };
+    }
+    const call = &value.fallible;
+    if (set.missing(call.ty.errors() orelse return error.TypeMismatch) != null) return error.TypeMismatch;
+    call.value = try s.translateErrors(call.ty, call.value, .byte, .{ .dest = set });
+    call.ty = dest;
+    if (call.result_ptr == null) call.result_ptr = try s.stackSpace(payload.layout());
+    return value;
+}
+
 // Inference needs the call's exits. Restore spelling ranks before the
 // packed word escapes the capture, except in a type-only query.
 fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local {
@@ -65176,6 +65196,10 @@ const CallArguments = struct {
                 }
                 if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
+                if (dest.* == .error_void) {
+                    const status = (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
+                    break :blk try s.coerce(.typed(byte, status), usize_type);
+                }
                 if (dest.* == .error_scalar and dest.errors() == null) break :blk try s.openUnionArgument(dest.*, arg, depth + 1);
                 if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
                 break :blk try s.bareErrorWord(dest.bare_error, try s.infer(arg, depth + 1, null));
@@ -68344,10 +68368,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     .error_set => |set| .{ .bare_error = closedSet(set) },
                     .error_union_type => |eu| blk: {
                         if (eu.set != .explicit or eu.payload.* != .type_value) return error.UnsupportedSignature;
+                        if (eu.payload.type_value.is(.void_type)) break :blk .{ .error_void = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature };
                         break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));
                     },
                     else => return error.UnsupportedSignature,
                 };
+                if (ty.* == .error_scalar and ty.indirectLayout() != null) {
+                    instance[index] = try named.inlineLocal(index, try s.indirectErrorArgument(arg, ty.*, depth + 1, ordinary));
+                    continue;
+                }
                 sig.error_params.set(index);
                 sig.aggregate_info[index] = .{ .error_type = ty };
             }

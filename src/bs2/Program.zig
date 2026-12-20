@@ -9428,6 +9428,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
         };
+        if (context) |c| if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+            const arg = try c.factory.capture(p, slot);
+            if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
+                if (arg.type_arg.is(.void_type)) break :blk .{ .error_void = set };
+                break :blk try Result.errorScalar(try arg.type_arg.scalar(), set);
+            }
+        };
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
             const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);

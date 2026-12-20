@@ -9,6 +9,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic indirect error arguments keep the payload and remap the status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{Busy, Closed};
+        \\fn get(closed: bool) error{Closed}!usize { if (closed) return error.Closed; return 4294967300; }
+        \\fn read(comptime T: type, actual: T) u8 {
+        \\    if (actual) |n| return if (n == 4294967300) 40 else 1 else |err| return if (err == error.Closed) 2 else 3;
+        \\}
+        \\export fn start() u8 { return read(E!usize, get(false)) + read(E!usize, get(true)); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "generic error union parameter keeps the status of a void payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Closed};
+        \\fn read(comptime T: type, v: T) u8 { _ = v catch return 40; return 2; }
+        \\export fn start() u8 { return read(E!void, error.Closed) + read(E!void, {}); }
+    , "start", 42);
+}
+
+test "factory methods return the captured scalar in an error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Closed};
+        \\fn Queue(comptime T: type) type { return struct {
+        \\    item: T,
+        \\    fn get(q: *@This(), closed: bool) E!T { if (closed) return error.Closed; return q.item; }
+        \\}; }
+        \\export fn start() u8 {
+        \\    var q: Queue(u8) = .{ .item = 42 };
+        \\    if (q.get(true)) |_| return 2 else |_| {}
+        \\    return q.get(false) catch return 1;
+        \\}
+    , "start", 42);
+}
+
 test "target builtins are checked only in reached bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
