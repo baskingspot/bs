@@ -5279,7 +5279,19 @@ fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !File
         try factory.members.put(s.symbols, entry.key_ptr.*, record);
     }
     factory.scope = .checked;
-    const source, const prefix = switch (value.origin) {
+    // A named child inherits its captured methods and specialization
+    // identity from the parent, not from its own empty argument list.
+    var enclosing: ?*Program.Enclosing = null;
+    const source, const prefix = nested: {
+        const outer = value.parent orelse break :nested null;
+        const zir = &file.program.zir;
+        const name = namespace.declaringName(zir, zir.typeDecls(outer.owner), value.owner) orelse break :nested null;
+        const parent = try s.symbols.create(Program.Enclosing);
+        parent.* = try s.factoryScope(file, outer.*);
+        enclosing = parent;
+        factory.parent = parent.factory;
+        break :nested .{ parent.source, try parent.memberSymbol(s.symbols, zir.nullTerminatedString(name)) };
+    } orelse switch (value.origin) {
         .local => |local| .{ local.source, local.prefix },
         .file => |index| blk: {
             var parent = file.declaration(index);
@@ -5296,6 +5308,8 @@ fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !File
         .source = source,
         .prefix = prefix,
         .owner = value.owner,
+        .parent = if (enclosing) |e| e.owner else null,
+        .factory_parent = enclosing,
         .factory = factory,
         .factory_file = file,
         .element_owner = if (value.field_scope) |field| field.owner else null,

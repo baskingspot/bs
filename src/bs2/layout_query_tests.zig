@@ -1464,6 +1464,26 @@ test "a non-type sibling array element fails only when the layout is needed" {
     try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn start() usize { return @sizeOf(R); }", "start"));
 }
 
+test "nested constant calls an outer helper and reads factory options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { count: usize };
+        \\fn Shelf(comptime opt: Options) type {
+        \\    return struct {
+        \\        fn width() usize { return 3; }
+        \\        pub const Row = struct {
+        \\            pub const size: usize = 1 + width() * opt.count;
+        \\            pub fn bytes() [size]u8 { return @splat(0); }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Shelf(.{ .count = 2 });
+        \\const B = Shelf(.{ .count = 5 });
+        \\export fn start() usize { return A.Row.bytes().len * 10 + B.Row.bytes().len; }
+    , "start", 86);
+}
+
 test "fixed array result resolves the sibling length in its declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
