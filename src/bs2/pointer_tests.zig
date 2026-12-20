@@ -8089,6 +8089,42 @@ test "local factory arguments preserve specialization, mutability and lifetime" 
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "a factory pointer field borrows a projected address in a generic argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const cells = @import("cell.zig");
+        \\const View = struct { ptr: *const cells.Cell(u8) };
+        \\fn read(view: anytype) u8 { return view.ptr.value; }
+        \\fn run(owner: *Owner) u8 {
+        \\    const ptr = &owner.cell;
+        \\    return read(View{ .ptr = ptr });
+        \\}
+        \\export fn start() u8 {
+        \\    const V = struct { f: *const fn (*Owner) u8 };
+        \\    const v: *const V = &.{ .f = run };
+        \\    _ = v;
+        \\    return 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ "\nconst Owner = extern struct { pad: u8, cell: cells.Cell(u8) };" },
+        .{ .path = "cell.zig", .bytes = "pub fn Cell(comptime T: type) type { return extern struct { value: T }; }" },
+    };
+    try s.beginFiles(&files, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:run", &mem);
+    const ptr = try mem.input(&[_]u8{ 7, 42 }, 1);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    files[0].bytes = source ++ "\nconst Owner = extern struct { pad: u8, cell: cells.Cell(i8) };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "factory pointer loads and stores check specialization, const and local lifetime" {
     const source =
         \\const cells = @import("cell.zig");

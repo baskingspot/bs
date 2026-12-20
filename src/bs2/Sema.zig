@@ -44421,7 +44421,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     const addr = if (s.namedRecordLocal(init_field.operand)) blk: {
                         borrows_local = true;
                         break :blk try s.factoryFieldAddress(record, member_index, init_field.operand);
-                    } else if (p.tag(initializer) == .field_ptr_load) blk: {
+                    } else if (p.tag(initializer) == .field_ptr_load or p.tag(initializer) == .field_ptr) blk: {
                         const ty = try s.factoryFieldPointer(record, member_index, .layout);
                         break :blk try s.borrowedAddress(try s.infer(init_field.operand, depth + 1, null), ty.elem, ty.writable, null);
                     } else return error.UnsupportedBody;
