@@ -59951,7 +59951,7 @@ fn afterGuard(s: *Sema, split: ir.Ref) !void {
         var vars = exit.vars;
         while (exit.loop.pending.getLastOrNull()) |arm| {
             if (arm.split < split) break;
-            if (exit.loop.value != null or arm.split == split) return error.UnsupportedBody;
+            if (exit.loop.value != null or arm.split == split or arm.returned != null) return error.UnsupportedBody;
             _ = exit.loop.pending.pop();
             const incoming = s.variables;
             defer s.variables = incoming;
@@ -62127,8 +62127,19 @@ const InlineLoop = struct {
     has_return: bool = false,
     pending: std.ArrayList(Arm) = .empty,
 
-    const Arm = struct { split: ir.Ref, yes: ir.Ref, vars: Variables, taken: ir.Ref };
+    const Arm = struct { split: ir.Ref, yes: ir.Ref, vars: Variables, taken: ir.Ref, returned: ?[2]ir.Ref = null };
     const Transfer = struct { loop: *InlineLoop, step: bool, ref: ?ir.Ref, vars: Variables };
+
+    // A guarded break and an expanded return both skip the remaining
+    // iterations. Only the break reaches the code following the loop.
+    fn finishReturns(loop: *InlineLoop, s: *Sema, tail: [2]ir.Ref) !void {
+        var pair = tail;
+        while (loop.pending.pop()) |arm| {
+            var plan = try assignment_join.plan(s.variables, arm.vars, s.variables);
+            pair = try s.mergeReturns(arm.split, arm.yes, try s.endArm(pair[0]), &plan, arm.returned orelse return error.UnsupportedBody, pair);
+        }
+        try s.resumeGuardedReturn(pair[0], pair[1]);
+    }
 
     // A successful break always carries a descriptor address, even for an
     // empty slice. A null address forwards the expanded function's return
@@ -62167,6 +62178,15 @@ const InlineLoop = struct {
     fn terminate(loop: *InlineLoop, s: *Sema, last: ?Inst.Index, result: Program.Result) !void {
         const p = &s.file.program;
         const tag = if (last) |i| p.tag(i) else .@"unreachable";
+        if (loop.pending.items[0].returned != null) {
+            if (tag != .ret_node and tag != .ret_err_value) return error.UnsupportedBody;
+            const pending = s.early_returns.items.len;
+            try s.lowerReturn(last.?, result);
+            try s.joinReturns(pending);
+            const value = s.inline_result orelse return error.UnsupportedBody;
+            s.inline_result = null;
+            return loop.finishReturns(s, .{ try s.coerce(.{ .literal = 1 }, byte), value });
+        }
         // A returned catch can still break to the same label. Lower it on
         // the fallthrough edge before closing the pending breaks.
         const returned_void = blk: {
@@ -62243,6 +62263,7 @@ const InlineLoop = struct {
             const owner = if (local) inner.? else loop;
             const arm = owner.pending.getLastOrNull() orelse break;
             if (arm.split < first) break;
+            if (arm.returned != null) return error.UnsupportedBody;
             _ = owner.pending.pop();
             if (local) s.values.items[arm.taken].kind.constant = 0;
             // Unlike an ordinary split, this join starts from the tail's
@@ -62276,7 +62297,12 @@ const InlineLoop = struct {
             if (loop.value != null or parent.value != null) return error.UnsupportedBody;
             return parent.forward(s, try parent.decisions(s, first, loop));
         }
+        if (loop.pending.items[0].returned) |pair| {
+            const width = s.values.items[pair[1]].width;
+            return loop.finishReturns(s, .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) });
+        }
         while (loop.pending.pop()) |arm| {
+            if (arm.returned != null) return error.UnsupportedBody;
             const operand = s.blocks.items[arm.split].exit.branch.lhs;
             const no = try s.endArm(operand);
             if (loop.value) |v| {
@@ -63256,6 +63282,7 @@ const SwitchDestination = struct {
 const ArmSource = union(enum) {
     destination: SwitchDestination,
     node: Ast.Node.Index,
+    guarded_node: Ast.Node.Index,
     break_value: Ast.Node.Index,
     statements: []const Ast.Node.Index,
     label: *BreakScope,
@@ -63277,7 +63304,7 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     // A nested block can return even when AstGen ends the arm with a
     // synthetic void break. Only a live edge contributes to the join.
     const terminated = switch (source) {
-        .node => |node| try s.selectedStatements(block, node, body, result, depth),
+        .node, .guarded_node => |node| try s.selectedStatements(block, node, body, result, depth),
         .break_value => |node| blk: {
             if (!try s.selectedStatements(block, node, body, result, depth)) return error.UnsupportedBody;
             const exit = s.inline_transfer orelse break :blk true;
@@ -63355,6 +63382,9 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     if (!terminated) if (tail) |ret| try s.lowerReturn(ret, result);
     if (terminated or tail != null) {
         if (s.inline_transfer) |*exit| {
+            // The guard owns the skipped edge and the definitions that
+            // dominate any early return before this break.
+            if (source == .guarded_node and exit.loop.value == null and !exit.step) return null;
             if (exit.loop.no_descriptor != null and exit.loop.value.?.slice != null and !exit.step)
                 exit.ref = try exit.loop.joinSliceReturns(s, pending, exit.ref.?);
         }
@@ -64004,7 +64034,8 @@ fn refineSkipped(s: *Sema, split: ir.Ref, taken: ?Variables) void {
 fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSource, body: []const Inst.Index, ty: Program.Result, depth: u32) !bool {
     const before = s.early_returns.items.len;
     const flag = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
-    if (try s.lowerArm(block, source, body, ty, depth, null)) |left| {
+    const guarded: ArmSource = if (source == .node) .{ .guarded_node = source.node } else source;
+    if (try s.lowerArm(block, guarded, body, ty, depth, null)) |left| {
         if (before != s.early_returns.items.len) {
             const a = try s.armReturns(before, flag orelse return error.UnsupportedBody, ty.storage(), left);
             const yes = try s.endArm(a[0]);
@@ -64035,6 +64066,15 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
         s.refineSkipped(split, left);
         try s.joinAssignments(split, yes, try s.endArm(operand), left, s.variables);
     } else {
+        if (before != s.early_returns.items.len) {
+            const exit = s.inline_transfer orelse return error.UnsupportedBody;
+            if (exit.loop != s.inline_loop or exit.loop.tuple != null) return error.UnsupportedBody;
+            if (exit.loop.pending.getLastOrNull()) |arm| if (arm.split > split) return error.UnsupportedBody;
+            if (s.catch_label) |label| if (label.crosses(split)) return error.UnsupportedBody;
+            const pair = try s.armReturns(before, flag orelse return error.UnsupportedBody, ty.storage(), exit.vars);
+            try exit.loop.pending.append(s.arena, .{ .split = split, .yes = try s.endArm(pair[0]), .vars = exit.vars, .taken = flag.?, .returned = pair });
+            s.inline_transfer = null;
+        }
         if (s.catch_label) |label| if (label.crosses(split)) {
             // The arm returned. Only its earlier breaks reach the label, so
             // merge their definitions before starting the guard's false arm.

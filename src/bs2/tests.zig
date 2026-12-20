@@ -4968,6 +4968,63 @@ test "inline for returns an error from the else block only on exhaustion" {
     , "start", 42);
 }
 
+test "inline for joins try before break in an expanded function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn read(n: u8) error{Bad}!u8 {
+        \\    if (n == 1) return error.Bad;
+        \\    return n + 10;
+        \\}
+        \\inline fn find(n: u8) error{Bad,Missing}!u8 {
+        \\    var value: u8 = 0;
+        \\    inline for (0..3) |i| {
+        \\        if (i == n) {
+        \\            value = try read(n);
+        \\            break;
+        \\        }
+        \\    } else {
+        \\        return error.Missing;
+        \\    }
+        \\    return value + 1;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    return find(n) catch |err| switch (err) { error.Bad => 21, error.Missing => 22 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 11) return 1;
+        \\    if (run(1) != 21) return 2;
+        \\    if (run(2) != 13) return 3;
+        \\    if (run(3) != 22) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "inline for distinguishes a zero return before break from ordinary exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\inline fn find(n: u8) u8 {
+        \\    var value: u8 = 7;
+        \\    inline for (0..2) |i| {
+        \\        if (i == n) {
+        \\            if (n == 1) return 0;
+        \\            value = 5;
+        \\            break;
+        \\        }
+        \\    }
+        \\    return value;
+        \\}
+        \\fn run(n: u8) u8 { return find(n); }
+        \\export fn start() u8 {
+        \\    if (run(0) != 5) return 1;
+        \\    if (run(1) != 0) return 2;
+        \\    return run(2);
+        \\}
+    , "start", 7);
+}
+
 test "inline for runs the else block only on exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
