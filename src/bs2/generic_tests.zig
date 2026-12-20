@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory member width follows the outer specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Repr(comptime Float: type) type {
+        \\    const bits = if (Float == f32) 23 else 52;
+        \\    return packed struct {
+        \\        pub const Normalized = struct {
+        \\            fraction: Fraction,
+        \\            exponent: Normalized.Exponent,
+        \\            pub const Fraction = @Int(.unsigned, bits);
+        \\            pub const Exponent = @Int(.signed, 1 + bits);
+        \\        };
+        \\    };
+        \\}
+        \\fn width(comptime Float: type) u32 {
+        \\    const R = Repr(Float);
+        \\    return @bitSizeOf(R.Normalized.Fraction);
+        \\}
+        \\export fn start() u32 { return width(f32) + width(f64); }
+    , "start", 75);
+}
+
 test "computed array length uses the width of a factory member" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -33048,6 +33048,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 if (s.sliceField(base)) |addr| return try addr.load(s);
             }
             const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
+            if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) {
@@ -84197,6 +84198,12 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const decl = owner.zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         try owner.checkDecl(decl);
+        // An intermediate namespace needs the parent's captures, not the child's layout.
+        if (obj == .factory and s.file.program.tag(i) == .field_ptr) {
+            if (namespace.container(&owner.zir, decl)) |child| {
+                if (owner.data(child).extended.opcode == .struct_decl) return .{ .factory = try s.armScope(obj.factory, decl, child) };
+            }
+        }
         if (namespace.method(&owner.zir, index) != null) {
             const method = try s.bindMethod(file, scope, index);
             return .{ .function = .{ .returned = try s.fileCallback(method) } };
