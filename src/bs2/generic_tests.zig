@@ -200,6 +200,20 @@ test "a nested extern factory copy preserves a nominal tag" {
     }, "start", 42);
 }
 
+test "factory result keeps a file enum alongside a captured slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { a = 4, b = 17 };
+        \\fn View(comptime T: type) type { return struct { kind: Kind, items: []const T }; }
+        \\fn parse(comptime T: type, data: []const T) View(T) { return .{ .kind = .b, .items = data }; }
+        \\export fn start() usize {
+        \\    const v = parse(u8, "abc");
+        \\    return @as(usize, @intFromEnum(v.kind)) + v.items.len;
+        \\}
+    , "start", 20);
+}
+
 test "a nested parameter copy preserves defaulted factory fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

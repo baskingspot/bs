@@ -5828,8 +5828,10 @@ pub const Factory = struct {
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);
                 const decls = p.zir.getStructDecl(f.owner).decls;
-                const idx = try names.findMember(&p.zir, f.scope, decls, name) orelse
-                    return .{ .record = try resolver.fileRecord(field.ty, .value) orelse return error.UnsupportedSignature };
+                const idx = try names.findMember(&p.zir, f.scope, decls, name) orelse {
+                    if (try resolver.fileRecord(field.ty, .value)) |r| return .{ .record = r };
+                    return resolver.namedField(arena, field);
+                };
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.platform());
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
