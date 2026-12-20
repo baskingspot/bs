@@ -519,6 +519,39 @@ test "record arguments snapshot owned fields and keep slice and pointer aliases"
     try checkSource(&s, source ++ "return write(&r.data, r); }", "main", 13);
 }
 
+test "returning a record after a setter checks which byte views escape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { a: []u8, b: []const u8 };
+        \\fn validate(r: *R, seen: *[2]u8) !void {
+        \\    if (seen[0] == 0) return error.Bad;
+    ;
+    const body =
+        \\}
+        \\fn fill(x: []u8) !R {
+        \\    var r: R = undefined;
+        \\    r.a = x;
+        \\    r.b = "str";
+        \\    var seen = [_]u8{ 1, 0 };
+        \\    try validate(&r, &seen);
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    const r = fill(&buf) catch return 1;
+        \\    r.a[0] = 42;
+        \\    if (r.b.len != 6) return 2;
+        \\    return buf[0];
+        \\}
+    ;
+    const safe = prefix ++ "if (seen[1] == 0) r.b = \"backup\";" ++ body;
+    try checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r.b = seen;" ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r.a = seen;" ++ body, "start"));
+    try checkSource(&s, safe, "start", 42);
+}
+
 test "record byte views reject const writes and escaping local storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

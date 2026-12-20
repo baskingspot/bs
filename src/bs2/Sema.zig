@@ -60831,14 +60831,17 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
             // A call beside another local address marks a possible link. Check
             // the writes reaching the caller's result slot on every revision.
-            switch (p.tag(ref.toIndex().?)) {
-                .load => if (record.initial_borrow or record.writer == null or !ty.hasBorrow(.record_address)) return error.UnsupportedBody,
-                .elem_ptr_load => for (ty.fields) |field| switch (field.ty) {
+            const source = p.tag(ref.toIndex().?);
+            if (source == .load and ty.hasBorrow(.record_address)) {
+                if (record.initial_borrow or record.writer == null) return error.UnsupportedBody;
+            } else {
+                const owned = source == .load and record.writer == s.recordSource(ref);
+                if (!owned and source != .elem_ptr_load) return error.UnsupportedBody;
+                for (ty.fields) |field| switch (field.ty) {
                     .scalar, .tag => {},
-                    .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedBody,
+                    .slice => |slice| if ((!owned and slice.writable) or !slice.elem.same(.byte)) return error.UnsupportedBody,
                     else => return error.UnsupportedBody,
-                },
-                else => return error.UnsupportedBody,
+                };
             }
             if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
         }
