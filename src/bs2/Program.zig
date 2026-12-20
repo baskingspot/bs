@@ -1917,6 +1917,7 @@ pub const Payload = union(enum) {
     void_value,
     boolean,
     integer: Int,
+    optional_integer: Int,
     float: ir.Width,
 
     pub fn fromScalar(ty: Scalar) !Payload {
@@ -1940,6 +1941,7 @@ pub const Payload = union(enum) {
             .never, .void_value, .zero_enum => .{ .integer = zero_bit },
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
+            .optional_integer => |int| .{ .optional = .{ .integer = int } },
             .float => |width| .{ .float = width },
         };
     }
@@ -2462,6 +2464,19 @@ pub const Record = struct {
             },
             .record => |child| {
                 if (child.scalarFields()) continue;
+                if (use == .relocate) {
+                    // An enum state word has no descriptor of its own.
+                    for (child.fields) |f| {
+                        if (f.ty != .scalar and f.ty != .tag) break;
+                    } else continue;
+                    // Move an erased handle together with its immutable dispatch table.
+                    if (child.fields.len == 2 and child.fields[0].ty == .context and child.fields[1].ty == .record_pointer) {
+                        const table = child.fields[1].ty.record_pointer;
+                        if (table.writable or table.optional or table.is_volatile or table.array_len != null or table.optional_child != null) return false;
+                        found = true;
+                        continue;
+                    }
+                }
                 if (!moving or !child.byteView(use)) return false;
                 found = true;
             },
@@ -2472,7 +2487,10 @@ pub const Record = struct {
             .slice => |slice| {
                 // Typed copies and allocator remaps preserve an existing
                 // writable descriptor. Arbitrary bytes do not establish one.
-                if ((slice.writable and use != .many and use != .relocate) or !slice.elem.same(.byte)) return false;
+                if (slice.writable and use != .many and use != .relocate) return false;
+                // A recursive slice moves as two words without laying out its elements.
+                if (!slice.elem.same(.byte) and !(use == .relocate and slice.elem == .incomplete and
+                    slice.elem.incomplete != null and slice.elem.incomplete.?.extended.opcode == .struct_decl)) return false;
                 found = true;
             },
             .optional_storage => |opt| {
@@ -9990,6 +10008,10 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 }
 
 fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
+    if (arg == .type_arg and arg.type_arg == .optional and arg.type_arg.optional == .integer) {
+        _ = try optionalScalarElement(arg.type_arg.optional);
+        return .{ .scalar = .{ .optional = .{ .optional_integer = arg.type_arg.optional.integer } } };
+    }
     if (arg == .type_arg and arg.type_arg == .single_pointer) {
         const ptr = arg.type_arg.single_pointer;
         if (ptr.child != .scalar or ptr.optional or ptr.allow_zero or ptr.is_volatile) return null;

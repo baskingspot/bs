@@ -15982,6 +15982,71 @@ test "replay distinguishes a global array pointer from its backing array" {
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "a factory method distinguishes an absent result from a present null integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn init(items: []T) @This() { return .{ .items = items }; }
+        \\        fn at(self: @This(), n: usize) ?T {
+        \\            if (n >= self.items.len) return null;
+        \\            return self.items[n];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var a = [_]?u32{ null, 42, 0, 0xffffffff };
+        \\    const list = List(?u32).init(&a);
+        \\    if (list.at(4) != null) return 2;
+        \\    if (list.at(0).? != null) return 1;
+        \\    if (list.at(2).?.? != 0) return 3;
+        \\    if (list.at(3).?.? != 0xffffffff) return 4;
+        \\    return list.at(1).?.?;
+        \\}
+    , "start", 42);
+}
+
+test "a factory passes optional integer elements to an inferred slice parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(items: anytype) u32 {
+        \\    if (items[0] != null) return 1;
+        \\    return items[1].?;
+        \\}
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn init(items: []T) @This() { return .{ .items = items }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var a = [_]?u32{ null, 42 };
+        \\    const list = List(?u32).init(&a);
+        \\    return read(list.items);
+        \\}
+    , "start", 42);
+}
+
+test "a tuple carries the array pointer payload of a fallible call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(p: *[2]u32) error{Bad}!*[2]u32 { return p; }
+        \\fn write(args: anytype) void { args[1][1] = args[0]; }
+        \\fn check(result: anytype, n: u32) void {
+        \\    if (result) |ptr| write(.{ n, ptr }) else |_| {}
+        \\}
+        \\export fn start() u32 {
+        \\    var a = [_]u32{ 7, 11 };
+        \\    check(get(&a), 35);
+        \\    return a[0] + a[1];
+        \\}
+    , "start", 42);
+}
+
 test "tuple forwarding preserves byte array pointer types and aliases" {
     var session = Session.init(testing.allocator);
     defer session.deinit();

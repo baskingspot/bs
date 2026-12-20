@@ -13246,6 +13246,36 @@ test "an expanded loan rechecks a typed reader callback on replay" {
     try testing.expectError(error.UnsupportedBody, s.begin(erased, "start"));
 }
 
+test "a fallible inline receiver lends its address alongside a copied handle and scalar" {
+    const head =
+        \\var saved: usize = 0;
+        \\var n: u8 = 5;
+        \\const Handle = struct { ptr: *anyopaque, call: *const fn (*anyopaque) u8 };
+        \\const Buffer = struct {
+        \\    value: usize,
+        \\    bytes: []u8,
+        \\    inline fn add(self: *Buffer, h: Handle, count: usize) error{Bad}!void {
+        \\        try relay(self, h, count);
+        \\    }
+        \\};
+        \\fn leaf(p: *anyopaque) u8 { const x: *u8 = @ptrCast(p); return x.*; }
+        \\export fn start() usize {
+        \\    var data = [_]u8{ 1, 2 };
+        \\    var b = Buffer{ .value = 3, .bytes = &data };
+        \\    const h = Handle{ .ptr = &n, .call = leaf };
+        \\    b.add(h, 34) catch return 1;
+        \\    return b.value;
+        \\}
+        \\fn relay(b: *Buffer, h: Handle, count: usize) error{Bad}!void {
+        \\    b.value += count + h.call(h.ptr);
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(b); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(b.bytes.ptr); }", "start"));
+}
+
 test "an expanded receiver loan distinguishes the callback context from inline storage" {
     const common =
         \\var saved: usize = 0;
@@ -17634,10 +17664,10 @@ test "aligned offsets into allocator results require the allocation method" {
 test "a remapped byte range recovers records with nested writable slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const root =
+    const prefix =
         \\const A = @import("std").A;
-        \\const Buffer = struct { bytes: []align(8) u8 };
-        \\const Item = struct { buffer: Buffer, id: usize };
+    ;
+    const body =
         \\fn keep(_: *anyopaque, bytes: []u8, _: u8, _: usize, _: usize) ?[*]u8 {
         \\    return bytes.ptr;
         \\}
@@ -17665,16 +17695,34 @@ test "a remapped byte range recovers records with nested writable slices" {
         \\pub inline fn move(a: @This(), bytes: []u8, n: usize) ?[*]u8 { return a.vtable.
     ;
     const tail = "(a.ptr, bytes, 3, n, 0); }";
-    var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = root },
-        .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
-        .{ .path = "std:mem/Allocator.zig", .bytes = head ++ "remap" ++ tail },
-    };
-    try tests.checkFiles(&s, &files, "start", 42);
-    files[2].bytes = head ++ "remap(a.ptr, bytes, 3, n + 8, 0); }";
-    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
-    files[2].bytes = head ++ "other" ++ tail;
-    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    const bytes =
+        \\const Buffer = struct { bytes: []align(8) u8 };
+        \\const Item = struct { buffer: Buffer, id: usize };
+    ;
+    const recursive =
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\const Mode = enum { special };
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        children: Slice,
+        \\    };
+        \\}
+        \\const Item = struct { buffer: List(Item), id: usize };
+    ;
+    const handle = "const Item = struct { handle: A, id: usize };";
+    inline for (.{ bytes, recursive, handle }) |fields| {
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = prefix ++ fields ++ body },
+            .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
+            .{ .path = "std:mem/Allocator.zig", .bytes = head ++ "remap" ++ tail },
+        };
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[2].bytes = head ++ "remap(a.ptr, bytes, 3, n + 8, 0); }";
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+        files[2].bytes = head ++ "other" ++ tail;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
 }
 
 test "aligned offsets recheck table storage and transitive arithmetic on edit" {

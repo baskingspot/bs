@@ -36498,6 +36498,9 @@ fn splitOptionalOperand(s: *Sema, payload: Program.Payload, value: Local) !Local
     }
     if (value == .optional) {
         const opt = value.optional;
+        if (payload == .optional_integer and opt.ty == .integer and opt.ty.integer == payload.optional_integer) {
+            return .{ .ty = payload, .ref = opt.ref, .status = try s.coerce(.{ .literal = 0 }, byte) };
+        }
         if (!std.meta.eql(opt.ty, payload)) return error.TypeMismatch;
         if (opt.status != null) return opt;
         return .{
@@ -36547,6 +36550,7 @@ fn payloadBits(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
         .void_value => if (value == .void_value) try s.coerce(.{ .literal = 0 }, byte) else return error.TypeMismatch,
         .boolean => if (value == .boolean) value.boolean else return error.TypeMismatch,
         .integer => |int| if (value == .integer) try s.coerce(value.integer, int) else return error.TypeMismatch,
+        .optional_integer => |int| if (value == .integer) try s.packPayload(try s.coerce(value.integer, int)) else error.TypeMismatch,
         .float => |width| try s.coerceFloat(value, width),
     };
 }
@@ -74140,7 +74144,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 continue;
             }
             if (seq.array and seq.initializer != null) continue;
-            if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
+            if (seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) continue;
             if (!seq.array and !seq.array_ptr and (seq.elem == .record or seq.elem == .slice) and use == .argument) continue;
             _ = try seq.sliceInfo(s);
             continue;
@@ -77477,9 +77481,12 @@ const CallArguments = struct {
             body.values = s.values.items;
             if (call_borrow.Receiver.reads(body, a.inputs[slot])) return .bytes;
         }
-        // A field receiver can carry local slices from its enclosing record.
-        // Check their publication along with the incoming handle on replay.
-        if (has_receiver and index == 1 and writer.local and s.values.items[a.inputs[slot]].kind == .parameter) return .frame;
+        // A receiver can carry local slices from its enclosing record. Check
+        // their publication alongside an incoming handle or its local copy.
+        if (has_receiver and index == 1 and writer.local) switch (s.values.items[a.inputs[slot]].kind) {
+            .parameter, .alloc => return .frame,
+            else => {},
+        };
         if (s.values.items[ptr].kind != .alloc) return .none;
         // A byte-only helper can still update a descriptor in the local
         // writer. Check where its stores land when we own both contexts.
@@ -81284,7 +81291,7 @@ const ArgumentBinding = struct {
             }
             const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
             const inline_scalar = seq.elem == .scalar and switch (seq.elem.scalar) {
-                .optional_context, .void_value, .float => true,
+                .optional, .optional_context, .void_value, .float => true,
                 .integer => |int| int.isWordPair(),
                 else => false,
             };
@@ -83805,6 +83812,10 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .array_pointer, .vector => {},
+            .optional => |payload| {
+                if (payload != .integer) return error.UnsupportedSignature;
+                _ = try Program.optionalScalarElement(payload);
+            },
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
             .single_pointer => |ptr| _ = try ptr.addressElement(),
