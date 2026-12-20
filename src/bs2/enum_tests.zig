@@ -150,7 +150,7 @@ test "a qualified type call in a parameter keeps the union tag's identity" {
     try tests.checkSource(&s, head ++ "Meta.Tag(A).first); }", "start", 17);
 }
 
-test "optional enum stores through pointers check the declaring type after edits" {
+test "optional enum stores and loads through pointers check the declaring type after edits" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -160,13 +160,17 @@ test "optional enum stores through pointers check the declaring type after edits
         \\export fn start() u8 {
         \\    var item: Item = .{};
         \\    set(&item);
-        \\    return if (item.tag == .b) 42 else 0;
+        \\    return get(&item);
+        \\}
+        \\fn get(item: *const Item) u8 {
+        \\    const tag = item.tag orelse return 7;
+        \\    return if (tag == .b) 42 else 0;
         \\}
         \\fn set(item: *Item) void { item.tag =
     ;
     try tests.checkSource(&s, source ++ " Tag.b; }", "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other.b; }", "start"));
-    try tests.checkSource(&s, source ++ " null; }", "start", 0);
+    try tests.checkSource(&s, source ++ " null; }", "start", 7);
 }
 
 test "reflected sibling enum fields select qualified type labels by declaration" {

@@ -41405,6 +41405,13 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
     }
 }
 
+fn loadOptionalTag(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, tag: @FieldType(Program.Record.FieldType, "optional_tag")) !Local {
+    const e = try s.fieldEnum(record, .{ .tag = tag });
+    const opt = try s.loadOptional(ptr, offset, .{ .integer = tag.ty });
+    if (opt.optional.status) |status| return .{ .indirect_optional_enum = .{ .payload = .{ .ty = e, .ref = opt.optional.ref }, .status = status } };
+    return .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
+}
+
 fn loadTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum) !Local {
     return s.readTag(e, .{ .ptr = ptr, .offset = offset });
 }
@@ -80692,6 +80699,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return .{ .optional_presence = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + f.value.optional_storage.presence.? } } }) };
         }
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
+        if (f.value == .optional_tag) {
+            if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
+            return s.loadOptionalTag(ptr.ptr, f.offset, null, f.value.optional_tag);
+        }
         if (f.value == .packed_record) return s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
         if (f.field.optional_child != null) {
             if (ptr.optional or ptr.alignment != null) return error.TypeMismatch;
@@ -81550,12 +81561,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .columns = if (a.elem == .address) s.receiverColumns(record, base, a.len) else null,
         } },
         .tag => try s.readTag(try s.fieldEnum(record.ty, f.ty), .{ .ptr = record.ptr, .offset = f.offset, .numeric_field = true }),
-        .optional_tag => |tag| blk: {
-            const e = try s.fieldEnum(record.ty, .{ .tag = tag });
-            const opt = try s.loadOptional(record.ptr, f.offset, .{ .integer = tag.ty });
-            if (opt.optional.status) |status| break :blk .{ .indirect_optional_enum = .{ .payload = .{ .ty = e, .ref = opt.optional.ref }, .status = status } };
-            break :blk .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
-        },
+        .optional_tag => |tag| s.loadOptionalTag(record.ptr, f.offset, record.ty, tag),
         .extended => |target| s.loadExtended(try s.fieldPtr(record.ptr, f.offset), target),
         .wide => |int| blk: {
             // Borrowed storage need not contain the register pair's sign or zero extension.
