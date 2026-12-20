@@ -129,6 +129,59 @@ test "two-word comparisons accept literals outside the runtime type" {
     , "start", 0);
 }
 
+test "comparison eligibility uses source types before lowering to words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "const x: []const u8 = \"ab\";", "x != x", "!=", "[]const u8" },
+        .{ "const x: ?[2]i16 = undefined; const y: [2]i16 = undefined;", "y == x", "==", "?[2]i16" },
+        .{ "const x = [2]u8{1, 2};", "x == x", "==", "[2]u8" },
+        .{ "const x = P{ .n = 1 };", "x >= x", ">=", "root.P" },
+        .{ "const x: *const fn (u32) u32 = &f;", "x < x", "<", "*const fn (u32) u32" },
+        .{ "", "true > false", ">", "bool" },
+        .{ "", "u32 <= u8", "<=", "type" },
+    }) |case| {
+        const source = "const P = packed struct { n: u8 };\nfn f(n: u32) u32 { return n; }\nexport fn start() u8 { " ++ case[0] ++ " _ =\n" ++ case[1] ++ "; return 0; }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("operator " ++ case[2] ++ " not allowed for type '" ++ case[3] ++ "'", d.reason.lowering);
+        try testing.expectEqual(4, d.location.line);
+        try testing.expectEqual(std.mem.find(u8, case[1], case[2]).? + 1, d.location.column);
+        if (std.mem.eql(u8, case[3], "root.P")) {
+            try testing.expectEqualStrings("struct declared here", d.notes[0].message);
+            try testing.expectEqual(1, d.notes[0].location.line);
+        }
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn f() void {}
+        \\const bad = f > f;
+        \\export fn start() u8 { return @intFromBool(bad); }
+    , "start"));
+    try testing.expectEqualStrings("operator > not allowed for type 'fn () void'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var x: i16 = 3; _ = null != &x; return 0; }", "start"));
+    try testing.expectEqualStrings("comparison of '*i16' with null", s.diagnostic.?.reason.lowering);
+    const tagged = "const U = union(enum) { n: u8, empty: void };\nexport fn start() u8 { const u = U{ .n = 1 }; ";
+    try testing.expectError(error.TypeMismatch, s.begin(tagged ++ "_ = u != u; return 0; }", "start"));
+    try testing.expectEqualStrings("operator != not allowed for type 'root.U'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("union declared here", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, tagged ++ "return if (u == .n and u != .empty) 42 else 0; }", "start", 42);
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u4, b: u4 };
+        \\fn f() void {}
+        \\fn g() void {}
+        \\const same = f == f;
+        \\export fn start() u8 {
+        \\    const x = P{ .a = 1, .b = 2 };
+        \\    const y = P{ .a = 2, .b = 1 };
+        \\    const arr: ?[2]u8 = null;
+        \\    const ptr: [*c]u8 = @ptrFromInt(20);
+        \\    if (same and f != g and &f == &f and x == x and x != y and arr == null and ptr > 10 and 1.25 < 2 and true != false) return 42;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "mixed comparisons need no signed carrier wider than a machine word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

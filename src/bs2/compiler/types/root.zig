@@ -8,6 +8,49 @@ const builtin = @import("builtin");
 pub const Extrema = @import("Extrema.zig");
 pub const Transfer = @import("Transfer.zig");
 
+/// Eligibility after peer resolution. A vector uses its lane's rule. Null
+/// tests inspect presence alone; comparing payloads needs child equality.
+pub const Comparison = enum {
+    number,
+    c_pointer,
+    pointer,
+    boolean,
+    function,
+    type_value,
+    void_value,
+    enumeration,
+    error_set,
+    packed_record,
+    record,
+    slice,
+    array,
+
+    pub fn allows(kind: Comparison, op: std.math.CompareOperator, optional: bool) bool {
+        const equality = op == .eq or op == .neq;
+        if (optional and !equality) return false;
+        return switch (kind) {
+            .number, .c_pointer => true,
+            .pointer, .boolean, .function, .type_value, .void_value, .enumeration, .error_set, .packed_record => equality,
+            .record, .slice, .array => false,
+        };
+    }
+};
+
+test "comparison eligibility distinguishes ordering, equality and incomparable payloads" {
+    for (std.enums.values(std.math.CompareOperator)) |op| {
+        const equality = op == .eq or op == .neq;
+        try testing.expect(Comparison.number.allows(op, false));
+        try testing.expect(Comparison.c_pointer.allows(op, false));
+        try testing.expectEqual(equality, Comparison.number.allows(op, true));
+        for ([_]Comparison{ .pointer, .boolean, .function, .type_value, .void_value, .enumeration, .error_set, .packed_record }) |kind|
+            try testing.expectEqual(equality, kind.allows(op, false));
+        for ([_]Comparison{ .record, .slice, .array }) |kind| {
+            try testing.expect(!kind.allows(op, false));
+            try testing.expect(!kind.allows(op, true));
+        }
+    }
+}
+
 test {
     _ = Extrema;
     _ = Transfer;

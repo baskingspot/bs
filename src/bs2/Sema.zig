@@ -60,6 +60,7 @@ const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
 const NumericCast = @import("types").NumericCast;
+const ComparisonKind = @import("types").Comparison;
 const Unary = @import("types").Unary;
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
@@ -1359,6 +1360,7 @@ const Local = union(enum) {
     va_list: ir.Ref,
     source_location: *const Program.SourceLocation,
     undef: Program.TypeValue,
+    undef_optional_array: LayoutQuery.ArraySpec,
     undef_many: UndefinedMany,
     undef_integer: struct { ty: Int, address: ir.Ref },
     undef_error: error_sets.Set,
@@ -12010,10 +12012,11 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             const target_query = p.tag(root) == .field_call and
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
             const local = walk.local != null and walk.local == bound.owner and bound.file == s.file;
+            const comparison = Program.comparisonOp(p.tag(root)) != null;
             const scan_operands = switch (p.tag(root)) {
                 .add, .sub, .mul, .bit_and, .bit_or, .xor, .clz, .ctz, .pop_count, .optional_payload_safe => true,
                 .shl, .shr, .shl_sat, .shl_exact, .shr_exact => true,
-                else => Extrema.read(p, root) != null,
+                else => comparison or Extrema.read(p, root) != null,
             };
             const operands = if (scan_operands) bound.decl.value_body.? else if (p.tag(root) == .switch_block)
                 p.targetArm(s.files.platform(), root) catch &.{}
@@ -12024,6 +12027,11 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 break :cast error_flow.isCall(p.tag(as.operand.toIndex() orelse break :cast false));
             } else if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
                 if (error_flow.isCall(p.tag(inst))) break true;
+                // Function identity and signatures are not scalar values.
+                if (comparison and (p.tag(inst) == .decl_val or p.tag(inst) == .decl_ref)) {
+                    const decl = p.decls.get(try p.declName(inst.toRef())) orelse continue;
+                    if (p.isFunctionDecl(decl)) break true;
+                }
                 // The scalar walk only resolves @backingInt of sibling enum tags.
                 if (p.tag(inst) == .backing_int and walk.tag_owner == null) break true;
                 // A shifted intermediate can spill before the final result
@@ -12671,10 +12679,20 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
             const op = Program.comparisonOp(tag).?;
             if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, op, s);
-            if (lhs == .boolean and rhs == .boolean and (op == .eq or op == .neq))
+            if (lhs == .boolean and rhs == .boolean) {
+                if (!ComparisonKind.boolean.allows(op, false)) {
+                    try s.reportComparison(file, baseline, i, "bool");
+                    return error.TypeMismatch;
+                }
                 return .{ .boolean = (lhs.boolean == rhs.boolean) == (op == .eq) };
-            if (lhs == .type_value and rhs == .type_value and (op == .eq or op == .neq))
+            }
+            if (lhs == .type_value and rhs == .type_value) {
+                if (!ComparisonKind.type_value.allows(op, false)) {
+                    try s.reportComparison(file, baseline, i, "type");
+                    return error.TypeMismatch;
+                }
                 return .{ .boolean = std.meta.eql(lhs.type_value, rhs.type_value) == (op == .eq) };
+            }
             if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
             return .{ .boolean = std.math.compare(lhs.integer.number, op, rhs.integer.number) };
         },
@@ -35281,7 +35299,10 @@ fn optionalRecordValue(s: *Sema, ty: *const Program.Record, rhs: Inst.Ref, store
 
 fn optionalAggregateValue(s: *Sema, ty: Local, rhs: Inst.Ref, stores: ?*aggregate.Stores) anyerror!?Local {
     return switch (ty) {
-        .optional_array_type => |array| try s.optionalArrayValue(array, rhs, stores),
+        .optional_array_type => |array| if (rhs == .undef)
+            .{ .undef_optional_array = try (LayoutQuery{ .sema = s, .file = s.file }).arraySpec(array) }
+        else
+            try s.optionalArrayValue(array, rhs, stores),
         .optional_record_type => |record| .{ .optional_record = try s.optionalRecordValue(record, rhs, stores) },
         else => null,
     };
@@ -58998,6 +59019,11 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
             return .{ .scalar = edge };
         };
         const value = try s.infer(ref, depth + 1, null);
+        if (value == .pointer or value == .scalar_ptr) {
+            const name = try s.typeSpelling((try s.localShape(value)).?.type_value);
+            const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
+            return s.typeDiagnostic(node, "comparison of '{s}' with null", .{name}, &.{});
+        }
         if (value == .optional_bytes) return .{ .scalar = .{ .known = (value.optional_bytes == null) == (op == .eq) } };
         return .{ .scalar = try s.optionalCompare(op, value) };
     }
@@ -59019,6 +59045,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
     const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    try s.checkComparison(cmp, op, bin, left, right);
     if (left == .undef or right == .undef) {
         const target = if (left == .undef) left.undef else right.undef;
         const ty = if (target == .layout_int) target.layout_int else target.integer() catch return error.Uninitialized;
@@ -59231,17 +59258,119 @@ fn wideLess(s: *Sema, op: std.math.CompareOperator, a: Wide, b: Wide) !ir.Ref {
     return lt;
 }
 
+fn comparisonArray(s: *Sema, value: Local) !?LayoutQuery.ArraySpec {
+    const seq = switch (value) {
+        .undef_optional_array => |spec| return spec,
+        .optional_array => |a| a.payload,
+        .sequence => |seq| if (seq.array and !seq.array_ptr) seq else return null,
+        else => return null,
+    };
+    return .{ .elem = seq.elem, .len = try seq.fixedLen(s), .sentinel = seq.sentinel };
+}
+
+// Check like operands before lowering erases their type (notably packed
+// records and addresses). Mixed operands still need their own peer rules.
+fn checkComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, bin: Inst.Bin, left: Local, right: Local) !void {
+    const p = &s.file.program;
+    const kind: ComparisonKind = switch (left) {
+        .integer, .float, .float_literal, .optional => .number,
+        .slice_ptr => if (left.isC() or right.isC()) .c_pointer else .pointer,
+        .pointer, .scalar_ptr, .function_pointer => .pointer,
+        .boolean => .boolean,
+        .type_value => .type_value,
+        .void_value => .void_value,
+        .enum_literal => .enumeration,
+        .function => .function,
+        .error_literal, .error_identity, .captured_error, .undef_error => .error_set,
+        .packed_value, .packed_words => .packed_record,
+        .record, .union_slot, .union_value => .record,
+        .optional_array, .undef_optional_array => .array,
+        .sequence => |seq| if (seq.array_ptr) return else if (seq.array) .array else .slice,
+        .cursor => .slice,
+        else => return,
+    };
+    const optional = left == .optional or (kind == .array and (left != .sequence or right != .sequence));
+    if (kind.allows(op, optional)) return;
+    const same = std.meta.activeTag(left) == std.meta.activeTag(right);
+    if (!same and kind != .array and kind != .record and kind != .error_set) return;
+    var container: ?NominalType = null;
+    const name: []const u8 = switch (kind) {
+        .error_set => blk: {
+            const a = try s.bareSet(left) orelse return;
+            const b = try s.bareSet(right) orelse return;
+            break :blk try s.errorSetName(try a.merge(b, s.arena));
+        },
+        .array => blk: {
+            const a = try s.comparisonArray(left) orelse return;
+            const b = try s.comparisonArray(right) orelse return;
+            if (a.len != b.len or a.elem != .scalar or !a.elem.same(b.elem) or a.sentinel != null or b.sentinel != null) return;
+            break :blk try s.arena.print("{s}[{d}]{s}", .{ if (optional) "?" else "", a.len, try s.typeSpelling(try scalarTypeValue(a.elem.scalar)) });
+        },
+        .packed_record => blk: {
+            const a = PackedType.of(left) orelse return;
+            const b = PackedType.of(right) orelse return;
+            if (!std.meta.eql(a.def, b.def)) return;
+            container = .{ .file = a.def.file, .index = a.def.ref.toIndex().? };
+            break :blk try s.containerName(container.?.file, container.?.index);
+        },
+        .record => blk: {
+            if (left == .record) {
+                const a = left.record;
+                if (right != .record or a.borrow != .none or right.record.borrow != .none or !a.ty.sameType(right.record.ty)) return;
+                if (isAddress(p, bin.lhs.toIndex().?) or isAddress(p, bin.rhs.toIndex().?)) return;
+                container = s.recordOwner(a.ty) orelse return;
+            } else {
+                if (right != .union_slot and right != .union_value) return;
+                const a = if (left == .union_slot) left.union_slot.ty else left.union_value.ty;
+                const b = if (right == .union_slot) right.union_slot.ty else right.union_value.ty;
+                if (a != b or a.kind != .tagged) return;
+                container = .{ .file = a.file, .index = a.owner };
+            }
+            break :blk try s.containerName(container.?.file, container.?.index);
+        },
+        .slice => blk: {
+            const a = try s.sliceValueName(left) orelse return;
+            const b = try s.sliceValueName(right) orelse return;
+            if (!std.mem.eql(u8, a, b)) return;
+            break :blk a;
+        },
+        .boolean => "bool",
+        .type_value => "type",
+        .void_value => "void",
+        .enumeration => "@EnumLiteral()",
+        .function => blk: {
+            const ty = try s.functionName(try s.functionType(left.function));
+            if (!std.mem.eql(u8, ty, try s.functionName(try s.functionType(right.function)))) return;
+            break :blk if (isAddress(p, bin.lhs.toIndex().?) or isAddress(p, bin.rhs.toIndex().?)) try s.arena.print("*const {s}", .{ty}) else ty;
+        },
+        .pointer => switch (left) {
+            .function_pointer => |fp| if (fp.signature.eql(right.function_pointer.signature))
+                try s.arena.print("*const {s}", .{try s.functionName(try s.callbackPrototype(fp.signature))})
+            else
+                return,
+            .slice_ptr => |ptr| if (ptr.elem.same(right.slice_ptr.elem)) try s.typeSpelling(.{ .pointer = try ptr.info() }) else return,
+            else => blk: {
+                const a = (try s.localShape(left)).?.type_value;
+                if (!std.meta.eql(a, (try s.localShape(right)).?.type_value)) return;
+                break :blk try s.typeSpelling(a);
+            },
+        },
+        .number => if (std.meta.eql(left.optional.ty, right.optional.ty)) try s.typeSpelling(.{ .optional = left.optional.ty }) else return,
+        .c_pointer => unreachable,
+    };
+    try s.reportComparison(s.file, s.baseline, cmp, name);
+    if (container) |c| try s.containerNote(c.file, c.index);
+    return error.TypeMismatch;
+}
+
+fn reportComparison(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, cmp: Inst.Index, name: []const u8) !void {
+    const p = &file.program;
+    const node = p.data(cmp).pl_node.src_node.toAbsolute(baseline);
+    const symbol = p.tree.tokenSlice(p.tree.nodeMainToken(node));
+    s.report(file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("operator {s} not allowed for type '{s}'", .{ symbol, name }) });
+}
+
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
-    if (op != .eq and op != .neq) {
-        if (try s.bareSet(left)) |a| if (try s.bareSet(right)) |b| {
-            const p = &s.file.program;
-            const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
-            const symbol = p.tree.tokenSlice(p.tree.nodeMainToken(node));
-            const name = try s.errorSetName(try a.merge(b, s.arena));
-            s.reason = .{ .lowering = try s.evaluation.scratch.print("operator {s} not allowed for type '{s}'", .{ symbol, name }) };
-            return error.TypeMismatch;
-        };
-    }
     if (left == .optional_callback and right == .optional_callback) {
         if ((op != .eq and op != .neq) or !left.optional_callback.signature.eql(right.optional_callback.signature)) return error.TypeMismatch;
         return s.compare(op, left.optional_callback.ptr, right.optional_callback.ptr, usize_type);
@@ -59659,8 +59788,9 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         return s.compare(op, a.optional_enum.ref, b.optional_enum.ref, usize_type);
     }
     if (enumOfValue(left) orelse enumOfValue(right)) |ty| {
-        if (op != .eq and op != .neq) {
-            try s.enumDiagnostic(cmp, "ordering comparison not allowed for enum values", .{});
+        if (!ComparisonKind.enumeration.allows(op, false)) {
+            try s.reportComparison(s.file, s.baseline, cmp, try s.containerName(ty.key.file, ty.key.index));
+            try s.containerNote(ty.key.file, ty.key.index);
             return error.UnsupportedCondition;
         }
         const a = try s.enumValue(cmp, ty, left);
