@@ -26246,7 +26246,8 @@ fn initializerUnion(s: *Sema, target: Inst.Ref) !?*const UnionType {
     return variants;
 }
 
-fn unionMemberConstant(s: *Sema, u: *const UnionType, name: []const u8) !Local {
+fn unionMemberValue(s: *Sema, u: *const UnionType, name: []const u8, depth: u32, site: ?Ast.Node.Index) !Local {
+    if (u.fields.contains(name)) return s.unionFromTag(u, .{ .enum_literal = name }, depth, site);
     if (u.reified()) return error.MissingMember;
     const p = &u.file.program;
     const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(u.owner), name) orelse return error.MissingMember;
@@ -42168,10 +42169,7 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
         break :location try p.typeOperand(p.data(alloc).un_node.operand);
     };
     if (try s.initializerUnion(union_ref)) |variants| {
-        const result = if (variants.fields.contains(name))
-            try s.unionFromTag(variants, .{ .enum_literal = name }, depth, p.data(i).pl_node.src_node.toAbsolute(s.baseline))
-        else
-            try s.unionMemberConstant(variants, name);
+        const result = try s.unionMemberValue(variants, name, depth, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         return result;
     }
     if (p.tag(target) == .elem_type) if (try s.localPackedType(ref)) |record| {
@@ -54697,6 +54695,9 @@ fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
     const p = &s.file.program;
     if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
     const last = arm[arm.len - 2];
+    if (p.tag(last) == .switch_block and try p.result(arm) == last.toRef()) {
+        return s.switchUnionSlot(last, dest, s.body_result orelse return error.UnsupportedBody, ty, depth);
+    }
     var components: aggregate.Stores = .empty;
     if (p.tag(last) == .block and p.tree.fullIf(ungroup(p.tree, expr)) != null) {
         const selected = try s.collectSelected(&components, arm[0 .. arm.len - 1], expr, depth, dest, target);
@@ -67851,10 +67852,15 @@ fn bindSwitchConst(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Prog
 
 fn bindSwitchUnion(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Program.Result, ty: *const UnionType, depth: u32) !void {
     const dest = s.file.program.data(binding).un_node.operand;
+    const slot = try s.switchUnionSlot(inst, dest, result, ty, depth);
+    try s.bindConst(binding.toRef(), .{ .union_slot = slot });
+}
+
+fn switchUnionSlot(s: *Sema, inst: Inst.Index, dest: Inst.Ref, result: Program.Result, ty: *const UnionType, depth: u32) !UnionSlot {
     const slot = try s.unionSlot(ty, null);
     const target: SwitchDestination = .{ .dest = dest, .slot = .{ .tagged = slot }, .target = inst };
     try target.dispatch(s, inst, result, depth);
-    try s.bindConst(binding.toRef(), .{ .union_slot = slot });
+    return slot;
 }
 
 const SwitchDestination = struct {
@@ -67964,7 +67970,7 @@ const SwitchDestination = struct {
                     const input = try s.infer(p.zir.getSwitchBlock(idx).main_operand, depth + 1, null);
                     return s.unionSwitchInto(d.slot.tagged, idx, depth + 1, input);
                 };
-                break :val try s.unionFromTag(d.slot.tagged.ty, .{ .enum_literal = try literalName(p, rhs) }, depth, null);
+                break :val try s.unionMemberValue(d.slot.tagged.ty, try literalName(p, rhs), depth, null);
             },
             .validate_ptr_struct_init => val: {
                 if (aggregate.Stores.destination(&p.zir, last) != d.dest) return error.UnsupportedBody;

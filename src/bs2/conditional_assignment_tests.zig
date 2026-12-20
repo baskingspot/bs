@@ -741,6 +741,30 @@ test "conditional union initializer selects a declared constant or a tag in a sw
     , "start", 57);
 }
 
+test "conditional union initializer forwards the result pointer into a captured switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { automatic, fixed, off };
+        \\const State = union(enum) {
+        \\    none, count: u8,
+        \\    pub const initial: State = .{ .count = 7 };
+        \\};
+        \\fn pick(mode: ?Mode, n: u8) u8 {
+        \\    const state: State = if (mode) |m| switch (m) {
+        \\        .automatic => .initial,
+        \\        .fixed => .{ .count = n },
+        \\        .off => .none,
+        \\    } else .{ .count = n + 1 };
+        \\    return switch (state) { .none => 3, .count => |v| v };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(.automatic, 9) != 7 or pick(.off, 13) != 3) return 1;
+        \\    return pick(.fixed, 30) + pick(null, 11);
+        \\}
+    , "start", 42);
+}
+
 test "nested conditional union initializer captures pointers or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
