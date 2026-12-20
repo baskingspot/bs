@@ -84332,6 +84332,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const loc = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
             break :blk Location{ .line = loc.line - 1 - s.caller.decl.src_line, .column = loc.column };
         };
+        check = site;
         for (s.bindings.items[binding_start..]) |*binding| {
             const ref = binding.call_ref orelse continue;
             binding.dependency.receiver_factory = factory;

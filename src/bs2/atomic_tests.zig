@@ -463,6 +463,8 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++ register ++ storage ++ retry;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try testing.expectEqual(1 + std.mem.countScalar(u8, root ++ register ++ storage, '\n') + 3, s.diagnostic.?.location.line);
+    try testing.expectEqual("        head = ".len + 1, s.diagnostic.?.location.column);
     files[0].bytes = scoped;
     try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++
