@@ -565,7 +565,7 @@ pub const Initializer = struct {
 };
 pub const Expression = struct {
     node: Node,
-    tuples: []const ?[]const Program.TupleField = &.{},
+    dimensions: ?*const Sema.NamedParams = null,
     reify_element: ?Program.Element = null,
 };
 pub const Request = union(enum) { expression: Expression, record: Initializer };

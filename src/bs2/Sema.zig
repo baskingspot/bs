@@ -3163,7 +3163,7 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
 /// Lower an expression or statement block without emitting its calls, storage or
 /// relocations into the caller's runtime body.
 pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime.Expression, outputs: *Comptime.Outputs) !ir.Function {
-    const tuples = request.tuples;
+    const dimensions = request.dimensions;
     const result = &outputs.result;
     const p = &s.file.program;
     const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
@@ -3180,7 +3180,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             // Rebuild fixed tuple elements here. The caller's IR references
             // have no meaning in this dimension's evaluation graph.
             for (s.caller.instance, 0..) |arg, index| switch (arg) {
+                .inline_local => if (dimensions) |params| {
+                    const local = params.inline_locals[index].*;
+                    if (local == .inline_array_type) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
+                },
                 .tuple, .inline_tuple => {
+                    const tuples = (dimensions orelse return error.UnsupportedSignature).dimension_tuples;
                     if (index >= tuples.len) return error.UnsupportedSignature;
                     const fields = tuples[index] orelse return error.UnsupportedSignature;
                     const values = try s.arena.alloc(Local, fields.len);
@@ -4698,7 +4703,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
-    if (local == .type_value or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
+    if (local == .type_value or local == .inline_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple or local == .anonymous) {
         var remaining: usize = Comptime.max_values;
         return s.captureTuple(outer, local, &remaining, 0);
@@ -11471,6 +11476,13 @@ const LayoutQuery = struct {
             }
         }
         const child = try q.resolveType(ty.elem_type, depth + 1);
+        if (ty.sentinel == .none and child == .array) {
+            const row: Program.Element.Row = .{ .leaf = child.array.ty, .rows = null, .sentinel = child.array.sentinel };
+            try row.validate();
+            const elem: Program.Element = .{ .row = row };
+            _ = try elem.layout().array(len);
+            return .{ .inline_array_type = .{ .len = len, .elem = elem } };
+        }
         if (ty.sentinel == .none and child.extendedFloat()) return .{ .pair_array_type = .{ .len = len, .lane = .{ .ref = child.ref } } };
         if (ty.sentinel == .none and child == .single_pointer and (!child.single_pointer.optional or child.single_pointer.child == .scalar))
             return .{ .type_value = .{ .address_array = .{ .len = len, .elem = try child.single_pointer.addressElement() } } };
@@ -19461,7 +19473,7 @@ fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
 
 // Only the integer carrier crosses the ABI. Keep nominal identity in the
 // lowering frame, never in the cached signature.
-const NamedParams = struct {
+pub const NamedParams = struct {
     sema: *Sema,
     optional_type_result: bool = false,
     file: *const Files.File,
@@ -22026,6 +22038,16 @@ const NamedParams = struct {
         }
     }
 
+    pub fn inlineArrayPointer(params: *NamedParams, slot: usize, passing: pointer.Passing) !Program.Result.Single {
+        const binding = params.inline_locals[slot].*;
+        if (binding != .inline_array_type) return error.UnsupportedSignature;
+        const a = binding.inline_array_type;
+        if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
+        var ptr = Program.Result.Single.init(a.elem, passing);
+        ptr.array_len = a.len orelse return error.RuntimeArgument;
+        return ptr;
+    }
+
     pub fn resultAlignment(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!std.mem.Alignment {
         const p = &params.file.program;
         const ptr = p.data(index).ptr_type;
@@ -22041,7 +22063,7 @@ const NamedParams = struct {
         var owner: Files.Decl = .init(params.file, decl, params.file.program.zir.nullTerminatedString(decl.name));
         owner.enclosing = params.enclosing;
         owner.instance = instance;
-        return dimensionValue(try s.evaluateExpression(owner, index, .{ .node = decl.src_node, .tuples = params.dimension_tuples }));
+        return dimensionValue(try s.evaluateExpression(owner, index, .{ .node = decl.src_node, .dimensions = params }));
     }
 
     pub fn computedParameter(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, param: Program.generic.Parameter) !void {
@@ -29228,6 +29250,11 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         return .{ .literal_view = .{ .values = view.values, .dims = dims, .pointer = true } };
                     }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
+                    if (s.locals.get(try p.typeOperand(one.child))) |binding| if (binding == .inline_array_type) {
+                        const a = binding.inline_array_type;
+                        if (one.is_volatile or one.allow_zero or a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
+                        return .{ .sequence = try ptr.aggregateArray(s, ref, source, a.elem, a.len orelse return error.RuntimeArgument, one.writable, one.alignment) };
+                    };
                     if (source == .enum_slot and one.child.toIndex() != null) {
                         const target = try s.typeBinding(one.child);
                         if (target == .enum_type) {
@@ -37416,8 +37443,11 @@ const PointerCast = struct {
     }
 
     fn aggregateArray(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, elem: Program.Element, len: u32, writable: bool, alignment: ?std.mem.Alignment) !Sequence {
-        if (source != .sequence or !source.sequence.array_ptr) return error.TypeMismatch;
-        const src = source.sequence.elem;
+        const src = switch (source) {
+            .sequence => |seq| if (seq.array_ptr) seq.elem else return error.TypeMismatch,
+            .slice_ptr => |ptr| if (elem == .row and ptr.elem.same(.byte) and !ptr.allow_zero) ptr.elem else return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        };
         if (cast.flags.volatile_cast) return error.UnsupportedExpression;
         if (elem == .row) {
             if (src != .row and (src != .scalar or src.scalar != .integer)) return error.UnsupportedExpression;
@@ -37427,7 +37457,10 @@ const PointerCast = struct {
             if (src != .record or elem != .record) return error.TypeMismatch;
             if (src.record.kind != .@"extern" or elem.record.kind != .@"extern" or src.record.hasBorrow(.any)) return error.UnsupportedExpression;
         }
-        if ((try elem.layout().array(len)).size > (try src.layout().array(try source.sequence.fixedLen(s))).size) return error.TypeMismatch;
+        const size = (try elem.layout().array(len)).size;
+        if (source == .sequence) {
+            if (size > (try src.layout().array(try source.sequence.fixedLen(s))).size) return error.TypeMismatch;
+        } else if (source.slice_ptr.extent) |bytes| try s.checkBound(try s.coerce(.{ .literal = size }, usize_type), .lte, bytes);
         const view = try s.pointerCast(owner, .{ .elem = elem, .passing = .forMany(!writable, false), .alignment = alignment }, source, cast.flags);
         var seq = view.slice_ptr.view(owner, try s.coerce(.{ .literal = len }, usize_type));
         seq.array_ptr = true;
@@ -60674,7 +60707,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
     }
     if (unroll or s.comptime_argument) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(i) == .field_ptr_load or p.tag(i) == .deref) return s.infer(ref, 0, null);
+    if (p.tag(i) == .field_ptr_load or p.tag(i) == .deref or p.tag(i) == .elem_ptr_node) return s.infer(ref, 0, null);
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
 }
 

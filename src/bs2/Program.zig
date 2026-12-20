@@ -8817,6 +8817,7 @@ pub const Signature = struct {
                 break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
             } else switch (sig.instance[ptr.child.parameter]) {
                 .record_type => |ty| Result.Single.init(.{ .record = ty.record }, passing),
+                .inline_local => if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.inlineArrayPointer(ptr.child.parameter, passing),
                 .type_arg => |ty| if (ty == .array) blk: {
                     var array = Result.arrayPointer(ty.array.ty, if (ptr.writable) .writable else .read_only);
                     array.array_sentinel = ty.array.sentinel;

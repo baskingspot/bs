@@ -3411,6 +3411,47 @@ test "fallible generic single pointers preserve errors and borrows" {
     , "start"));
 }
 
+test "fallible generic nested array pointers keep row stride and both bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var data: [3][5]u16 = undefined;
+        \\fn get(comptime T: type) error{Bad}!*align(@alignOf(T)) T {
+        \\    if (@sizeOf(T) != 30 or @alignOf(T) != 2) return error.Bad;
+        \\    return &data;
+        \\}
+        \\export fn start() u16 {
+        \\    const p = get([3][5]u16) catch return 1;
+        \\    if (p.len != 3 or p[1].len != 5) return 2;
+        \\    p[0] = @splat(2);
+        \\    p[1] = @splat(3);
+        \\    for (&p[0], p[1]) |*a, b| a.* += b;
+        \\    if (data[0][4] != 5) return 3;
+        \\    p[1][4] = 333;
+        \\    p[2][0] = 111;
+    ;
+    try tests.checkSource(&s, head ++ "return data[1][4] - data[2][0]; }", "start", 222);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return p[3][0]; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return p[0][5]; }", "start"));
+}
+
+test "generic nested array casts require enough aligned bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn put(comptime T: type, bytes: anytype) void {
+        \\    const p: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    p[2][4] = 513;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes:
+    ;
+    const tail = " = undefined; put([3][5]u16, &bytes); return bytes[28]; }";
+    try tests.checkSource(&s, head ++ "[30]u8 align(2)" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[29]u8 align(2)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[30]u8" ++ tail, "start"));
+}
+
 test "fallible generic single pointers keep their lifetime through anytype and byte views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
