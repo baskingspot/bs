@@ -22991,6 +22991,10 @@ fn widePeer(lhs: Local, rhs: Local) Int {
 }
 
 fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
+    return s.wideOperand(try s.wideInput(ref, depth, ty), ty);
+}
+
+fn wideInput(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Local {
     // Casts and conditional arms can consume a pair as a result location.
     // Other scalar expressions require a destination that fits in one register.
     const p = &s.file.program;
@@ -23000,7 +23004,7 @@ fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
             // is a pair and cannot be passed as a scalar result location.
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
-                .splat_op_result_ty, .array_init_elem_type => return s.wideValue(cast.operand, depth + 1, ty),
+                .splat_op_result_ty, .array_init_elem_type => return s.wideInput(cast.operand, depth + 1, ty),
                 else => {},
             };
             break :blk null;
@@ -23009,13 +23013,13 @@ fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
             errdefer s.expressionFailure(s.file, s.baseline, ref);
             const cast = p.storeOperands(i);
             if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .ret_type or p.tag(dest) == .elem_type)
-                return s.wideOperand(try s.wideBitCast(i, ty, depth), ty);
+                return s.wideBitCast(i, ty, depth);
             break :blk null;
         },
         .truncate, .int_cast, .block => .{ .integer = ty },
         else => null,
     } else null;
-    return s.wideOperand(try s.infer(ref, depth, expected), ty);
+    return s.infer(ref, depth, expected);
 }
 
 fn wideOperand(s: *Sema, value: Local, ty: Int) !Wide {
@@ -52084,10 +52088,7 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     }
     if (call.ty == .error_single or call.ty == .error_optional_single) return s.bindConst(ref, try s.singleResult(ref, call));
     if (call.ty == .error_slice) return s.bindConst(ref, try s.sliceResult(ref, call));
-    if (call.ty == .error_wide) return s.bindConst(ref, switch (call.ty.error_wide.payload) {
-        .integer => |int| try s.loadWide(call.result_ptr.?, int),
-        .extended => |ty| try s.loadExtended(call.result_ptr.?, ty),
-    });
+    if (call.ty == .error_wide) return s.bindConst(ref, try s.loadWidePayload(call.result_ptr.?, call.ty.error_wide.payload));
     const ty = call.ty.error_scalar.payload;
     if (call.ty.error_scalar.packed_decl) |decl| {
         var walk: ScalarWalk = .{};
@@ -59188,14 +59189,23 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         try s.assignVector(try s.vectorSlots(s.return_ptr.?, result.error_vector.payload), ref, depth + 1);
         return s.endAggregateReturn(result);
     }
-    if (result == .optional_extended) {
-        const ty = result.optional_extended;
-        const previous = s.extended_result;
-        defer s.extended_result = previous;
-        s.extended_result = ty;
-        const value = try s.infer(ref, depth + 1, null);
-        if (try s.optionalWideOperand(.{ .ref = ty }, value)) |payload| {
-            try s.storeExtended(s.return_ptr.?, ty, payload);
+    if (result == .optional_wide) {
+        const ty = result.optional_wide;
+        const value = switch (ty) {
+            .integer => |int| try s.wideInput(ref, depth + 1, int),
+            .extended => |float| blk: {
+                const previous = s.extended_result;
+                defer s.extended_result = previous;
+                s.extended_result = float;
+                break :blk try s.infer(ref, depth + 1, null);
+            },
+        };
+        if (try s.optionalWideOperand(ty.child(), value)) |payload| {
+            const pair = switch (ty) {
+                .integer => |int| try s.wideOperand(payload, int),
+                .extended => |float| try s.extendedOperand(float, payload),
+            };
+            try s.storePair(s.return_ptr.?, 0, pair.lo, pair.hi);
         } else {
             // Callers load both words before testing presence.
             const zero = try s.coerce(.{ .literal = 0 }, usize_type);
@@ -63557,6 +63567,13 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     return result;
 }
 
+fn loadWidePayload(s: *Sema, ptr: ir.Ref, payload: Program.Result.WidePayload) !Local {
+    return switch (payload) {
+        .integer => |int| s.loadWide(ptr, int),
+        .extended => |ty| s.loadExtended(ptr, ty),
+    };
+}
+
 fn wideResult(s: *Sema, call: Emitted) !Local {
     if (call.ty == .wide and !call.ty.wide.isWordPair()) return indirectLocal(.{ .layout_int = call.ty.wide }, call.result_ptr.?);
     const hi = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } });
@@ -63616,9 +63633,9 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
-    if (call.ty == .optional_extended) {
-        const ty = call.ty.optional_extended;
-        return s.runtimeOptionalWide(.{ .ref = ty }, try s.loadExtended(call.result_ptr.?, ty), call.value);
+    if (call.ty == .optional_wide) {
+        const ty = call.ty.optional_wide;
+        return s.runtimeOptionalWide(ty.child(), try s.loadWidePayload(call.result_ptr.?, ty), call.value);
     }
     if (call.ty == .array) return call.arrayValue(s);
     if (call.ty == .tagged) return s.taggedCallValue(call);

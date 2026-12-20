@@ -3990,7 +3990,7 @@ pub const Result = union(enum) {
     scalar: Scalar,
     wide: Int,
     extended: Inst.Ref,
-    optional_extended: Inst.Ref,
+    optional_wide: WidePayload,
     record: *const Record,
     tagged: *const Record.Tagged,
     optional_tagged: *const Record.Tagged,
@@ -4023,7 +4023,18 @@ pub const Result = union(enum) {
     error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, wrapper: Wrapper },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet, optional: bool = false },
 
-    pub const WidePayload = union(enum) { integer: Int, extended: Inst.Ref };
+    pub const WidePayload = union(enum) {
+        integer: Int,
+        extended: Inst.Ref,
+
+        pub fn child(payload: WidePayload) TypeValue {
+            return switch (payload) {
+                .integer => |int| .{ .layout_int = int },
+                .extended => |ty| .{ .ref = ty },
+            };
+        }
+    };
+
     const Wrapper = enum { plain, optional, optional_union };
     const ErrorScalar = struct {
         payload: Scalar,
@@ -4251,7 +4262,7 @@ pub const Result = union(enum) {
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;
         if (a == .extended) return a.extended == b.extended;
-        if (a == .optional_extended) return a.optional_extended == b.optional_extended;
+        if (a == .optional_wide) return std.meta.eql(a.optional_wide, b.optional_wide);
         if (a == .error_wide and !std.meta.eql(a.error_wide.payload, b.error_wide.payload)) return false;
         if (a == .error_vector and (a.error_vector.optional != b.error_vector.optional or !std.meta.eql(a.error_vector.payload, b.error_vector.payload))) return false;
         if (a == .array) return a.array.same(b.array);
@@ -4293,7 +4304,7 @@ pub const Result = union(enum) {
         return switch (r) {
             .wide => |int| .{ .size = if (int.isWordPair()) 8 else wordBytes(int), .alignment = 8 },
             .extended => .{ .size = 8, .alignment = 8 }, // high word
-            .optional_extended, .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
+            .optional_wide, .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
             .array => |a| a.layout(),
@@ -4319,7 +4330,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .optional_extended, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .optional_wide, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
             .error_tagged => |t| if (t.optional) .qword else .byte,
             .error_vector => |v| if (v.optional) .qword else .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
@@ -7959,7 +7970,7 @@ pub const Signature = struct {
         }
         if (spec.wrapper != .fallible) if (sig.constantFloatType(p, spec.result)) |ref| {
             if (ref == .comptime_float_type) return error.UnsupportedSignature;
-            sig.result = if (spec.wrapper == .optional) .{ .optional_extended = ref } else .{ .extended = ref };
+            sig.result = if (spec.wrapper == .optional) .{ .optional_wide = .{ .extended = ref } } else .{ .extended = ref };
             return;
         };
         const set = if (spec.error_parameter) |slot| blk: {
@@ -8217,7 +8228,7 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .wide = int },
                 .fallible => .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } },
-                .optional => return error.UnsupportedSignature,
+                .optional => .{ .optional_wide = .{ .integer = int } },
             };
             return;
         }
@@ -9155,7 +9166,8 @@ fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: 
     if (try p.optionalError(i, resolver)) |ty| return ty;
     if (try p.decodeOptionalPointer(i.toRef(), resolver, null, &.{})) |ty| return ty;
     const child = p.data(i).un_node.operand;
-    if (p.typeValue(child).extendedFloat()) return .{ .optional_extended = child };
+    if (p.typeValue(child).extendedFloat()) return .{ .optional_wide = .{ .extended = child } };
+    if (p.typeValue(child).wordPair()) |int| return .{ .optional_wide = .{ .integer = int } };
     if (try p.namedResult(child, .optional, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
 }

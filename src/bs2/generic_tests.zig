@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic optional word pairs keep both words and a separate presence tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn narrow(comptime T: type, x: anytype) ?T {
+        \\    if (x > 0x7fffffffffffffffffffffffffffffff) return null;
+        \\    return @as(T, @intCast(x));
+        \\}
+        \\fn forward(x: u128) ?i128 { return narrow(i128, x); }
+        \\fn check(x: u128) i128 {
+        \\    if (forward(x)) |ok| return -ok;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(0) != 0) return 1;
+        \\    if (check(0x70000000000000000000000000000013) != -0x70000000000000000000000000000013) return 2;
+        \\    return @intCast(check(0x80000000000000000000000000000000));
+        \\}
+    , "start", 42);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
