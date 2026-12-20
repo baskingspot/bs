@@ -5068,8 +5068,7 @@ pub const Option = struct {
     pub const Value = union(enum) {
         boolean: bool,
         integer: struct { ty: Int, number: Int.Literal },
-        endian: std.lang.Endian,
-        tag: struct { owner: []const u8, member: []const u8 },
+        tag: struct { file: []const u8, owner: []const u8, member: []const u8 },
         optional_tag: struct { file: []const u8, owner: []const u8, bits: ?u64 },
         bytes: []const u8,
         optional_bytes: ?[]const u8,
@@ -5078,7 +5077,8 @@ pub const Option = struct {
     fn same(a: Option, b: Option) bool {
         if (!std.mem.eql(u8, a.name, b.name)) return false;
         return switch (a.value) {
-            .tag => |t| b.value == .tag and std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
+            .tag => |t| b.value == .tag and std.mem.eql(u8, t.file, b.value.tag.file) and
+                std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
             .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
                 std.mem.eql(u8, t.file, b.value.optional_tag.file) and std.mem.eql(u8, t.owner, b.value.optional_tag.owner),
             .bytes => |v| b.value == .bytes and std.mem.eql(u8, v, b.value.bytes),
@@ -5570,7 +5570,7 @@ pub const Argument = union(enum) {
     array_arg: struct { ty: FixedArray, bytes: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     enum_table: struct { param: usize, len: usize, bytes: []const u8 },
-    captured_enum: @FieldType(Option.Value, "tag"),
+    captured_enum: struct { owner: []const u8, member: []const u8 },
     tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null, record: ?*const Record = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
@@ -5896,6 +5896,7 @@ pub const Argument = union(enum) {
                     field.name = try arena.dupe(u8, field.name);
                     switch (field.value) {
                         .tag => |*t| {
+                            t.file = try arena.dupe(u8, t.file);
                             t.owner = try arena.dupe(u8, t.owner);
                             t.member = try arena.dupe(u8, t.member);
                         },
@@ -7253,7 +7254,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .tag, .endian, .optional_tag, .bytes, .optional_bytes => unreachable,
+        .tag, .optional_tag, .bytes, .optional_bytes => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }

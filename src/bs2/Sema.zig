@@ -4551,7 +4551,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(binding.param, binding.arg),
-            .captured_enum => |t| try s.enumValue(s.caller.decl.src_node, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
+            .captured_enum => |t| try s.enumValue(s.caller.decl.src_node, try s.optionEnum(s.file, t.owner), .{ .enum_literal = t.member }),
             .union_arg => |u| try s.parameterUnion(binding.param, u, null),
             .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
@@ -19960,16 +19960,16 @@ fn parameterEnum(s: *Sema, param: Inst.Index, arg: Program.Argument) anyerror!Lo
     return s.enumValue(s.caller.decl.src_node, e, value);
 }
 
-fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
+fn optionEnum(s: *Sema, file: *const Files.File, owner: []const u8) !*const Enum {
     // Local aliases already have precise declaration reads for replay.
-    if (try s.rootEnum(owner)) |ty| return ty;
+    if (file == s.file) if (try s.rootEnum(owner)) |ty| return ty;
     const path: names.Path = if (std.mem.cutPrefix(u8, owner, "std:lang:")) |name|
         .init(.{ .import = "std" }, &.{ "lang", name })
     else if (std.mem.cutScalar(u8, owner, ':')) |parts|
         .init(.{ .decl = parts[0] }, &.{parts[1]})
     else
         .decl(owner);
-    const value = try s.resolveType(s.file, path, null);
+    const value = try s.resolveType(file, path, null);
     if (value != .enum_type) return error.UnsupportedSignature;
     return value.enum_type;
 }
@@ -42719,6 +42719,13 @@ fn tagInitializer(s: *Sema, start: *const Files.File, ty: *const Enum, initializ
         ref = try p.scalarBody(body);
     } else return error.NameTooDeep;
     const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) == .field_call and scope == null) {
+        const operand = try p.platformOperand(null, ref, null) orelse return error.TypeMismatch;
+        if (operand.field != .endian) return error.TypeMismatch;
+        const def = try s.typeDefinition(file, endian_path, &walk.reached);
+        if (def.file != ty.key.file or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
+        return ty.fields.get(@tagName(operand.field.endian)) orelse error.MissingMember;
+    }
     if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_literal) return try s.tagMember(file, ty, try literalName(p, ref)) orelse error.MissingMember;
     const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     // A typed local supplies its own enum, unlike an inferred field literal.
@@ -55771,7 +55778,11 @@ const PointerLayout = struct {
                 if (ty != .enum_type) return error.TypeMismatch;
                 try s.checkTagOwner(def.file, ty.enum_type, ref, &walk);
                 if (!ty.enum_type.fields.contains(@tagName(platform.field.endian))) return error.MissingMember;
-                option.value = .{ .endian = platform.field.endian };
+                option.value = .{ .tag = .{
+                    .file = ty.enum_type.key.file.path,
+                    .owner = ty.enum_type.name orelse return error.UnsupportedSignature,
+                    .member = @tagName(platform.field.endian),
+                } };
                 continue;
             }
             const ty = try Program.Scalar.fromRef(ref);
@@ -75971,13 +75982,13 @@ fn optionValue(s: *Sema, body: []const Inst.Index, ref: Inst.Ref) !Program.Optio
         if (body.len != 2 or body[0] != index) return error.UnsupportedSignature;
         if (p.tag(index) == .decl_val) {
             const owner = try p.declName(ty);
-            const e = try s.optionEnum(owner);
+            const e = try s.optionEnum(s.file, owner);
             const i = ref.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .decl_literal) return error.TypeMismatch;
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             const member = p.zir.nullTerminatedString(field.field_name_start);
             if (!e.fields.contains(member)) return error.MissingMember;
-            return .{ .tag = .{ .owner = owner, .member = member } };
+            return .{ .tag = .{ .file = s.file.path, .owner = owner, .member = member } };
         }
     } else if (body.len != 1) return error.UnsupportedSignature;
     return p.scalarOption(try p.typeValue(ty).scalar(), ref);
@@ -84460,11 +84471,11 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
                 break :blk .{ .optional_tag = .{ .file = tag.file, .owner = tag.name, .bits = optionalTagBits(output, field) } };
             },
             .tag => |tag| blk: {
-                if (tag.captured != null or !std.mem.eql(u8, tag.file, s.file.path) or tag.name.len == 0) return error.UnsupportedSignature;
+                if (tag.captured != null or tag.name.len == 0) return error.UnsupportedSignature;
                 const ty = try s.fieldEnum(record.ty, field.ty);
                 const n = decode(ty.tag, output.wordAt(field.offset).bits);
                 const index = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return error.UnsupportedEnum;
-                break :blk .{ .tag = .{ .owner = tag.name, .member = ty.fields.keys()[index] } };
+                break :blk .{ .tag = .{ .file = tag.file, .owner = tag.name, .member = ty.fields.keys()[index] } };
             },
             .scalar => |ty| switch (ty) {
                 .boolean => .{ .boolean = output.wordAt(field.offset).bits != 0 },
@@ -89521,12 +89532,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return switch (item.value) {
                 .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
                 .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
-                .endian => |order| blk: {
-                    const ty = try s.resolveType(s.file, endian_path, null);
-                    if (ty != .enum_type) return error.TypeMismatch;
-                    break :blk s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(order) });
+                .tag => |t| blk: {
+                    const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
+                    break :blk s.enumValue(i, try s.optionEnum(file, t.owner), .{ .enum_literal = t.member });
                 },
-                .tag => |t| s.enumValue(i, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
                 .optional_tag => |t| blk: {
                     const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
                     const ty = try s.fileNamedEnum(file, .decl(t.owner), false) orelse return error.UnsupportedSignature;

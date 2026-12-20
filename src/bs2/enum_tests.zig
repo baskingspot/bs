@@ -3997,6 +3997,29 @@ test "target byte order arguments retain std.lang.Endian identity" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = body ++ "const Order = enum { big, little };";
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    const defaults =
+        \\const arch = @import("builtin").cpu.arch;
+        \\const native = arch.endian();
+        \\const Options = struct { order: Order = native };
+        \\fn Machine(comptime options: Options) type {
+        \\    return struct {
+        \\        n: u8 = 42,
+        \\        fn read(self: @This()) u8 { return if (options.order == native) self.n else 7; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const options = Options{};
+        \\    const machine = Machine(options){};
+        \\    const other = Options{ .order = .big };
+        \\    const swapped = Machine(other){};
+        \\    if (swapped.read() != 7) return 1;
+        \\    return machine.read();
+        \\}
+    ;
+    files[0].bytes = defaults ++ "const Order = @import(\"std\").lang.Endian;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = defaults ++ "const Order = enum { big, little };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     const comparison =
         \\const native = @import("builtin").target.cpu.arch.endian();
         \\const Header = struct { order: Order };
