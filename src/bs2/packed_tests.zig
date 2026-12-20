@@ -1648,7 +1648,7 @@ test "nested float writes leave neighbors at bit offsets despite child padding" 
 
 test "word comparisons and extrema agree with native Zig integers" {
     const alloc = testing.allocator;
-    inline for (.{ i129, u192, i192, i200, u255 }) |T| {
+    inline for (.{ i73, u73, i128, u128, i129, u192, i192, i200, u255 }) |T| {
         var source: std.ArrayList(u8) = .empty;
         defer source.deinit(alloc);
         try source.appendSlice(alloc,
@@ -1662,10 +1662,11 @@ test "word comparisons and extrema agree with native Zig integers" {
         );
         const min = std.math.minInt(T);
         const max = std.math.maxInt(T);
+        const boundary = 1 << @min(128, @bitSizeOf(T) - 1);
         const values = if (min < 0)
             [_]T{ min, min + 1, min + (1 << 64), -1, 0, (1 << 64) - 1, 1 << 64, max }
         else
-            [_]T{ 0, 1, (1 << 64) - 1, 1 << 64, (1 << 128) - 1, 1 << 128, max - 1, max };
+            [_]T{ 0, 1, (1 << 64) - 1, 1 << 64, boundary - 1, boundary, max - 1, max };
         for (values) |a| for (values) |b| {
             try source.print(alloc, "if (!check({s},{s}0x{x},{s}0x{x},{},{})) return 1;\n", .{ @typeName(T), if (a < 0) "-" else "", @abs(a), if (b < 0) "-" else "", @abs(b), a < b, a == b });
         };

@@ -1469,7 +1469,7 @@ const TupleStorage = struct {
             if (t.initial.len == 0) {
                 if (field.ty != .pointer or field.ty.pointer.size != .slice) return error.UnsupportedExpression;
                 const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8, .numeric_field = true } } });
-                var seq = Sequence.sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len);
+                var seq: Sequence = .sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len);
                 seq.local_storage = t.local_slices.len != 0 and t.local_slices[index];
                 return .{ .sequence = seq };
             }
@@ -65346,32 +65346,16 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
 
 fn compareWords(s: *Sema, op: std.math.CompareOperator, a: ir.Ref, b: ir.Ref, ty: Int) !Edge {
     const count = indirectStride(.{ .layout_int = ty }) / 8;
-    const reverse = op == .gt or op == .lte;
     const zero = try s.add(try s.constant(0, usize_type));
-    var flag = zero;
+    var flag: ?ir.Ref = null;
     for (0..count) |i| {
-        var x = try s.wordAt(if (reverse) b else a, i);
-        var y = try s.wordAt(if (reverse) a else b, i);
-        if (op == .eq or op == .neq) {
-            flag = try s.wordOp(.bit_or, flag, try s.wordOp(.xor, x, y));
-            continue;
-        }
-        // Bias the actual sign bit, leaving the zero padding untouched.
-        if (i + 1 == count and ty.signedness() == .signed) {
-            const sign = try s.add(try s.constant(@as(Literal, 1) << @intCast(topBits(ty) - 1), usize_type));
-            x = try s.wordOp(.xor, x, sign);
-            y = try s.wordOp(.xor, y, sign);
-        }
-        // The borrow out of x - y - borrow_in orders the entire prefix.
-        _, flag = if (i == 0)
-            try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, x, y)
-        else
-            try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x, y, flag);
+        const limb = if (i + 1 == count) ty else .usize;
+        flag = try integer_ir.compareWord(s.emitter(), op, limb, try s.wordAt(a, i), try s.wordAt(b, i), flag);
     }
     return s.compare(switch (op) {
         .eq, .gte, .lte => .eq,
         .neq, .lt, .gt => .neq,
-    }, flag, zero, usize_type);
+    }, flag.?, zero, usize_type);
 }
 
 fn enumOfValue(value: Local) ?*const Enum {
@@ -65428,17 +65412,10 @@ fn compareExtended(s: *Sema, op: std.math.CompareOperator, left: Local, right: L
 
 // Test the borrow for strict order. For <= and >= the caller negates it.
 fn wideLess(s: *Sema, op: std.math.CompareOperator, a: Wide, b: Wide) !ir.Ref {
-    const reverse = op == .gt or op == .lte;
-    var x = if (reverse) b else a;
-    var y = if (reverse) a else b;
-    if (a.ty.signedness() == .signed) {
-        const sign = try s.add(try s.constant(1 << 63, usize_type));
-        x.hi = try s.wordOp(.xor, x.hi, sign);
-        y.hi = try s.wordOp(.xor, y.hi, sign);
-    }
-    _, const low = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, x.lo, y.lo);
-    _, const lt = try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x.hi, y.hi, low);
-    return lt;
+    const low = try integer_ir.compareWord(s.emitter(), op, .usize, a.lo, b.lo, null);
+    // Unlike indirect integers, signed pairs extend through bit 127.
+    const high: Int = if (a.ty.signedness() == .signed) .isize else .usize;
+    return integer_ir.compareWord(s.emitter(), op, high, a.hi, b.hi, low);
 }
 
 fn comparisonArray(s: *Sema, value: Local) !?LayoutQuery.ArraySpec {
@@ -84200,16 +84177,7 @@ fn extendedExtremum(s: *Sema, a: Wide, b: Wide, minimum: bool) !Wide {
 
 fn pairExtremum(s: *Sema, a: Wide, b: Wide, minimum: bool) !Wide {
     if (a.ty != b.ty) return error.UnsupportedExpression;
-    var x = a.hi;
-    var y = b.hi;
-    // Pairs are sign extended, so bias bit 127 for an unsigned borrow chain.
-    if (a.ty.signedness() == .signed) {
-        const bias = try s.add(try s.constant(1 << 63, usize_type));
-        x = try s.wordOp(.xor, x, bias);
-        y = try s.wordOp(.xor, y, bias);
-    }
-    _, const borrow = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, a.lo, b.lo);
-    _, const less = try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x, y, borrow);
+    const less = try s.wideLess(.lt, a, b);
     const mask = try s.nonzeroMask(less);
     const yes = if (minimum) a else b;
     const no = if (minimum) b else a;

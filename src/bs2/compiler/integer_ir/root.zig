@@ -265,6 +265,29 @@ pub fn addSubWord(e: ir.Emitter, op: ir.Op, ty: Int, left: ir.Ref, right: ir.Ref
     return .{ result, try wordOp(e, .bit_and, bit, try wordOp(e, .bit_and, changed, other)) };
 }
 
+/// Fold low to high. Equality accumulates differing bits; order carries
+/// the unsigned borrow, which the caller negates for <= and >=. Pass
+/// .usize below the top limb and the stored integer type at the top.
+pub fn compareWord(e: ir.Emitter, op: Predicate, ty: Int, a: ir.Ref, b: ir.Ref, previous: ?ir.Ref) !ir.Ref {
+    if (op == .eq or op == .neq) {
+        const diff = try wordOp(e, .xor, a, b);
+        return if (previous) |bits| wordOp(e, .bit_or, bits, diff) else diff;
+    }
+    const reverse = op == .gt or op == .lte;
+    var x = if (reverse) b else a;
+    var y = if (reverse) a else b;
+    if (ty.signedness() == .signed) {
+        const sign = try e.add(try constant(@as(u64, 1) << @intCast(topBits(ty) - 1), .usize));
+        x = try wordOp(e, .xor, x, sign);
+        y = try wordOp(e, .xor, y, sign);
+    }
+    _, const borrow = if (previous) |low|
+        try addSubWord(e, .sub_wrap, .usize, x, y, low)
+    else
+        try wordWithFlag(e, .sub_wrap, .unsigned, x, y);
+    return borrow;
+}
+
 /// Repeated lower limb and top limb, before masking padding on store.
 pub fn saturationLimits(e: ir.Emitter, ty: Int, left: ir.Ref, subtract: bool) !struct { ir.Ref, ir.Ref } {
     const signed = ty.signedness() == .signed;
