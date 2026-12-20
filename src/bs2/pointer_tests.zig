@@ -59,6 +59,31 @@ test "factory methods take mutable and const pointers to a sibling record" {
     , "start", 514);
 }
 
+test "cast record arguments preserve identity, alignment and write access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Header = extern struct { n: u32 };
+        \\const Other = extern struct { n: u32 };
+        \\fn bump(h: *align(8) Header) void { h.n += 2; }
+        \\fn read(h: *const Header) u32 { return h.n; }
+        \\export fn start() u32 {
+        \\    var bytes: [8]u8 align(8) = @splat(0);
+        \\    bytes[0] = 23;
+        \\    const h: *
+    ;
+    const tail =
+        \\ = @ptrCast(&bytes);
+        \\    bump(h);
+        \\    return read(h) + bytes[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(8) Header" ++ tail, "start", 50);
+    inline for (.{ "align(8) Other", "align(4) Header", "align(8) const Header", "align(8) allowzero Header" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ tail, "start"));
+    }
+}
+
 test "aligned pointer parameter follows a sibling import across declaring file edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

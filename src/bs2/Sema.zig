@@ -36420,13 +36420,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 if (ty.kind != .@"extern" or member.ty != .array) return null;
                 // Keep the declared length (including zero) until the address
                 // is coerced. The field offset can precede trailing padding.
-                return try s.recordField(.{
-                    .ty = ty,
-                    .ptr = view.ptr,
-                    .borrow = if (view.writable) .writable else .read_only,
-                    .field_alignment = view.alignment,
-                    .local_projection = view.local,
-                }, member, field.lhs, base);
+                return try s.recordField(view.borrow(), member, field.lhs, base);
             }
             if (obj == .record_reader) {
                 // AstGen addresses the intermediate field in r.slice.ptr and
@@ -39570,9 +39564,20 @@ fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
 const CastRecord = struct {
     ptr: ir.Ref,
     writable: bool,
+    allow_zero: bool,
     alignment: ?std.mem.Alignment,
     local: bool,
     child: union(enum) { record: *const Program.Record, overlay: *const UnionType },
+
+    fn borrow(view: CastRecord) RecordValue {
+        return .{
+            .ty = view.child.record,
+            .ptr = view.ptr,
+            .borrow = if (view.writable) .writable else .read_only,
+            .field_alignment = view.alignment,
+            .local_projection = view.local,
+        };
+    }
 
     fn load(view: CastRecord, s: *Sema) !Local {
         switch (view.child) {
@@ -40072,6 +40077,7 @@ const PointerCast = struct {
         };
         const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
         view.writable = one.writable;
+        view.allow_zero = one.allow_zero;
         view.alignment = one.alignment;
         switch (source) {
             .record => |r| {
@@ -60327,13 +60333,7 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
             if (!view.writable) return error.TypeMismatch;
             // Byte storage cannot track the lifetime of a pointer stored through the view.
             if (view.child != .record or !view.child.record.scalarFields()) return error.UnsupportedBody;
-            return .{ .record = .{
-                .ty = view.child.record,
-                .ptr = view.ptr,
-                .borrow = .writable,
-                .field_alignment = view.alignment,
-                .local_projection = view.local,
-            } };
+            return .{ .record = view.borrow() };
         }
         if (use == .init_record and value == .record_reader) {
             const capture = value.record_reader;
@@ -80736,6 +80736,12 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     };
     if (projected) {
         const obj = try s.infer(arg, depth + 1, null);
+        if (obj == .cast_record and obj.cast_record.child == .record) {
+            const view = obj.cast_record;
+            if (view.allow_zero) return error.TypeMismatch;
+            if (!view.child.record.scalarFields()) return error.UnsupportedBody;
+            return s.borrowedAddress(.{ .record = view.borrow() }, elem, writable, alignment);
+        }
         if (obj == .incomplete_pointer) {
             if (obj.incomplete_pointer.union_slot) |slot| return slot.argument(elem, writable, alignment);
             if (p.tag(address) != .elem_ptr_node) return error.TypeMismatch;
