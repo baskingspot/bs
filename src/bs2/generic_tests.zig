@@ -144,6 +144,32 @@ test "reflected nested record and union addresses write through to their parent"
     , "start", 0x3412);
 }
 
+test "factory method parameter uses a sibling alias computed from the captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime T: type) type { return @Int(.unsigned, @bitSizeOf(T) / 8); }
+        \\const Width = struct {
+        \\    pub fn Half(comptime T: type) type { return @Int(.unsigned, @bitSizeOf(T) / 16); }
+        \\};
+        \\fn Box(comptime T: type) type {
+        \\    return extern struct {
+        \\        value: T,
+        \\        const Self = @This();
+        \\        const I = Index(T);
+        \\        const J = Width.Half(T);
+        \\        pub inline fn add(self: *Self, n: I, m: J, comptime extra: bool) T {
+        \\            return self.value + n + m + @intFromBool(extra);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var b = Box(usize){ .value = 3 };
+        \\    return b.add(200, 11, true);
+        \\}
+    , "start", 215);
+}
+
 test "record factory result joins runtime field types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

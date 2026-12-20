@@ -20334,7 +20334,7 @@ const NamedParams = struct {
         if (ref.toIndex()) |i| if (try s.backingQuery(params.file, i)) |int| return .{ .integer = int };
         if (params.enclosing) |scope| if (ref.toIndex()) |i| {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
-                if (try params.memberInteger(f, ref)) |ty| return .{ .integer = ty };
+                if (try params.memberSignatureType(f, ref, .parameter)) |ty| return .{ .integer = ty.wordPair() orelse try ty.integer() };
                 if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
                 if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
                     if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
@@ -20473,7 +20473,7 @@ const NamedParams = struct {
         return ty.wordPair() orelse try ty.integer();
     }
 
-    pub fn memberSignatureType(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref, comptime role: enum { integer, result, array }) anyerror!?Program.TypeValue {
+    pub fn memberSignatureType(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref, comptime role: enum { integer, parameter, result, array }) anyerror!?Program.TypeValue {
         const p = &params.file.program;
         const member = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(member);
@@ -20488,7 +20488,10 @@ const NamedParams = struct {
         switch (p.tag(result)) {
             .block, .extended => if (role != .array) return f.memberType(p, member) else return null,
             .reify_int => if (role == .array) return null,
-            .array_type => if (role == .integer) return null,
+            // Calls in a selected arm need its captures, including reified
+            // union types. Leave those aliases to armAlias.
+            .call, .field_call => if (role != .parameter or f.selected) return null,
+            .array_type => if (role == .integer or role == .parameter) return null,
             .field_ptr_load => {
                 if (role == .array) return null;
                 const arg = try params.projectedArgument(f, decl) orelse return null;
