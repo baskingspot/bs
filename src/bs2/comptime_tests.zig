@@ -971,6 +971,29 @@ test "a file receiver forwards a nested comptime record and its array snapshots"
     , "start", 42);
 }
 
+test "comptime inline predicate selects a custom parser only when declared" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\inline fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\fn parse(comptime T: type, n: u8) u8 {
+        \\    if (hasFn(T, "jsonParse")) return T.jsonParse(n);
+        \\    return n;
+        \\}
+        \\const Config = struct {
+    ;
+    const tail =
+        \\};
+        \\export fn start() u8 { return comptime parse(Config, 17); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 17);
+    try tests.checkSource(&s, head ++ "pub fn jsonParse(n: u8) u8 { return n + 25; }" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ tail, "start", 17);
+}
+
 test "comptime reader can return a record but cannot save its inline bytes through a context" {
     var s = Session.init(gpa);
     defer s.deinit();

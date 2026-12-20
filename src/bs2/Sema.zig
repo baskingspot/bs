@@ -79326,12 +79326,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
         }
     }
-    // Keep inline float constructors in this frame: their constant bits can
-    // decide a branch before the interpreter runs. Expansion retains effects.
-    const float_constructor = runtime_result and slots == 0 and sig.result == .scalar and sig.result.scalar == .float;
+    // Inline predicates and float constructors can select a branch before
+    // the interpreter runs. Expand them here to retain both constants and effects.
+    const branch_input = runtime_result and slots == 0 and sig.result == .scalar and
+        (sig.result.scalar == .float or sig.result.scalar == .boolean);
     // Comptime calls also need the specialized body to check inferred exits
     // and encode them in the destination's error set.
-    if (expansion != null and (narrow or forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
+    if (expansion != null and (narrow or forward_error or codes != null or kind != .emitted or inline_only or branch_input or s.evaluation.depth == 0 or s.query_depth != 0)) {
         const guarded = result_borrow.require_unused.count() != 0;
         if (guarded and kind != .emitted) return error.UnsupportedBody;
         // Inline specializations share a symbol. An anytype argument's type
