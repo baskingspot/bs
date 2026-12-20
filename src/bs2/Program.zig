@@ -9452,7 +9452,8 @@ pub fn functionCallback(p: *const Program, block: Inst.Index, resolver: anytype,
         error.NoSpaceLeft => return error.UnsupportedSignature,
         else => return err,
     } orelse return null;
-    return try p.finishCallback(proto, resolver, arena, owner, 0);
+    const sig = try p.finishCallback(proto, resolver, arena, owner, 0);
+    return sig;
 }
 
 pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !?*const Signature {

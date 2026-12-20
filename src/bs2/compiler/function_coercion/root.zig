@@ -7,7 +7,8 @@ const Function = @import("names").Function;
 
 pub fn alignmentNote(arena: std.mem.Allocator, actual: usize, wanted: usize) !?[]const u8 {
     if (actual >= wanted) return null;
-    return try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ actual, wanted });
+    const message = try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ actual, wanted });
+    return message;
 }
 
 pub const Comparison = struct {
