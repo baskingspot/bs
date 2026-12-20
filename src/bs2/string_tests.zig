@@ -48,6 +48,31 @@ test "target switch selects an imported string alias for concatenation" {
     }
 }
 
+test "namespace slice concatenation rebinds the selected imported string" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(text: []const u8) usize { return text[2]; }
+        \\export fn start() usize { return api.Names.text.len * 10 + read(api.Names.text); }
+    };
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\const path = @import("path.zig");
+        \\pub const Names = struct {
+        \\    const prefix = "ab";
+        \\    pub const text: []const u8 = prefix ++ path.sep ++ "xyz";
+        \\};
+    };
+    inline for (.{ "/", ":", "::" }, .{ 107, 118, 128 }, 0..) |sep, expected, rev| {
+        const path: Session.Source = .{ .path = "path.zig", .bytes =
+            \\const native_os = @import("builtin").os.tag;
+            \\pub const sep = switch (native_os) { .windows => "!", else => posix };
+        ++ "\nconst posix = \"" ++ sep ++ "\";" };
+        try tests.checkFiles(&s, &.{ root, api, path }, "start", expected);
+        if (rev != 0) try testing.expectEqual(if (rev == 1) 2 else 1, s.committed.?.reused);
+    }
+}
+
 test "slice literal defaults survive a record return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

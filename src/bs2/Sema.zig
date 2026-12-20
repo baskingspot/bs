@@ -5643,7 +5643,8 @@ fn qualifiedData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDe
     if (bound.index == null) {
         if (bound.owner == null or bound.field != null or bound.receiver != null) return null;
         const p = &bound.file.program;
-        if (try p.constantString(bound.decl) == null and (bound.decl.kind != .@"const" or try p.constantArray(bound.decl) == null)) return null;
+        if (bound.decl.kind != .@"const") return null;
+        if (!isConcat(p, bound.decl) and try p.constantString(bound.decl) == null and try p.constantArray(bound.decl) == null) return null;
     }
     const decl = if (bound.index) |index| try s.stringAlias(bound.file, index) else try s.dataDecl(bound);
     return s.dataBinding(target, .lexical, order, decl, reached, bound.owner);
@@ -5666,7 +5667,7 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             const value = if (decl.value_body) |body| (try p.result(body)).toIndex() else null;
             const literal = (e.source != null and (try p.constantString(decl) != null or (value != null and p.tag(value.?) == .splat))) or
                 ((e.source != null or decl.kind == .@"const") and try p.constantArray(decl) != null);
-            if (!literal and p.arrayBlock(decl) == null) return null;
+            if (!literal and !isConcat(p, decl) and p.arrayBlock(decl) == null) return null;
             var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
             member.enclosing = e;
             break :blk member;
@@ -6617,33 +6618,53 @@ fn needsEvaluation(p: *const Program, array: Program.Array) bool {
     return false;
 }
 
-fn appendStringPart(p: *const Program, ref: Inst.Ref, parts: *std.ArrayList([]const u8), arena: Allocator, depth: u32) !bool {
+fn isConcat(p: *const Program, decl: Program.Decl) bool {
+    if (decl.kind != .@"const" or decl.linkage != .normal) return false;
+    const body = decl.value_body orelse return false;
+    return body.len >= 2 and p.tag(body[body.len - 2]) == .array_cat;
+}
+
+fn appendStringPart(s: *Sema, file: *const Files.File, ref: Inst.Ref, parts: *std.ArrayList([]const u8), walk: *ScalarWalk, depth: u32) !bool {
     if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &file.program;
     const i = ref.toIndex() orelse return false;
     if (p.tag(i) == .array_cat) {
         const bin = p.storeOperands(i);
-        return try appendStringPart(p, bin.lhs, parts, arena, depth + 1) and try appendStringPart(p, bin.rhs, parts, arena, depth + 1);
+        return try s.appendStringPart(file, bin.lhs, parts, walk, depth + 1) and try s.appendStringPart(file, bin.rhs, parts, walk, depth + 1);
     }
-    const value = (p.unalias(ref, null) catch return false).toIndex() orelse return false;
-    if (p.tag(value) != .str) return false;
-    try parts.append(arena, p.data(value).str.get(p.zir));
+    const bytes = if (p.tag(i) == .str) p.data(i).str.get(p.zir) else blk: {
+        if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return false;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.read(&p.zir, ref, null, &fields) catch return false;
+        const part = try s.bindConstant(file, path, walk, null);
+        if (part.field != null or part.receiver != null) return false;
+        const decl = if (part.index) |index| (try s.stringAlias(part.file, index)).decl else part.decl;
+        const str = try part.file.program.constantString(decl) orelse return false;
+        if (str != .literal) return false;
+        break :blk str.literal;
+    };
+    try parts.append(s.arena, bytes);
     return true;
 }
 
-fn computedString(s: *Sema, bound: Files.Decl, walk: *ScalarWalk) !?Program.StringInit {
+fn computedString(s: *Sema, bound: Files.Decl, owner: ?Inst.Index, walk: *ScalarWalk) !?Program.StringInit {
     const p = &bound.file.program;
     const decl = bound.decl;
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or bound.enclosing != null) return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
-    if (body.len >= 2 and p.tag(body[body.len - 2]) == .array_cat) {
+    if (isConcat(p, decl)) {
+        if (!try p.acceptsString(decl)) return null;
         for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
-            .str, .decl_val, .array_cat => {},
+            .str, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .array_cat => {},
             else => return null,
         };
+        walk.container = if (bound.enclosing) |e| e.container() else if (owner) |i| .{ .owner = i, .scope = .file } else null;
+        defer walk.container = null;
         var parts: std.ArrayList([]const u8) = .empty;
-        if (!try appendStringPart(p, try p.result(body), &parts, s.arena, 0)) return null;
+        if (!try s.appendStringPart(bound.file, try p.result(body), &parts, walk, 0)) return null;
         return .{ .literal = try std.mem.concat(s.symbols, u8, parts.items) };
     }
+    if (decl.type_body != null or bound.enclosing != null) return null;
     if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
     // Data lookup also probes non-string declarations. Don't run their conditions.
     const cond = p.conditional(body[0]) catch return null;
@@ -6686,7 +6707,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         try s.checkGlobalStorage(bound.file, decl);
         try comptime_reference.check(s, bound.file, decl);
     }
-    const str = try p.constantString(decl) orelse try s.computedString(bound, &walk);
+    const str = try p.constantString(decl) orelse try s.computedString(bound, owner, &walk);
     const block = if (scope == .lexical) p.arrayBlock(decl) orelse try s.qualifiedArrayCall(bound) else null;
     const cell = p.hasStorage(decl);
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
@@ -82557,7 +82578,7 @@ fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
     const found = try s.importedDecl(target, &reached) orelse return null;
     if (use == .store and !found.file.program.hasStorage(found.decl)) return null;
     if (try s.fileLiteral(found, reached.items)) |local| return local;
-    var binding = if (found.index != null)
+    var binding = if (found.index != null or isConcat(&found.file.program, found.decl))
         try s.qualifiedData(target, s.next_order, found, reached) orelse return null
     else if (found.decl.kind == .@"var")
         try s.globalData(target, s.next_order, found, reached)
