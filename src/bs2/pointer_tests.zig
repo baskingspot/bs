@@ -14106,6 +14106,24 @@ test "a fallible group launch needs completion even when a later submission fail
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ "defer group.cancel(io); for (0..2) |_| { item.n += 1; var copy = item; try group.concurrent(io, add, .{&copy}); } }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes =
+        \\const Io = @import("std").Io;
+        \\const Result = struct { n: u32 align(64) };
+        \\var value: u32 = 0;
+        \\fn fill(out: *Result) void {
+        \\    out.n = if (@intFromPtr(out) % 64 == 0) 42 else 1;
+        \\}
+        \\export fn start() u32 { run(Io.instance()) catch return 2; return value; }
+        \\fn run(io: Io) Io.Failure!void {
+        \\    var group: Io.Group = .{ .token = 0, .pad = 0 };
+        \\    var result: Result = .{ .n = 0 };
+        \\    defer group.cancel(io);
+        \\    try group.concurrent(io, fill, .{&result});
+        \\    group.cancel(io);
+        \\    value = result.n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
     files[1].bytes = "pub const Io = @import(\"Io.zig\"); pub const Pool = @import(\"Io/Threaded.zig\");";
     const multiple =
         \\const Io = @import("std").Io;

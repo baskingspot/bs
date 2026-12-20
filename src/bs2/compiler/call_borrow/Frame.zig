@@ -265,6 +265,7 @@ pub const Future = struct {
     producer: Ref,
     entry: u32,
     slot: Ref,
+    stable_end: Ref,
     completions: u32,
     method: Method,
 
@@ -473,7 +474,18 @@ pub const Future = struct {
                 else => {},
             };
             if (!try scope.released(scratch, f, bindings)) return null;
-            return .{ .producer = producer, .entry = entry.data, .slot = slot, .completions = completions, .method = l.method };
+            // A result declared after the group but before its first tuple in
+            // the same block cannot be allocated again without reinitializing
+            // the group. Keep the earlier cutoff across control-flow edges.
+            const same_block = block == 0 or f.blocks[block - 1].end <= l.slot;
+            return .{
+                .producer = producer,
+                .entry = entry.data,
+                .slot = slot,
+                .stable_end = if (group and same_block) f.arguments[call.start + 2] else l.slot,
+                .completions = completions,
+                .method = l.method,
+            };
         }
     };
 };
@@ -1262,7 +1274,7 @@ pub const Node = struct {
     allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
-    group_context: ?struct { tuples: []const Ref, slot: Ref } = null,
+    group_context: ?struct { tuples: []const Ref, slot: Ref, stable_end: Ref } = null,
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -2194,7 +2206,7 @@ const Scan = struct {
                     while (work.pop()) |i| for (s.memory[i].items) |entry| {
                         if (entry.from.base < local) continue;
                         const child = entry.from.allocation();
-                        if (child >= ctx.slot) return error.TooComplex;
+                        if (child == ctx.slot or child >= ctx.stable_end) return error.TooComplex;
                         if (visited[child]) continue;
                         visited[child] = true;
                         try work.append(s.scratch, child);

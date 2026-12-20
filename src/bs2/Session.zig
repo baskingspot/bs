@@ -1987,7 +1987,7 @@ const Snapshot = struct {
             // Substitution removes the group argument. Completion must not
             // publish that storage even if the task only borrows the tuple.
             node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = future.slot }} });
-            node.group_context = .{ .tuples = tuples, .slot = future.slot };
+            node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end };
         }
         copy.calls = calls;
         copy.args = args;

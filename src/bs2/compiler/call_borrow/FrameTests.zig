@@ -54,7 +54,7 @@ test "a group can borrow an older record unless it reaches an iteration's stack 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]ir.Ref{ 0, 1, 3 }) |source| {
+    for ([_]ir.Ref{ 0, 1, 2, 3, 4 }) |source| {
         const body = try analyze(a, &.{
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .data = 0 } },
@@ -66,10 +66,13 @@ test "a group can borrow an older record unless it reaches an iteration's stack 
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 7);
         var group: Frame.Node = .init(body, &.{});
-        group.group_context = .{ .tuples = &.{ 4, 3 }, .slot = 2 };
-        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(body, &.{}), group });
+        group.group_context = .{ .tuples = &.{ 4, 3 }, .slot = 2, .stable_end = 2 };
+        var straight = group;
+        straight.group_context = .{ .tuples = &.{4}, .slot = 2, .stable_end = 4 };
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(body, &.{}), group, straight });
         try testing.expect(summaries[0].closed());
-        try testing.expectEqual(source != 3, summaries[1].closed());
+        try testing.expectEqual(source == 0 or source == 1, summaries[1].closed());
+        try testing.expectEqual(source != 2 and source != 4, summaries[2].closed());
     }
 }
 
