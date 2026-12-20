@@ -14106,6 +14106,39 @@ test "fallible single pointer alignment follows the optional comptime argument" 
     , "start", 42);
 }
 
+test "fallible single pointer alignment belongs to the optional record pointer slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const A = enum(u6) {
+        \\    small = 1, large = 4, _,
+        \\    pub fn units(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\const Error = error{Empty};
+        \\fn get(comptime T: type, comptime opt: ?A) Error!*align(if (opt) |a| a.units() else @alignOf(T)) T {
+        \\    return @ptrFromInt(64);
+        \\}
+        \\fn forward(comptime T: type, comptime opt: ?A) Error!*align(@alignOf(T)) T {
+        \\    return get(T, opt);
+        \\}
+        \\export fn start() usize {
+        \\    const R = struct { n: u8 };
+        \\    const Box = struct { link: *const ?*const R };
+        \\    const b: Box = .{ .link = &null };
+        \\    const T = @TypeOf(b.link.*);
+        \\    const x = get(T, null) catch return 1;
+        \\    const y = get(T, .small) catch return 2;
+        \\    const z = forward(T,
+    ;
+    const suffix =
+        \\) catch return 3;
+        \\    return 10 * @typeInfo(@TypeOf(x)).pointer.attrs.@"align".? + @typeInfo(@TypeOf(y)).pointer.attrs.@"align".? + @typeInfo(@TypeOf(z)).pointer.attrs.@"align".?;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ ".large" ++ suffix, "start", 90);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ".small" ++ suffix, "start"));
+}
+
 test "generic methods distinguish null from an optional enum with tag zero" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

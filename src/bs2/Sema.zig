@@ -1941,7 +1941,7 @@ const Local = union(enum) {
     pointer_word: PointerWord,
     address_slot: struct { cursor: Cursor, writable: bool = false, owns_slot: bool = false },
     single_slot: *OptionalSingle,
-    borrowed_single_slot: struct { slot: OptionalSingle, writable: bool },
+    borrowed_single_slot: struct { slot: OptionalSingle, writable: bool, alignment: ?std.mem.Alignment = null },
     // Address of a *const ?*const T field. Only the field can be writable.
     indirect_field: struct { ptr: ir.Ref, elem: Program.Element, writable: bool, local: bool },
     // A checked payload address aliases the slot. Only a load snapshots the pointer.
@@ -2249,7 +2249,7 @@ const Local = union(enum) {
             .function_pointer_type => |ptr| ptr.attrs(),
             .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
             .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false, .alignment = r.alignment },
-            .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = !ty.writable, .is_volatile = false, .allow_zero = false },
+            .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = !ty.writable, .is_volatile = false, .allow_zero = false, .alignment = ty.alignment },
             else => return error.TypeMismatch,
         } };
     }
@@ -3466,7 +3466,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             for (s.caller.instance, 0..) |arg, index| switch (arg) {
                 .inline_local => if (dimensions) |params| {
                     const local = params.inline_locals[index].*;
-                    if (local == .inline_array_type or local == .factory) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
+                    if (local == .inline_array_type or local == .factory or local == .indirect_type) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
                 },
                 .tuple, .inline_tuple => {
                     const tuples = (dimensions orelse return error.UnsupportedSignature).dimension_tuples;
@@ -13654,6 +13654,7 @@ const LayoutQuery = struct {
                     return .{ .layout = layout, .bits = bits };
                 }
                 if (local == .function_pointer_type) return pointerShape(false, false);
+                if (local == .indirect_type) return pointerShape(false, local.indirect_type.layer == .optional);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
                 if (local == .error_union_type) {
                     const payload = switch (local.error_union_type.payload.*) {
@@ -24210,8 +24211,15 @@ pub const NamedParams = struct {
         }
     }
 
-    pub fn inlineArrayPointer(params: *NamedParams, slot: usize, passing: pointer.Passing) !Program.Result.Single {
+    pub fn inlinePointerResult(params: *NamedParams, slot: usize, passing: pointer.Passing) !Program.Result.Single {
         const binding = params.inline_locals[slot].*;
+        if (binding == .indirect_type) {
+            const ty = binding.indirect_type;
+            if (ty.layer != .optional or ty.elem != .record or ty.outer_refs != 0) return error.UnsupportedSignature;
+            var single = Program.Result.Single.init(.{ .optional_record_address = ty.elem.record }, passing);
+            single.inner_const = !ty.writable;
+            return single;
+        }
         if (binding != .inline_array_type) return error.UnsupportedSignature;
         const a = binding.inline_array_type;
         if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
@@ -72139,6 +72147,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         const src = call.ty.error_single.payload;
                         const dest = result.error_single.payload;
                         if (src.optional_slot != dest.optional_slot) return error.TypeMismatch;
+                        if (src.inner_const != dest.inner_const) return error.TypeMismatch;
                         if (!std.meta.eql(src.child, dest.child) or src.array_len != dest.array_len or (dest.writable and !src.writable)) return error.TypeMismatch;
                         if (src.allow_zero and !dest.allow_zero) return error.TypeMismatch;
                         try checkAlignment(dest.child, src.alignment, dest.alignment);
@@ -72419,6 +72428,18 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 break :blk ptr;
             };
+            if (single.child == .optional_record_address) {
+                const value = try s.infer(ref, depth + 1, null);
+                if (value != .borrowed_single_slot) return error.TypeMismatch;
+                const src = value.borrowed_single_slot;
+                if (single.writable and !src.writable) return error.TypeMismatch;
+                const dest = Program.Result.OptionalSingle.recordPointer(single.child.optional_record_address, !single.inner_const);
+                if (src.slot.ty.passing != dest.passing or src.slot.ty.alignment != null) return error.TypeMismatch;
+                try checkOptionalPointer(src.slot.ty, dest);
+                try checkAlignment(single.child, src.alignment, single.alignment);
+                if (src.slot.local_storage) return error.UnsupportedBody;
+                break :blk src.slot.ptr;
+            }
             if (single.child == .record_address or single.child == .packed_record) {
                 const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
                 const view = (try cast.contextual(s, ref, .{ .elem = single.child, .passing = .forMany(!single.writable, false), .alignment = single.alignment }, depth)).slice_ptr;
@@ -76267,6 +76288,7 @@ const IndirectType = struct {
     elem: Program.Element,
     layer: enum { slot, optional, payload },
     writable: bool = false,
+    alignment: ?std.mem.Alignment = null,
     outer_refs: u32 = 0,
 
     fn recordPointer(value: Local) !IndirectType {
@@ -76281,7 +76303,7 @@ const IndirectType = struct {
             const slot = value.borrowed_single_slot;
             const ty = slot.slot.ty;
             if (ty.nested or ty.passing != .read_only or ty.alignment != null or (ty.child != .record and ty.child != .slice)) return null;
-            return .{ .elem = ty.child, .layer = .slot, .writable = slot.writable };
+            return .{ .elem = ty.child, .layer = .slot, .writable = slot.writable, .alignment = slot.alignment };
         }
         if (value == .record) {
             const r = value.record;
@@ -76338,7 +76360,7 @@ const IndirectType = struct {
     }
 
     fn same(ty: IndirectType, other: IndirectType) bool {
-        if (ty.layer != other.layer or ty.writable != other.writable or ty.outer_refs != other.outer_refs) return false;
+        if (ty.layer != other.layer or ty.writable != other.writable or ty.outer_refs != other.outer_refs or ty.alignment != other.alignment) return false;
         if (ty.elem == .record) return other.elem == .record and ty.elem.record.sameType(other.elem.record);
         return ty.elem.same(other.elem);
     }
@@ -77542,6 +77564,11 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .writable = ty.writable,
     } };
     if (ty.child == .packed_record) return .{ .packed_ptr = try s.packedAddress(ty.child, ptr, ty.alignment, ty.writable, call.borrows_local) };
+    if (ty.child == .optional_record_address) return .{ .borrowed_single_slot = .{
+        .slot = .{ .ty = .recordPointer(ty.child.optional_record_address, !ty.inner_const), .ptr = ptr, .local_storage = call.borrows_local },
+        .writable = ty.writable,
+        .alignment = ty.alignment,
+    } };
     if (ty.child == .record_address) return .{ .record_slot_ptr = .{
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
         .writable = ty.writable,
@@ -82911,7 +82938,11 @@ const CallArguments = struct {
             const src = if (s.pointerLocal(arg)) |obj| blk: {
                 const source = switch (obj) {
                     .single_slot => |v| v.*,
-                    .borrowed_single_slot => |v| if (v.writable or ty.passing == .read_only) v.slot else return error.TypeMismatch,
+                    .borrowed_single_slot => |v| blk_slot: {
+                        if (!v.writable and ty.passing != .read_only) return error.TypeMismatch;
+                        try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, v.alignment, ty.alignment);
+                        break :blk_slot v.slot;
+                    },
                     else => return error.TypeMismatch,
                 };
                 if (!source.ty.child.same(ty.elem) or source.ty.nested or source.ty.alignment != null or source.ty.passing != passing) return error.TypeMismatch;
@@ -102483,6 +102514,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const a = left.slot.ty;
         const b = right.slot.ty;
         if (a.passing != b.passing or a.alignment != b.alignment or a.nested != b.nested or !a.child.same(b.child)) return error.TypeMismatch;
+        if (left.alignment != right.alignment) return error.TypeMismatch;
         left.slot.ptr = try s.merge(split, yes, try s.endArm(right.slot.ptr), .qword);
         left.slot.local_storage = left.slot.local_storage or right.slot.local_storage;
         left.writable = left.writable and right.writable;
