@@ -8976,6 +8976,43 @@ test "inline union field copies an underaligned payload at runtime and comptime"
     , "start", 6);
 }
 
+test "a nested union field supplies the namespace for a runtime switch constructor" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Box = struct {
+        \\    const Tag = enum {
+        \\        small, large,
+        \\        fn get(tag: Tag, n: u8) Box {
+        \\            return .{ .tag = tag, .item = .make(tag, n) };
+        \\        }
+        \\    };
+        \\    const Row = struct { n: u8, tag: Tag = .small };
+        \\    const Item = union {
+        \\        row: Row, wide: u32,
+        \\        fn make(tag: Tag, n: u8) Item {
+        \\            return switch (tag) {
+        \\                .small => .{ .row = .{ .n = n } },
+        \\                .large => .{ .
+    ;
+    const tail =
+        \\ = n },
+        \\            };
+        \\        }
+        \\    };
+        \\    tag: Tag, item: Item,
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Box.Tag.get(.small, 17);
+        \\    const b = Box.Tag.get(.large, 25);
+        \\    if (a.item.row.tag != .small or b.tag != .large) return 0;
+        \\    return @intCast(a.item.row.n + b.item.wide);
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "wide" ++ tail, "start", 42);
+    try testing.expectError(error.MissingMember, session.begin(head ++ "other" ++ tail, "start"));
+}
+
 test "local union results and record replacements keep the nested tag" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -1023,11 +1023,12 @@ const UnionType = struct {
         if (s.forwardedPayload(ty.file, inst)) |record| return .{ .record = record };
         const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), inst);
         var ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file.path).?, inst, if (name) |n| p.zir.nullTerminatedString(n) else null);
-        if (name == null and ty.kind == .ordinary and !ty.reified() and namespace.declaringName(&p.zir, p.zir.typeDecls(ty.owner), inst) != null) {
+        if (name == null and ty.kind == .ordinary and !ty.reified()) {
             var parts: [64][]const u8 = undefined;
-            const path = try namespace.containerPath(&p.zir, inst, &parts);
-            ns.parent = path.parent;
-            ns.name = try std.mem.join(s.arena, ":", path.names);
+            if (namespace.containerPath(&p.zir, inst, &parts)) |path| {
+                ns.parent = path.parent;
+                ns.name = try std.mem.join(s.arena, ":", path.names);
+            } else |err| if (err != error.UnknownNamespace) return err;
         }
         if (ns.name == null and ty.file == s.file) {
             // An anonymous payload may need the body's resolver for a
@@ -9436,8 +9437,18 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     const selected = try s.collectSelected(&components, body[0..index], expr, depth, ret.operand, null);
                     if (selected == .runtime_switch) {
-                        if (result.taggedPayload() == null or s.return_ptr == null or components.values.count() != 0) return unsupported;
+                        if (components.values.count() != 0) return unsupported;
                         const block = selected.runtime_switch;
+                        if (s.return_union) |ty| {
+                            // The expansion folds the return binding, not the switch operand.
+                            const returned = s.folded_return.?;
+                            s.folded_return = null;
+                            defer s.folded_return = returned;
+                            try s.bindSwitchUnion(block, inst, result, ty, depth);
+                            returned.* = inst.toRef();
+                            return true;
+                        }
+                        if (result.taggedPayload() == null or s.return_ptr == null) return unsupported;
                         const key, const sw = try s.decodeSwitch(block, depth, .statement);
                         try s.returnSwitch(block, key, sw, result, p.data(block).pl_node.src_node.toAbsolute(s.baseline), depth, inst, null);
                         return true;
@@ -20904,7 +20915,7 @@ pub const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, ref, null, &fields);
         const outer = switch (p.data(scope.owner).extended.opcode) {
-            .enum_decl, .struct_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
+            .enum_decl, .struct_decl, .union_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
             else => return null,
         };
         const s = params.sema;
@@ -21233,7 +21244,13 @@ pub const NamedParams = struct {
         if (scope.source == null) {
             if (c_abi) return null;
             const name = try p.declName(ref);
-            if (scope.nestedUnionSelf(p, name)) return .{ .tagged = try params.declaredTagged(params.file, name, scope.owner) };
+            if (scope.nestedUnionSelf(p, name)) {
+                if (params.call != null and p.zir.getUnionDecl(scope.owner).kind == .auto) {
+                    params.union_result = .{ .named = try params.sema.namedUnion(params.file, scope.owner) };
+                    return .plain_void;
+                }
+                return .{ .tagged = try params.declaredTagged(params.file, name, scope.owner) };
+            }
             const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(scope.owner), name) orelse return null;
             const child = taggedSibling(p, member) orelse return null;
             try p.checkDecl(p.zir.getDeclaration(member));
@@ -56797,6 +56814,8 @@ fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is
             if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
                 break :blk try s.unionLiteral(i, slot.ty, literal.fields, stores, depth + 1);
         };
+        if (operand.toIndex()) |i| if (p.tag(i) == .call and !s.locals.contains(operand))
+            break :blk try s.contextualCall(i, depth + 1, .{ .container_type = .{ .file = u.file, .ref = u.owner.toRef() } });
         break :blk try s.infer(operand, depth + 1, null);
     };
     if (value == .union_slot) {
@@ -63739,9 +63758,14 @@ fn bindSwitchConst(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Prog
     const dest = p.data(binding).un_node.operand;
     const ty = try s.localUnion(p.data(dest.toIndex().?).un_node.operand) orelse return error.UnsupportedBody;
     if (ty.tag == null) return error.UnsupportedUnionTag;
+    try s.bindSwitchUnion(inst, binding, result, ty, 0);
+}
+
+fn bindSwitchUnion(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Program.Result, ty: *const UnionType, depth: u32) !void {
+    const dest = s.file.program.data(binding).un_node.operand;
     const slot = try s.unionSlot(ty, null);
     const target: SwitchDestination = .{ .dest = dest, .slot = .{ .tagged = slot }, .target = inst };
-    try target.dispatch(s, inst, result, 0);
+    try target.dispatch(s, inst, result, depth);
     try s.bindConst(binding.toRef(), .{ .union_slot = slot });
 }
 
@@ -82467,6 +82491,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             .named => |u| u,
         };
         child.return_union = ty;
+        child.body_result = .plain_void;
         var returned: ?Inst.Ref = null;
         child.folded_return = &returned;
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
