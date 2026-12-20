@@ -6653,6 +6653,25 @@ test "a nested try supplies a factory record pointer field" {
     , "start", 42);
 }
 
+test "a conditional factory captures a declared union for its methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { code: u8, empty };
+        \\fn Box(comptime T: type, comptime small: bool) type {
+        \\    if (small) return u8;
+        \\    return struct {
+        \\        value: T,
+        \\        fn read(self: @This()) u8 { return self.value.code; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const b = Box(Item, false){ .value = .{ .code = 42 } };
+        \\    return b.read();
+        \\}
+    , "start", 42);
+}
+
 test "fallible factory results carry a union argument and a file-level pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

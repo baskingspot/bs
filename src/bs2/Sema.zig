@@ -26645,6 +26645,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         .sentinel = a.sentinel,
                         .ptr = try s.fieldPtr(ptr.ptr, f.offset),
                         .len = try s.coerce(.{ .literal = a.len }, usize_type),
+                        .alignment = f.field.array_alignment,
                         .writer = if (ptr.writable) base else .none,
                         .local_storage = ptr.local,
                     } };
@@ -41296,6 +41297,7 @@ const PointerLayout = struct {
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
         array_len: u64 = 0,
+        array_alignment: ?std.mem.Alignment = null,
 
         fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) !?Program.Record.FieldType {
             if (f.value != .layout_only or f.underaligned) return null;
@@ -41664,6 +41666,7 @@ const PointerLayout = struct {
             field.* = .{
                 .name = f.raw.name,
                 .offset = layout.offsets[i],
+                .alignment = f.array_alignment,
                 .default_body = f.raw.default_body,
                 .empty_slice_default = empty_slice_default,
                 .ty = ty,
@@ -43533,6 +43536,7 @@ const PointerLayout = struct {
                 };
                 const alignment = explicit.toByteUnits();
                 field.underaligned = alignment < layout.alignment;
+                if (field.value == .array) field.array_alignment = explicit;
                 // Variant copies use the natural payload alignment as their stride.
                 if (field.underaligned and (field.value == .tagged or field.value == .record_storage or field.value == .optional_records)) field.value = .layout_only;
                 layout.alignment = @intCast(alignment);
@@ -63642,13 +63646,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
                 .type_arg, .record_type, .inline_enum, .function => {},
-                .inline_local => {
-                    const local = named.inline_locals[n].*;
-                    if (local != .union_type) return error.UnsupportedSignature;
-                    const u = local.union_type;
-                    if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
-                    arg.* = .{ .inline_union = .{ .file = u.file, .index = u.owner } };
-                },
+                .inline_local => arg.* = try factoryUnionArg(named.inline_locals[n].*),
                 else => return error.UnsupportedSignature,
             };
             // A method on an uncaptured union specialization can be queued
@@ -64212,6 +64210,13 @@ fn freezeNominal(s: *Sema, factory: *Program.Factory) !void {
     factory.args = try s.symbols.dupe(Program.Argument, &.{.{ .type_arg = .{ .ref = try Program.intRef(carrier) } }});
 }
 
+fn factoryUnionArg(local: Local) !Program.Argument {
+    if (local != .union_type) return error.UnsupportedSignature;
+    const u = local.union_type;
+    if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+    return .{ .inline_union = .{ .file = u.file, .index = u.owner } };
+}
+
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
         .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
@@ -64718,6 +64723,10 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             try child.freezeNominal(&factory);
             for (factory.args, 0..) |arg, index| {
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;
+                if (arg == .inline_local) {
+                    frozen[index] = try factoryUnionArg(named.inline_locals[index].*);
+                    continue;
+                }
                 try checkFactoryArgs(&.{arg});
             }
             try child.freezeCaptures(&factory);

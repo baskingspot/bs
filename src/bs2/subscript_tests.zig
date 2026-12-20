@@ -3298,6 +3298,26 @@ test "static rows preserve full-width cells and each axis across edits" {
     , "main", 5);
 }
 
+test "a receiver retains array field alignment when assigning a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    buffer: []align(8) u8,
+        \\    bytes: [8]u8 align(8),
+        \\    fn update(it: *R) void {
+        \\        it.buffer = &it.bytes;
+        \\        it.buffer[2] = 42;
+        \\    }
+        \\};
+        \\export fn main() u8 {
+        \\    var r: R = undefined;
+        \\    r.update();
+        \\    return r.bytes[2];
+        \\}
+    , "main", 42);
+}
+
 test "local record arrays resolve fields of the enclosing file type" {
     var s = Session.init(gpa);
     defer s.deinit();
