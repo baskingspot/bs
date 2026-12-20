@@ -33921,6 +33921,7 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
     return switch (value) {
         .union_type => |u| s.containerName(u.file, u.owner),
         .function_type => |f| s.functionName(f),
+        .function_pointer_type => |ptr| s.functionPointerName(ptr),
         .type_value => |t| s.typeSpelling(t),
         .record_type => |ty| blk: {
             const file = s.files.by_path.get(ty.record.file).?;
@@ -33964,7 +33965,12 @@ fn specializationName(s: *Sema, arena: Allocator, prefix: []const u8, function: 
     return names.factoryName(arena, prefix, function, args);
 }
 
-fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
+fn functionPointerName(s: *Sema, ptr: FunctionPointerType) ![]const u8 {
+    const prefix = try names.Function.pointerPrefix(s.arena, ptr.attrs().alignment);
+    return s.arena.print("{s}{s}", .{ prefix, try s.functionName(try ptr.child(s)) });
+}
+
+fn functionName(s: *Sema, f: *const FunctionType) anyerror![]const u8 {
     return (try s.functionSpelling(f)).spell(s.arena);
 }
 
@@ -33973,6 +33979,7 @@ fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
     for (f.params, params) |param, *slot| {
         const name = if (param.ty) |ty| switch (ty.*) {
             .type_value => |t| try s.typeSpelling(t),
+            .function_pointer_type => |ptr| try s.functionPointerName(ptr),
             .enum_type => |e| try s.containerName(e.key.file, e.key.index),
             else => return error.UnsupportedExpression,
         } else "anytype";
@@ -34035,6 +34042,18 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
     return names.Function.spell(.{ .params = params, .variadic = variadic, .convention = cc, .result = try s.typeNameBytes(info.ret_ty_ref, depth + 1) }, s.arena);
 }
 
+fn incompleteName(s: *Sema, identity: *const Inst.Data) ![]const u8 {
+    if (s.incomplete_types.get(identity)) |ns| return s.containerName(s.files.by_path.values()[ns.file], ns.container);
+    // A callback decoded before Sema retains only the declaring ZIR instruction.
+    for (s.files.by_path.values()) |file| {
+        const data = file.program.zir.instructions.items(.data);
+        const offset = @intFromPtr(identity) -% @intFromPtr(data.ptr);
+        if (offset < data.len * @sizeOf(Inst.Data))
+            return s.containerName(file, @fromBackingInt(@intCast(@divExact(offset, @sizeOf(Inst.Data)))));
+    }
+    return error.UnsupportedExpression;
+}
+
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
         .array => |a| {
@@ -34063,13 +34082,16 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
         }}),
         .single_pointer => |ptr| {
             if (ptr.alignment != null) return error.UnsupportedExpression;
-            const child: Program.TypeValue = switch (ptr.child) {
-                .scalar => |scalar| try scalarTypeValue(scalar),
-                .address => |a| singleAddressType(a),
-                .incomplete => |id| if (id == null and !ptr.allow_zero) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,
+            const child = switch (ptr.child) {
+                .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
+                .address => |a| try s.typeSpelling(singleAddressType(a)),
+                .incomplete => |id| blk: {
+                    if (ptr.allow_zero) return error.UnsupportedExpression;
+                    break :blk if (id) |identity| try s.incompleteName(identity) else "anyopaque";
+                },
                 else => return error.UnsupportedExpression,
             };
-            return s.arena.print("{s}*{s}{s}{s}", .{ if (ptr.optional) "?" else "", if (ptr.writable) "" else "const ", if (ptr.is_volatile) "volatile " else "", try s.typeSpelling(child) });
+            return s.arena.print("{s}*{s}{s}{s}", .{ if (ptr.optional) "?" else "", if (ptr.writable) "" else "const ", if (ptr.is_volatile) "volatile " else "", child });
         },
         .pointer => |ptr| {
             if (ptr.attrs.alignment != null) return error.UnsupportedExpression;
@@ -89832,7 +89854,7 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     if (expected.params.len == actual.params.len) {
         for (expected.params, actual.params, 0..) |dst, src, index| {
             if (try FunctionType.sameSlot(s, i, dst.ty, src.ty)) continue;
-            if (dst.ty != null and src.ty != null and acceptsConstParameter(dst.ty.?.type_value, src.ty.?.*)) continue;
+            if (dst.ty != null and dst.ty.?.* == .type_value and src.ty != null and acceptsConstParameter(dst.ty.?.type_value, src.ty.?.*)) continue;
             comparison.bad_param = index;
             break;
         }
@@ -89853,8 +89875,11 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     try s.reportFunctionMismatch(span, comparison, dst_prefix, src_prefix, (pointers != null or prefix.len != 0) and alignment_note == null, note);
     if (comparison.bad_param) |index| {
         if (alignment_note != null or !comparison.result_ok or expected.convention != actual.convention or expected.varargs != actual.varargs or expected.generic() != actual.generic()) return;
-        const incoming = (expected.params[index].ty orelse return).type_value;
-        const target = (actual.params[index].ty orelse return).type_value;
+        const dst = expected.params[index].ty orelse return;
+        const src = actual.params[index].ty orelse return;
+        if (dst.* != .type_value or src.* != .type_value) return;
+        const incoming = dst.type_value;
+        const target = src.type_value;
         if (incoming.integer()) |from| {
             const to = target.integer() catch return;
             if (!from.canCoerceTo(to)) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("{t} {d}-bit int cannot represent all possible {t} {d}-bit values", .{ to.signedness(), to.bits(), from.signedness(), from.bits() }));

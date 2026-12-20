@@ -3623,6 +3623,24 @@ test "reflected callback names preserve opaque pointers, slices, named enums and
     , "start", 42);
 }
 
+test "reflected callback names include nested functions and named pointees" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Context = opaque {};
+        \\const Ops = struct { call: *const fn (*const fn (?*const Context) bool) void };
+        \\fn check(ops: Ops) u8 {
+        \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const name = @typeName(ptr.child);
+        \\    const expected = "fn (*const fn (?*const root.Context) bool) void";
+        \\    if (name.len != expected.len) return 1;
+        \\    inline for (expected, 0..) |c, i| if (name[i] != c) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
 test "callback reflection preserves optional pointers and nested callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();
