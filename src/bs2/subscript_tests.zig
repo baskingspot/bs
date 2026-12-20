@@ -10,6 +10,61 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array initializer diagnostics distinguish the type and the opening brace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const x =\n";
+    const tail = "; _ = x; return 0; }";
+    inline for (.{
+        .{ "[]u8{1,2}", 1, "type '[]u8' does not support array initialization syntax", error.TypeMismatch },
+        .{ "[]u8{}", 5, "type '[]u8' does not support array initialization syntax", error.TypeMismatch },
+        .{ "[*][*]const u8{null}", 1, "type '[*][*]const u8' does not support array initialization syntax", error.TypeMismatch },
+        .{ "void{}", 5, "type 'void' does not support array initialization syntax", error.TypeMismatch },
+        .{ "[2]u8{1,2,3}", 6, "expected 2 array elements; found 3", error.ArrayLengthMismatch },
+        .{ "[1]u8{}", 6, "expected 1 array elements; found 0", error.ArrayLengthMismatch },
+        .{ "@Vector(3, f32){1,2,3,4}", 16, "expected 3 vector elements; found 4", error.ArrayLengthMismatch },
+    }) |case| {
+        try testing.expectError(case[3], s.begin(head ++ case[0] ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqual(case[1], d.location.column);
+        if (comptime std.mem.startsWith(u8, case[0], "[]")) {
+            try testing.expectEqualStrings("inferred array length is specified with an underscore: '[_]u8'", d.notes[0].message);
+        } else try testing.expectEqual(0, d.notes.len);
+    }
+    try tests.checkSource(&s, head ++ "[_]u8{40,2}; return x[0]+x[1]; }", "start", 42);
+}
+
+test "array initializer diagnostics point into a referenced declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin("const data = [*][*]const u8{null}; export fn start() u8 { _ = data; return 0; }", "start"));
+    try testing.expectEqualStrings("type '[*][*]const u8' does not support array initialization syntax", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(14, s.diagnostic.?.location.column);
+}
+
+test "array initializer diagnostics distinguish a slice argument from its address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "var data: [2]i32 = undefined; fn f(_: []i32) void {} export fn start() u8 { f(\n";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "data); return 0; }", "start"));
+    try testing.expectEqualStrings("array literal requires address-of operator (&) to coerce to slice type '[]i32'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "&data); return 42; }", "start", 42);
+}
+
+test "array initializer diagnostics use the parameter type for a dot literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn f(_: u32) void {} export fn start() u8 { f(\n";
+    inline for (.{ .{ ".{1,2}", 2 }, .{ ".{}", 2 }, .{ "u32{1}", 1 } }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ case[0] ++ "); return 0; }", "start"));
+        try testing.expectEqualStrings("type 'u32' does not support array initialization syntax", s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(case[1], s.diagnostic.?.location.column);
+    }
+    try tests.checkSource(&s, head ++ "42); return 42; }", "start", 42);
+}
+
 test "invalid projections distinguish the operand from the index" {
     var s = Session.init(gpa);
     defer s.deinit();

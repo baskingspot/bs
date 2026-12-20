@@ -110,6 +110,43 @@ pub const InitField = struct {
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };
 pub const ArrayInit = struct { ty: Inst.Ref, operands: []const Inst.Ref };
 
+/// Only the resolved shape matters. Never inspect or evaluate the elements.
+pub const ArrayTarget = union(enum) {
+    array: u64,
+    vector: u64,
+    invalid: []const u8,
+    slice: struct { name: []const u8, child: []const u8 },
+
+    pub fn check(target: ArrayTarget, arena: Allocator, count: usize) !?struct {
+        message: []const u8,
+        note: ?[]const u8 = null,
+        highlight_type: bool = false,
+    } {
+        switch (target) {
+            .array, .vector => |len| return if (len == count) null else .{
+                .message = try arena.print("expected {d} {s} elements; found {d}", .{ len, @tagName(target), count }),
+            },
+            .invalid, .slice => return .{
+                .message = try arena.print("type '{s}' does not support array initialization syntax", .{if (target == .slice) target.slice.name else target.invalid}),
+                .note = if (target == .slice) try arena.print("inferred array length is specified with an underscore: '[_]{s}'", .{target.slice.child}) else null,
+                .highlight_type = count != 0,
+            },
+        }
+    }
+};
+
+test "array initializer arity checks exact counts including empty vectors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const array: ArrayTarget = .{ .array = 2 };
+    const vector: ArrayTarget = .{ .vector = 0 };
+    try testing.expect(try array.check(a, 2) == null);
+    try testing.expectEqualStrings("expected 2 array elements; found 3", (try array.check(a, 3)).?.message);
+    try testing.expect(try vector.check(a, 0) == null);
+    try testing.expectEqualStrings("expected 0 vector elements; found 1", (try vector.check(a, 1)).?.message);
+}
+
 /// `struct { T, ... }` interleaves types and defaults. `@Tuple(&.{T, ...})`
 /// has only types. Both views borrow the ZIR and preserve logical indices.
 pub const Tuple = struct {
@@ -366,6 +403,17 @@ pub fn structInitOrRef(zir: *const Zir, i: Inst.Index, scratch: []InitField) !St
         },
         else => return error.UnsupportedExpression,
     }
+}
+
+/// Empty positional literals share the struct tags. Skip anonymous tuples
+/// and references, which do not take the argument's type directly.
+pub fn typedInitializer(zir: *const Zir, i: Inst.Index) !?ArrayInit {
+    const inst = zir.instructions.get(@backingInt(i));
+    return switch (inst.tag) {
+        .array_init => try arrayInit(zir, i),
+        .struct_init_empty, .struct_init_empty_result => .{ .ty = inst.data.un_node.operand, .operands = &.{} },
+        else => null,
+    };
 }
 
 pub fn arrayInit(zir: *const Zir, i: Inst.Index) !ArrayInit {

@@ -5407,7 +5407,7 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
     if (source.kind != .@"const") return error.RuntimeArgument;
     const root = (try p.result(source.value_body orelse return null)).toIndex() orelse return null;
     const literal = try aggregate.arrayInit(&p.zir, root);
-    const dst = try query.arrayValue(ty, literal.operands);
+    const dst = try query.arrayValue(ty, literal.operands, null);
     if (p.tag(root) == .array_init_anon and source.type_body == null) return dst;
     if (p.tag(root) != .array_init) return error.TypeMismatch;
     const vector = (try p.arrayInit(root)).ty.toIndex() orelse return error.TypeMismatch;
@@ -5560,7 +5560,8 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
     }
     const data = if (initializer) |literal| blk: {
-        var array = try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null);
+        const site = if (p.tree.fullVarDecl(decl.src_node)) |v| v.ast.init_node.unwrap() else null;
+        var array = try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null, site);
         if (array.elem == .record) if (bound.enclosing) |scope_info| {
             array.owner = scope_info.owner;
         };
@@ -9464,26 +9465,71 @@ const LayoutQuery = struct {
         return .{ .elem = try q.element(ty.elem_type), .len = len, .sentinel = try q.sentinel(ty, 0) };
     }
 
-    fn arrayValue(q: LayoutQuery, ref: Inst.Ref, operands: []const Inst.Ref) !Program.Array {
+    fn checkInit(q: LayoutQuery, node: ?Ast.Node.Index, target: aggregate.ArrayTarget, count: usize) !void {
+        const s = q.sema;
+        const issue = try target.check(s.evaluation.scratch, count) orelse return;
+        const tree = q.file.program.tree;
+        var buf: [2]Ast.Node.Index = undefined;
+        var site = node orelse return error.ArrayLengthMismatch;
+        if (issue.highlight_type) {
+            if (tree.fullArrayInit(&buf, site)) |literal| site = literal.ast.type_expr.unwrap() orelse site;
+        }
+        const span = tree.nodeToSpan(site);
+        var d = sourceDiagnostic(q.file, span, .{ .lowering = issue.message });
+        if (issue.note) |note| try s.addNote(&d, q.file, span, note);
+        s.diagnostic = d;
+        return if (target == .array or target == .vector) error.ArrayLengthMismatch else error.TypeMismatch;
+    }
+
+    fn initPointer(q: LayoutQuery, ref: Inst.Ref, depth: u32) error{OutOfMemory}!?Conversion.Type {
+        if (depth >= 64) return null;
+        const p = &q.file.program;
+        const s = q.sema;
+        const ptr = (pointer.decode(&p.zir, ref) catch return null) orelse return null;
+        if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return null;
+        const child = if (try q.initPointer(ptr.elem, depth + 1)) |nested|
+            try nested.name(s.arena)
+        else
+            s.typeSpelling(p.typeValue(ptr.elem)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const mode = ptr.passing;
+        return .{ .ptr = .{
+            .kind = if (mode.isSlice()) .slice else if (mode.isC()) .c else .many,
+            .writable = mode.isMutableSlice() or mode.isMutableMany(),
+            .allow_zero = mode.allowZero(),
+            .sentinel = if (mode.terminated()) 0 else null,
+        }, .elem = child, .natural = 1 };
+    }
+
+    fn checkInitType(q: LayoutQuery, node: Ast.Node.Index, ref: Inst.Ref, count: usize) !void {
+        const s = q.sema;
+        if (@backingInt(ref) <= @backingInt(Inst.Ref.noreturn_type))
+            return q.checkInit(node, .{ .invalid = try s.typeSpelling(.{ .ref = ref }) }, count);
+        const ptr = try q.initPointer(ref, 0) orelse return;
+        const name = try ptr.name(s.arena);
+        return q.checkInit(node, if (ptr.ptr.kind == .slice) .{ .slice = .{ .name = name, .child = ptr.elem } } else .{ .invalid = name }, count);
+    }
+
+    fn arrayValue(q: LayoutQuery, ref: Inst.Ref, operands: []const Inst.Ref, site: ?Ast.Node.Index) !Program.Array {
         const p = &q.file.program;
         const operand = try p.typeOperand(ref);
+        if (site) |node| try q.checkInitType(node, operand, operands.len);
         // AstGen also uses array initializers for vectors. Validate the type
         // and arity, but never send vector lanes through array storage.
         if (operand.toIndex()) |i| if (p.tag(i) == .vector_type) {
             const ty = try q.resolveType(operand, 0);
-            if (ty.vector.len != operands.len) return error.ArrayLengthMismatch;
+            try q.checkInit(site, .{ .vector = ty.vector.len }, operands.len);
             return error.UnsupportedVectorValue;
         };
         const spec = try q.arraySpec(operand);
-        if (spec.len != operands.len) return error.ArrayLengthMismatch;
+        try q.checkInit(site, .{ .array = spec.len }, operands.len);
         return .literal(spec.elem, operands, spec.sentinel);
     }
 
-    fn array(q: LayoutQuery, initializer: aggregate.ArrayInit, declared: ?Inst.Ref) !Program.Array {
-        const src = try q.arrayValue(initializer.ty, initializer.operands);
+    fn array(q: LayoutQuery, initializer: aggregate.ArrayInit, declared: ?Inst.Ref, site: ?Ast.Node.Index) !Program.Array {
+        const src = try q.arrayValue(initializer.ty, initializer.operands, site);
         const ty = declared orelse return src;
         if (ty == initializer.ty) return src;
-        const dst = try q.arrayValue(ty, initializer.operands);
+        const dst = try q.arrayValue(ty, initializer.operands, null);
         if (dst.elem == .union_storage and src.elem == .union_storage) {
             if (dst.elem.union_storage.tagged == null and src.elem.union_storage.tagged == null) {
                 if (dst.elem.union_storage.inst != src.elem.union_storage.inst) return error.TypeMismatch;
@@ -10789,7 +10835,7 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             defer walk.layout_depth -= initial_depth + 1;
             const declared = if (bound.decl.type_body) |body| try program.result(body) else null;
             const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = walk, .baseline = bound.decl.src_node } };
-            const array = try query.array(literal.init, declared);
+            const array = try query.array(literal.init, declared, null);
             try constant_data.validateLiteral(program, array);
             return .{ .scalar = .{ .integer = .{ .number = array.len(), .ty = usize_type } } };
         }
@@ -13380,11 +13426,12 @@ fn discardArray(s: *Sema, body: []const Inst.Index, depth: u32) !usize {
     const p = &s.file.program;
     const array = p.zir.extraData(Inst.ArrayInit, p.data(body[0]).pl_node.payload_index).data;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const node = p.data(body[0]).pl_node.src_node.toAbsolute(s.baseline);
+    try query.checkInitType(node, array.ty, array.init_count);
     const spec = try query.arraySpec(try p.typeOperand(array.ty));
-    if (spec.len != array.init_count) return error.ArrayLengthMismatch;
+    try query.checkInit(node, .{ .array = spec.len }, array.init_count);
     if (spec.elem != .scalar) return error.UnsupportedBody;
     var buf: [2]Ast.Node.Index = undefined;
-    const node = p.data(body[0]).pl_node.src_node.toAbsolute(s.baseline);
     const elements = p.tree.fullArrayInit(&buf, node).?.ast.elements;
     var next: usize = 0;
     for (body[1..], 1..) |inst, pos| {
@@ -24215,7 +24262,7 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
             if (v.len != literal.operands.len or try vectorInteger(v) != lane) return error.TypeMismatch;
         } else {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            const array = try query.arrayValue(literal.ty, literal.operands);
+            const array = try query.arrayValue(literal.ty, literal.operands, p.data(root).pl_node.src_node.toAbsolute(s.baseline));
             if (!array.elem.same(.{ .scalar = .{ .integer = lane } })) return error.TypeMismatch;
         }
         const indices = try s.arena.alloc(?i32, literal.operands.len);
@@ -32320,9 +32367,13 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
             for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
             if (try s.tupleType(ty)) |fields| return try s.typedTuple(fields, .{ .positional = .{ .owner = i, .items = operands } }, null, 0);
-            if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            if (try s.literalVector(ty)) |v| {
+                try query.checkInit(node, .{ .vector = v.len }, operands.len);
+                return try s.vectorLiteral(v, operands, 0);
+            }
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
-            const array = try query.arrayValue(ty, operands);
+            const array = try query.arrayValue(ty, operands, node);
             const dest = aggregate.Stores.destination(&p.zir, i);
             if (array.elem.rowInfo() != null or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
             if (p.tag(dest.toIndex().?) == .alloc) {
@@ -32363,6 +32414,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
 
 fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Local {
     const p = &s.file.program;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const node = p.data(site).un_node.src_node.toAbsolute(s.baseline);
+    try query.checkInitType(node, ty, 0);
     if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .named = &.{} }, declared, depth);
     const ref = try s.localTypeOperand(ty);
     if (isPacked(p, ref)) return s.structLiteral(site, .{ .ty = ref, .fields = &.{} }, declared, null, depth);
@@ -32380,7 +32434,7 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
         }
     };
     if (try s.literalVector(ref)) |v| {
-        if (v.len != 0) return error.ArrayLengthMismatch;
+        try query.checkInit(node, .{ .vector = v.len }, 0);
         if (declared) |dest| {
             const target = try s.literalVector(dest) orelse return error.TypeMismatch;
             if (!std.meta.eql(target, v)) return error.TypeMismatch;
@@ -32388,12 +32442,11 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
         return .{ .empty_vector = v };
     }
     if (try s.isArrayType(ref.toIndex() orelse return error.TypeMismatch)) {
-        const query: LayoutQuery = .{ .sema = s, .file = s.file };
         if (declared == null and p.tag(ref.toIndex().?) == .array_type) {
             const spec = try p.arrayType(ref);
             if (spec.len == .zero and try s.isStructAttrs(try p.typeOperand(spec.elem_type))) return .empty_struct_attrs;
         }
-        return s.initArray(try query.array(.{ .ty = ty, .operands = &.{} }, declared), null, depth);
+        return s.initArray(try query.array(.{ .ty = ty, .operands = &.{} }, declared, node), null, depth);
     }
     return s.structLiteral(site, .{ .ty = ty, .fields = &.{} }, declared, null, depth);
 }
@@ -32756,15 +32809,21 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
 fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, referenced: bool) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    const literal = try p.arrayInit(i);
+    const literal = p.arrayInit(i) catch |err| {
+        // Immediate types have no instruction for declaration resolution.
+        const raw = try aggregate.arrayInit(&p.zir, i);
+        try query.checkInitType(node, raw.ty, raw.operands.len);
+        return err;
+    };
     if (declared == null or declared.? == literal.ty) {
         if (try LiteralView.shape(s, literal.ty)) |dims| return LiteralView.init(s, dims, literal.operands, null, depth);
         if (!referenced) if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
             const array = try p.arrayType(literal.ty);
             if (try s.enumTarget(array.elem_type)) |e| {
                 const len = try query.length(array.len, 0);
-                if (len != literal.operands.len) return error.ArrayLengthMismatch;
+                try query.checkInit(node, .{ .array = len }, literal.operands.len);
                 const storage = try s.arrayStorage(.{ .scalar = .{ .integer = try e.runtimeTag() } }, len, null);
                 const stride = storage.elem.layout().size;
                 for (literal.operands, 0..) |operand, index| try s.storeTag(storage.ptr, @intCast(index * stride), e, operand, depth);
@@ -32778,6 +32837,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
         return s.wrapWide(child, try s.vectorLiteral(child.vector, literal.operands, depth));
     };
     if (try s.literalVector(literal.ty)) |v| {
+        try query.checkInit(node, .{ .vector = v.len }, literal.operands.len);
         const value = try s.vectorLiteral(v, literal.operands, depth);
         const dest = declared orelse return value;
         if (try s.literalVector(dest)) |to| return s.coerceVector(value, to);
@@ -32785,7 +32845,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
     }
     if (declared) |dest| if (try s.literalVector(dest)) |v| {
         if (try s.pairArrayLiteral(literal, depth, false)) |a| return s.coerceVector(.{ .pair_array = a }, v);
-        const src = try query.arrayValue(literal.ty, literal.operands);
+        const src = try query.arrayValue(literal.ty, literal.operands, node);
         const elem = try vectorScalar(v);
         if (literal.operands.len != v.len) return error.ArrayLengthMismatch;
         if (src.elem != .scalar or src.elem.scalar == .optional) return error.TypeMismatch;
@@ -32811,7 +32871,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
         }
         return result;
     };
-    const array = try query.array(literal, declared);
+    const array = try query.array(literal, declared, node);
     if (referenced or array.elem == .address) return s.immutableArray(array, depth);
     var value = try s.initArray(array, null, depth);
     if (array.elem == .scalar and (array.elem.scalar == .integer or array.elem.scalar == .boolean) and array.elem.layout().size != 0 and array.elem.layout().size <= 8)
@@ -34494,7 +34554,7 @@ fn defaultImageOperands(s: *Sema, owner: Inst.Index, dest: Inst.Ref, layout: Lay
     const slot = Program.generic.captureSlot(p.zir, base) orelse return error.UnsupportedCapture;
     const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
     if (capture != .instruction or p.tag(capture.instruction) != .array_init) return error.UnsupportedCapture;
-    const array = try q.array(try p.arrayInit(capture.instruction), null);
+    const array = try q.array(try p.arrayInit(capture.instruction), null, null);
     const alignment = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
     if (!array.elem.same(.byte) or array.len() < layout.size or alignment > 1) return error.TypeMismatch;
     return array.storage.operands[0..layout.size];
@@ -36295,7 +36355,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                         const spec = try p.arrayType(literal.ty);
                         if (s.staticInteger(spec.len) == null or spec.elem_type.toIndex() != null) break :blk false;
                         const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                        const source = try query.arrayValue(literal.ty, literal.operands);
+                        const source = try query.arrayValue(literal.ty, literal.operands, null);
                         break :blk source.elem.same(a.elem);
                     } else false;
                     if (tag == .struct_init_field_type or exact) {
@@ -36604,7 +36664,7 @@ fn factoryArrayDefault(s: *Sema, file: *const Files.File, f: *const Program.Fact
     if (literal.pointer) return error.TypeMismatch;
     var walk: ScalarWalk = undefined;
     const query: LayoutQuery = .specialization(s, file, f, &walk);
-    const array = try query.array(literal.init, null);
+    const array = try query.array(literal.init, null, null);
     if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
     const empty = many.passing.emptyView(true, array.len(), array.sentinel);
     try checkSlice(array.elem, empty, many.elem, many.passing.isMutableMany());
@@ -40234,7 +40294,7 @@ fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?s
         .array_init => blk: {
             const literal = try aggregate.arrayInit(&p.zir, rhs);
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            const array = try query.array(literal, null);
+            const array = try query.array(literal, null, null);
             if (array.elem == .record and array.sentinel == null) {
                 const ty = array.elem.record;
                 for (ty.fields) |field| {
@@ -48104,7 +48164,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
             const literal = try p.arrayInit(i);
             if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type and (try p.arrayType(literal.ty)).elem_type == .type_type) {
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                const array = try query.array(literal, null);
+                const array = try query.array(literal, null, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
                 return s.typeList(array.storage.operands, 0);
             };
         };
@@ -60064,6 +60124,16 @@ const CallOperand = struct {
 
     fn scalar(op: *const CallOperand, s: *Sema, ty: Program.Scalar, depth: u32) !ir.Ref {
         if (op.inferred != .none) return op.inferred.word;
+        const p = &s.file.program;
+        if (op.value == null) if (op.ref.toIndex()) |i| if (try aggregate.typedInitializer(&p.zir, i)) |literal| {
+            const q: LayoutQuery = .{ .sema = s, .file = s.file };
+            if (literal.ty == op.call.toRef()) {
+                const name = try s.typeSpelling(try scalarTypeValue(ty));
+                try q.checkInit(op.node(s), .{ .invalid = name }, literal.operands.len);
+            } else if (!s.locals.contains(op.ref)) {
+                try q.checkInitType(op.node(s), literal.ty, literal.operands.len);
+            }
+        };
         const result = if (op.value) |v| switch (ty) {
             .optional => |payload| s.optionalOperand(payload, v.*),
             else => s.payloadBits(try .fromScalar(ty), v.*),
@@ -60672,7 +60742,16 @@ const CallArguments = struct {
             else if (ty.passing == .array_value)
                 try s.arraySource(op.call, arg, ty.elem, ty.array_len, ty.sentinel_bits, depth + 1)
             else
-                try s.sequenceAs(arg, target, depth + 1);
+                s.sequenceAs(arg, target, depth + 1) catch |err| {
+                    if (err == error.TypeMismatch and ty.passing.isSlice() and s.diagnostic == null) {
+                        const rejected = s.rejected orelse return err;
+                        if (rejected.ref == arg and rejected.value.arrayValue()) {
+                            const to = s.conversionType(target.elem, viewFacts(target, null)) catch return err;
+                            return s.typeDiagnostic(op.node(s), "array literal requires address-of operator (&) to coerce to slice type '{s}'", .{try to.name(s.arena)}, &.{});
+                        }
+                    }
+                    return err;
+                };
             if (ty.passing == .array_value and ty.sentinel_bits != null and seq.exactSentinel(s) != ty.sentinel_bits) return error.TypeMismatch;
             if (seq.elem == .slice and seq.writer != .none) {
                 try a.writable_tables.append(s.arena, seq.descriptorTable());
@@ -65349,6 +65428,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = cell.contents.bytes, .alignment = 1, .slots = &.{} } }));
         return arrayAddress(.{ .elem = .byte, .ptr = ptr, .len = try s.coerce(.{ .literal = cell.spec.len }, usize_type), .array = true });
     }
+    if (!address and value.arrayValue() and target.passing.isSlice()) s.rejected = .{ .ref = arg, .value = value };
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
 }
@@ -67675,7 +67755,7 @@ fn comptimeArrayLen(s: *Sema, lhs: Inst.Ref) !?Local {
     try p.checkDecl(decl);
     var walk: ScalarWalk = if (found == .sibling) .lexical(s) else .{};
     const query: LayoutQuery = .{ .sema = s, .file = s.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
-    const len = if (literal) |value| (try query.array(value.init, declared)).len() else (try query.arraySpec(declared.?)).len;
+    const len = if (literal) |value| (try query.array(value.init, declared, null)).len() else (try query.arraySpec(declared.?)).len;
     try s.visit(walk.reached.items);
     return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
 }
