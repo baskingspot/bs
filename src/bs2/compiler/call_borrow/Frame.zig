@@ -977,6 +977,7 @@ pub const Summary = struct {
     escapes: bool,
     loan_escapes: bool,
     guarded_escape: bool,
+    guarded_call: ?u32 = null,
     store_escape: bool,
     first_escaped_alloc: Ref = std.math.maxInt(Ref),
     // Only a single direct destination can be discharged by a scoped owner.
@@ -1520,6 +1521,7 @@ const Scan = struct {
                 {
                     s.summary.escape_destination = std.math.maxInt(Ref);
                 } else s.summary.escape_destination = s.current.dst;
+                if (s.guarded and s.summary.guarded_call == null) s.summary.guarded_call = s.current.src;
                 s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
                 s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
                 s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());

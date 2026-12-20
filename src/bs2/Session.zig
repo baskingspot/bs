@@ -2106,7 +2106,7 @@ const Snapshot = struct {
         if (graph.retains(callbacks.all)) callback_bytes = .empty;
 
         for (units, 0..) |*u, i| {
-            const site: Location = blk: {
+            const candidate: Location = blk: {
                 if (u.retention.check_expanded) |site| if (graph.retainsLocal(i)) break :blk site;
                 if (u.retention.check_indirect) |site| if (callbacks.retains(graph, u.retention.calls_indirect.items)) break :blk site;
                 const closed = s.closedFrame(u);
@@ -2150,7 +2150,16 @@ const Snapshot = struct {
             };
             const name = s.units.keys()[i];
             if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-            if (frames.?[i].consumes(u.retention.check_expanded != null)) continue;
+            const frame = frames.?[i];
+            if (frame.consumes(u.retention.check_expanded != null)) continue;
+            // The first unresolved loan can be a cleanup on an early return.
+            // Prefer the call that actually published a stack address.
+            const site = origin: {
+                const call = frame.guarded_call orelse break :origin candidate;
+                const binding = u.frame.?.calls[call].binding orelse break :origin candidate;
+                const dep = u.bindings()[binding];
+                break :origin dep.check_expanded orelse dep.check_retention orelse candidate;
+            };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             if (live.?.contains(name)) return s.rejectRetention(session, name, site);
             _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);

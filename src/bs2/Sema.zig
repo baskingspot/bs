@@ -82209,7 +82209,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 .scope = if (prior == null or prior.?.scope == scope) scope else .frame,
             };
         }
-    } else if (check) |site| guarded: {
+    } else if (check != null) guarded: {
         const proof: call_borrow.Expansion = .{
             .values = s.values.items,
             .first = body_start,
@@ -82234,6 +82234,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // when its first field has the same address as the parameter.
         const incoming = frame.byteSources(s).count() != 0 and
             s.locals.get(frame.records.items[0].base.?).?.record.recovered_input == null;
+        // A nested initializer can still have the preceding statement's
+        // debug location. Attribute the loan to the call expression itself.
+        const site = s.inline_site orelse blk: {
+            const p = &s.file.program;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            const loc = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+            break :blk Location{ .line = loc.line - 1 - s.caller.decl.src_line, .column = loc.column };
+        };
         for (s.bindings.items[binding_start..]) |*binding| {
             const ref = binding.call_ref orelse continue;
             binding.dependency.receiver_factory = factory;

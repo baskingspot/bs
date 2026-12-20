@@ -12874,6 +12874,34 @@ test "a reflected union slice output cannot publish a local array" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var local = [_]u8{ 1, 42 }; dst.* = &local;" ++ tail, "start"));
 }
 
+test "a guarded stack escape identifies the retaining call after an early cleanup" {
+    const head =
+        \\const View = struct { bytes: []const u8, n: u8 };
+        \\var saved: usize = 0;
+        \\fn finish(v: *View, bytes: []const u8, keep: []const u8) void { v.n = bytes[0]; v.bytes = keep; }
+        \\inline fn send(v: *View, bytes: []const u8) void { put(v, bytes); }
+        \\export fn start() u8 { var v = View{ .bytes = "#", .n = 0 }; return run(&v); }
+        \\fn run(v: *View) u8 {
+        \\    var data = [_]u8{42};
+        \\    defer finish(v, &data, "!");
+        \\    if (data[0] == 0) return 1;
+        \\    send(v, &data);
+        \\    return v.n;
+        \\}
+        \\fn put(v: *View, bytes: []const u8) void { v.n = bytes[0];
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    const escape = head ++ "saved = @intFromPtr(bytes.ptr); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try testing.expectEqual(10, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded writer with a local handle rechecks escaping addresses" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
