@@ -12349,6 +12349,54 @@ test "an expanded constructor reads a record borrowing local storage" {
     try tests.checkSource(&s, source ++ "return &reader.prefix; }", "start", 39);
 }
 
+test "a record constructor reads one snapshot and returns another across callee edits" {
+    const head =
+        \\const Handle = struct { ctx: ?*anyopaque };
+        \\const Source = struct { bytes: []const u8 };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\var saved: []const u8 = "";
+        \\export fn start() u8 {
+        \\    const out = make(.{ .ctx = null }, .{ .bytes = "!" }) catch return 1;
+        \\    return out.bytes[0] + out.count;
+        \\}
+        \\fn make(h: Handle, incoming: Source) error{Bad}!Result {
+        \\    var data = [_]u8{ 5, 9 };
+        \\    const src = Source{ .bytes = &data };
+    ;
+    const expanded =
+        \\    return try combine(h, src, incoming);
+        \\}
+        \\inline fn combine(h: Handle, local: Source, other: Source) error{Bad}!Result {
+        \\    if (h.ctx != null) return error.Bad;
+    ;
+    const direct =
+        \\    if (h.ctx != null) return error.Bad;
+        \\    return combine(src, incoming);
+        \\}
+        \\fn combine(local: Source, other: Source) Result {
+    ;
+    const tail =
+        \\    return .{ .bytes = view(local, other), .count = local.bytes[1] };
+        \\}
+        \\fn view(local: Source, other: Source) []const u8 {
+    ;
+    inline for (.{ expanded, direct }) |call| {
+        const source = head ++ "\n" ++ call ++ "\n" ++ tail;
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const valid = source ++ "_ = local; return other.bytes; }";
+        try tests.checkSource(&s, valid, "start", 42);
+        inline for (.{ "_ = other; return local.bytes; }", "saved = local.bytes; return other.bytes; }" }) |bad| {
+            try testing.expectError(error.UnsupportedBody, s.begin(source ++ bad, "start"));
+            var fresh = Session.init(testing.allocator);
+            defer fresh.deinit();
+            try testing.expectError(error.UnsupportedBody, fresh.begin(source ++ bad, "start"));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            try tests.checkSource(&s, valid, "start", 42);
+        }
+    }
+}
+
 test "an expanded loan rechecks a typed reader callback on replay" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };

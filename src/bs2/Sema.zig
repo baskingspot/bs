@@ -74262,6 +74262,22 @@ const CallArguments = struct {
         }
     }
 
+    // The result slot and by-value records account for the whole call.
+    // Follow the actual fields copied out of each snapshot in the frame.
+    fn recordSnapshots(a: *const CallArguments, s: *const Sema) bool {
+        if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (a.records.items.len + 1 != a.layout.count) return false;
+        var local = false;
+        for (a.records.items) |arg| {
+            const slot = arg.value_slot orelse return false;
+            if (arg.ty == null or arg.writable or arg.local_address or arg.temporary_slot != null) return false;
+            if (!arg.local) continue;
+            if (s.values.items[a.inputs[slot]].kind != .alloc) return false;
+            local = true;
+        }
+        return local;
+    }
+
     // Only whole owners can lend inline storage. Expanded calls can also
     // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
@@ -75901,7 +75917,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
-            if ((scalar or sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
+            if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.recordSnapshots(s)) {
+                s.retention.lent_inputs = .full;
+                checked_storage = true;
+            } else if ((scalar or sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
                 result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, sig, .expanded))
             {
                 // An owned record can point outside this frame. Keep its
@@ -79568,8 +79587,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // A local argument need not supply the pointer in a forwarded record.
     // Check stores to the caller's result slot against the resolved bodies.
     if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
-        result_borrow.recovered_inputs.count() == 0 and sig.result == .error_record and
-        output.result_ptr != null and output.result_ptr == s.return_ptr and sig.result.error_record.payload.hasBorrow(.record_address))
+        result_borrow.recovered_inputs.count() == 0 and output.result_ptr != null and output.result_ptr == s.return_ptr and
+        ((sig.result == .error_record and sig.result.error_record.payload.hasBorrow(.record_address)) or
+            (sig.result == .record and frame.recordSnapshots(s))))
     {
         if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
         result_borrow.local = false;
