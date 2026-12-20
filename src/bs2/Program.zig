@@ -9096,6 +9096,7 @@ pub const Signature = struct {
                 .optional = info.address.optional,
             } },
             .passing = sig.passing[index],
+            .alignment = sig.alignments[index],
             .tagged_optional = false,
             .array_len = 0,
         };

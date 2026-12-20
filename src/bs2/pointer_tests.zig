@@ -987,6 +987,27 @@ test "an empty list initializer leaves its many pointer undefined without borrow
     , "start", 42);
 }
 
+test "forwarding a pointer slice through anytype preserves the table alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn inner(items: anytype) error{Full}!@TypeOf(items) { return items; }
+        \\fn outer(items: anytype) error{Full}!@TypeOf(items) { return inner(items); }
+        \\var first: i32 = 13;
+        \\var second: i32 = 29;
+        \\export fn start() u8 {
+        \\    var table: [2]*i32 align(64) = undefined;
+        \\    const slots: []align(64) *i32 = &table;
+        \\    slots[0] = &first;
+        \\    slots[1] = &second;
+        \\    const result: []align(64) *i32 = outer(slots) catch return 1;
+        \\    if (@intFromPtr(result.ptr) % 64 != 0 or result[0] != &first) return 2;
+        \\    return @intCast(result[0].* + result[1].*);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "a wrapped allocator lends its buffer but not its handle to a pointer table" {
     const root_head =
         \\const mem = @import("std").mem;
