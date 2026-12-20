@@ -2570,6 +2570,51 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "a fallible loop callback can consume a local handle alongside a borrowed handle" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Owner = struct {
+        \\    n: u8,
+        \\    parent: ?*anyopaque = null,
+        \\    fn handle(self: *Owner) Handle { return .{ .ctx = self }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var total = Owner{ .n = 39 };
+        \\    const h = Handle{ .ctx = &total };
+        \\    run(h) catch return 0;
+        \\    return total.n;
+        \\}
+        \\fn run(extra: Handle) !void {
+        \\    for (0..3) |i| {
+        \\        var x = Owner{ .n = @intCast(i) };
+        \\        if (@call(.auto, take, .{x.handle(), extra})) |_| {
+        \\            return error.Unexpected;
+        \\        } else |err| switch (err) {
+        \\            error.Next => {},
+        \\            else => |e| return e,
+        \\        }
+        \\    }
+        \\}
+        \\fn take(h: Handle, dest: Handle) !void {
+        \\    add(h, dest);
+        \\    const p: *Owner = @ptrCast(@alignCast(h.ctx));
+        \\    if (p.n == 4) return error.Bad;
+        \\    return error.Next;
+        \\}
+        \\fn add(h: Handle, dest: Handle) void {
+        \\    const p: *Owner = @ptrCast(@alignCast(h.ctx));
+        \\    const q: *Owner = @ptrCast(@alignCast(dest.ctx));
+        \\    q.n += p.n;
+    ;
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(h.ctx); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "q.parent = h.ctx; }", "start"));
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+}
+
 test "an immediate call lends a local handle only to a non-retaining callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

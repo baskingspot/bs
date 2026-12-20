@@ -62203,9 +62203,16 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
-    fn writerLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, result: Program.Result, has_receiver: bool) enum { none, bytes, frame } {
+    fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, result: Program.Result, has_receiver: bool) enum { none, bytes, frame } {
         if (result != .plain_void and result != .error_void) return .none;
-        if (a.records.items.len != 2 or proof.required.count() != 1) return .none;
+        if (proof.required.count() != 1) return .none;
+        // A copied handle can lend its local context to another handle.
+        // Check the whole frame, including calls and loop back edges.
+        for (a.records.items) |arg| {
+            const source = arg.value_slot orelse continue;
+            if (arg.local and !proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context)) return .frame;
+        }
+        if (a.records.items.len != 2) return .none;
         const index: usize = @intFromBool(a.records.items[0].value_slot == null);
         const handle = a.records.items[index];
         const writer = a.records.items[1 - index];
@@ -63525,7 +63532,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
         } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) loan: {
-            switch (frame.writerLoan(s, proof, sig.result, pending.has_receiver)) {
+            switch (frame.contextLoan(s, proof, sig.result, pending.has_receiver)) {
                 .none => {},
                 .bytes => break :loan,
                 .frame => {
