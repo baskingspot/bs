@@ -253,7 +253,7 @@ test "copying input bytes and saving the input address have different loan effec
     }
 }
 
-test "float comparison returns a boolean but a cast can still carry borrowed bits" {
+test "float comparison returns a boolean but arithmetic and casts can still carry borrowed bits" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -264,11 +264,18 @@ test "float comparison returns a boolean but a cast can still carry borrowed bit
         .{ .width = .byte, .kind = .{ .float_compare = .{ .lhs = 0, .rhs = 2, .op = .eq } } },
         .{ .width = .qword, .kind = .{ .widen = 3 } },
         .{ .width = .qword, .kind = .{ .float_from_int = .{ .operand = 0, .sign = .unsigned } } },
+        .{ .width = .qword, .kind = .{ .int_from_float = .{ .operand = 5, .sign = .unsigned } } },
+        .{ .width = .qword, .kind = .{ .float_unary = .{ .operand = 5, .op = .floor } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .float_binary = .{ .op = .add, .lhs = 5, .rhs = 8 } } },
+        .{ .width = .qword, .kind = .{ .float_binary = .{ .op = .add, .lhs = 8, .rhs = 5 } } },
+        .{ .width = .qword, .kind = .{ .mul_add = .{ 8, 8, 5 } } },
+        .{ .width = .qword, .kind = .{ .float_binary = .{ .op = .add, .lhs = 8, .rhs = 8 } } },
     };
-    for ([_]ir.Ref{ 4, 2, 5 }) |result| {
+    for ([_]ir.Ref{ 4, 2, 5, 6, 7, 9, 10, 11, 12 }) |result| {
         const body = try analyze(a, &values, &.{}, result);
         const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
-        try testing.expectEqual(result == 4, summaries[0].closed());
+        try testing.expectEqual(result == 4 or result == 12, summaries[0].closed());
     }
 }
 
