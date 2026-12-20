@@ -17651,6 +17651,37 @@ fn taggedTypeBinding(s: *Sema, file: *const Files.File, child: Inst.Index) !Loca
     return .{ .union_type = try s.namedUnion(file, child) };
 }
 
+// Stop before the member so the factory call runs in the alias target's file.
+fn memberFactory(s: *Sema, file: *const Files.File, container: ?names.Container, prefix: names.Path, binding: ?names.Binding) !?*const Program.Enclosing {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const root = blk: {
+        if (binding) |b| switch (b) {
+            .file => |index| break :blk file.declaration(index),
+            .sibling => |index| {
+                const p = &file.program;
+                const body = p.zir.getDeclaration(index).value_body orelse return null;
+                if (p.tag((try p.result(body)).toIndex() orelse return null) != .field_ptr_load) return null;
+            },
+            .missing => return null,
+        };
+        var origin: Files.Origin = .empty;
+        const imported = s.files.bindScoped(.scalar, s.arena, file, container, prefix, &reached, &origin) catch |err| switch (err) {
+            error.MissingFile, error.OutOfMemory => return err,
+            else => return null,
+        };
+        break :blk imported.file.declaration(imported.index orelse return null);
+    };
+    const source = &root.file.program;
+    if (root.decl.kind != .@"const" or root.decl.type_body != null or root.decl.linkage != .normal) return null;
+    const call = (try source.result(root.decl.value_body.?)).toIndex() orelse return null;
+    if (source.tag(call) != .call and source.tag(call) != .field_call) return null;
+    try source.checkDecl(root.decl);
+    const ty = try s.fileTypeCall(root, call) orelse return null;
+    if (ty != .factory) return null;
+    try s.visit(reached.items);
+    return ty.factory;
+}
+
 fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Local {
     var fields: [names.max_fields][]const u8 = undefined;
     var target = try names.readLexical(&s.file.program.zir, base, member, &fields);
@@ -17671,43 +17702,17 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (parent.source == null and parent.factory == null and !target.explicit_container and target.start == .decl and target.fields.len != 0 and
             try s.caller.lookup(target.start.decl) == .missing) walk.container = parent.container();
     };
-    if (target.start == .decl and target.fields.len != 0) probe: {
-        var reached: std.ArrayList(Files.Namespace) = .empty;
+    if (target.start == .decl and target.fields.len != 0) {
         const last = target.fields.len - 1;
-        const root = blk: {
-            if (last == 0) switch (try s.caller.lookup(target.start.decl)) {
-                .file => |index| {
-                    if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
-                        try s.visit(walk.reached.items);
-                        return .{ .factory = try s.boundFactoryScope(factory) };
-                    }
-                    break :blk s.file.declaration(index);
-                },
-                .sibling => |index| {
-                    const body = p.zir.getDeclaration(index).value_body orelse break :probe;
-                    if (p.tag((try p.result(body)).toIndex() orelse break :probe) != .field_ptr_load) break :probe;
-                },
-                .missing => break :probe,
-            };
-            // Stop before the member so the factory call runs in the alias target's file.
-            var prefix = target;
-            prefix.fields = target.fields[0..last];
-            var origin: Files.Origin = .empty;
-            const imported = s.files.bindScoped(.scalar, s.arena, s.file, walk.container, prefix, &reached, &origin) catch |err| switch (err) {
-                error.MissingFile, error.OutOfMemory => return err,
-                else => break :probe,
-            };
-            break :blk imported.file.declaration(imported.index orelse break :probe);
+        const binding = if (last == 0) try s.caller.lookup(target.start.decl) else null;
+        if (binding != null and binding.? == .file) if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
+            try s.visit(walk.reached.items);
+            return .{ .factory = try s.boundFactoryScope(factory) };
         };
-        const source = &root.file.program;
-        if (root.decl.kind == .@"const" and root.decl.type_body == null and root.decl.linkage == .normal) {
-            if ((try source.result(root.decl.value_body.?)).toIndex()) |call| if (source.tag(call) == .call or source.tag(call) == .field_call) {
-                try source.checkDecl(root.decl);
-                if (try s.fileTypeCall(root, call)) |ty| if (ty == .factory) {
-                    if (reached.items.len != 0) try s.visit(reached.items);
-                    return s.loadLocalMember(i, base, ty, target.fields[last]);
-                };
-            };
+        var prefix = target;
+        prefix.fields = target.fields[0..last];
+        if (try s.memberFactory(s.file, walk.container, prefix, binding)) |scope| {
+            return s.loadLocalMember(i, base, .{ .factory = scope }, target.fields[last]);
         }
     }
     const bound = try s.bindConstant(s.file, target, &walk, expr);
@@ -49990,8 +49995,18 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
                     .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
                 };
-                const bound = try s.qualifiedRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
-                const value = try s.recordConstant(bound, &walk) orelse return error.TypeMismatch;
+                const value = factory: {
+                    if (field.ty.record.factory == null or p.tag(initializer) != .field_ptr_load) break :factory null;
+                    const access = p.zir.extraData(Inst.Field, p.data(initializer).pl_node.payload_index).data;
+                    const name = p.declName(access.lhs) catch break :factory null;
+                    const binding = try names.lookup(&p.zir, &p.decls, walk.container, name);
+                    const scope = try s.memberFactory(file, walk.container, .decl(name), binding) orelse break :factory null;
+                    _ = try p.scalarBody(body);
+                    break :factory try s.factoryLiteral(p, scope.*, p.zir.nullTerminatedString(access.field_name_start), depth + 1);
+                } orelse blk: {
+                    const bound = try s.qualifiedRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
+                    break :blk try s.recordConstant(bound, &walk) orelse return error.TypeMismatch;
+                };
                 if (value != .record or !field.ty.record.sameType(value.record.ty)) return error.TypeMismatch;
                 if (overridden) continue;
                 try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), value.record.ptr, field.ty.record.layout.size);

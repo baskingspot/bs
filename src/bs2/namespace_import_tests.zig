@@ -102,9 +102,13 @@ test "a sibling field alias follows an imported options factory across edits" {
         \\const Shelf = struct {
         \\    pub const Item = @import("item.zig").Item;
         \\    item: Item,
+        \\    spare: Item = Item.initial,
         \\    pub const full = Shelf{ .item = Item.initial };
         \\};
-        \\export fn start() u8 { const shelf = Shelf.full; return shelf.item.data[2]; }
+        \\export fn start() u8 {
+        \\    const shelf = Shelf.full;
+        \\    return shelf.item.data[2] + shelf.spare.data[0];
+        \\}
         },
         .{ .path = "item.zig", .bytes =
         \\const common = @import("common.zig");
@@ -113,9 +117,9 @@ test "a sibling field alias follows an imported options factory across edits" {
         },
         .{ .path = "common.zig", .bytes = factory ++ initial },
     };
-    try tests.checkFiles(&s, &files, "start", 7);
+    try tests.checkFiles(&s, &files, "start", 14);
     files[2].bytes = factory ++ "pub const initial = @This(){ .data = @splat(19) }; }; }";
-    try tests.checkFiles(&s, &files, "start", 19);
+    try tests.checkFiles(&s, &files, "start", 38);
 }
 
 test "a returned record copies an imported field with a named default" {
