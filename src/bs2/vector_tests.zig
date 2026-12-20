@@ -130,6 +130,18 @@ test "generic tuple preserves empty and pointer vectors" {
         \\}
         \\export fn start() u8 { return read(.{ @Vector(0, bool){}, @Vector(3, ?*const u8){ &4, &73, null } }); }
     , "start", 73);
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 {
+        \\    const v = args[0];
+        \\    if (v[1] != null) return 1;
+        \\    return v[0].?.* * 10 + v[2].?.*;
+        \\}
+        \\export fn start() u8 {
+        \\    const bytes = [_]u8{ 2, 4 };
+        \\    const v: @Vector(3, ?*const u8) = [_]?*const u8{ &bytes[1], null, &bytes[0] };
+        \\    return read(.{v});
+        \\}
+    , "start", 42);
 }
 
 test "nested record uses its enclosing vector alias and lane defaults" {

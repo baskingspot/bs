@@ -864,7 +864,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     return true;
 }
 
-pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: Ref };
+pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: Ref, expanded_slice: Ref };
 
 pub const Node = struct {
     body: ?*const Frame,
@@ -1047,6 +1047,9 @@ const Scan = struct {
     fn loanEscapes(s: *Scan, roots: []const Loan) !bool {
         var work: std.ArrayList(Ref) = .empty;
         for (roots) |entry_point| {
+            // The caller tracks the returned slice as a borrow of its inputs.
+            // The expansion boundary below checks the callee's own storage.
+            if (entry_point == .expanded_slice) continue;
             const root = switch (entry_point) {
                 inline else => |ref| ref,
             };
@@ -1665,11 +1668,15 @@ const Scan = struct {
             if (!s.progress) {
                 // A non-inline expansion ends before its caller does. A stack
                 // address in its result escapes even if the caller discards it.
-                for (node.loan_roots) |root| if (root == .expanded_result) {
-                    const slot = root.expanded_result;
+                for (node.loan_roots) |root| if (root == .expanded_result or root == .expanded_slice) {
+                    const slot = if (root == .expanded_slice) root.expanded_slice else root.expanded_result;
                     if (slot >= s.memory.len) return error.TooComplex;
                     for (s.memory[slot].items) |entry| if (entry.from.base >= local) {
                         const allocation = entry.from.allocation();
+                        // The caller retains the slice loan. Only allocations before
+                        // the fresh result slot belong to the enclosing frame.
+                        if (root == .expanded_slice and allocation < slot) continue;
+                        if (root == .expanded_slice) s.summary.loan_escapes = true;
                         s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
                         s.summary.escape_destination = std.math.maxInt(Ref);
                         s.summary.escapes = true;

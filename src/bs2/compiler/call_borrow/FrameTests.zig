@@ -430,6 +430,28 @@ test "a data address is independent of a published local but its contents may al
     }
 }
 
+test "a fallible slice from an expansion may borrow its caller but not its own storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const allocation: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1, 2, 3 }) |source| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            allocation, // caller buffer
+            allocation, // fresh result slot
+            allocation, // callee buffer
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = source } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 5);
+        var node: Frame.Node = .init(body, &.{});
+        node.loan_roots = &.{.{ .expanded_slice = 2 }};
+        const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
+        try testing.expect(!summary.unknown);
+        try testing.expectEqual(source == 2 or source == 3, summary.loan_escapes);
+    }
+}
+
 test "a descriptor backed by an incoming field is independent of an unrelated stack escape" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

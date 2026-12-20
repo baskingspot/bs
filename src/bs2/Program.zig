@@ -574,7 +574,12 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
             break :blk path;
         };
         const name = try p.declName(elem);
-        const decl = p.decls.get(name) orelse return error.UnsupportedSignature;
+        const decl = p.decls.get(name) orelse {
+            if (container != .main_struct_inst) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
+                if (try p.isThisAlias(member)) break :blk null;
+            };
+            return error.UnsupportedSignature;
+        };
         if (len == null) if (try p.opaqueDecl(decl)) |opaque_owner| {
             if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
             local_child = opaque_owner;
@@ -9656,12 +9661,13 @@ fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
 pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
         if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
-            if (ptr.passing.isMany() and !ptr.passing.acceptsZero()) {
+            const single = ptr.passing == .writable or ptr.passing == .read_only;
+            if ((ptr.passing.isMany() and !ptr.passing.acceptsZero()) or (single and ptr.elem != .anyopaque_type)) {
                 var address = try Element.Address.decode(ptr);
                 address.optional = true;
                 return .{ .address = address };
             }
-            if (ptr.elem != .anyopaque_type or (ptr.passing != .writable and ptr.passing != .read_only)) return error.UnsupportedSignature;
+            if (ptr.elem != .anyopaque_type or !single) return error.UnsupportedSignature;
             return .{ .scalar = .{ .optional_context = ptr.passing == .writable } };
         }
     };
