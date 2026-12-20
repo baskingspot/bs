@@ -17732,6 +17732,71 @@ test "direct tuple calls cannot publish a local opaque context" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = args[0].ctx;" ++ tail, "start"));
 }
 
+test "a direct tuple call lends a mutable slice of records without letting it escape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Entry = extern struct { value: u32 };
+        \\const Queue = struct { items: []Entry };
+        \\fn read(args: anytype) u32 {
+    ;
+    const tail =
+        \\    return args[0].items[0].value;
+        \\}
+        \\export fn start() u32 {
+        \\    var entries = [_]Entry{.{ .value = 42 }};
+        \\    const q = Queue{ .items = &entries };
+        \\    return read(.{q});
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].items.ptr);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
+test "a direct tuple call preserves single and many pointer union payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = union(enum) { list: [*]u32, ptr: *u32 };
+        \\const View = struct { handle: Handle, data: []u8 };
+        \\fn read(args: anytype) u32 {
+        \\    return switch (args[0].handle) { .list => |p| p[1], .ptr => |p| p.* };
+        \\}
+        \\export fn start() u32 {
+        \\    var items = [_]u32{ 17, 25 };
+        \\    const a = View{ .handle = .{ .list = &items }, .data = &.{} };
+        \\    const b = View{ .handle = .{ .ptr = &items[0] }, .data = &.{} };
+        \\    return read(.{a}) + read(.{b});
+        \\}
+    , "start", 42);
+}
+
+test "a direct tuple call reflects many pointers in a fallible record capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u16) { lo: u8, hi: u8 };
+        \\const Entry = extern struct { n: u32 };
+        \\const View = struct { items: [*]Entry, flags: ?[*]Flags, bytes: []u8 };
+        \\fn inspect(x: anytype, comptime size: usize) void {
+        \\    const P = @typeInfo(@TypeOf(x)).pointer;
+        \\    if (P.size != .many or @sizeOf(P.child) != size) @compileError("wrong pointer type");
+        \\}
+        \\fn read(args: anytype) void {
+        \\    inspect(args[0].items, 4);
+        \\    if (args[0].flags) |f| inspect(f, 2);
+        \\}
+        \\fn get() error{Missing}!View { return error.Missing; }
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| read(.{v}) else |err| return if (err == error.Missing) 42 else 0;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return check(get()); }
+    , "start", 42);
+}
+
 test "a direct tuple call lends a record's pointer without letting it escape" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

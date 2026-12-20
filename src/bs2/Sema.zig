@@ -1437,12 +1437,17 @@ const UnionSlot = struct {
             return s.variantPayload(.{ .tagged_field = .{ .ptr = slot.ptr, .ty = tagged, .borrows_local = !(slot.address_only and bytes) } }, index, capture);
         }
         if (try pointer.decode(&slot.ty.file.program.zir, ty)) |ptr| {
-            if (capture != .none and (ptr.passing == .slice or ptr.passing == .mutable_slice or (ptr.passing == .slice_z and ptr.elem == .u8_type))) {
+            const many = ptr.passing == .many or ptr.passing == .mutable_many;
+            if (many or (capture != .none and (ptr.passing == .slice or ptr.passing == .mutable_slice or (ptr.passing == .slice_z and ptr.elem == .u8_type)))) {
                 const q: LayoutQuery = .{ .sema = s, .file = slot.ty.file };
                 const elem = if (ptr.elem.toIndex() != null) try q.globalPointee(ptr.elem, slot.ty.owner) else try slot.ty.file.program.element(ptr.elem);
                 const pos = slot.storage.payload_offset;
                 const variant = slot.localVariant(s, slot.ty.fields.getIndex(name).?);
                 const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = pos, .variant = variant } } });
+                if (many) {
+                    if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedUnionType;
+                    return .{ .slice_ptr = .{ .elem = elem, .ptr = addr, .writable = ptr.passing.isMutableMany(), .local_storage = slot.pointer_local } };
+                }
                 const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = pos + 8, .variant = variant, .numeric_field = true } } });
                 var seq: Sequence = .sliceValue(.{ .elem = elem, .passing = ptr.passing }, capture, addr, len);
                 seq.local_storage = slot.borrows_local;
@@ -47352,6 +47357,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     }
     if (try s.variantPointer(tagged, index)) |variant| {
         const one = variant.ty;
+        if (one.passing.isMany()) return s.storeManyField(ptr, base, .{ .elem = one.child, .passing = one.passing }, item.operand, depth + 1);
         if (variant.array_len) |len| {
             const array = try s.arrayPointerValue(item.operand, .{ .elem = one.child, .passing = .const_array }, len, depth + 1);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = base, .value = array.sequence.ptr } } });
@@ -55392,10 +55398,15 @@ const PointerLayout = struct {
             const opt = f.raw.ty.toIndex() orelse return error.UnsupportedBody;
             if (f.underaligned or p.tag(opt) != .optional_type) return error.UnsupportedBody;
             const ptr = try pointer.decode(&p.zir, p.data(opt).un_node.operand) orelse return error.UnsupportedBody;
-            if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
+            if (ptr.passing != .writable and ptr.passing != .read_only and ptr.passing != .many and ptr.passing != .mutable_many) return error.UnsupportedBody;
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
             const elem = try params.scopedPointerIdentity(ptr.elem, .{ .owner = record.inst, .scope = .file });
             if (elem != .incomplete) return error.UnsupportedBody;
+            if (ptr.passing.isMany()) {
+                const ns = s.incomplete_types.get(elem.incomplete orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
+                params.file = s.files.by_path.values()[ns.file];
+                return .{ .child = try params.packedChild(ns.container, null), .passing = ptr.passing, .nested = false };
+            }
             return .{ .child = elem, .passing = ptr.passing, .nested = false };
         }
 
@@ -76668,14 +76679,25 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
         },
         .slice => |view| if (view.elem != .scalar) return false,
         .sentinel_slice => |view| if (!direct or view.optional or view.end != .zero_byte) return false,
-        .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
+        .record_slice => |view| if (view.optional_element or view.target == null or (!direct and (view.writable or view.target.?.fields.len != 0))) return false,
         .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,
-        .tagged => |tagged| if (!tagged.read_only_bytes and (tagged.has_slice or tagged.mayBorrowPointer())) return false,
-        .optional_storage => |opt| if (opt.view != .read_only_bytes) return false,
+        .tagged => |tagged| if (!tagged.read_only_bytes and (tagged.has_slice or tagged.mayBorrowPointer())) {
+            if (!direct or tagged.has_record_pointer) return false;
+            const p = &s.files.by_path.get(tagged.file).?.program;
+            for (tagged.variants) |variant| {
+                const ptr = try variantPointerType(p, variant.ty) orelse return false;
+                if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return false;
+            }
+        },
+        .optional_storage => |opt| if (opt.view != .read_only_bytes and (!direct or opt.presence != null)) return false,
         .layout_only => {
             if (ty.factory != null or ty.reified != null) return false;
             const member = try PointerLayout.recordMember(s, ty, index);
-            if (try s.constArrayField(s.files.by_path.get(ty.file).?, member.raw.ty) == null) return false;
+            const file = s.files.by_path.get(ty.file).?;
+            if (direct) if (try pointer.decode(&file.program.zir, member.raw.ty)) |ptr| {
+                if (ptr.passing.isMany()) continue;
+            };
+            if (try s.constArrayField(file, member.raw.ty) == null) return false;
         },
         else => return false,
     };
@@ -83715,7 +83737,7 @@ const ArgumentBinding = struct {
         }
         if (value == .slice_ptr) {
             const elem = value.slice_ptr.elem;
-            if (!param.is_comptime and (elem == .address or elem == .slice or elem == .packed_record or (elem == .scalar and elem.scalar == .optional_context))) {
+            if (!param.is_comptime and (elem == .address or elem == .slice or elem == .record or elem == .packed_record or (elem == .scalar and elem.scalar == .optional_context))) {
                 if (value.slice_ptr.local_storage) frame.local.data = true;
                 return named.inlineLocal(index, value);
             }
@@ -92247,6 +92269,11 @@ fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) 
     const file = s.files.by_path.get(tagged.file).?;
     const ptr = try variantPointerType(&file.program, v.ty) orelse return null;
     if (ptr.passing == .slice) return null;
+    if (ptr.passing == .many or ptr.passing == .mutable_many) {
+        const child = try s.variantElement(file, tagged.inst, ptr.elem);
+        if (child != .scalar or child.scalar != .integer) return error.UnsupportedUnionType;
+        return .{ .ty = .{ .child = child, .passing = ptr.passing, .nested = false }, .optional = false };
+    }
     if (!ptr.passing.isSingle()) return error.UnsupportedUnionType;
     if (ptr.elem.toIndex()) |i| if (file.program.tag(i) == .array_type) {
         if (file.program.tag(v.ty.toIndex().?) == .optional_type or ptr.passing != .read_only) return error.UnsupportedUnionType;
@@ -92743,7 +92770,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const file = s.files.by_path.getIndex(record.ty.file).?;
             const p = &s.files.by_path.values()[file].program;
             const i = member.raw.ty.toIndex() orelse return error.UnsupportedBody;
-            if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) {
+            if (p.tag(i) == .ptr_type and (p.data(i).ptr_type.size == .slice or p.data(i).ptr_type.size == .many)) {
                 const ns: Files.Namespace = .init(file, record.ty.inst, record.ty.name);
                 break :blk try s.loadRecordPointer(ns, member.raw.ty, record.ptr, f.offset, record.borrows_local, owner) orelse return error.UnsupportedBody;
             }
