@@ -78,6 +78,53 @@ test "anytype keeps a known comptime record and blames the runtime field by name
     try testing.expectEqual(1, d.notes[1].location.line);
 }
 
+test "comptime reference follows the escaping allocation, not a load or the last variable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const locals =
+        \\    comptime var selected: u32 = 7;
+        \\    const alias = &selected;
+        \\    comptime var other: u32 = 8;
+        \\    _ = &other;
+        \\
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply("export fn start() *const u32 {\n" ++ locals ++ "    return alias;\n}"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("runtime value contains reference to comptime var", d.reason.lowering);
+    try testing.expectEqual(6, d.location.line);
+    try testing.expectEqual(12, d.location.column);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    try tests.checkSource(&s, "export fn start() u32 {\n" ++ locals ++ "    return alias.*;\n}", "start", 7);
+}
+
+test "comptime reference checks global and captured values independently of lowering" {
+    const reference = @import("comptime_reference.zig");
+    const source =
+        \\export const safe: *const u32 = b: { const n: u32 = 1; break :b &n; };
+        \\export const escaped: [1]*const u32 = b: { var n: u32 = 1; break :b .{&n}; };
+        \\comptime { const n: u32 = 1; const alias = &n; const T = struct { const p = alias; }; _ = T.p; }
+        \\comptime { var n: u32 = 1; const alias = &n; const T = struct { const p = alias; }; _ = T.p; }
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    try files.enqueue(a, Files.root);
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
+    const file = files.by_path.get(Files.root).?;
+    const p = &file.program;
+    try testing.expect(try reference.diagnose(a, file, p.decls.get("safe").?) == null);
+    const global = (try reference.diagnose(a, file, p.decls.get("escaped").?)).?;
+    try testing.expectEqualStrings("'escaped[0]' points to comptime var declared here", global.notes[0].message);
+    try testing.expect(try reference.diagnose(a, file, p.zir.getDeclaration(p.checks[0])) == null);
+    const capture = (try reference.diagnose(a, file, p.zir.getDeclaration(p.checks[1]))).?;
+    try testing.expectEqualStrings("'alias' points to comptime var declared here", capture.notes[0].message);
+    try testing.expectEqual(4, capture.notes[0].location.line);
+}
+
 test "undefined consumers blame the call, tag operand or explicit discriminant" {
     var s = Session.init(gpa);
     defer s.deinit();

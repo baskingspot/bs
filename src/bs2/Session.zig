@@ -28,6 +28,7 @@ const Location = @import("source").Location;
 const runner = @import("test_runner");
 
 const Comptime = @import("Comptime.zig");
+const comptime_reference = @import("comptime_reference.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
 const math_symbols = @import("math_symbols.zig");
@@ -184,7 +185,7 @@ const Snapshot = struct {
         // old backing arrays instead of keeping every capacity in an arena.
         gpa: Allocator,
         scratch: Allocator,
-        failure: *?Diagnostic,
+        failure: Program.Diagnostics,
         selection: ?TestSelection,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
@@ -248,7 +249,7 @@ const Snapshot = struct {
             // Aliases already checked the type at the builtin call site.
             if (root.decl.linkage == .@"export") {
                 sema.checkDataType(root.decl, root.decl.src_node) catch |err| {
-                    if (sema.diagnostic) |d| q.failure.* = try d.clone(q.gpa);
+                    if (sema.diagnostic) |d| q.failure.first.* = try d.clone(q.gpa);
                     return err;
                 };
             }
@@ -280,7 +281,7 @@ const Snapshot = struct {
                 const issue = try file.program.alignmentIssue(decl);
                 const span = file.program.tree.nodeToSpan(if (issue) |a| a.node else decl.src_node);
                 const d = Sema.sourceDiagnostic(file, span, if (issue) |a| a.reason else .{ .declaration_failure = err });
-                q.failure.* = try d.clone(q.gpa);
+                q.failure.first.* = try d.clone(q.gpa);
                 return err;
             };
         }
@@ -290,12 +291,27 @@ const Snapshot = struct {
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.gpa, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
+                // After a bad initializer, check the remaining independent
+                // exports without emitting any more data or demanding code.
+                if (file.program.exportedData(decl)) if (try comptime_reference.diagnose(q.scratch, file, decl)) |d| {
+                    if (q.failure.first.* == null) {
+                        q.failure.first.* = try d.clone(q.gpa);
+                        if (q.failure.extra == null) return error.TypeMismatch;
+                    } else {
+                        const extra = q.failure.extra.?;
+                        try extra.ensureUnusedCapacity(q.gpa, 1);
+                        extra.appendAssumeCapacity(try d.clone(q.gpa));
+                        if (extra.items.len + 1 == Program.Diagnostics.limit) return error.TypeMismatch;
+                    }
+                };
+                if (q.failure.first.* != null) continue;
                 // Diagnose function alignment with its body, in export order.
                 // Failing discovery here would hide all other object errors.
                 if (s.output != .object or !file.program.isFunctionDecl(decl) or try file.program.alignmentIssue(decl) == null)
                     try q.checkDecl(file, decl);
                 try q.addExport(s, file.declaration(index));
             }
+            if (q.failure.first.* != null) return error.TypeMismatch;
         }
 
         fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, owner: ?[]const u8) !void {
@@ -472,7 +488,7 @@ const Snapshot = struct {
         }
     };
 
-    fn roots(s: *Snapshot, selection: ?TestSelection, failure: *?Diagnostic) !Queue {
+    fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
         const scratch = s.pending.allocator();
         s.files.selections = .{ .arena = scratch };
         var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
@@ -2025,10 +2041,11 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             files.root_module = try arena.dupe(u8, files.modules.keys()[0]);
         } else if (files.is_test) files.root_module = "test";
     }
-    files.observe(s.gpa, arena, input, previous, .{
+    const failure: Program.Diagnostics = .{
         .first = &s.diagnostic,
         .extra = if (s.collect_object_errors and d.snapshot.output == .object and d.selection == null) &s.extra_diagnostics else null,
-    }) catch |err| {
+    };
+    files.observe(s.gpa, arena, input, previous, failure) catch |err| {
         if (err == error.OutOfMemory) s.clearDiagnostic();
         return err;
     };
@@ -2044,7 +2061,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         // exports before observing lazy files, then resume analysis from
         // those roots only if an observation changes.
         while (files.observed < previous.observed) {
-            if (d.queue == null) d.queue = try d.snapshot.roots(null, &s.diagnostic);
+            if (d.queue == null) d.queue = try d.snapshot.roots(null, failure);
             const path = previous.by_path.keys()[files.observed];
             try files.enqueue(arena, path);
             if (!std.mem.eql(u8, path, import_path.process_start)) return path;
@@ -2058,7 +2075,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         s.state = .relink;
         return null;
     }
-    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, &s.diagnostic);
+    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, failure);
     // Start short-lived arenas on the stack. Larger bodies spill to the
     // session allocator and reuse that capacity across the remaining units.
     var buffer: [65536]u8 = undefined;

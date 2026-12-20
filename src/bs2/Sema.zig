@@ -18,6 +18,7 @@ const bit_cast = @import("bit_cast");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const comptime_call = @import("comptime_call");
+const comptime_reference = @import("comptime_reference.zig");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
@@ -2598,6 +2599,7 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
     // Keep aliases on the file check, which runs even on a text cache hit.
     // Leave mixed blocks to the interpreter so no other effects are lost.
     const body = s.caller.decl.value_body.?;
+    try comptime_reference.check(s, s.file, s.caller.decl);
     if (s.caller.enclosing == null and body.len >= 2 and p.tag(body[body.len - 2]) == .@"export") {
         var buf: [2]Ast.Node.Index = undefined;
         const block = try comptime_call.decodeDeclaration(p.tree, p.zir, i, &buf);
@@ -5933,6 +5935,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     var walk: ScalarWalk = .{ .reached = reached };
     const p = &bound.file.program;
     const decl = bound.decl;
+    if (decl.kind == .@"var" and !s.replaying) try comptime_reference.check(s, bound.file, decl);
     const str = try p.constantString(decl) orelse try s.conditionalString(bound, &walk);
     const block = if (scope == .lexical) p.arrayBlock(decl) else null;
     const cell = p.hasStorage(decl);
@@ -6587,6 +6590,7 @@ fn zeroParameter(s: *Sema, ty: Program.Parameter, named: *const NamedParams, ind
 pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
     s.trace = .inherited;
     s.beginFunction();
+    try comptime_reference.check(s, s.file, s.caller.decl);
     try s.locals.put(s.arena, main.param.toRef(), try s.minimalParameter(0));
     return s.functionBody(main.body, main.result);
 }
@@ -6596,6 +6600,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const decl = s.caller.decl;
     s.beginFunction();
     try s.checkDeclAttributes(s.file, decl);
+    if (known == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
     for (s.caller.instance) |arg| if (arg == .inline_enum) {
@@ -14333,6 +14338,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, expr);
+    if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) try comptime_reference.check(s, bound.file, bound.decl);
     if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
         if (try s.fileExtern(index, 0)) |value| {
             try s.visit(walk.reached.items);
