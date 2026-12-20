@@ -8951,7 +8951,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record| return .{ .optional_record = record };
             const arg = try c.factory.capture(p, slot);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, true);
-            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union) return .{ .optional_tagged = try resolver.capturedTagged(arg.inline_union.file, arg.inline_union.index) orelse return error.UnsupportedSignature };
+            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union) {
+                const u = arg.inline_union;
+                const tagged = try resolver.capturedTagged(u.file, u.index) orelse
+                    (try resolver.unionElementType(u.file, u.index)).union_storage.tagged orelse return error.UnsupportedSignature;
+                return .{ .optional_tagged = tagged };
+            }
             if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;

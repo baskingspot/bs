@@ -490,6 +490,13 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\            self.items.len = 1;
         \\            self.items[0] = item;
         \\        }
+        \\        fn pop(self: *Self) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const item = self.items[self.items.len - 1];
+        \\            self.items[self.items.len - 1] = undefined;
+        \\            self.items.len -= 1;
+        \\            return item;
+        \\        }
         \\    };
         \\}
         \\const Value = union(enum) { none, array:
@@ -532,6 +539,15 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\    a.put(Value{ .array = A.init() });
         \\    const bytes: []u8 = @ptrCast(&words);
         \\    return @intFromBool(words[1] == 0 and words[2] == 42 and bytes[24] == 1);
+        \\}
+    , "start", 1);
+    try tests.checkSource(&s, head ++ "A" ++ aliases ++
+        \\export fn start() u8 {
+        \\    var a = A.init();
+        \\    a.put(Value{ .array = A.init() });
+        \\    const v = a.pop() orelse return 2;
+        \\    if (a.pop() != null) return 3;
+        \\    return @intFromBool(v == .array);
         \\}
     , "start", 1);
 }
