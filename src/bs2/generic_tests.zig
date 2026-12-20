@@ -1808,6 +1808,28 @@ test "type factory member layout follows namespace and argument edits" {
     try tests.checkSource(&s, source ++ "7 }); }; const T = Large" ++ tail, "start", 77);
 }
 
+test "type factory members project distinct names and sizes from comptime records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { name: []const u8, width: usize };
+        \\fn Label(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const name = opts.name;
+        \\        pub const size = opts.width;
+        \\    };
+        \\}
+        \\const A = Label(.{ .name = "ax", .width = 3 });
+        \\const B = Label(.{ .name = "byz", .width = 7 });
+        \\export fn start() u8 {
+        \\    const First = A;
+        \\    const Second = B;
+        \\    if (First.name[0] != 'a' or Second.name[0] != 'b') return 1;
+        \\    return First.size * 10 + Second.size;
+        \\}
+    , "start", 37);
+}
+
 test "type factory captures a comptime record with a string slice across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

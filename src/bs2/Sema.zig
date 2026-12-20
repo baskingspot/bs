@@ -88995,18 +88995,47 @@ fn comptimeArrayLen(s: *Sema, lhs: Inst.Ref) !?Local {
     return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
 }
 
-// A slice can name undefined storage. Project its pointer without reading
-// any element or retaining an address from the caller's scratch IR.
-fn capturedSlicePointer(scope: Program.Enclosing, decl: Program.Decl) !?Local {
+fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: []const u8) !Local {
+    for (fields) |item| {
+        if (!std.mem.eql(u8, name, item.name)) continue;
+        return switch (item.value) {
+            .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
+            .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
+            .tag => |t| blk: {
+                const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
+                break :blk s.enumValue(i, try s.optionEnum(file, t.owner), .{ .enum_literal = t.member });
+            },
+            .optional_tag => |t| blk: {
+                const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
+                const ty = try s.fileNamedEnum(file, .decl(t.owner), false) orelse return error.UnsupportedSignature;
+                break :blk s.constantOptionalTag(ty, t.bits);
+            },
+            .bytes => |v| s.comptimeBytes(v),
+            .optional_bytes => |v| .{ .optional_bytes = v },
+        };
+    }
+    return error.MissingMember;
+}
+
+fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Program.Decl) !?Local {
     const p = &scope.factory_file.?.program;
     const body = decl.value_body orelse return null;
     if (decl.kind != .@"const" or body.len != 4 or p.tag(body[1]) != .ref or p.tag(body[2]) != .field_ptr_load) return null;
     const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
     const access = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
-    if (!std.mem.eql(u8, p.zir.nullTerminatedString(access.field_name_start), "ptr")) return null;
+    const name = p.zir.nullTerminatedString(access.field_name_start);
     if (p.data(body[1]).un_tok.operand != body[0].toRef() or access.lhs != body[1].toRef() or try p.result(body) != body[2].toRef()) return null;
-    const capture = try scope.factory.?.capture(p, slot);
-    if (capture != .record_slice) return null;
+    const capture = scope.factory.?.capture(p, slot) catch |err| switch (err) {
+        error.UnsupportedCapture => return null,
+        else => return err,
+    };
+    if (capture == .options and decl.type_body == null) {
+        const value = try s.optionMember(i, capture.options.fields, name);
+        return value;
+    }
+    // A slice can name undefined storage. Project its pointer without reading
+    // any element or retaining an address from the caller's scratch IR.
+    if (capture != .record_slice or !std.mem.eql(u8, name, "ptr")) return null;
     if (decl.type_body) |annotation| {
         const ptr = try pointer.decode(&p.zir, try p.result(annotation)) orelse return error.TypeMismatch;
         if (ptr.passing != .many) return error.TypeMismatch;
@@ -89488,7 +89517,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             else => {},
         };
         if (try s.memberType(owner, scope, index)) |ty| return ty;
-        if (try capturedSlicePointer(scope, decl)) |ptr| return ptr;
+        if (try s.capturedMember(i, scope, decl)) |value| return value;
         var walk: ScalarWalk = .specialization(file, f);
         const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = f.owner }, &walk, 0);
         try s.visit(walk.reached.items);
@@ -89599,27 +89628,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, seq.len) };
         if (!seq.array and std.mem.eql(u8, name, "ptr")) return .{ .slice_ptr = seq.many(s) };
     }
-    if (obj == .options) {
-        for (obj.options) |item| {
-            if (!std.mem.eql(u8, name, item.name)) continue;
-            return switch (item.value) {
-                .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
-                .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
-                .tag => |t| blk: {
-                    const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
-                    break :blk s.enumValue(i, try s.optionEnum(file, t.owner), .{ .enum_literal = t.member });
-                },
-                .optional_tag => |t| blk: {
-                    const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
-                    const ty = try s.fileNamedEnum(file, .decl(t.owner), false) orelse return error.UnsupportedSignature;
-                    break :blk s.constantOptionalTag(ty, t.bits);
-                },
-                .bytes => |v| s.comptimeBytes(v),
-                .optional_bytes => |v| .{ .optional_bytes = v },
-            };
-        }
-        return error.MissingMember;
-    }
+    if (obj == .options) return s.optionMember(i, obj.options, name);
     if (obj == .comptime_record) {
         const record = obj.comptime_record;
         const values = record.values orelse return error.UndefinedValue;
