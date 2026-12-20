@@ -14117,9 +14117,10 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\const Table = struct {
         \\    pad: usize = 0,
         \\    async: *const fn (?*anyopaque, []u8, Alignment, []const u8, Alignment, *const fn (*const anyopaque, *anyopaque) void) ?*Handle,
+        \\    concurrent: *const fn (?*anyopaque, usize, Alignment, []const u8, Alignment, *const fn (*const anyopaque, *anyopaque) void) error{Busy}!*Handle,
         \\    await: *const fn (?*anyopaque, *Handle, []u8, Alignment) void,
         \\};
-        \\pub fn instance() Io { return .{ .userdata = null, .vtable = &.{ .pad = 0, .async = Pool.async, .await = Join.await } }; }
+        \\pub fn instance() Io { return .{ .userdata = null, .vtable = &.{ .pad = 0, .async = Pool.async, .concurrent = Pool.concurrent, .await = Join.await } }; }
         \\pub fn Future(T: type) type {
         \\    return struct {
         \\        handle: ?*Handle,
@@ -14138,7 +14139,8 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    inline for (params, 0..) |param, i| types[i] = param.?;
         \\    return @Tuple(&types);
         \\}
-        \\pub fn async(io: Io, function: anytype, args: Params(@TypeOf(function))) Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+    ;
+    const entry =
         \\    const Result = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
         \\    const Args = @TypeOf(args);
         \\    const Entry = struct {
@@ -14149,7 +14151,14 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\        }
         \\    };
         \\    var f: Future(Result) = undefined;
+    ;
+    const methods = "pub fn async(io: Io, function: anytype, args: Params(@TypeOf(function))) Future(@typeInfo(@TypeOf(function)).@\"fn\".return_type.?) {" ++ entry ++
         \\    f.handle = io.vtable.async(io.userdata, @ptrCast(&f.result), .two, @ptrCast(&args), .eight, Entry.start);
+        \\    return f;
+        \\}
+        \\pub fn concurrent(io: Io, function: anytype, args: Params(@TypeOf(function))) error{Busy}!Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?) {
+    ++ entry ++
+        \\    f.handle = try io.vtable.concurrent(io.userdata, @sizeOf(Result), .two, @ptrCast(&args), .eight, Entry.start);
         \\    return f;
         \\}
     ;
@@ -14163,7 +14172,15 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    @memset(&packet, 0);
         \\    return null;
         \\}
-        \\pub fn await(_: ?*anyopaque, _: *Io.Handle, _: []u8, _: A) void {}
+        \\var result: [2]u8 align(2) = undefined;
+        \\pub fn concurrent(_: ?*anyopaque, _: usize, _: A, in: []const u8, _: A, task: *const fn (*const anyopaque, *anyopaque) void) error{Busy}!*Io.Handle {
+        \\    @memcpy(&packet, in);
+        \\    const out: []u8 = &result;
+        \\    task(in.ptr, out.ptr);
+        \\    @memset(&packet, 0);
+        \\    return @ptrFromInt(1234);
+        \\}
+        \\pub fn await(_: ?*anyopaque, _: *Io.Handle, out: []u8, _: A) void { @memcpy(out, &result); }
     ;
     const prefix =
         \\const Io = @import("std").Io;
@@ -14172,39 +14189,42 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\export fn start() u32 { return run(Io.instance(), Io.instance(), false) catch 1; }
         \\fn run(io: Io, other: Io, early: bool) !u32 {
     ;
-    const launch =
-        \\ item = Item{ .n = 40 };
-        \\    var job = io.async(add, .{&item});
-    ;
-    const head = prefix ++ "var" ++ launch;
+    const launch = " item = Item{ .n = 40 }; var job = io.";
     const safe = "_ = other; defer job.await(io) catch {}; if (early) return 1; try job.await(io);";
     const tail = "return item.n; } fn add(item: *Item) error{Bad}!void { item.n += 2;";
     const threaded = "@import(\"Io/Threaded.zig\");";
     const other = "@import(\"Io/Other.zig\");";
     var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = head ++ safe ++ tail ++ "}" },
+        .{ .path = "root.zig", .bytes = "" },
         .{ .path = "std:std.zig", .bytes = "pub const Io = @import(\"Io.zig\");" },
-        .{ .path = "std:Io.zig", .bytes = "const Pool = " ++ threaded ++ "const Join = " ++ threaded ++ io },
+        .{ .path = "std:Io.zig", .bytes = "" },
         .{ .path = "std:Io/Threaded.zig", .bytes = pool },
         .{ .path = "std:Io/Other.zig", .bytes = pool },
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkFiles(&s, &files, "start", 42);
-    files[0].bytes = head ++ safe ++ tail ++ "saved = @intFromPtr(item); }";
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
-    files[0].bytes = head ++ "_ = other; if (early) return 1; try job.await(io);" ++ tail ++ "}";
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
-    files[0].bytes = head ++ "_ = early; try job.await(other);" ++ tail ++ "}";
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
-    files[0].bytes = prefix ++ "const" ++ launch ++ safe ++ tail ++ "}";
-    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
-    files[0].bytes = head ++ safe ++ tail ++ "}";
-    try tests.checkFiles(&s, &files, "start", 42);
-    files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ other ++ io;
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
-    files[2].bytes = "const Pool = " ++ other ++ "const Join = " ++ threaded ++ io;
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    inline for (.{ "async(add, .{&item});", "concurrent(add, .{&item}) catch return 3;" }) |submit| {
+        const head = prefix ++ "var" ++ launch ++ submit;
+        files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ threaded ++ io ++ methods;
+        files[0].bytes = head ++ safe ++ tail ++ "}";
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[0].bytes = head ++ safe ++ tail ++ "saved = @intFromPtr(item); }";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        files[0].bytes = head ++ "_ = other; if (early) return 1; try job.await(io);" ++ tail ++ "}";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        files[0].bytes = head ++ "_ = early; try job.await(other);" ++ tail ++ "}";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        files[0].bytes = head ++ "job.handle = null;" ++ safe ++ tail ++ "}";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        files[0].bytes = prefix ++ "const" ++ launch ++ submit ++ safe ++ tail ++ "}";
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+        files[0].bytes = head ++ safe ++ tail ++ "}";
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ other ++ io ++ methods;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        files[2].bytes = "const Pool = " ++ other ++ "const Join = " ++ threaded ++ io ++ methods;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    }
 }
 
 test "expanded stderr loan ends on every success path with the same receiver" {

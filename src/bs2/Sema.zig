@@ -84476,6 +84476,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const slot = expanded.emitted.result_ptr orelse return error.UnsupportedBody;
                 if (s.values.items[slot].kind != .alloc) return error.UnsupportedBody;
                 if (std.mem.eql(u8, pending.decl.symbol, "std:Thread.zig:spawn")) s.spawn_loan = .{ .slot = slot, .status = expanded.emitted.value };
+                if (std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:concurrent") and sig.result == .error_record) {
+                    s.async_loan = .{ .slot = slot, .start = body_start, .end = s.values.items.len, .method = .concurrent };
+                }
                 if (std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:async") and sig.result == .record) {
                     s.async_loan = .{ .slot = slot, .start = body_start, .end = s.values.items.len };
                 }

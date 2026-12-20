@@ -268,7 +268,16 @@ pub const Future = struct {
     completions: u32,
     method: Method,
 
-    const Method = enum { async, groupAsync, groupConcurrent };
+    const Method = enum {
+        async,
+        concurrent,
+        groupAsync,
+        groupConcurrent,
+
+        pub fn isGroup(m: Method) bool {
+            return m == .groupAsync or m == .groupConcurrent;
+        }
+    };
 
     pub const Launch = struct {
         slot: Ref,
@@ -295,10 +304,84 @@ pub const Future = struct {
             return true;
         }
 
+        // A constant Io materializes as two addresses. After initialization
+        // only field reads and by-value calls to Io methods may use it.
+        fn constantIo(f: ir.Function, bindings: anytype, io: Ref, before: Ref) bool {
+            if (io + 5 > before or f.values[io].kind != .alloc) return false;
+            for (0..2) |i| {
+                const v = f.values[io + 2 + 2 * i];
+                if (v.kind != .store or v.width != .qword or v.kind.store.ptr != io or v.kind.store.offset != i * 8) return false;
+                if (v.kind.store.value != io + 1 + 2 * i or f.values[v.kind.store.value].kind != .data) return false;
+            }
+            if (!privateSlot(f, io, io + 5, true)) return false;
+            var uses: usize = 0;
+            for (f.values, 0..) |v, i| {
+                if (v.kind != .call) continue;
+                const c = v.kind.call;
+                if (c.len != 2 or f.arguments[c.start + 1] != io or c.target != null) continue;
+                const binding = borrow.bindingIndex(bindings, @intCast(i)) orelse return false;
+                const dep = &bindings[binding].dependency;
+                if (dep.kind != .call) return false;
+                const sig = &dep.kind.call;
+                if (sig.passing.len != 2 or sig.passing[1] != .value or !sig.runtime(1) or sig.callbacks.isSet(1) or sig.named_params.isSet(1) or sig.parameter(1).elem != .record) return false;
+                uses += 1;
+            }
+            return uses == std.mem.countScalar(Ref, f.arguments, io);
+        }
+
+        fn successBlock(f: ir.Function, block: Ref, status: Ref) ?Ref {
+            const exit = f.blocks[block].exit;
+            if (exit != .branch) return null;
+            const b = exit.branch;
+            const rhs = f.values[b.rhs].kind;
+            if (b.op != .neq or b.lhs != status or rhs != .constant or rhs.constant != 0) return null;
+            return b.no;
+        }
+
+        // concurrent returns an error union. Only the zero status edge owns
+        // a task. Follow its handle through the catch and var copies, never
+        // through shared storage or across another call.
+        fn concurrentScope(l: Launch, f: ir.Function, producer: Ref, block: Ref) ?Scope {
+            const status: Ref = @intCast(l.end - 1);
+            const merge = f.values[status].kind;
+            if (merge != .merge or merge.merge.branch != block) return null;
+            if (successBlock(f, block, producer) != merge.merge.no) return null;
+            const ok = f.blocks[merge.merge.no].exit;
+            if (ok != .jump or ok.jump.len != 1 or f.values[ok.jump.value].kind != .constant or f.values[ok.jump.value].kind.constant != 0) return null;
+            const success = successBlock(f, ok.jump.target, status) orelse return null;
+            var slot = l.slot;
+            var next = f.blocks[success - 1].end;
+            const end = f.blocks[success].end;
+            while (next < end) {
+                if (f.values[next].kind == .trace_restore) {
+                    next += 1;
+                    continue;
+                }
+                if (f.values[next].kind != .alloc or next + 10 > end) break;
+                const copy = f.values[next..][0..10];
+                if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != 0 or copy[1].width != .qword) break;
+                if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != 0 or copy[2].width != .qword) return null;
+                // Only the disjoint error!void result field follows the handle.
+                for ([_]Ref{ next, slot }, 0..) |base, i| {
+                    const offset = copy[3 + 2 * i].kind;
+                    const ptr = copy[4 + 2 * i].kind;
+                    if (offset != .constant or offset.constant != 8 or ptr != .binary or ptr.binary.op != .add or ptr.binary.lhs != base or ptr.binary.rhs != next + 3 + 2 * i) return null;
+                }
+                if (copy[7].kind != .alloc or copy[8].kind != .copy_bytes or copy[9].kind != .copy_bytes) return null;
+                const read = copy[8].kind.copy_bytes;
+                const dest = copy[9].kind.copy_bytes;
+                if (read.src != next + 6 or read.dst != next + 7 or dest.src != read.dst or dest.dst != next + 4 or read.bytes != 2 or dest.bytes != 2) return null;
+                slot = next;
+                next += copy.len;
+            }
+            if (slot == l.slot) return null;
+            return .{ .receiver = slot, .success = success, .after = next - 1, .kind = .future };
+        }
+
         pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype, submissions: usize) !?Future {
             if (l.end > f.values.len or l.slot >= l.end or f.values[l.slot].kind != .alloc) return null;
             // A pre-existing result slot might already have aliases.
-            const group = l.method != .async;
+            const group = l.method.isGroup();
             if (!group and l.slot + 1 < l.start) return null;
             const producer: Ref = for (f.values[l.start..l.end], l.start..) |v, i| {
                 if (v.kind == .call) break @intCast(i);
@@ -309,7 +392,9 @@ pub const Future = struct {
             };
             if (method.offset != offset) return null;
             const local_io = f.values[method.handle].kind != .parameter;
-            if (local_io) {
+            if (local_io and l.method == .concurrent) {
+                if (!constantIo(f, bindings, method.handle, l.slot)) return null;
+            } else if (local_io) {
                 if (!group or method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
                 const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
                 if (!std.mem.eql(u8, bindings[binding].decl.symbol, "std:Io/Threaded.zig:io")) return null;
@@ -323,11 +408,14 @@ pub const Future = struct {
             }
             const call = f.values[producer].kind.call;
             if (call.len != @as(u8, if (group) 6 else 8)) return null;
-            const entry = f.values[f.arguments[call.start + call.len - 1]].kind;
+            // concurrent has a hidden handle output after the entry point.
+            const last = call.start + call.len - 1;
+            if (l.method == .concurrent and f.values[f.arguments[last]].kind != .alloc) return null;
+            const entry = f.values[f.arguments[if (l.method == .concurrent) last - 1 else last]].kind;
             if (entry != .data) return null;
             const block: Ref = for (f.blocks, 0..) |b, i| {
                 if (producer < b.end) {
-                    if (b.end < l.end) return null;
+                    if (l.method != .concurrent and b.end < l.end) return null;
                     break @intCast(i);
                 }
             } else return null;
@@ -345,34 +433,35 @@ pub const Future = struct {
                 }
                 break :init l.slot + 5;
             } else l.end;
-            if (!privateSlot(f, l.slot, after, false)) return null;
-            var completions: u32 = 0;
-            for (f.values[after..]) |v| if (v.kind == .call) {
-                const c = v.kind.call;
-                if (c.len == 0 or f.arguments[c.start] != l.slot) continue;
-                if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
-                completions += 1;
-            };
-            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + submissions) return null;
-            if (local_io and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
-            for (f.blocks) |b| switch (b.exit) {
-                // Repeating a group submission is fine, reinitializing its
-                // token before completing the previous tasks is not.
-                .repeat => |r| if (group and b.end > producer and f.blocks[r.target - 1].end <= l.slot) return null,
-                .ret => |r| if (r == l.slot) return null,
-                .branch => |br| if (br.lhs == l.slot or br.rhs == l.slot) return null,
-                else => {},
-            };
-            // Start before the status branch: a rejected submission still
-            // leaves earlier iterations' tasks outstanding.
-            const scope: Scope = .{
+            // A rejected group submission still leaves earlier tasks outstanding.
+            const scope: Scope = if (l.method == .concurrent) concurrentScope(l, f, producer, block) orelse return null else .{
                 .success = block,
                 .after = @intCast(l.end - 1),
                 .receiver = l.slot,
                 .kind = if (group) .group else .future,
             };
+            const slot = scope.receiver.?;
+            const start = if (l.method == .concurrent) scope.after.? + 1 else after;
+            if (!privateSlot(f, slot, start, false)) return null;
+            var completions: u32 = 0;
+            for (f.values[start..]) |v| if (v.kind == .call) {
+                const c = v.kind.call;
+                if (c.len == 0 or f.arguments[c.start] != slot) continue;
+                if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
+                completions += 1;
+            };
+            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, slot) != completions + submissions) return null;
+            if (local_io and group and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
+            for (f.blocks) |b| switch (b.exit) {
+                // Repeating a group submission is fine, reinitializing its
+                // token before completing the previous tasks is not.
+                .repeat => |r| if (group and b.end > producer and f.blocks[r.target - 1].end <= l.slot) return null,
+                .ret => |r| if (r == slot) return null,
+                .branch => |br| if (br.lhs == slot or br.rhs == slot) return null,
+                else => {},
+            };
             if (!try scope.released(scratch, f, bindings)) return null;
-            return .{ .producer = producer, .entry = entry.data, .slot = l.slot, .completions = completions, .method = l.method };
+            return .{ .producer = producer, .entry = entry.data, .slot = slot, .completions = completions, .method = l.method };
         }
     };
 };

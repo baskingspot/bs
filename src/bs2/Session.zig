@@ -1914,7 +1914,7 @@ const Snapshot = struct {
         const names = s.units.keys();
         const future = futures[0];
         const pool = "std:Io/Threaded.zig:";
-        const group = future.method != .async;
+        const group = future.method.isGroup();
         const wait = if (group) pool ++ "groupAwait" else pool ++ "await";
         const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
         var count: usize = 0;
@@ -1961,7 +1961,13 @@ const Snapshot = struct {
             };
             if (targets.len != 1 or !std.mem.eql(u8, names[targets[0]], submit)) return;
             const launch = &calls[producer];
-            args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
+            if (submission.method == .concurrent) {
+                // Unlike async, concurrent takes a length instead of an
+                // eager result slice. Use its private output for the task's
+                // pointer-free status, never the scheduler's userdata.
+                args[launch.start] = args[launch.start + 3];
+                args[launch.start + 1] = args[launch.start + 7];
+            } else args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
             if (group) tuples[i] = args[launch.start];
             launch.len = if (group) 1 else 2;
             launch.known = null;
