@@ -21061,7 +21061,7 @@ const NamedParams = struct {
         return params.taggedElement(tagged);
     }
 
-    fn taggedElement(params: *NamedParams, tagged: *const Program.Record.Tagged) !Program.Element {
+    pub fn taggedElement(params: *NamedParams, tagged: *const Program.Record.Tagged) !Program.Element {
         const u = try params.sema.evaluation.symbols.create(Program.Element.UnionStorage);
         u.* = .{ .inst = tagged.inst, .tagged = tagged, .storage = .{ .layout = tagged.layout, .payload_offset = tagged.payloadOffset(), .tag_offset = tagged.tag_offset } };
         return .{ .union_storage = u };
@@ -47523,11 +47523,11 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, base.union_slice.len);
         return .{ .union_value = base.union_slice[index] };
     }
-    if (base == .union_array and op == .slice_end) {
+    if (base == .union_array and (op == .slice_start or op == .slice_end)) {
         var view = base.union_array;
         const start = try s.scalarValue(.{ .integer = usize_type }, start_ref, depth + 1);
-        const end = try s.scalarValue(.{ .integer = usize_type }, op.slice_end.end, depth + 1);
-        try s.checkBound(end, .lte, view.len);
+        const end = if (op == .slice_start) view.len else try s.scalarValue(.{ .integer = usize_type }, op.slice_end.end, depth + 1);
+        if (op == .slice_end) try s.checkBound(end, .lte, view.len);
         try s.checkBound(start, .lte, end);
         view.first.ptr = try s.indexPtr(view.first.ptr, start, view.first.storage.layout.size);
         view.len = (try s.binary(.sub, usize_type, .typed(usize_type, end), .typed(usize_type, start))).value.ref;
@@ -79669,6 +79669,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         return .{ .captured_enum = .{ .owner = owner, .member = ty.fields.keys()[field] } };
     }
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
+    if (value == .type_value and value.type_value == .pointer and value.type_value.pointer.size == .many) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
     if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .vector or value.type_value == .small or value.type_value == .layout_int)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
@@ -79777,7 +79778,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
-            .small, .array, .vector => {},
+            .small, .array, .array_pointer, .vector => {},
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
             .single_pointer => |ptr| _ = try ptr.addressElement(),
@@ -80833,7 +80834,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
                 const tagged = expected.tagged orelse return error.TypeMismatch;
                 if (!view.view or !tagged.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
             }
-            return .{ .sequence = .{ .ptr = slot.ptr, .len = view.len, .elem = target.elem, .alignment = slot.alignment, .array = false, .local_storage = true, .writer = if (slot.writable and expected.ordinary_file != null) arg else .none } };
+            return .{ .sequence = .{ .ptr = slot.ptr, .len = view.len, .elem = target.elem, .alignment = slot.alignment, .array = false, .local_storage = true, .writer = if (slot.writable) arg else .none } };
         }
         if (value == .tuple_pointer) return .{ .sequence = value.tuple_pointer };
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);

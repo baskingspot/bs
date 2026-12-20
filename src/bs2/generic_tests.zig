@@ -92,6 +92,36 @@ test "a sentinel array parameter takes its length from an anytype namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
 }
 
+test "generic mutable slice of a local tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn copyFirst(comptime T: type, items: []T) void { items[items.len - 1] = items[0]; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { n: u8, empty };
+        \\    var arr = [_]U{ .{ .n = 7 }, .{ .n = 42 }, .empty };
+        \\    copyFirst(U, arr[1..]);
+        \\    return arr[2].n;
+        \\}
+    , "start", 42);
+}
+
+test "generic factory result depends on a string literal pointer type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    const P = @Pointer(.many, @typeInfo(T).pointer.attrs, u8, 0);
+        \\    return struct { ptr: P, len: usize };
+        \\}
+        \\fn box(x: anytype) Box(@TypeOf(x)) { return .{ .ptr = x.ptr, .len = x.len }; }
+        \\export fn start() u8 {
+        \\    const b = box("abc");
+        \\    return b.ptr[b.len - 1];
+        \\}
+    , "start", 'c');
+}
+
 test "a nested factory result keeps the captured enum pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

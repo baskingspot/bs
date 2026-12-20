@@ -6195,6 +6195,10 @@ pub const Factory = struct {
                         const a = arg.type_arg.array;
                         return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
                     }
+                    if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .many) {
+                        const ptr = arg.type_arg.pointer;
+                        return .{ .many = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
+                    }
                     if (arg.type_arg.extendedFloat()) return .{ .extended = arg.type_arg.ref };
                     if (arg.type_arg == .vector) {
                         const v = arg.type_arg.vector;
@@ -6432,7 +6436,7 @@ pub const Factory = struct {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         if (generic.captureSlot(p.zir, body[0])) |slot| {
             const arg = try f.capture(p, slot);
-            if (arg == .type_arg and arg.type_arg == .pointer) return Result.fromSlice(arg.type_arg.pointer).slice;
+            if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) return Result.fromSlice(arg.type_arg.pointer).slice;
         }
         const alias = try f.pointerAlias(p, body[0].toRef(), resolver, .slice) orelse return null;
         return if (alias == .slice) alias.slice else null;
@@ -8064,6 +8068,12 @@ pub const Signature = struct {
             }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
+                if (@TypeOf(resolver) != @TypeOf(null) and param.ty.slice.sentinel == null) {
+                    if (try resolver.taggedArgument(i, ty)) |tagged| {
+                        sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                        return sig.setElement(index, try resolver.taggedElement(tagged));
+                    }
+                }
                 if (ty == .inline_enum and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.setElement(index, .{ .enumeration = ty.inline_enum });
