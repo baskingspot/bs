@@ -63,6 +63,120 @@ pub fn slotInput(values: []const ir.Value, args: []const ir.Ref, blocks: []const
     return input;
 }
 
+// Check the whole lifetime up to the last call: an earlier argument or
+// store could have exposed an alias even before the word was written.
+fn privateCursor(values: []const ir.Value, args: []const ir.Ref, slot: ir.Ref) bool {
+    if (values[slot].kind != .alloc) return false;
+    for (values[slot + 1 ..]) |v| switch (v.kind) {
+        .constant, .load, .alloc, .comptime_branch => {},
+        .store => |store| if (store.value == slot) return false,
+        .binary => |op| if (op.lhs == slot or op.rhs == slot) return false,
+        .call => |call| {
+            if (call.target == slot) return false;
+            for (args[call.start..][0..call.len]) |arg| if (arg == slot) return false;
+        },
+        else => return false,
+    };
+    return true;
+}
+
+// Forward the stored address or length only within the current block.
+pub fn cursorWord(values: []const ir.Value, args: []const ir.Ref, blocks: []const ir.Block, slot: ir.Ref, offset: u32) ?ir.Ref {
+    const start = if (blocks.len == 0) 0 else blocks[blocks.len - 1].end;
+    var private = false;
+    var i = values.len;
+    while (i > start) {
+        i -= 1;
+        switch (values[i].kind) {
+            .constant, .load, .binary, .comptime_branch => {},
+            .call => |call| {
+                // Saving the result writes memory without passing the
+                // address to the callee. Check every call since the store.
+                if (call.abi.extended_result) |result| if (result.ptr == slot) return null;
+                if (private) continue;
+                if (slot < start or slot >= i or !privateCursor(values[0 .. i + 1], args, slot)) return null;
+                private = true;
+            },
+            .store => |store| {
+                if (values[i].width != .qword or store.is_volatile) return null;
+                if (store.ptr != slot or store.offset != offset) return null;
+                return store.value;
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
+test "cursor word agrees with forward tracking of writes and exposure" {
+    const Step = enum { read, address, length, narrow, volatile_store, unrelated, hidden, pass, target, publish, alias_call, boundary };
+    const steps = std.enums.values(Step);
+    var hidden = ir.CallAbi.empty;
+    hidden.extended_result = .{ .ptr = 4, .quad = true };
+    var other = ir.CallAbi.empty;
+    other.extended_result = .{ .ptr = 3, .quad = false };
+    var values: [12]ir.Value = undefined;
+    values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+    values[1] = .{ .width = .qword, .kind = .{ .constant = 8 } };
+    values[2] = .{ .width = .byte, .kind = .{ .constant = 7 } };
+    values[3] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 16 } } };
+    values[4] = values[3];
+    values[5] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 1 } } };
+
+    for (steps) |a| for (steps) |b| for (steps) |c| {
+        const history = [3]Step{ a, b, c };
+        // The model remembers only the latest direct write. Rewriting a
+        // word can restore it, but cannot revoke an escaped address.
+        var private = true;
+        var address: ?ir.Ref = 1;
+        var length: ?ir.Ref = null;
+        for (history) |step| {
+            switch (step) {
+                .read => continue,
+                .unrelated => if (private) continue,
+                .pass, .target, .publish, .alias_call, .boundary => private = false,
+                .address, .length, .narrow, .volatile_store, .hidden => {},
+            }
+            address = if (step == .address) 0 else null;
+            length = if (step == .length) 1 else null;
+        }
+
+        var args: [5]ir.Ref = .{ 4, 1, undefined, undefined, undefined };
+        var blocks: [3]ir.Block = undefined;
+        var count: usize = 0;
+        var n: ir.Ref = 6;
+        for (history, 2..) |step, arg| {
+            if (step == .alias_call) {
+                args[arg] = n;
+                values[n] = .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 4, .rhs = 1 } } };
+                n += 1;
+            }
+            values[n] = .{ .width = if (step == .narrow) .byte else .qword, .kind = switch (step) {
+                .read => .{ .load = .{ .ptr = 4, .offset = 0 } },
+                .address => .{ .store = .{ .ptr = 4, .offset = 0, .value = 0 } },
+                .length => .{ .store = .{ .ptr = 4, .offset = 8, .value = 1 } },
+                .narrow => .{ .store = .{ .ptr = 4, .offset = 0, .value = 2 } },
+                .volatile_store => .{ .store = .{ .ptr = 4, .offset = 8, .value = 1, .is_volatile = true } },
+                .unrelated => .{ .call = .{ .start = 1, .len = 1, .abi = &other } },
+                .hidden => .{ .call = .{ .start = 1, .len = 1, .abi = &hidden } },
+                .pass => .{ .call = .{ .start = 0, .len = 2 } },
+                .target => .{ .call = .{ .target = 4, .start = 0, .len = 0 } },
+                .publish => .{ .store = .{ .ptr = 3, .offset = 0, .value = 4 } },
+                .alias_call => .{ .call = .{ .start = @intCast(arg), .len = 1 } },
+                .boundary => blk: {
+                    blocks[count] = .{ .end = n, .exit = .{ .jump = .{ .target = @intCast(count + 1), .value = 0 } } };
+                    count += 1;
+                    break :blk .comptime_branch;
+                },
+            } };
+            n += 1;
+        }
+        errdefer print("cursor history: {any}\n", .{history});
+        try testing.expectEqual(address, cursorWord(values[0..n], &args, blocks[0..count], 4, 0));
+        try testing.expectEqual(length, cursorWord(values[0..n], &args, blocks[0..count], 4, 8));
+    };
+}
+
 // The hidden result follows the slice's two input words. Each return must
 // write both words verbatim. Later fields may call scalar constructors
 // or copy subrecords, but cannot overwrite the returned descriptor.

@@ -34879,45 +34879,9 @@ fn storeCursor(s: *Sema, cursor: *Cursor, seq: Sequence) !void {
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = cursor.slot, .offset = 8, .value = seq.len } } });
 }
 
-// A call cannot write a fresh descriptor if its address has only been
-// used for direct loads and stores. Check the whole lifetime up to the
-// call: an earlier argument or store could have exposed an alias.
-fn privateCursor(s: *const Sema, slot: ir.Ref, end: usize) bool {
-    if (s.values.items[slot].kind != .alloc) return false;
-    for (s.values.items[slot + 1 .. end]) |v| switch (v.kind) {
-        .constant, .load, .alloc, .comptime_branch => {},
-        .store => |store| if (store.value == slot) return false,
-        .binary => |op| if (op.lhs == slot or op.rhs == slot) return false,
-        .call => |call| {
-            if (call.target == slot) return false;
-            for (s.arguments.items[call.start..][0..call.len]) |arg| if (arg == slot) return false;
-        },
-        else => return false,
-    };
-    return true;
-}
-
-// Forward a constant address or length only within one block, stopping at any possible write.
 fn cursorWord(s: *const Sema, slot: ir.Ref, offset: u32) ?Literal {
-    const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
-    var private = false;
-    var i = s.values.items.len;
-    while (i > start) {
-        i -= 1;
-        switch (s.values.items[i].kind) {
-            .constant, .load, .binary, .comptime_branch => {},
-            .call => if (!private) {
-                if (slot < start or slot >= i or !s.privateCursor(slot, i + 1)) return null;
-                private = true;
-            },
-            .store => |store| {
-                if (store.ptr != slot or store.offset != offset) return null;
-                return s.knownInt(.typed(usize_type, store.value));
-            },
-            else => return null,
-        }
-    }
-    return null;
+    const word = call_borrow.cursorWord(s.values.items, s.arguments.items, s.blocks.items, slot, offset) orelse return null;
+    return s.knownInt(.typed(usize_type, word));
 }
 
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
