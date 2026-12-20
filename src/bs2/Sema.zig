@@ -7507,6 +7507,9 @@ const LabelTail = struct {
         // Breaks within this tail must rejoin before the guard that skips it.
         if (s.catch_label) |label| while (label.crosses(split)) {
             if (label.target != t.scope.target or returned != null) return error.UnsupportedBody;
+            // A break can precede declarations local to the skipped tail.
+            if (s.variables.count() < incoming.count()) return error.UnsupportedBody;
+            s.variables.shrinkRetainingCapacity(incoming.count());
             s.runtime_depth -= 1;
             try label.joinLast(s);
         };

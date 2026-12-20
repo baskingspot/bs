@@ -44,7 +44,9 @@ test "a local orelse break runs the tail that a labeled loop exit skips" {
         \\            const v = next(i, stop) orelse break;
         \\            if (v == 4) break :finish;
         \\        }
-        \\        i += 10;
+        \\        var j: u8 = 9;
+        \\        j += 1;
+        \\        i += j;
         \\    }
         \\    return i;
         \\}
