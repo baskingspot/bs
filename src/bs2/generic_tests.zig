@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory constant follows edits through a qualified type alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Device = struct { pub const wire = @import("format.zig"); };
+        \\fn Store(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Source = T;
+        \\        pub const width = Source.wire.count;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = Store(Device);
+        \\    var data: [S.width]u8 = undefined;
+        \\    data[0] = 1;
+        \\    return data.len;
+        \\}
+    };
+    var format: Session.Source = .{ .path = "format.zig", .bytes = "pub const count = 7;" };
+    try tests.checkFiles(&s, &.{ root, format }, "start", 7);
+    format.bytes = "pub const count = 19;";
+    try tests.checkFiles(&s, &.{ root, format }, "start", 19);
+}
+
 test "a nested method result uses a sibling record with an aliased type parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

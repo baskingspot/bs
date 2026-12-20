@@ -14990,6 +14990,11 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
         lhs = step.lhs;
     }
+    if (first != selectors.len) if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
+        const alias = p.data(ptr).str_tok.get(p.zir);
+        const index = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), alias) orelse return null;
+        return s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth);
+    };
     // A sibling type is captured by reference in the nested declaration.
     // Resolve it in the parent specialization, even when neither type needs layout.
     if (lhs.toIndex()) |ptr| if (Program.generic.captureSlot(p.zir, ptr)) |slot| {
@@ -14998,12 +15003,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
             const parent = outer.parent orelse return error.UnsupportedCapture;
             const alias = p.zir.nullTerminatedString(capture.decl_ref);
             const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
-            if (first != selectors.len) {
-                const init_inst = try Program.Factory.memberInitializer(p, index) orelse return null;
-                const param = Program.generic.captureSlot(p.zir, init_inst) orelse return null;
-                const member = try s.capturedTypeMember(file, try parent.capture(p, param), selectors[first..], p.zir.nullTerminatedString(field.field_name_start), &walk.reached);
-                return try s.resolveScalar(member, walk, depth + 1);
-            }
+            if (first != selectors.len) return s.factoryAliasProjection(file, parent, index, selectors[first..], field, walk, depth);
             const decl = p.zir.getDeclaration(index);
             const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
                 var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
@@ -15049,6 +15049,15 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     };
     const target = try s.nestedMember(file, i.toRef(), walk, depth) orelse return null;
     const scalar = try s.factoryScalar(target.file, &target.factory, target.decl, walk, depth);
+    return scalar;
+}
+
+fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Program.Factory, index: Inst.Index, selectors: []const []const u8, field: Inst.Field, walk: *ScalarWalk, depth: u32) !?ScalarValue {
+    const p = &file.program;
+    const init_inst = try Program.Factory.memberInitializer(p, index) orelse return null;
+    const param = Program.generic.captureSlot(p.zir, init_inst) orelse return null;
+    const member = try s.capturedTypeMember(file, try factory.capture(p, param), selectors, p.zir.nullTerminatedString(field.field_name_start), &walk.reached);
+    const scalar = try s.resolveScalar(member, walk, depth + 1);
     return scalar;
 }
 
