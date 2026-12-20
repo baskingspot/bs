@@ -33,7 +33,7 @@ pub const Reflection = struct {
 
     pub fn init(child: Program.TypeValue, size: Size, attrs: Attributes, sentinel: ?u64) !Reflection {
         if (child.is(.noreturn_type) or (size != .one and child.is(.anyopaque_type))) return error.TypeMismatch;
-        if (sentinel != null and size != .many and size != .slice) return error.TypeMismatch;
+        if (sentinel != null and size != .many and size != .slice) return error.InvalidPointerSentinel;
         var resolved = attrs;
         if (size == .c) resolved.allow_zero = true;
         return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };

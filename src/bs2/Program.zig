@@ -4929,6 +4929,7 @@ pub const ExtendedFloat = union(enum) {
 pub const UnionInfo = struct {
     tag: ?*const Enum,
     names: []const []const u8,
+    alignments: []const ?std.mem.Alignment,
     file: *const Files.File,
     origin: union(enum) {
         declared: Inst.Index,

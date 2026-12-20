@@ -1501,6 +1501,14 @@ test "reified functions reject mismatched or invalid attributes" {
     const prefix = "export fn start() u8 { const F = @Fn(&.{u32}, ";
     const suffix = "); return @intFromBool(F == fn (u32) u8); }";
     try testing.expectError(error.UnsupportedCallConv, s.begin(prefix ++ "&.{.{}}, u8, .{ .varargs = true }" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedCallConv, s.begin(
+        \\const F = @Fn(&.{}, &.{}, void, .{ .varargs = true });
+        \\export fn start() u8 { _ = F; return 0; }
+    , "start"));
+    try testing.expectEqual(1, s.diagnostic.?.location.line);
+    try testing.expectEqual(34, s.diagnostic.?.location.column);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqual(s.diagnostic.?.location, s.diagnostic.?.notes[0].location);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{}, u8, .{}" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{.{ .@\"noalias\" = true }}, u8, .{}" ++ suffix, "start"));
 }
@@ -2202,6 +2210,21 @@ test "reified union fields retain layout and source order during reflection" {
         \\    return n;
         \\}
     , "start", 28);
+}
+
+test "@Union preserves explicit field alignment through reflection and layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = @Union(.auto, null, &.{"a", "b"}, &.{u16, u8}, &.{.{}, .{ .@"align" = 8 }});
+        \\    const info = @typeInfo(U).@"union";
+        \\    if (info.field_attrs[0].@"align" != null) return 1;
+        \\    if (info.field_attrs[1].@"align" != 8) return 2;
+        \\    const V = @Union(.auto, null, info.field_names, info.field_types, info.field_attrs);
+        \\    return @alignOf(V);
+        \\}
+    , "start", 8);
 }
 
 test "@Union accepts reflected lists and keeps the source tag identity" {

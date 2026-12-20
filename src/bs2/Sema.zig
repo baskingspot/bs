@@ -765,6 +765,7 @@ const UnionType = struct {
         return .{
             .tag = ty.tag,
             .names = ty.fields.keys(),
+            .alignments = ty.alignments,
             .file = ty.file,
             .origin = if (ty.reified()) .{ .reified = .{
                 .layout = if (ty.overlay != null) .@"packed" else if (ty.kind == .@"extern") .@"extern" else .auto,
@@ -1426,7 +1427,7 @@ const Local = union(enum) {
     struct_info: Program.StructFields,
     container_layout: std.lang.Type.ContainerLayout,
     union_fields: struct { info: Program.UnionInfo, attrs: bool },
-    union_attrs,
+    union_attrs: ?std.mem.Alignment,
     union_info: Program.UnionInfo,
     enum_info: *const Enum,
     opaque_info: NominalType,
@@ -14314,6 +14315,13 @@ fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
         if (operand.toIndex()) |i| switch (p.tag(i)) {
             .extended => {
                 const ext = p.data(i).extended;
+                switch (ext.opcode) {
+                    .reify_struct, .reify_union, .reify_enum, .reify_fn, .reify_pointer => {
+                        _ = try s.infer(operand, 0, null);
+                        return s.ignoredValue(node, "type");
+                    },
+                    else => {},
+                }
                 if (ext.opcode != .compile_log) return false;
                 const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
                 if (extra.data.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
@@ -19359,14 +19367,42 @@ fn duplicateTag(s: *Sema, file: *const Files.File, span: Ast.Span, previous: Ast
     try s.addNote(&s.diagnostic.?, file, previous, try arena.print("previous occurrence in field '{s}'", .{first}));
 }
 
+fn constructorSpan(s: *Sema, node: Ast.Node.Index, index: usize) Ast.Span {
+    const tree = &s.file.program.tree;
+    var buf: [2]Ast.Node.Index = undefined;
+    return tree.nodeToSpan(tree.builtinCallParams(&buf, node).?[index]);
+}
+
+fn undefinedConstructorArg(s: *Sema, node: Ast.Node.Index, index: usize) error{Uninitialized} {
+    s.report(s.file, s.constructorSpan(node, index), .{ .lowering = "use of undefined value here causes illegal behavior" });
+    return error.Uninitialized;
+}
+
+fn checkConstructorHead(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref, expected: enum { signedness, layout, type }) !void {
+    const ref = try s.file.program.typeOperand(operand);
+    if (ref == .undef) return s.undefinedConstructorArg(node, 0);
+    const found = try s.projectionOperand(ref, null) orelse return;
+    if (expected == .type and found.is(.type_type)) return;
+    const name = switch (expected) {
+        .signedness => "lang.Signedness",
+        .layout => "lang.Type.ContainerLayout",
+        .type => "type",
+    };
+    const ty = switch (expected) {
+        .signedness => try s.namedEnum(.init(.{ .import = "std" }, &.{ "lang", "Signedness" }), false),
+        .layout => try s.namedEnum(.init(.{ .import = "std" }, &.{ "lang", "Type", "ContainerLayout" }), false),
+        .type => null,
+    };
+    const message = try s.evaluation.scratch.print("expected type '{s}', found '{s}'", .{ name, try s.typeSpelling(found) });
+    s.report(s.file, s.constructorSpan(node, 0), .{ .lowering = message });
+    if (ty) |e| try s.enumDeclarationNote(e, "enum declared here");
+    return error.TypeMismatch;
+}
+
 fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data;
-    if (try p.typeOperand(args.tag_ty) == .undef) {
-        var buf: [2]Ast.Node.Index = undefined;
-        s.report(s.file, p.tree.nodeToSpan(p.tree.builtinCallParams(&buf, args.node).?[0]), .{ .lowering = "use of undefined value here causes illegal behavior" });
-        return error.Uninitialized;
-    }
+    try s.checkConstructorHead(args.node, args.tag_ty, .type);
     const backing = try s.boundType(args.tag_ty);
     const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
     const labels = try s.reifiedLabels(args.field_names);
@@ -20224,6 +20260,7 @@ fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
 fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
+    try s.checkConstructorHead(args.node, args.layout, .layout);
     const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
     const labels = try s.reifiedLabels(args.field_names);
     var scopes: []const ?names.Container = &.{};
@@ -20248,12 +20285,27 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         scopes = info.payload_scopes;
         break :blk info.types;
     } else try s.unionList(args.field_types, labels.len);
+    var alignments: []?std.mem.Alignment = &.{};
     if (try s.reflectedOperand(args.field_attrs)) |list| {
         if (list != .union_fields or !list.union_fields.attrs) return error.TypeMismatch;
         if (list.len() != labels.len) return error.ArrayLengthMismatch;
-        const info = list.union_fields.info;
-        if (info.origin == .declared and info.file.program.zir.getUnionDecl(info.origin.declared).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
-    } else try aggregate.validateUnionAttributes(&p.zir, try s.unionList(args.field_attrs, labels.len));
+        alignments = try s.arena.dupe(?std.mem.Alignment, list.union_fields.info.alignments);
+    } else {
+        const attrs = try s.unionList(args.field_attrs, labels.len);
+        for (attrs, 0..) |attr, index| {
+            const ref = try aggregate.unionAlignment(&p.zir, attr) orelse continue;
+            if (alignments.len == 0) {
+                alignments = try s.arena.alloc(?std.mem.Alignment, labels.len);
+                @memset(alignments, null);
+            }
+            if (layout == .@"packed") break;
+            alignments[index] = try s.fieldAttributeAlignment(args.node, ref);
+        }
+    }
+    if (alignments.len != 0 and layout == .@"packed") {
+        s.report(s.file, s.constructorSpan(args.node, 4), .{ .lowering = "packed union fields cannot be aligned" });
+        return error.TypeMismatch;
+    }
     const tagged = args.arg_ty != .null_value;
     if (tagged and layout != .auto) {
         var buf: [2]Ast.Node.Index = undefined;
@@ -20267,6 +20319,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         .kind = if (tagged) .tagged else if (layout == .@"extern") .@"extern" else .ordinary,
         .tag_only = tagged and labels.len > 1,
         .payload_scopes = scopes,
+        .alignments = alignments,
     };
     try ty.fields.ensureTotalCapacity(s.arena, labels.len);
     for (labels, types, 0..) |label, ref, index| {
@@ -21168,7 +21221,7 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
             .extended => {
                 const ty: Local = switch (p.data(i).extended.opcode) {
                     .enum_decl => .{ .enum_type = try s.fileEnum(s.file, i, current) },
-                    .reify_fn => .{ .function_type = try s.reifyFn(i) },
+                    .reify_fn => .{ .function_type = try s.reifyFn(i, decl.src_node) },
                     .tuple_decl, .reify_tuple => try s.tupleDecl(i, 0),
                     .union_decl => if (isPacked(p, i.toRef())) return null else .{ .union_type = try s.namedUnion(s.file, i) },
                     else => return null,
@@ -23306,6 +23359,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         },
         .reify_int => {
             const bin = p.storeOperands(i);
+            try s.checkConstructorHead(p.data(i).pl_node.src_node.toAbsolute(s.baseline), bin.lhs, .signedness);
             const sign = try s.infer(try Program.generic.castTarget(p.zir, bin.lhs), depth + 1, null);
             const signedness = switch (sign) {
                 .signedness => |v| v,
@@ -24567,9 +24621,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 };
                 const child = try s.pointerChild(args.elem_ty);
                 const sentinel = try s.pointerSentinel(args.sentinel, child, depth + 1);
-                return pointerTypeValue(try pointer.Reflection.init(child, size.pointer_size, attrs.pointer_attrs, sentinel));
+                const ptr = pointer.Reflection.init(child, size.pointer_size, attrs.pointer_attrs, sentinel) catch |err| {
+                    if (err != error.InvalidPointerSentinel) return err;
+                    s.report(s.file, s.constructorSpan(args.node.toAbsolute(s.baseline), 3), .{ .lowering = "sentinels are only allowed on slices and unknown-length pointers" });
+                    return error.TypeMismatch;
+                };
+                return pointerTypeValue(ptr);
             }
-            if (opcode == .reify_fn) return .{ .function_type = try s.reifyFn(i) };
+            if (opcode == .reify_fn) return .{ .function_type = try s.reifyFn(i, s.baseline) };
             if (opcode == .reify_struct) return .{ .struct_type = .{ .reified = try s.reifyStruct(i) } };
             if (opcode == .reify_enum) return .{ .enum_type = try s.reifyEnum(i) };
             if (opcode == .reify_union) return s.reifyUnion(i);
@@ -34984,7 +35043,11 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
                 s.comptime_argument = true;
                 attrs.alignment = switch (try s.infer(try p.typeOperand(field.operand), depth + 1, null)) {
                     .pointer_alignment => |a| a,
-                    .integer => |n| try pointer.byteAlignment(s.knownInt(n) orelse return error.RuntimeArgument),
+                    .integer => |n| blk: {
+                        const a = Program.Alignment.resolve(s.knownInt(n) orelse return error.RuntimeArgument);
+                        if (a == .invalid) s.report(s.file, p.tree.nodeToSpan(p.data(site).pl_node.src_node.toAbsolute(s.baseline)), a.invalid);
+                        break :blk try a.get();
+                    },
                     else => return error.TypeMismatch,
                 };
                 continue;
@@ -70612,13 +70675,24 @@ fn structLabels(s: *Sema, ref: Inst.Ref) ![]const []const u8 {
     return labels;
 }
 
+fn fieldAttributeAlignment(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref) !std.mem.Alignment {
+    const a = try s.alignmentValue(ref);
+    if (a == .invalid) s.report(s.file, s.constructorSpan(node, 4), a.invalid);
+    return a.get();
+}
+
 fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyStruct, p.data(i).extended.operand).data;
+    try s.checkConstructorHead(args.node, args.layout, .layout);
     const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
     if (args.backing_ty != .null_value) return error.UnsupportedSignature;
+    if (try p.typeOperand(args.field_names) == .undef) return s.undefinedConstructorArg(args.node, 2);
     const labels = try s.structLabels(args.field_names);
+    if (try p.typeOperand(args.field_types) == .undef) return s.undefinedConstructorArg(args.node, 3);
     const types = try s.structOperands(args.field_types, .types, labels.len);
+    if (std.mem.findScalar(Inst.Ref, types, .undef) != null) return s.undefinedConstructorArg(args.node, 3);
+    if (try p.typeOperand(args.field_attrs) == .undef) return s.undefinedConstructorArg(args.node, 4);
     const attrs = try s.structOperands(args.field_attrs, .attrs, labels.len);
     if (types.len != labels.len or attrs.len != labels.len) return error.ArrayLengthMismatch;
     const info = try s.symbols.create(Reified);
@@ -70652,14 +70726,13 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         if (runtime == .scalar and runtime.scalar == .optional) return error.UnsupportedSignature;
         if (layout == .@"extern") try checkExternField(p, ty);
         var buf: [3]aggregate.InitField = undefined;
+        if (attr == .undef) return s.undefinedConstructorArg(args.node, 4);
+        var fixed = false;
+        var alignment: ?Inst.Ref = null;
         for (try attributeFields(p, attr, &buf)) |a| {
             if (std.mem.eql(u8, a.name, "align")) {
                 if (a.operand == .null_value) continue;
-                if (a.operand.toIndex()) |op| if (p.tag(op) == .align_of) {
-                    const target = try p.typeOperand(p.data(op).un_node.operand);
-                    if (target.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load) try s.bindLocal(target);
-                };
-                field.alignment = try s.explicitAlignment(a.operand);
+                alignment = a.operand;
             } else if (std.mem.eql(u8, a.name, "default_value_ptr")) {
                 if (a.operand == .null_value) continue;
                 const addr = a.operand.toIndex() orelse return error.TypeMismatch;
@@ -70669,10 +70742,23 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 const value = try s.infer(referenceBase(p, a.operand), 0, scalar);
                 if (scalar != .integer or scalar.zeroBit() or value != .integer or value.integer != .value or value.integer.value.ty != scalar.integer) return error.TypeMismatch;
                 field.default = s.knownInt(value.integer) orelse return error.RuntimeArgument;
-            } else if (!std.mem.eql(u8, a.name, "comptime") or try attributeBool(a.operand)) return error.UnsupportedSignature;
+            } else if (std.mem.eql(u8, a.name, "comptime")) {
+                fixed = try attributeBool(a.operand);
+            } else return error.UnsupportedSignature;
         }
+        if (aggregate.structFieldError(layout, fixed, field.default != null, alignment != null)) |message| {
+            s.report(s.file, s.constructorSpan(args.node, 4), .{ .lowering = message });
+            return error.TypeMismatch;
+        }
+        if (alignment) |ref| {
+            if (ref.toIndex()) |op| if (p.tag(op) == .align_of) {
+                const target = try p.typeOperand(p.data(op).un_node.operand);
+                if (target.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load) try s.bindLocal(target);
+            };
+            field.alignment = try s.fieldAttributeAlignment(args.node, ref);
+        }
+        if (fixed) return error.UnsupportedSignature;
         if (layout == .@"packed") {
-            if (field.alignment != null) return error.InvalidAlignment;
             bits = std.math.add(u32, bits, switch (runtime.scalar) {
                 .integer => |int| int.bits(),
                 .boolean => 1,
@@ -70712,7 +70798,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
     return info;
 }
 
-fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
+fn reifyFn(s: *Sema, i: Inst.Index, baseline: Ast.Node.Index) !*const FunctionType {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyFn, p.data(i).extended.operand).data;
     const types_inst = (try fnOperand(p, args.param_types)).toIndex() orelse return error.TypeMismatch;
@@ -70748,7 +70834,13 @@ fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
             f.varargs = try attributeBool(field.operand);
         } else return error.TypeMismatch;
     }
-    if (f.varargs and f.convention != .c) return error.UnsupportedCallConv;
+    if (f.varargs and f.convention != .c) {
+        const span = s.constructorSpan(args.node.toAbsolute(baseline), 3);
+        const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(f.convention)});
+        s.report(s.file, span, .{ .lowering = message });
+        try s.addNote(&s.diagnostic.?, s.file, span, "supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'");
+        return error.UnsupportedCallConv;
+    }
     return f;
 }
 
@@ -71156,7 +71248,7 @@ const ReflectedList = union(enum) {
                 const attrs: RecordAttributes = .{ .owner = r.owner, .index = index };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
             },
-            .union_fields => |u| return if (u.attrs) .union_attrs else s.unionFieldType(u.info, index),
+            .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
                 .scalar => |ty| .{ .type_value = ty },
@@ -72103,7 +72195,8 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (obj == .function_records) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_records.len, usize_type)));
         if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
     }
-    if ((obj == .union_attrs or obj == .tuple_attrs) and std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = null };
+    if (obj == .union_attrs and std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = obj.union_attrs };
+    if (obj == .tuple_attrs and std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = null };
     if (obj == .reified_attrs) {
         const attr = obj.reified_attrs;
         if (std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = attr.alignment };

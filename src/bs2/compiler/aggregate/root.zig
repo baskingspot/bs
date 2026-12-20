@@ -592,17 +592,47 @@ pub fn referenceOperands(zir: *const Zir, i: Inst.Index) !?[]const Inst.Ref {
     return null;
 }
 
-/// Accept only default @Union attributes with a contextual element type.
-pub fn validateUnionAttributes(zir: *const Zir, attrs: []const Inst.Ref) !void {
-    for (attrs) |attr| {
-        const initializer = zir.instructions.get(@backingInt(attr.toIndex() orelse return error.TypeMismatch));
-        if (initializer.tag != .struct_init_empty_result) return error.TypeMismatch;
-        const elem = initializer.data.un_node.operand.toIndex() orelse return error.TypeMismatch;
-        switch (zir.instructions.items(.tag)[@backingInt(elem)]) {
-            .array_init_elem_type, .splat_op_result_ty => {},
-            else => return error.TypeMismatch,
+pub fn structFieldError(layout: std.lang.Type.ContainerLayout, fixed: bool, has_default: bool, aligned: bool) ?[]const u8 {
+    if (fixed) {
+        if (!has_default) return "comptime field without default initialization value";
+        switch (layout) {
+            .auto => {},
+            .@"extern" => return "extern struct fields cannot be marked comptime",
+            .@"packed" => return "packed struct fields cannot be marked comptime",
         }
     }
+    if (aligned and layout == .@"packed") return "packed struct fields cannot be aligned";
+    return null;
+}
+
+test "comptime requirements precede packed alignment and runtime fields need no default" {
+    try testing.expectEqualStrings("comptime field without default initialization value", structFieldError(.@"packed", true, false, true).?);
+    try testing.expectEqualStrings("packed struct fields cannot be marked comptime", structFieldError(.@"packed", true, true, true).?);
+    try testing.expectEqualStrings("packed struct fields cannot be aligned", structFieldError(.@"packed", false, false, true).?);
+    try testing.expect(structFieldError(.@"packed", false, false, false) == null);
+    try testing.expect(structFieldError(.@"extern", false, false, true) == null);
+    try testing.expect(structFieldError(.auto, true, true, true) == null);
+}
+
+/// Only contextual initializers have the @Union field attribute type.
+pub fn unionAlignment(zir: *const Zir, attr: Inst.Ref) !?Inst.Ref {
+    const i = attr.toIndex() orelse return error.TypeMismatch;
+    const initializer = zir.instructions.get(@backingInt(i));
+    var buf: [1]InitField = undefined;
+    const init: StructInit = switch (initializer.tag) {
+        .struct_init_empty_result => .{ .ty = initializer.data.un_node.operand, .fields = &.{} },
+        .struct_init => structInit(zir, i, &buf) catch return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    const elem = init.ty.toIndex() orelse return error.TypeMismatch;
+    switch (zir.instructions.items(.tag)[@backingInt(elem)]) {
+        .array_init_elem_type, .splat_op_result_ty => {},
+        else => return error.TypeMismatch,
+    }
+    if (init.fields.len == 0) return null;
+    const field = init.fields[0];
+    if (!std.mem.eql(u8, field.name, "align")) return error.TypeMismatch;
+    return if (field.operand == .null_value) null else field.operand;
 }
 
 /// A file initializer already runs at comptime. Its list operands precede
@@ -644,6 +674,7 @@ pub fn reifyOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {
     const body = zir.bodySlice(header.end, header.data.body_len);
     for (body[0 .. body.len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
         .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .struct_init_empty_result, .int_type => {},
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
         .elem_type, .splat_op_result_ty, .as_node, .splat, .coerce_ptr_elem_ty, .ref => {},
         .str, .int, .negate, .slice_end => {},
         else => return error.TypeMismatch,
