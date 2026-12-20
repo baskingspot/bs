@@ -18,6 +18,7 @@ pub const test_runner = compiler_prefix ++ "test_runner.zig";
 // The supplied Zig runner can import siblings in compiler:. Keep embedded
 // sources in their own namespace so those imports cannot claim their slots.
 const bs2_prefix = "bs2:";
+pub const builtin = bs2_prefix ++ "builtin.zig";
 pub const test_allocator = bs2_prefix ++ "test_allocator.zig";
 pub const process_start = bs2_prefix ++ "process_start.zig";
 

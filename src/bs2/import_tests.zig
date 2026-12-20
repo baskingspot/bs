@@ -387,6 +387,37 @@ test "an imported factory method rebinds its caller-local record across successi
     }
 }
 
+test "builtin zig_version calls the imported record method at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Version = @import("std").SemanticVersion;
+        \\export fn answer() u8 {
+        \\    const other: Version = .{ .major = 0, .minor = 18, .patch = 0, .pre = "dev" };
+        \\    const earlier = comptime @import("builtin").zig_version.order(other) == .lt;
+        \\    return if (earlier) 42 else 0;
+        \\}
+    };
+    const library: Session.Source = .{ .path = "std:std.zig", .bytes =
+        \\pub const SemanticVersion = @import("SemanticVersion.zig");
+    };
+    const version: Session.Source = .{ .path = "std:SemanticVersion.zig", .bytes =
+        \\const Version = @This();
+        \\major: usize, minor: usize, patch: usize, pre: ?[]const u8 = null, build: ?[]const u8 = null,
+        \\pub const Order = enum { lt, eq, gt };
+        \\pub fn order(lhs: Version, rhs: Version) Order {
+        \\    if (lhs.major != 0 or lhs.minor != 17 or lhs.patch != 1) return .eq;
+        \\    if (lhs.pre != null or lhs.build != null) return .gt;
+        \\    if (rhs.pre == null or rhs.pre.?.len != 3 or rhs.pre.?[1] != 'e') return .eq;
+        \\    if (lhs.minor < rhs.minor) return .lt;
+        \\    return .gt;
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, library, version }, "answer", 42);
+    try helpers.checkFiles(&s, &.{ root, library, version }, "answer", 42);
+    try testing.expectEqual(0, s.committed.?.files.parsed);
+}
+
 test "comptime calls pass the target OS by value across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

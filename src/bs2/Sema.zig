@@ -45428,7 +45428,10 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
             const dep = s.bindings.items[input.kind.data].dependency;
             if (dep.target != null) return .{ .record = record };
             const child = for (elem.record.fields) |field| {
-                if (field.offset == offset and field.ty == .slice and !field.ty.slice.optional) break field.ty.slice.elem;
+                if (field.offset != offset or field.ty != .slice) continue;
+                const slice = field.ty.slice;
+                if (slice.optional and (slice.writable or dep.kind != .string)) return .{ .record = record };
+                break slice.elem;
             } else return .{ .record = record };
             const len = values[values[pos + 1].kind.store.value].kind;
             if (len != .constant) return .{ .record = record };

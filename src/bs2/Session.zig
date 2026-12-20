@@ -46,6 +46,15 @@ const Allocator = std.mem.Allocator;
 pub const Source = Files.Source;
 pub const library = import_path.library;
 
+// Bind the pinned release through the program's std so its type and
+// methods have the same identity as in an ordinary imported declaration.
+const builtin_source = blk: {
+    const v = @import("builtin").zig_version;
+    break :blk std.fmt.comptimePrint(
+        \\pub const zig_version: @import("std").SemanticVersion = .{{ .major = {d}, .minor = {d}, .patch = {d} }};
+    , .{ v.major, v.minor, v.patch });
+};
+
 pub const TestSelection = union(enum) {
     filters: []const []const u8,
     /// Valid only for the same root source and language that produced this ZIR.
@@ -2398,9 +2407,8 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             if (d.queue == null) d.queue = try d.snapshot.roots(null, failure);
             const path = previous.by_path.keys()[files.observed];
             try files.enqueue(arena, path);
-            if (!std.mem.eql(u8, path, import_path.process_start)) return path;
-            // The identical prefix includes main and its parameter aliases.
-            // Replay the same specialization without requesting a host file.
+            if (!std.mem.eql(u8, path, import_path.process_start) and !std.mem.eql(u8, path, import_path.builtin)) return path;
+            // The identical prefix fixes all inputs to these generated files.
             const source = previous.by_path.values()[files.observed].program.tree.source;
             try files.observe(s.gpa, arena, .{ .bytes = source }, previous, .{ .first = &s.diagnostic });
         }
@@ -2446,7 +2454,10 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         queue.namespace_errors.entries.clearRetainingCapacity();
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
-        const bytes = files.embeds.get(needed.path) orelse return needed.path;
+        const bytes = if (std.mem.eql(u8, needed.path, import_path.builtin))
+            builtin_source
+        else
+            files.embeds.get(needed.path) orelse return needed.path;
         try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, .{ .first = &s.diagnostic });
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
