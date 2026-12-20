@@ -5,20 +5,23 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-test "method layout queries follow a sibling record alias across imports and edits" {
+test "method layout queries follow sibling and outer record aliases across imports and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const Wire = struct {
         \\    const Header = @import("data.zig").Header;
         \\    fn space() u8 { return @sizeOf(Header) + @alignOf(Header); }
+        \\    const Reader = struct {
+        \\        fn space() u8 { return @sizeOf(Header) + @alignOf(Header); }
+        \\    };
         \\};
-        \\export fn start() u8 { return Wire.space(); }
+        \\export fn start() u8 { return Wire.space() + Wire.Reader.space(); }
     };
     var data: Session.Source = .{ .path = "data.zig", .bytes = "pub const Header = extern struct { n: u32, x: u8 };" };
-    try tests.checkFiles(&s, &.{ root, data }, "start", 12);
+    try tests.checkFiles(&s, &.{ root, data }, "start", 24);
     data.bytes = "pub const Header = extern struct { n: u16, x: u8 };";
-    try tests.checkFiles(&s, &.{ root, data }, "start", 6);
+    try tests.checkFiles(&s, &.{ root, data }, "start", 12);
 }
 
 test "a factory method returns one row per input record" {

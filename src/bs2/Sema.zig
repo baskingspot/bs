@@ -41556,10 +41556,13 @@ fn recordFromPath(s: *Sema, target: names.Path) !?ImportedRecord {
 // Start the alias in its lexical scope, but take layout and identity from
 // the defining record. The caller owns the namespace visits, including replay.
 fn siblingRecordAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !?ImportedRecord {
-    const scope = walk.container orelse return null;
+    var scope = walk.container orelse return null;
     const p = &file.program;
     const path = names.Path.decl(try p.declName(ref));
-    _ = try namespace.siblingDecl(&p.zir, scope, path) orelse return null;
+    if (try namespace.siblingDecl(&p.zir, scope, path) == null) {
+        if (scope.scope != .file) return null;
+        scope = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null;
+    }
     var origin: Files.Origin = .empty;
     const ns = s.files.bindScoped(.alias, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
         // Files can select target predicates, but only the specialized
