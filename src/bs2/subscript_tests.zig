@@ -3679,6 +3679,25 @@ test "a record slice field can retain another slice's element but not a local" {
     try testing.expectEqual(src + 8, try mem.load(out + 24, 8));
     try testing.expectError(error.OutOfBounds, field.state.ready.executeMemory(&.{ out, 2, src, 1, 1 }, &.{}, &scratch, 128, &mem, &.{}));
     s.cancel();
+    try s.begin(head ++ "entries[0] = .{ .info = entries[i].info, .pc = entries[i].pc + src.len }; }", "start");
+    const copy = s.state.building.units.get("root.zig:put").?;
+    try testing.expect(copy.retention.stores_descriptor);
+    _ = try copy.state.ready.executeMemory(&.{ out, 2, src, 2, 1 }, &.{}, &scratch, 128, &mem, &.{});
+    try testing.expectEqual(5, try mem.load(out, 8));
+    try testing.expectEqual(src + 8, try mem.load(out + 8, 8));
+    try testing.expectError(error.OutOfBounds, copy.state.ready.executeMemory(&.{ out, 2, src, 2, 2 }, &.{}, &scratch, 128, &mem, &.{}));
+    s.cancel();
+    try s.begin(head ++ "entries[src.len - 1] = entries[i]; }", "start");
+    const replace = s.state.building.units.get("root.zig:put").?;
+    try testing.expect(replace.retention.stores_descriptor);
+    try mem.store(out + 8, 8, src);
+    for (0..2) |i| {
+        _ = try replace.state.ready.executeMemory(&.{ out, 2, src, 2, i }, &.{}, &scratch, 128, &mem, &.{});
+        try testing.expectEqual(5, try mem.load(out + 16, 8));
+        try testing.expectEqual(src, try mem.load(out + 24, 8));
+    }
+    s.cancel();
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]Info{.{ .x = src.len }}; const rows = [_]Entry{.{ .pc = 1, .info = &tmp[0] }}; entries[i] = rows[0]; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]Info{.{ .x = src.len }}; entries[i].info = &tmp[0]; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Entry = entries; view[i].pc = src[i].x; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Info = src; entries[i].info = &view[i]; }", "start"));

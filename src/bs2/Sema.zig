@@ -52081,8 +52081,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (seq.elem == .incomplete and op == .elem_ptr_node)
             return (try s.incompleteElementAddress(seq, lhs, start)).value();
-        if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node)
-            return (try s.recordElementAddress(seq, lhs, start) orelse return error.UnsupportedBody).value();
+        if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node) {
+            if (try s.recordElementAddress(seq, lhs, start)) |address| return address.value();
+            // A field load may read a caller's pointer without exposing a
+            // writable alias to the slot that holds it.
+            if (seq.array or underaligned(seq.elem, seq.alignment)) return error.UnsupportedBody;
+            return .{ .record = .{ .ptr = try s.elementPtr(seq, start), .ty = seq.elem.record, .borrow = .read_only } };
+        }
         if (seq.elem == .packed_record and op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(seq, lhs, start) };
         if (seq.elem == .union_storage and seq.elem.union_storage.ordinary_file != null and op == .elem_ptr_node) {
             var slot = try s.sequenceUnionSlot(seq);
@@ -61244,9 +61249,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 const src = try s.recordArgument(try s.recordOperand(store.rhs, ty, 0));
                 return s.volatileRecord(ty, addr.field.ptr, src, .write);
             }
+            const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(rhs) == .elem_ptr_load) {
+                const source = try s.recordOperand(store.rhs, addr.field.elem.record, 0);
+                if (source.borrows_local) return error.UnsupportedBody;
+                s.retention.stores_descriptor = true;
+                return s.copyRecordFields(addr.field.ptr, source);
+            }
             // Copy directly from a borrowed pointee, including inactive union
             // payloads and undefined array tails. Snapshot before overwriting.
-            const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
             if (p.tag(rhs) != .deref) return error.UnsupportedBody;
             const src = try s.recordAddress(p.data(rhs).un_node.operand, addr.field.elem, false, false, null, 0);
             if (src.local) return error.UnsupportedBody;
