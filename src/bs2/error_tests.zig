@@ -4159,7 +4159,9 @@ test "generic fallible results use the bound tuple layout" {
     try tests.checkSource(&s,
         \\fn make(T: type, fail: bool) error{Bad}!T {
         \\    if (fail) return error.Bad;
-        \\    return .{ 7, 35 };
+        \\    var value: T = undefined;
+        \\    value = .{ 7, 35 };
+        \\    return value;
         \\}
         \\export fn start() u32 {
         \\    const T = struct { u8, u32 };

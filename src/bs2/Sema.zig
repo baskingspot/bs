@@ -1469,7 +1469,9 @@ const TupleStorage = struct {
             if (t.initial.len == 0) {
                 if (field.ty != .pointer or field.ty.pointer.size != .slice) return error.UnsupportedExpression;
                 const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8, .numeric_field = true } } });
-                return .{ .sequence = .sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len) };
+                var seq = Sequence.sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len);
+                seq.local_storage = t.local_slices.len != 0 and t.local_slices[index];
+                return .{ .sequence = seq };
             }
             if (field.ty == .pointer and field.ty.pointer.size != .slice) {
                 var many = t.initial[index].slice_ptr;
@@ -34092,6 +34094,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         try s.initCursor(slot, store);
         return null;
     }
+    if (store.rhs == .undef) if (try s.tupleType(operand)) |fields| {
+        const slots = try s.storeFields(fields, &.{}, .tuple);
+        try s.locals.put(s.arena, store.lhs, .{ .tuple_storage = slots });
+        return null;
+    };
     // A struct that undefinedAggregate couldn't lay out has no scalar fallback.
     if (store.rhs == .undef and namespace.structIndex(&p.zir, operand) != null) return error.UnsupportedSignature;
     if (store.rhs == .undef) if (namespace.projection(&p.zir, operand)) |projection| {
@@ -68730,6 +68737,13 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         const token = p.data(inst).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
         try s.recordMismatch(p.tree.tokenToSpan(token), ty, obj);
     }
+    if (obj == .tuple_storage and p.tag(inst) == .load and ty.kind == .tuple) {
+        const slots = obj.tuple_storage;
+        if (!std.meta.eql(slots.layout, ty.layout)) return error.TypeMismatch;
+        if (!TupleField.same(slots.fields, try s.parameterFields(ty))) return error.TypeMismatch;
+        for (slots.offsets, ty.fields) |offset, field| if (offset != field.offset) return error.TypeMismatch;
+        return .{ .ty = ty, .ptr = slots.ptr, .borrows_local = std.mem.findScalar(bool, slots.local_slices, true) != null };
+    }
     if (obj != .record or obj.record.borrow != .none) return error.TypeMismatch;
     const source = obj.record;
     if (ty.sameType(source.ty)) return source;
@@ -69507,6 +69521,7 @@ fn storeFields(s: *Sema, fields: []const TupleField, values: []const Local, orde
     const shape = try s.fieldLayout(fields, order);
     const ptr = try s.stackSpace(shape.layout);
     const local_slices = try s.arena.alloc(bool, fields.len);
+    if (values.len == 0) @memset(local_slices, false);
     const t: TupleStorage = .{ .ptr = ptr, .layout = shape.layout, .offsets = shape.offsets, .fields = fields, .initial = values, .local_slices = local_slices };
     for (values, 0..) |value, index| {
         local_slices[index] = TupleStorage.borrowsLocal(value);
