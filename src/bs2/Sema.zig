@@ -47162,7 +47162,8 @@ const PointerLayout = struct {
             .name = try arena.dupe(u8, ns.name orelse ""),
             .inst = ns.container,
             .factory = layout.factory,
-            .literal = "",
+            // Match the anonymous record built for the factory's methods.
+            .literal = if (layout.factory != null) p.tree.getNodeSource(decl.src_node) else "",
             .fields = fields,
             .layout = layout.layout,
             .baseline = decl.fields_baseline_src_node,

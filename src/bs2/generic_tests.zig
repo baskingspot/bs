@@ -92,6 +92,33 @@ test "nested factory record sizes an array from reflected names" {
     , "start", 2);
 }
 
+test "factory method result initializes a nested field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { other };
+        \\fn Box(comptime T: type) type { return Inner(T, null); }
+        \\fn Inner(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("bad");
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []align(2) T else []T;
+        \\        items: Slice,
+        \\        value: u8,
+        \\        fn init(n: u8) @This() { return .{ .items = &[_]T{}, .value = n }; }
+        \\    };
+        \\}
+        \\const Pair = struct {
+        \\    box: Box(u8),
+        \\    bias: u8 = 9,
+        \\    fn init(n: u8) @This() { return .{ .box = Box(u8).init(n) }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const pair = Pair.init(33);
+        \\    return pair.box.value + pair.bias;
+        \\}
+    , "start", 42);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
