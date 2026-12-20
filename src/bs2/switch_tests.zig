@@ -5662,6 +5662,21 @@ test "switch checks the full set of a known error and requires else for anyerror
     try tests.checkSource(&s, open ++ "else => 7" ++ calls, "pick", 36);
 }
 
+test "a tagged union literal checks every tag before selecting its active arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const E = enum { a, b };
+        \\const U = union(E) { a: u8, b };
+        \\export fn start() u8 { return switch (U{ .a = 2 }) { .a => 42,
+    ;
+    const tail = " }; }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ tail, "start"));
+    try testing.expectEqualStrings("unhandled enumeration value: 'b'", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.UnreachableElse, s.begin(head ++ ".b => 1, else => 2" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ ".b => 1" ++ tail, "start", 42);
+}
+
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -5673,7 +5688,9 @@ test "switch checks every label before selecting a constant arm" {
     inline for (.{ "1", "2, 2", "-3...1", "2...6, 6...9" }) |labels| {
         try testing.expectError(error.DuplicateSwitchValue, s.compile(prefix ++ labels ++ suffix, "answer"));
     }
-    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "9...2" ++ suffix, "answer"));
+    try testing.expectError(error.ReversedSwitchRange, s.compile(prefix ++ "9...2" ++ suffix, "answer"));
+    try testing.expectEqualStrings("range start value is greater than the end value", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(prefix.len + 2, s.diagnostic.?.location.column);
     try testing.expectError(error.UnreachableElse, s.compile(prefix ++ "-128...0, 2...127" ++ suffix, "answer"));
     inline for (.{ "-129", "128", "2...128", "-129...-2" }) |labels| {
         try testing.expectError(error.OutOfRange, s.compile(prefix ++ labels ++ suffix, "answer"));

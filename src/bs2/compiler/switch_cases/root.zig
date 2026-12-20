@@ -9,6 +9,48 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 const Item = Inst.SwitchBlock.ItemInfo;
 
+/// Classify the source type before lowering it to a comparison key. A slice
+/// is not an address, and a packed aggregate switches on its backing bits.
+pub const Target = enum {
+    slice,
+    array,
+    vector,
+    float,
+    null,
+    undefined,
+    optional,
+    error_union,
+    nonpacked_struct,
+    untagged_union,
+    backing_bits,
+    tagged_union,
+    address,
+    comptime_int,
+    enum_literal,
+    function,
+    type,
+
+    pub fn aggregate(zir: Zir, owner: Inst.Index) ?Target {
+        return switch (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode) {
+            .struct_decl => if (zir.getStructDecl(owner).layout == .@"packed") .backing_bits else .nonpacked_struct,
+            .union_decl => switch (zir.getUnionDecl(owner).kind) {
+                .auto, .@"extern" => .untagged_union,
+                .@"packed", .packed_explicit => .backing_bits,
+                else => .tagged_union,
+            },
+            else => null,
+        };
+    }
+
+    pub fn check(target: Target, has_else: bool) !void {
+        switch (target) {
+            .backing_bits, .tagged_union => {}, // Coverage depends on the labels.
+            .address, .comptime_int, .enum_literal, .function, .type => if (!has_else) return error.MissingSwitchCase,
+            else => return error.TypeMismatch,
+        }
+    }
+};
+
 pub const Switch = struct {
     operand: Inst.Ref,
     cases: []const Case,
@@ -88,6 +130,7 @@ pub const Duplicate = struct { previous: usize, current: usize };
 pub const Coverage = struct {
     ranges: []const Range,
     duplicate: ?Duplicate,
+    reversed: ?usize = null,
     missing_default: bool = false,
 
     pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
@@ -110,7 +153,10 @@ fn checkCoverage(ranges: []const Range, bits: ?u7, coverage: *Coverage) !bool {
     coverage.* = .{ .ranges = ranges, .duplicate = null };
     var covered: i128 = 0;
     for (ranges, 0..) |item, n| {
-        if (item.first > item.last) return error.UnsupportedExpression;
+        if (item.first > item.last) {
+            coverage.reversed = n;
+            return error.ReversedSwitchRange;
+        }
         for (ranges[0..n], 0..) |prev, j| {
             if (item.first <= prev.last and prev.first <= item.last) {
                 coverage.duplicate = .{ .previous = j, .current = n };
@@ -272,6 +318,26 @@ pub fn statement(prong: ?Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast
         ordinal += 1;
     }
     return error.UnsupportedBody;
+}
+
+pub fn selectVoid(zir: Zir, i: Inst.Index) !Selection {
+    const block = zir.getSwitchBlock(i);
+    if (block.has_under or block.has_continue or block.anyRanges()) return error.UnsupportedExpression;
+    if (block.prong_infos.len == 0) {
+        if (block.else_case == null) return error.MissingSwitchCase;
+        if (block.else_case.?.capture != .none) return error.UnsupportedExpression;
+        return selectFallback(block);
+    }
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end };
+    var it = block.iterateCases();
+    const c = it.next().?;
+    const body = reader.take(c.prong_info.body_len);
+    const steps = reader.take(c.item_infos[0].bodyLen() orelse return error.UnsupportedExpression);
+    if (steps.len != 1 or try reader.result(steps, .break_inline) != .void_value) return error.UnsupportedExpression;
+    if (block.totalItemsLen() != 1) return error.UnsupportedExpression;
+    if (block.else_case != null) return error.UnreachableElse;
+    if (c.prong_info.capture != .none or c.prong_info.has_tag_capture) return error.UnsupportedExpression;
+    return .{ .body = body, .index = c.index, .capture = .none, .capture_items = c.item_infos, .tag_capture = false, .whole_union = false };
 }
 
 pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
@@ -1530,6 +1596,43 @@ const Fixture = struct {
         return inst.data;
     }
 };
+
+test "a fallback closes open domains but cannot legalize an invalid operand" {
+    for ([_]Target{ .slice, .array, .vector, .float, .null, .undefined, .optional, .error_union, .nonpacked_struct, .untagged_union }) |target| {
+        try testing.expectError(error.TypeMismatch, target.check(false));
+        try testing.expectError(error.TypeMismatch, target.check(true));
+    }
+    for ([_]Target{ .address, .comptime_int, .enum_literal, .function, .type }) |target| {
+        try testing.expectError(error.MissingSwitchCase, target.check(false));
+        try target.check(true);
+    }
+    try Target.backing_bits.check(false);
+    try Target.tagged_union.check(false);
+}
+
+test "void has exactly one case, explicit or implicit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "fn f() void { switch ({}) { ";
+    const tail = " } }";
+    const empty = try Fixture.init(arena.allocator(), head ++ tail);
+    try testing.expectError(error.MissingSwitchCase, selectVoid(empty.zir, empty.index));
+    const both = try Fixture.init(arena.allocator(), head ++ "{} => {}, else => {}," ++ tail);
+    try testing.expectError(error.UnreachableElse, selectVoid(both.zir, both.index));
+    inline for (.{ "{}", "else" }) |label| {
+        const single = try Fixture.init(arena.allocator(), head ++ label ++ " => {}," ++ tail);
+        _ = try selectVoid(single.zir, single.index);
+    }
+}
+
+test "reversed intervals retain their label ordinal, equal endpoints are valid" {
+    var coverage: Coverage = .empty;
+    const ranges = [_]Range{ .{ .first = -3, .last = -3 }, .{ .first = -1, .last = -2 }, .{ .first = 0, .last = 2 } };
+    try testing.expectError(error.ReversedSwitchRange, checkCoverage(&ranges, 3, &coverage));
+    try testing.expectEqual(1, coverage.reversed.?);
+    try testing.expect(!try checkCoverage(ranges[0..1], 3, &coverage));
+    try testing.expect(coverage.reversed == null);
+}
 
 test "interval coverage agrees with marking each i3 value" {
     for (0..8) |a| for (a..8) |b| for (0..8) |c| for (c..8) |d| {

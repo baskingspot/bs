@@ -73590,6 +73590,7 @@ fn bindSwitchElement(s: *Sema, block: Inst.Index) !void {
 }
 
 fn selectNominal(s: *Sema, i: Inst.Index, ty: NominalType) !?switch_cases.Selection {
+    try s.switchTarget(i, .type, "type");
     const selected = try s.resolvedTypeArm(i, .{ .file = ty.file, .ref = ty.index.toRef() });
     if (selected.capture != .none) return error.UnsupportedExpression;
     return selected;
@@ -73601,16 +73602,137 @@ fn resolvedTypeArm(s: *Sema, i: Inst.Index, key: NamedParams.TypeKey) !switch_ca
     return switch_cases.selectTypeLabels(p.zir, i, key, &labels, s.arena, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
 }
 
+fn unreachableElse(s: *Sema, node: Ast.Node.Index, explicit: bool) !void {
+    const tree = s.file.program.tree;
+    const sw = tree.fullSwitch(node) orelse return;
+    for (sw.ast.cases) |case| {
+        if (tree.fullSwitchCase(case).?.ast.values.len != 0) continue;
+        return s.enumDiagnostic(case, "unreachable else prong; all {s}cases already handled", .{if (explicit) "explicit " else ""});
+    }
+}
+
+fn switchTarget(s: *Sema, i: Inst.Index, target: switch_cases.Target, name: []const u8) !void {
+    const p = &s.file.program;
+    const block = p.zir.getSwitchBlock(i);
+    const node = block.switch_src_node_offset.toAbsolute(s.baseline);
+    if (target.check(block.else_case != null or block.has_under)) |_| return else |err| {
+        if (err == error.MissingSwitchCase) {
+            try s.enumDiagnostic(node, "else prong required when switching on type '{s}'", .{name});
+            return err;
+        }
+    }
+    const cond = (p.tree.fullSwitch(node) orelse return error.TypeMismatch).ast.condition;
+    return switch (target) {
+        .optional => s.typeDiagnostic(cond, "switch on optional type '{s}'", .{name}, &.{"consider using '.?', 'orelse', or 'if'"}),
+        .error_union => s.typeDiagnostic(cond, "switch on error union type '{s}'", .{name}, &.{"consider using 'try', 'catch', or 'if'"}),
+        else => s.typeDiagnostic(cond, "switch on type '{s}'", .{name}, &.{}),
+    };
+}
+
+// AstGen can push @as into an aggregate initializer. Inspect its destination
+// before requesting a runtime representation for the switch operand.
+fn switchDestination(s: *Sema, i: Inst.Index, dest: Inst.Ref) !void {
+    const p = &s.file.program;
+    if (dest == .none) return;
+    const ty = try p.typeOperand(dest);
+    const idx = ty.toIndex() orelse {
+        if (ty == .comptime_float_type or Program.floatWidth(ty) != null)
+            try s.switchTarget(i, .float, try s.typeSpelling(.{ .ref = ty }));
+        return;
+    };
+    const block = p.zir.getSwitchBlock(i);
+    switch (p.tag(idx)) {
+        .array_type, .vector_type => |tag| {
+            const pair = p.storeOperands(idx);
+            const len = p.integer(try p.typeOperand(pair.lhs)) catch return;
+            const elem = try s.typeSpelling(p.typeValue(try p.typeOperand(pair.rhs)));
+            if (tag == .array_type) return s.switchTarget(i, .array, try s.arena.print("[{d}]{s}", .{ len, elem }));
+            return s.switchTarget(i, .vector, try s.arena.print("@Vector({d}, {s})", .{ len, elem }));
+        },
+        .optional_type => {
+            const child = try s.typeSpelling(p.typeValue(p.data(idx).un_node.operand));
+            return s.switchTarget(i, .optional, try s.arena.print("?{s}", .{child}));
+        },
+        .error_union_type => {
+            const pair = p.storeOperands(idx);
+            if (pair.lhs != .anyerror_type) return;
+            const child = try s.typeSpelling(p.typeValue(pair.rhs));
+            return s.switchTarget(i, .error_union, try s.arena.print("anyerror!{s}", .{child}));
+        },
+        .ptr_type => {
+            const slice = p.data(idx).ptr_type.size == .slice;
+            if (!slice and block.else_case != null) return;
+            const ptr = try s.pointerReflection(p.data(idx).ptr_type);
+            const value = ptr.runtimeType() orelse return;
+            return s.switchTarget(i, if (slice) .slice else .address, try s.typeSpelling(value));
+        },
+        .decl_val, .extended => {
+            const local = try s.nominalLocal(ty) orelse return;
+            const t = local.nominal_type;
+            const owner = &t.file.program;
+            const target = switch_cases.Target.aggregate(owner.zir, t.index) orelse return;
+            target.check(block.else_case != null) catch |err| {
+                const node = block.switch_src_node_offset.toAbsolute(s.baseline);
+                const cond = (p.tree.fullSwitch(node) orelse return err).ast.condition;
+                const structure = target == .nonpacked_struct;
+                const decl = if (structure) owner.zir.getStructDecl(t.index).src_node else owner.zir.getUnionDecl(t.index).src_node;
+                try s.enumDiagnostic(cond, "{s}", .{if (structure) "switch on non-packed struct" else "switch on union with no attached enum"});
+                try s.addNote(&s.diagnostic.?, t.file, owner.tree.nodeToSpan(decl), if (structure) "struct declared here" else "consider 'union(enum)' here");
+                return err;
+            };
+            if (target == .tagged_union) {
+                // Give literal operands the same active-tag selection as a const binding.
+                const source = block.main_operand.toIndex().?;
+                if (p.tag(source) == .struct_init or p.tag(source) == .struct_init_empty) try s.bindLocal(block.main_operand);
+            }
+        },
+        else => {},
+    }
+}
+
 fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     const p = &s.file.program;
     const block = p.zir.getSwitchBlock(i);
     if (block.has_continue) return null;
     if (try s.platformSwitch(block)) |selected| return selected;
+    switch (block.main_operand) {
+        .null_value => try s.switchTarget(i, .null, "@TypeOf(null)"),
+        .undef => try s.switchTarget(i, .undefined, "@TypeOf(undefined)"),
+        .void_value => {
+            const node = block.switch_src_node_offset.toAbsolute(s.baseline);
+            return switch_cases.selectVoid(p.zir, i) catch |err| {
+                switch (err) {
+                    error.MissingSwitchCase => try s.enumDiagnostic(node, "switch must handle all possibilities", .{}),
+                    error.UnreachableElse => try s.unreachableElse(node, false),
+                    else => {},
+                }
+                return err;
+            };
+        },
+        else => {},
+    }
     if (literalType(p, block.main_operand)) |ty| {
         const selected = try s.selectType(i, ty);
         return selected;
     }
     const operand = block.main_operand.toIndex() orelse return null;
+    if (p.tag(i) == .switch_block) switch (p.tag(operand)) {
+        .as_node => try s.switchDestination(i, p.zir.extraData(Inst.As, p.data(operand).pl_node.payload_index).data.dest_type),
+        .struct_init, .struct_init_empty => try s.switchDestination(i, (try s.readStruct(p, operand)).ty),
+        .array_init => try s.switchDestination(i, (try aggregate.arrayInit(&p.zir, operand)).ty),
+        .enum_literal => try s.switchTarget(i, .enum_literal, "@EnumLiteral()"),
+        .float, .float128 => try s.switchTarget(i, .float, "comptime_float"),
+        .decl_val => if (block.else_case == null) {
+            const name = try p.declName(block.main_operand);
+            if (p.decls.getIndex(name)) |index| if (try s.caller.lookup(name) == .file) {
+                const decl = s.file.declaration(index);
+                if (p.tree.tokenTag(p.tree.nodeMainToken(decl.decl.src_node)) == .keyword_fn)
+                    try s.switchTarget(i, .function, try s.functionName(try s.sourcePrototype(decl)));
+                if (decl.decl.type_body) |body| try s.switchDestination(i, try p.result(body));
+            };
+        },
+        else => {},
+    };
     if (p.tag(i) == .switch_block and p.tag(operand) == .decl_val) {
         if (try s.nominalLocal(block.main_operand)) |local| return s.selectNominal(i, local.nominal_type);
     }
@@ -73654,7 +73776,12 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             if (ty.tag == null) return error.UnsupportedUnionTag;
             const tag = knownTag(local) orelse return null;
             const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty } };
-            break :blk .{ &ty.file.program, &ty.fields, tag.index, try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) };
+            const arm = switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) catch |err| {
+                // Use the tag's ordinary label diagnostics on a failed selection.
+                if (err == error.UnsupportedExpression and !switch_cases.hasCapture(block)) _ = try decodeLabels(labels, 0, .known_statement);
+                return err;
+            };
+            break :blk .{ &ty.file.program, &ty.fields, tag.index, arm };
         };
         if (selected.tag_capture) {
             const tag = knownTag(local) orelse return error.UnsupportedUnionTag;
@@ -73809,6 +73936,7 @@ fn typeArm(p: *const Program, i: Inst.Index, ty: Program.TypeValue) !switch_case
 }
 
 fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
+    try s.switchTarget(i, .type, "type");
     const zir = s.file.program.zir;
     const selected = typeArm(&s.file.program, i, ty) catch |err| switch (err) {
         error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, .{ .ref = primitiveKey(&s.file.program, ty) }),
@@ -74131,18 +74259,16 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
         switch (err) {
             error.InvalidSwitchUnderscore => try s.invalidSwitchUnderscore(node),
             error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
+            error.ReversedSwitchRange => {
+                const range = switch_cases.itemNode(p.tree, node, coverage.reversed.?) orelse return err;
+                try s.enumDiagnostic(range, "range start value is greater than the end value", .{});
+            },
             error.MissingSwitchCase => {
+                if (!@TypeOf(labels).named and labels.ty == null and !labels.boolean) try s.switchTarget(i, .comptime_int, "comptime_int");
                 try s.enumDiagnostic(node, "switch must handle all possibilities", .{});
                 if (@TypeOf(labels).named) try missingSwitchLabels(labels, node, coverage);
             },
-            error.UnreachableElse => {
-                const sw = p.tree.fullSwitch(node) orelse return err;
-                for (sw.ast.cases) |case| {
-                    if (p.tree.fullSwitchCase(case).?.ast.values.len != 0) continue;
-                    try s.enumDiagnostic(case, "unreachable else prong; all {s}cases already handled", .{if (p.zir.getSwitchBlock(i).has_under) "explicit " else ""});
-                    break;
-                }
-            },
+            error.UnreachableElse => try s.unreachableElse(node, p.zir.getSwitchBlock(i).has_under),
             else => {},
         }
         return err;
@@ -74255,6 +74381,12 @@ fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode
 }
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, input: Local) !struct { Operand, switch_cases.Switch } {
+    if (try s.sliceValueName(input)) |name| try s.switchTarget(i, .slice, name);
+    const dispatch = s.file.program.zir.getSwitchBlock(i);
+    if (input == .float or input == .float_literal or ((input == .pointer or input == .scalar_ptr) and dispatch.else_case == null)) {
+        if (try s.projectionOperand(dispatch.main_operand, input)) |ty|
+            try s.switchTarget(i, if (input == .float or input == .float_literal) .float else .address, try s.typeSpelling(ty));
+    }
     // Without captures a runtime union switch needs only the stored tag.
     const operand = if (input == .union_slot) blk: {
         const block = s.file.program.zir.getSwitchBlock(i);
