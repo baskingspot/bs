@@ -2037,8 +2037,10 @@ const Snapshot = struct {
                 // every reachable argument.
                 if (erased == null) erased = try s.frameProofs(scratch, .methods_only);
                 const frame = erased.?[i];
-                if (expanded.receiver_only and !frame.unknown and !frame.loan_escapes) continue;
-                if (frame.closed() and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(u.retention.lent_inputs).count() == 0) continue;
+                const loans_closed = !frame.unknown and !frame.loan_escapes;
+                if (expanded.scope == .receiver and loans_closed) continue;
+                const closed = if (expanded.scope == .records) loans_closed else frame.closed();
+                if (closed and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(u.retention.lent_inputs).count() == 0) continue;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             const name = s.units.keys()[i];

@@ -2220,7 +2220,7 @@ pub const Dependency = struct {
     recovered_inputs: call_borrow.Inputs,
     static_inputs: call_borrow.Inputs = .empty,
     record_arguments: enum { other, local, stack_slots },
-    expanded_borrow: ?struct { site: Location, receiver_only: bool } = null,
+    expanded_borrow: ?struct { site: Location, scope: LoanScope } = null,
     dispatch_loan: bool,
     copied_receiver: bool,
     factory_slot: ?u8 = null,
@@ -70977,6 +70977,8 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
     if (s.forwardedRecord(ty.child)) |r| ty.child = .{ .record = r.record };
 }
 
+const LoanScope = enum { frame, records, receiver };
+
 fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
     if (s.retention.check_loans == null) s.retention.check_loans = .{ .line = s.debugLine().?, .column = s.location.column };
     try s.retention.loan_roots.append(s.symbols, root);
@@ -74070,6 +74072,13 @@ const CallArguments = struct {
         return .none;
     }
 
+    fn lendRecordStorage(a: *const CallArguments, s: *Sema) !void {
+        for (a.records.items) |arg| {
+            const slot = arg.address_slot orelse arg.value_slot.?;
+            try s.lendStorage(.{ .storage = a.inputs[slot] });
+        }
+    }
+
     // Only whole owners can lend inline storage. Expanded calls can also
     // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
@@ -75663,7 +75672,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var checked_storage = false;
     var check = result_borrow.check;
     if (result_borrow.require_unused.count() != 0) guarded: {
-        var receiver_only = false;
+        var scope: LoanScope = .frame;
         const proof: call_borrow.Expansion = .{
             .values = s.values.items[body_start..],
             .first = body_start,
@@ -75707,9 +75716,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     // against the resolved calls, including on replay.
                     s.retention.lent_inputs = .full;
                     if (context == .records) {
-                        for (frame.records.items) |r| {
-                            try s.lendStorage(.{ .storage = frame.inputs[r.value_slot orelse r.address_slot.?] });
-                        }
+                        try frame.lendRecordStorage(s);
                     } else if (s.retention.check_frame == null) s.retention.check_frame = check.?;
                     check = null;
                     break :guarded;
@@ -75727,13 +75734,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (arg.local) break false;
                 } else true;
                 if (scalar or !checked_storage) s.retention.lent_inputs = .full;
+                // With no separate byte arguments, the records cover every
+                // local loan. A scalar result cannot return a borrowed record.
+                if (scalar and !frame.local.data) {
+                    try frame.lendRecordStorage(s);
+                    scope = .records;
+                    break :loan;
+                }
             } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig)) {
                 s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
                 // Keep the full resolved-frame check. For the additional
                 // erased-call proof only the receiver lends local storage.
                 try s.lendStorage(.{ .storage = frame.inputs[0] });
-                receiver_only = true;
+                scope = .receiver;
                 s.retention.lent_inputs = .full;
             } else if (sig.result == .error_slice and frame.layout.count == 2 and frame.records.items.len == 1 and
                 frame.records.items[0].value_slot == 0 and !frame.records.items[0].local and
@@ -75756,7 +75770,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const prior = binding.dependency.expanded_borrow;
             binding.dependency.expanded_borrow = .{
                 .site = result_borrow.check.?,
-                .receiver_only = receiver_only and (prior == null or prior.?.receiver_only),
+                .scope = if (prior == null or prior.?.scope == scope) scope else .frame,
             };
         }
     } else if (check) |site| guarded: {
@@ -79107,10 +79121,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (can_lend and sig.result == .error_record and frame.lendsInlineStorage(s, &sig, .direct)) {
         // Only the records supplied to this constructor can lend their
         // inline arrays. An unrelated local can escape in the same frame.
-        for (frame.records.items) |arg| {
-            const slot = arg.address_slot orelse arg.value_slot.?;
-            try s.lendStorage(.{ .storage = frame.inputs[slot] });
-        }
+        try frame.lendRecordStorage(s);
         result_borrow.local = false;
     }
     var folded_projection = false;
