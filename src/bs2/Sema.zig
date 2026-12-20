@@ -70603,10 +70603,10 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                     try s.lendStorage(.{ .descriptor = r.ptr });
                     continue;
                 }
-                // A direct call can track the address itself when no writer
-                // binding or nested borrow must cross the expansion.
+                // A direct call borrows the address, not a copy of the
+                // record. The frame check follows its links after all stores.
                 if (use == .argument and r.borrow != .none and r.local_projection and r.writer == null and
-                    r.context_owner == null and r.ty.scalarFields())
+                    r.context_owner == null and try s.tupleRecordAllowed(r.ty, true))
                 {
                     try s.lendStorage(.{ .storage = r.ptr });
                     continue;
@@ -70679,7 +70679,7 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
             if (!direct) return false;
             if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;
         },
-        .array => |a| if (!direct or a.elem != .scalar) return false,
+        .array => |a| if (!direct or (a.elem != .scalar and a.elem != .optional_record_address)) return false,
         .slice => |view| if (view.elem != .scalar) return false,
         .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
         .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,

@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an immediate tuple borrows an optional capture with recursive record links" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime Key: type) type {
+        \\    return struct {
+        \\        const Item = struct { key: Key, parent: ?*Item, links: [2]?*Item };
+        \\        fn pick(item: *Item, present: bool) ?*Item {
+        \\            if (present) return item;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\const B = Box(u8);
+        \\const ItemType = B.Item;
+        \\inline fn compare(a: anytype, b: anytype) u8 {
+        \\    if (a) |left| {
+        \\        if (b != null) return 0;
+        \\        return consume(.{left});
+        \\    } else if (b) |right| return consume(.{right});
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [2]ItemType = undefined;
+        \\    items[0].key = 12;
+        \\    items[1].key = 30;
+        \\    const empty = B.pick(&items[0], false);
+        \\    return compare(B.pick(&items[0], true), empty) + compare(empty, B.pick(&items[1], true));
+        \\}
+        \\fn consume(args: anytype) u8 {
+    ;
+    try tests.checkSource(&s, head ++ "return args[0].key; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
+}
+
 test "generic peers forward optional factory pointers, pointers and null" {
     var s = Session.init(gpa);
     defer s.deinit();
