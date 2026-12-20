@@ -17460,33 +17460,30 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         // copied into a local, just as for a direct method call.
         if (bound.factory == null and bound.field == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
-            switch (owner.tag(result)) {
-                .field_call => {},
-                .call, .block, .block_inline, .switch_block, .field_ptr_load => {
-                    var reached: std.ArrayList(Files.Namespace) = .empty;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const value: Local = switch (owner.tag(result)) {
+                .field_call => try s.fileTypeCall(bound.file.declaration(bound.index orelse break :probe), result) orelse break :probe,
+                .call, .block, .block_inline, .switch_block, .field_ptr_load => blk: {
                     const selected = s.files.selectedBody(s.arena, owner, body, &reached) catch |err| switch (err) {
                         error.OutOfMemory, error.MissingFile => return err,
                         else => break :probe,
                     };
-                    const alias = s.files.factoryAliasTarget(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
+                    const scope: ?names.Container = if (bound.owner) |container| .{ .owner = container, .scope = .file } else null;
+                    const alias = s.files.factoryAliasTarget(s.arena, bound.file, scope, selected, &reached) catch |err| switch (err) {
                         error.OutOfMemory, error.MissingFile => return err,
                         else => break :probe,
                     } orelse break :probe;
-                    if (try s.resolvedFactoryScope(alias, &reached)) |factory| {
-                        try owner.checkDecl(bound.decl);
-                        try s.visit(walk.reached.items);
-                        try s.visit(reached.items);
-                        return .{ .factory = factory };
-                    }
-                    // A wrapper can forward arguments instead of returning a struct directly.
-                    if (owner.tag(result) != .call) break :probe;
+                    if (try s.resolvedFactoryScope(alias, &reached)) |factory| break :blk .{ .factory = factory };
+                    // Guards and forwarded calls need the defining initializer's scope.
+                    const call = alias.unresolved;
+                    const index = if (owner.tag(result) == .call) bound.index else call.index;
+                    break :blk try s.fileTypeCall(call.file.declaration(index orelse break :probe), call.inst) orelse break :probe;
                 },
                 else => break :probe,
-            }
-            const index = bound.index orelse break :probe;
+            };
             try owner.checkDecl(bound.decl);
-            const value = try s.fileTypeCall(bound.file.declaration(index), result) orelse break :probe;
             try s.visit(walk.reached.items);
+            try s.visit(reached.items);
             return value;
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
@@ -23355,7 +23352,7 @@ pub const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = SetWalk.path(p, body[0 .. body.len - 1], try p.result(body), &fields) catch return null;
         if (path.start != .decl or path.fields.len != 1) return null;
-        const factory = try s.files.factoryAtPath(s.arena, alias.file, .decl(path.start.decl), &walk.reached) orelse return null;
+        const factory = try s.files.factoryAtPath(s.arena, alias.file, null, .decl(path.start.decl), &walk.reached) orelse return null;
         const scope = try s.resolvedFactoryScope(factory, &walk.reached) orelse return null;
         const file = scope.factory_file.?;
         const member = try factoryMemberDecl(alias.file, file, scope.factory.?, path.fields[0]);
@@ -41983,7 +41980,7 @@ fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const decl = p.decls.get(try p.declName(ref)) orelse return null;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
-    const alias = try s.files.factoryAliasTarget(s.arena, s.file, decl.value_body orelse return null, &reached) orelse return null;
+    const alias = try s.files.factoryAliasTarget(s.arena, s.file, null, decl.value_body orelse return null, &reached) orelse return null;
     const scope = try s.resolvedFactoryScope(alias, &reached) orelse return null;
     try p.checkDecl(decl);
     try s.visit(reached.items);
@@ -42939,7 +42936,7 @@ fn fileFactoryRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const bound = if (s.file.program.tag(ref.toIndex().?) == .field_ptr_load) blk: {
         const path = try s.importPath(ref) orelse return null;
-        const alias = try s.files.factoryAtPath(s.arena, s.file, path, &reached) orelse return null;
+        const alias = try s.files.factoryAtPath(s.arena, s.file, null, path, &reached) orelse return null;
         if (alias != .bound) return null;
         break :blk alias.bound;
     } else blk: {

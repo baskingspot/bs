@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a namespace reexports a guarded root type call through its own import" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const grid =
+        \\fn Box(comptime rows: u7, comptime cols: u9) type {
+        \\    comptime if (rows == 0) @compileError("empty");
+        \\    return struct { pub const width = cols + rows; };
+        \\}
+        \\pub const Grid = Box(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Ns = struct {
+        \\    const variants = @import("lib.zig");
+        \\    pub const Item = variants.Grid;
+        \\};
+        \\export fn start() u16 { const T = Ns.Item; return T.width; }
+        },
+        .{ .path = "lib.zig", .bytes = grid ++ "1, 128);" },
+    };
+    try tests.checkFiles(&s, &files, "start", 129);
+    files[1].bytes = grid ++ "128, 128);";
+    try testing.expectError(error.ArgumentOutOfRange, s.compileFiles(&files, "start"));
+}
+
 test "a returned array type retains its row and length across files and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
