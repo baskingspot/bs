@@ -341,6 +341,13 @@ const Address = struct {
     numeric_field: bool = false,
     fragment_only: bool = false,
 
+    // After the first load, any second load and all deeper loads
+    // together denote exactly the descendants of that first pointer.
+    fn destinationPath(p: Address) Offset {
+        if (p.first != .direct and (p.via == .any or p.via == .deeper)) return .deep;
+        return p.via;
+    }
+
     inline fn eql(p: Address, q: Address) bool {
         return p.base == q.base and p.via == q.via and p.offset == q.offset and p.first == q.first and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
     }
@@ -732,14 +739,14 @@ const Scan = struct {
         // Two writes of the same value into distinct fields must not
         // turn into a write to every field of the caller's record.
         // Use the high bits of both products: field offsets are often aligned.
-        const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.via);
+        const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.destinationPath());
         const src = e.from.base ^ @backingInt(e.from.via);
         const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77;
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
-                old.to.via == e.to.via and old.from.via == e.from.via and
+                old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
                 (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
                 (old.from.first == .direct) == (e.from.first == .direct) and
@@ -773,6 +780,10 @@ const Scan = struct {
             }
             if (old.from.numeric_field and !e.from.numeric_field) {
                 old.from.numeric_field = false;
+                s.changed = true;
+            }
+            if (old.to.via != to.via and old.to.via != .deep) {
+                old.to.via = .deep;
                 s.changed = true;
             }
             s.widenOffset(&old.to.first, to.first);

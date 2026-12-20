@@ -793,6 +793,44 @@ test "an indexed pointer in a copied array escapes only from the selected field"
     }
 }
 
+test "large copies through a pointer and its descendants retain both destinations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = 256 * 8;
+    // Two copies of every word plus the return used to exhaust the summary.
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 32768 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 1, .dst = 3, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 1, .dst = 4, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+    }, &.{}, 7);
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = bytes, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1, 2 }) |external| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            buffer,
+            buffer,
+            buffer,
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32776, .alignment = 8 } } },
+            buffer,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 32768, .value = if (external == 1) 0 else 1 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = if (external == 2) 0 else 2 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = bytes - 8, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 5, 3 }, 10);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(actual[0].closed());
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(external == 0, actual[1].closed());
+    }
+}
+
 test "a helper copies the caller's pointer only into the corresponding field" {
     for ([_]u32{ 880, 880, 7, std.math.maxInt(u32) }, [_]u32{ 16, 0, 0, 0 }) |bytes, load| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
