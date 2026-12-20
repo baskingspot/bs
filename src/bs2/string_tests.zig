@@ -7,6 +7,22 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline slice of splatted rows retains its bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn rows(comptime count: usize, comptime text: []const u8) []const u8 {
+        \\    const data: [count][text.len]u8 = @splat(text[0..text.len].*);
+        \\    return @ptrCast(&data);
+        \\}
+        \\export fn start() usize {
+        \\    const a = rows(3, "ab");
+        \\    const b = rows(2, "!xyz?"[1..4]) ++ "!";
+        \\    return a.len + a[5] + b[3] + b[6];
+        \\}
+    , "start", 6 + 'b' + 'x' + '!');
+}
+
 test "imported concatenation follows both string declarations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

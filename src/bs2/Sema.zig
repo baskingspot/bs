@@ -10176,7 +10176,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
             }
-            if (try s.immutableArrayCast(cast)) |array| {
+            var temporary: ?Inst.Ref = null;
+            defer if (temporary) |source| assert(s.locals.swapRemove(source));
+            if (try s.immutableArrayCast(cast, &temporary)) |array| {
                 try s.locals.put(s.arena, ref, array);
                 continue;
             }
@@ -69744,7 +69746,17 @@ fn sliceResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     const slice = call.ty.slicePayload().?;
     const ptr = if (call.ty == .error_slice) try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } }) else call.value;
     if (slice.passing.isMany()) return .{ .slice_ptr = .{ .elem = slice.elem, .ptr = ptr, .writable = slice.passing.isMutableMany(), .is_c = slice.passing.isC(), .allow_zero = slice.passing.allowZero(), .sentinel = slice.sentinel(), .alignment = slice.alignment, .local_storage = call.borrows_local } };
-    const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = if (call.ty == .error_slice) 8 else 0 } } });
+    const len = len: {
+        // A straight-line expansion just stored the length. Keep its SSA
+        // value so a static slice remains usable by concatenation.
+        const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
+        if (call.ty == .slice and s.values.items.len > start) {
+            const last = s.values.getLast();
+            if (last.kind == .store and last.width == .qword and last.kind.store.ptr == call.result_ptr.? and last.kind.store.offset == 0)
+                break :len last.kind.store.value;
+        }
+        break :len try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = if (call.ty == .error_slice) 8 else 0 } } });
+    };
     if (slice.is_volatile) return PointerPeer.volatileView(ptr, slice.elem, null, len, .{
         .is_const = !slice.passing.isMutableSlice(),
         .is_volatile = true,
@@ -80483,7 +80495,7 @@ fn isAddress(p: *const Program, i: Inst.Index) bool {
 
 // Preserve immutable storage through array coercion. Dropping a sentinel
 // changes the type, but does not require a runtime copy of the bytes.
-fn immutableArrayCast(s: *Sema, cast: Inst.As) !?Local {
+fn immutableArrayCast(s: *Sema, cast: Inst.As, temporary: *?Inst.Ref) !?Local {
     const p = &s.file.program;
     const op = cast.operand.toIndex() orelse return null;
     if (s.locals.contains(cast.operand)) return null;
@@ -80501,7 +80513,19 @@ fn immutableArrayCast(s: *Sema, cast: Inst.As) !?Local {
     const lane = p.splatOperand(p.storeOperands(op).rhs);
     const i = lane.toIndex() orelse return null;
     if (p.tag(i) != .deref or s.locals.contains(lane)) return null;
-    const value = s.locals.get(p.data(i).un_node.operand) orelse return null;
+    const source = p.data(i).un_node.operand;
+    const value = s.locals.get(source) orelse blk: {
+        const sub = source.toIndex() orelse return null;
+        switch (p.tag(sub)) {
+            .slice_start, .slice_end, .slice_length, .slice_sentinel => {},
+            else => return null,
+        }
+        // The runtime splat must reuse this view if its bytes aren't static.
+        const view = try s.lowerSubscript(sub, 0);
+        try s.locals.put(s.arena, source, view);
+        temporary.* = source;
+        break :blk view;
+    };
     if (value != .sequence or !value.sequence.array_ptr or !value.sequence.elem.same(.byte)) return null;
     const ty = try p.typeOperand(cast.dest_type);
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
