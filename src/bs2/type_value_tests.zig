@@ -3604,6 +3604,23 @@ test "reflected callback names preserve opaque pointers, slices, named enums and
     , "start", 42);
 }
 
+test "callback reflection preserves optional pointers and nested callbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ops = struct { call: *const fn (?*anyopaque, ?*const u16, *const fn (u8) bool) void };
+        \\fn check(ops: Ops) u8 {
+        \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const params = @typeInfo(ptr.child).@"fn".param_types;
+        \\    if (params[0].? != ?*anyopaque) return 1;
+        \\    if (params[1].? != ?*const u16) return 2;
+        \\    if (params[2].? != *const fn (u8) bool) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -89681,9 +89681,13 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
     const resolved = try s.callbackParams(sig);
     const params = try s.arena.alloc(FunctionType.Param, sig.count);
     for (params, 0..) |*param, index| {
-        if (!sig.runtime(index) or sig.callbacks.isSet(index)) return error.UnsupportedSignature;
+        if (!sig.runtime(index)) return error.UnsupportedSignature;
         const slot = try s.arena.create(Local);
         param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = false };
+        if (sig.callbacks.isSet(index)) {
+            slot.* = .{ .function_pointer_type = .{ .callback = sig.aggregate_info[index].callback } };
+            continue;
+        }
         if (sig.named_params.isSet(index)) {
             const e = resolved.enums[index] orelse return error.UnsupportedSignature;
             // Optional enums share the same declaration but not the parameter type.
@@ -89692,11 +89696,13 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
             continue;
         }
         const arg = sig.parameter(index);
-        if (arg.passing.isSingle() and (arg.elem == .scalar or arg.elem == .incomplete) and !sig.optional_pointers.isSet(index)) {
+        if (sig.optional_pointers.isSet(index)) {
+            slot.* = try optionalPointerShape(arg.singleType()) orelse return error.UnsupportedSignature;
+        } else if (arg.passing.isSingle() and (arg.elem == .scalar or arg.elem == .incomplete)) {
             var ptr = Program.Result.Single.init(arg.elem, arg.passing);
             ptr.alignment = arg.alignment;
             slot.* = .{ .type_value = ptr.typeValue() };
-        } else if (arg.passing.isSlice() and arg.elem == .scalar and arg.elem.scalar == .integer and arg.sentinel_bits == null and !sig.optional_pointers.isSet(index)) {
+        } else if (arg.passing.isSlice() and arg.elem == .scalar and arg.elem.scalar == .integer and arg.sentinel_bits == null) {
             slot.* = try (PointerPeer{ .elem = arg.elem, .facts = viewFacts(arg.sequenceType(), null) }).typeValue();
         } else slot.* = .{ .type_value = try scalarTypeValue(try sig.callbackScalarParameter(index)) };
     }
