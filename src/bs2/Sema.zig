@@ -2637,6 +2637,7 @@ namespaces: std.ArrayList(namespace.Namespace),
 export_aliases: std.array_hash_map.String(Files.Decl),
 laying_out: std.ArrayList(Inst.Index),
 packed_statics: std.StringHashMapUnmanaged(*PackedInitialization),
+has_packed_views: bool = false,
 files: *Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
@@ -19935,7 +19936,7 @@ pub const NamedParams = struct {
             try s.includeSequence(frame, arg, value.sequence);
             // The caller tracks the loan on the call result. In the expanded
             // body this pointer is a parameter, not storage owned by the body.
-            if (InlineArrayType.deferred(s, value) != null) {
+            if (InlineArrayType.deferred(s, value) != null or value.sequence.elem == .packed_record) {
                 var input = value;
                 input.sequence.local_storage = false;
                 return params.inlineLocal(index, input);
@@ -29880,7 +29881,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) {
                 const ty = p.data(dest).ptr_type;
                 if (ty.size == .one) if (try s.packedTarget(cast.operand, depth)) |ptr| {
-                    return .{ .packed_ptr = try ptr.coerce(types, ty, depth) };
+                    return ptr.coerce(types, ty, cast.operand, depth);
                 };
                 if (ty.size == .one and ty.flags.is_mutable and !ty.flags.is_volatile and !ty.flags.is_allowzero and !ty.flags.has_bit_range) {
                     const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
@@ -42679,13 +42680,20 @@ const PackedPointer = struct {
         return result;
     }
 
-    fn coerce(self: PackedPointer, q: LayoutQuery, ty: @FieldType(Inst.Data, "ptr_type"), depth: u32) !PackedPointer {
+    fn coerce(self: PackedPointer, q: LayoutQuery, ty: @FieldType(Inst.Data, "ptr_type"), operand: Inst.Ref, depth: u32) !Local {
         const flags = ty.flags;
         if (flags.is_mutable and !self.writable) return error.TypeMismatch;
         if (flags.is_allowzero or flags.is_volatile or flags.has_addrspace or flags.has_sentinel) return error.UnsupportedSignature;
         const zir = &q.file.program.zir;
         const extra = zir.extraData(Inst.PtrType, ty.payload_index);
-        const child = extra.data.elem_type;
+        var child = extra.data.elem_type;
+        const array = child.toIndex() != null and q.file.program.tag(child.toIndex().?) == .array_type;
+        if (array) {
+            if (self.slot.ty != .record or self.slot.in_host or self.is_volatile) return error.TypeMismatch;
+            const a = try q.file.program.arrayType(child);
+            if (try q.length(a.len, depth + 1) != 1) return error.TypeMismatch;
+            child = a.elem_type;
+        }
         const host = q.integerShape(self.carrier.bits()).layout;
         if (flags.has_bit_range != self.slot.in_host) return error.TypeMismatch;
         if (flags.has_bit_range) {
@@ -42704,7 +42712,19 @@ const PackedPointer = struct {
         result.alignment = if (flags.has_align) try q.sema.explicitAlignment(zir.refSlice(extra.end, 1)[0]) else null;
         const natural: std.mem.Alignment = .fromByteUnits(host.alignment);
         if ((result.alignment orelse natural).compare(.gt, self.alignment orelse natural)) return error.TypeMismatch;
-        return result;
+        if (!array) return .{ .packed_ptr = result };
+        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
+        if (self.initialization != null) q.sema.has_packed_views = true;
+        return .{ .sequence = .{
+            .elem = try params.packedStorage(self.slot.ty.record),
+            .ptr = self.ptr,
+            .len = try q.sema.coerce(.{ .literal = 1 }, usize_type),
+            .array = false,
+            .array_ptr = true,
+            .writer = if (result.writable) q.sema.pointerBase(operand) else .none,
+            .alignment = result.alignment,
+            .local_storage = !self.borrowed,
+        } };
     }
 
     fn load(self: PackedPointer, s: *Sema) !Local {
@@ -58509,8 +58529,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.storeElement(store, .{ .scalar_ptr = dest });
         }
         if (!addr.integer.writable) return error.UnsupportedBody;
-        if (!addr.integer.ty.isWordPair() and store.rhs == .undef) return s.poisonElement(addr.integer.ptr, .{ .scalar = .{ .integer = addr.integer.ty } });
-        return s.storeElement(store, .{ .pointer = addr.integer });
+        if (!addr.integer.ty.isWordPair() and store.rhs == .undef) {
+            try s.poisonElement(addr.integer.ptr, .{ .scalar = .{ .integer = addr.integer.ty } });
+        } else try s.storeElement(store, .{ .pointer = addr.integer });
+        if (s.has_packed_views and addr.integer.ty == byte) s.markPackedByte(addr.integer.ptr, store.rhs != .undef);
+        return;
     }
     if (s.pointerLocal(store.lhs)) |local| if (local == .type_slot) return s.storeWord(local.type_slot, usize_type, 0, try s.typeIdentity(try s.infer(store.rhs, 0, null)));
     if (s.pointerLocal(store.lhs)) |local| if (local == .descriptor) {
@@ -58598,6 +58621,42 @@ fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
     if (dest == .vector_storage) return s.assignVector(dest.vector_storage, store.rhs, 0);
     if (dest == .scalar_ptr) return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
     try s.storeThrough(dest.pointer, store.rhs, 0);
+}
+
+fn markPackedByte(s: *Sema, ptr: ir.Ref, defined: bool) void {
+    if (s.query_depth != 0) return;
+    const values = s.values.items;
+    var address = ptr;
+    var index: u64 = 0;
+    if (values[ptr].kind == .binary) {
+        const bin = values[ptr].kind.binary;
+        if (bin.op != .add or values[bin.rhs].kind != .constant) return;
+        address = bin.lhs;
+        index = values[bin.rhs].kind.constant;
+    }
+    // A mutable slice reloads the descriptor. Only forward the address
+    // across the adjacent length store in the same basic block.
+    if (values[address].kind == .load) {
+        const load = values[address].kind.load;
+        const start = if (s.blocks.items.len == 0) 0 else s.blocks.items[s.blocks.items.len - 1].end;
+        if (address < start + 2 or load.offset != 0 or load.is_volatile or values[load.ptr].kind != .alloc) return;
+        for (values[address - 2 .. address], 0..) |v, i| {
+            if (v.width != .qword or v.kind != .store or v.kind.store.is_volatile or v.kind.store.ptr != load.ptr or v.kind.store.offset != 8 * i) return;
+        }
+        address = values[address - 2].kind.store.value;
+    }
+    const base = (ir.baseAddress(values, address) catch return) orelse return;
+    const byte_offset = base.offset +| index;
+    for (s.locals.values()) |local| {
+        if (local != .packed_ptr or local.packed_ptr.ptr != base.base) continue;
+        const state = local.packed_ptr.initialization orelse continue;
+        const bits = local.packed_ptr.carrier.bits();
+        if (byte_offset >= @divCeil(@as(usize, bits), 8)) return;
+        const offset: u16 = @intCast(byte_offset * 8);
+        const count = @min(8, bits - offset);
+        if (defined) state.write(offset, count, s.blocks.items.len, false) else state.forget(offset, count);
+        return;
+    }
 }
 
 const RecordState = struct {
@@ -70231,6 +70290,7 @@ const InlineArrayType = struct {
         if (!value.arrayValue() and !value.sequence.array_ptr) return false;
         return switch (value.sequence.elem) {
             .optional_record_address => true,
+            .packed_record => value.sequence.array_ptr,
             .record, .vector => value.arrayValue(),
             .union_storage => |u| if (u.tagged) |t| value.sequence.writer == .none and !t.captured and t.factory == null else false,
             .row => |row| row.rows == null,
@@ -70504,6 +70564,13 @@ const PointerPeer = struct {
     }
 
     fn typeValue(peer: PointerPeer) !Local {
+        if (peer.elem == .packed_record and peer.facts.len != null and !peer.facts.optional and peer.facts.sentinel == null and peer.facts.size() == .one)
+            return .{ .inline_array_type = .{ .elem = peer.elem, .len = peer.facts.len, .attrs = .{
+                .is_const = !peer.facts.writable,
+                .is_volatile = peer.facts.is_volatile,
+                .allow_zero = peer.facts.allow_zero,
+                .alignment = peer.facts.alignment,
+            } } };
         const child: Program.TypeValue = if (peer.elem == .extended and peer.facts.len == null) .{ .ref = peer.elem.extended } else if (peer.elem == .address) blk: {
             const addr = peer.elem.address;
             if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
@@ -88056,6 +88123,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return switch (a.elem) {
                 .scalar => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
                 .vector => |v| .{ .type_value = .{ .vector = v } },
+                .packed_record => |r| .{ .nominal_type = .{ .file = r.decl.file, .index = r.decl.inst } },
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
                 .union_storage => |u| try s.taggedTypeBinding(s.files.by_path.get(u.tagged.?.file).?, u.tagged.?.inst),
                 .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },

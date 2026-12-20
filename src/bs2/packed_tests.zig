@@ -71,6 +71,45 @@ test "nested factory member integer keeps both words through a field cast" {
     , "start", 42);
 }
 
+test "a packed record lends its single element array to a byte slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = packed struct { lo: u4, hi: u4 };
+        \\fn read() u8 {
+        \\    var x: Pair = undefined;
+        \\    const a = @as(*[1]Pair, &x)[0..1];
+        \\    const b: []u8 = @ptrCast(a);
+        \\    b[0] = 0x24;
+        \\    return @as(u8, x.lo) * 10 + x.hi;
+        \\}
+        \\export fn start() u8 { if (comptime read() != 42) return 1; return read(); }
+    , "start", 42);
+}
+
+test "a packed byte view initializes only the byte stored and cannot escape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = packed struct { lo: u8, hi: u8 };
+        \\fn bytes(a: anytype) []u8 {
+        \\    const A = @typeInfo(@TypeOf(a)).pointer.child;
+        \\    const T = @typeInfo(A).array.child;
+        \\    const p: [*]u8 = @ptrCast(a);
+        \\    return p[0..a.len * @sizeOf(T)];
+        \\}
+    ;
+    const body =
+        \\    var x: Pair = undefined;
+        \\    var b = bytes(@as(*[1]Pair, &x));
+        \\    b[1] = 42;
+    ;
+    const prefix = head ++ "export fn start() u8 {" ++ body;
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return x.lo; }", "start"));
+    try tests.checkSource(&s, prefix ++ "return x.hi; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn escape() []u8 {" ++ body ++ "return b; } export fn start() u8 { return escape()[1]; }", "start"));
+}
+
 test "a noinline generic returns a local packed type across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
