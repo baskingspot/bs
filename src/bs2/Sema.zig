@@ -16241,8 +16241,11 @@ const NamedParams = struct {
         return closedSet(value.error_set);
     }
 
-    pub fn namedCallback(params: *NamedParams, ref: Inst.Ref) !?*const Program.Signature {
+    pub fn namedCallback(params: *NamedParams, steps: []const Inst.Index, ty: Inst.Ref) !?*const Program.Signature {
         const p = &params.file.program;
+        const ptr = (pointer.decode(&p.zir, ty) catch null) orelse return null;
+        if (ptr.passing != .read_only) return null;
+        const ref = ptr.elem;
         if (p.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -16265,6 +16268,8 @@ const NamedParams = struct {
             .factory = null,
         } else null };
         const sig = try file.program.functionCallback(body[0], &nested, s.symbols, bound.owner) orelse return null;
+        const tail = try names.setPrefix(&p.zir, steps, ref);
+        if (tail.len != 2 or tail[0].toRef() != ty) return error.UnsupportedSignature;
         if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
         return sig;
     }
@@ -26616,7 +26621,8 @@ fn fieldSignature(s: *Sema, record: *const Program.Record, cb: Program.Record.Ca
 fn deferredSignature(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !*const Program.Signature {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &reached };
-    const sig = try file.program.resolveCallback(body[0], body, &params, s.arena, owner) orelse return error.UnsupportedSignature;
+    const sig = try file.program.resolveCallback(body[0], body, &params, s.arena, owner) orelse
+        try params.namedCallback(body, try file.program.result(body)) orelse return error.UnsupportedSignature;
     if (reached.items.len != 0) try s.visit(reached.items);
     return sig;
 }
@@ -45569,7 +45575,9 @@ const PointerLayout = struct {
             } else {
                 // The pointer has a fixed layout even when its prototype
                 // depends on other files. Resolve it only on field access.
-                if (f.type_body.len == 3 and p.tag(first) == .block_inline and f.type_body[1].toRef() == f.ty) {
+                if (try p.namedCallbackField(f.*)) {
+                    field.value = .{ .callback = .{ .deferred = f.type_body } };
+                } else if (f.type_body.len == 3 and p.tag(first) == .block_inline and f.type_body[1].toRef() == f.ty) {
                     if (try pointer.decode(&p.zir, f.ty)) |ptr| {
                         if (ptr.passing == .read_only and ptr.elem == first.toRef()) field.value = .{ .callback = .{ .deferred = f.type_body } };
                     }

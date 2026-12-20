@@ -1809,6 +1809,36 @@ test "returned local callback resolves an enclosing enum's merged error set" {
     , "start", 42);
 }
 
+test "a pointer receiver calls a qualified callback field with a fallible slice result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum {
+        \\    echo,
+        \\    const Err = error{Empty};
+        \\    const Op = fn ([:0]const u8) Err![:0]const u8;
+        \\};
+        \\const Context = struct {
+        \\    bias: u8,
+        \\    op: *const Mode.Op,
+        \\    fn apply(self: *Context, s: [:0]const u8) !u8 {
+        \\        const bytes = try self.op(s);
+        \\        return bytes[0] + self.bias;
+        \\    }
+        \\};
+        \\fn echo(s: [:0]const u8) Mode.Err![:0]const u8 {
+        \\    if (s.len == 0) return error.Empty;
+        \\    return s;
+        \\}
+        \\export fn start() u8 {
+        \\    var ctx = Context{ .bias = 9, .op = echo };
+        \\    return ctx.apply(
+    ;
+    const tail = ") catch |err| return if (err == error.Empty) 7 else 1; }";
+    try tests.checkSource(&s, source ++ "\"!\"" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "\"\"" ++ tail, "start", 7);
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -646,6 +646,25 @@ fn fieldRecordChild(p: *const Program, container: Inst.Index, child: Inst.Index,
     return p.capturedRecord(container, child.toRef(), parent);
 }
 
+// A file-local prototype fixes the field kind without resolving its parameter
+// types. Keep the full path for the same checked lookup as a parameter on use.
+pub fn namedCallbackField(p: *const Program, f: aggregate.Field) !bool {
+    if (f.type_body.len < 4 or f.default_body != null or f.fixed) return false;
+    const ptr = (pointer.decode(&p.zir, f.ty) catch return false) orelse return false;
+    if (ptr.passing != .read_only or p.tag(ptr.elem.toIndex() orelse return false) != .field_ptr_load) return false;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&p.zir, ptr.elem, null, &fields) catch return false;
+    if (path.start != .decl) return false;
+    var decl = p.decls.get(path.start.decl) orelse return false;
+    for (path.fields) |name| {
+        const owner = namespace.container(&p.zir, decl) orelse return false;
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) orelse return false;
+        decl = p.zir.getDeclaration(member);
+    }
+    const body = decl.value_body orelse return false;
+    return decl.kind == .@"const" and decl.type_body == null and body.len == 2 and p.isPrototype(try p.result(body));
+}
+
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) anyerror!Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (parent) |scope| if (f.default_body != null and f.type_body.len == 3 and f.ty == f.type_body[1].toRef()) {
@@ -670,6 +689,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         if (slice.passing != .slice or slice.elem != .u8_type) return error.UnsupportedSignature;
         return .{ .indirect_optional = .{ .slice = .{ .child = .{ .integer = ir.Width.byte.integer() }, .writable = false, .optional = false } } };
     }
+    if (try p.namedCallbackField(f)) return .{ .callback = .{ .deferred = f.type_body } };
     const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline)
         try p.functionCallback(f.type_body[0], null, p.local_records.arena, container) orelse return error.UnsupportedSignature
     else
@@ -9847,12 +9867,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse blk: {
             if (context == null and param_body.len == 2) break :blk try p.callbackAlias(ref);
             if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
-            const ptr = (pointer.decode(&p.zir, ref) catch null) orelse break :blk null;
-            if (ptr.passing != .read_only) break :blk null;
-            const callback = try resolver.namedCallback(ptr.elem) orelse break :blk null;
-            const tail = try names.setPrefix(&p.zir, param_body, ptr.elem);
-            if (tail.len != 2 or tail[0].toRef() != ref) return error.UnsupportedSignature;
-            break :blk callback;
+            break :blk try resolver.namedCallback(param_body, ref);
         }) |callback| {
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
