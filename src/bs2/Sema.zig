@@ -25841,7 +25841,7 @@ fn wideInput(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Local {
                 return s.wideBitCast(i, ty, depth);
             break :blk null;
         },
-        .truncate, .int_cast, .block => .{ .integer = ty },
+        .truncate, .int_cast, .int_from_float, .block => .{ .integer = ty },
         else => null,
     } else null;
     return s.infer(ref, depth, expected);
@@ -31678,6 +31678,7 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
             return std.mem.cutSuffix(u8, @tagName(ref), "_type").?;
         },
         .small, .layout_int => |int| return s.arena.print("{c}{d}", .{ @as(u8, if (int.signedness() == .signed) 'i' else 'u'), int.bits() }),
+        .optional_wide => |wide| return s.arena.print("?{s}", .{try s.typeSpelling(wide.child())}),
         .optional => |payload| return s.arena.print("?{s}", .{switch (payload) {
             .never => "noreturn",
             .void_value => "void",
@@ -68905,7 +68906,6 @@ fn peerFailure(s: *Sema, i: Inst.Index) !void {
 
 fn peerSpelling(s: *Sema, ty: Program.TypeValue) ![]const u8 {
     const scratch = s.evaluation.scratch;
-    if (ty == .optional_wide and ty.optional_wide == .vector) return scratch.print("?{s}", .{try s.typeSpelling(.{ .vector = ty.optional_wide.vector })});
     if (ty == .array_pointer) {
         const a = ty.array_pointer;
         const sentinel = if (a.sentinel) |bits| try scratch.print(":{d}", .{bits}) else "";

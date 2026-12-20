@@ -32,6 +32,23 @@ test "static float arrays evaluate generic calls in element order" {
     try tests.checkSource(&s, source ++ "\nfn last() f64 { return 17; }", "start", 17);
 }
 
+test "intFromFloat gets the wide integer type from an optional return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn convert(comptime T: type, value: f64) ?T {
+        \\    if (value == 0) return null;
+        \\    return @intFromFloat(value);
+        \\}
+        \\export fn start() u8 {
+        \\    if (convert(u65, 0) != null) return 1;
+        \\    if (convert(u65, 0x1p64).? != 1 << 64) return 2;
+        \\    if (convert(i66, -0x1p64).? != -(1 << 64)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "floating compound assignment loads the selected record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

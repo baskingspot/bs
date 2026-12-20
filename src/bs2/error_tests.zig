@@ -124,6 +124,36 @@ test "forwarded fallible optional records run the presence branch" {
     , "start", 42);
 }
 
+test "catch return guards a switch of plain and fallible integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(n: u8) error{Bad}!u21 {
+        \\    if (n == 0) return error.Bad;
+        \\    return 300 + @as(u21, n);
+        \\}
+        \\fn second(n: u8) error{Invalid}!u21 {
+        \\    if (n == 0) return error.Invalid;
+        \\    return 700 + @as(u21, n);
+        \\}
+        \\fn read(mode: u8, n: u8, count: *u32) u32 {
+        \\    defer count.* += 1;
+        \\    const value = switch (mode) {
+        \\        0 => n,
+        \\        1 => first(n),
+        \\        2 => second(n),
+        \\        else => unreachable,
+        \\    } catch return 10 + @as(u32, mode);
+        \\    return value + 1;
+        \\}
+        \\export fn start() u32 {
+        \\    var count: u32 = 0;
+        \\    const sum = read(0, 5, &count) + read(1, 4, &count) + read(2, 7, &count) + read(1, 0, &count) + read(2, 0, &count);
+        \\    return sum + count;
+        \\}
+    , "start", 1047);
+}
+
 test "labeled catch switch arm joins its value and its assignment" {
     var s = Session.init(gpa);
     defer s.deinit();

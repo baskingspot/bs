@@ -11,6 +11,25 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional type names retain wide integer widths and signedness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matches(comptime T: type, expected: []const u8) bool {
+        \\    const name = @typeName(?T);
+        \\    if (name.len != expected.len) return false;
+        \\    for (name, expected) |a, b| if (a != b) return false;
+        \\    return true;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!matches(u65, "?u65")) return 1;
+        \\    if (!matches(i66, "?i66")) return 2;
+        \\    if (!matches(u128, "?u128")) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
 test "optional type casts preserve presence and child identity" {

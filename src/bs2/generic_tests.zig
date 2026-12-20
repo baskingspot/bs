@@ -8,6 +8,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic pointer parameters preserve nonbuiltin integer widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(comptime T: type, out: *T, n: T) void { out.* = n; }
+        \\fn read(comptime T: type, ptr: *const T) T { return ptr.*; }
+        \\export fn start() u8 {
+        \\    var a: i14 = 0;
+        \\    var b: u9 = 0;
+        \\    write(i14, &a, -8192);
+        \\    write(u9, &b, 511);
+        \\    if (read(i14, &a) != -8192) return 1;
+        \\    if (read(u9, &b) != 511) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "defer replaces a whole factory field through a pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
