@@ -40,6 +40,29 @@ test "a union switch arm yields a record from a catch switch or returns its mapp
     , "start", 42);
 }
 
+test "comptime switch continues past an uninhabited union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(comptime T: type) usize {
+        \\    const u = @typeInfo(T).@"union";
+        \\    var n = 0;
+        \\    for (u.field_names, u.field_types) |_, F| {
+        \\        switch (F) {
+        \\            noreturn => continue,
+        \\            else => {},
+        \\        }
+        \\        n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize {
+        \\    const U = union(enum(u2)) { a: u64, b: noreturn, c: void };
+        \\    return comptime count(U);
+        \\}
+    , "start", 2);
+}
+
 test "switch captures an inferred optional record pointer from calls and null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

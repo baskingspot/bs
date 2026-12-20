@@ -68018,7 +68018,13 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     const inner = statements orelse &.{target};
     const target_label = if (s.inline_loop != null and s.inline_loop.?.tuple != null) s.inline_loop.?.target else s.value_block;
     const to_label = p.tag(last) == .@"break" and target_label != null and try p.breakTarget(last) == target_label;
-    const to_unrolled = s.inline_loop != null and p.tag(last) == .@"break" and try p.breakTarget(last) == s.inline_loop.?.target;
+    // A regular for loop unrolled by Sema still uses ordinary ZIR breaks
+    // for both the loop exit and the step that implements continue.
+    const to_unrolled = if (s.inline_loop) |loop| blk: {
+        if (p.tag(last) != .@"break") break :blk false;
+        const dest = try p.breakTarget(last);
+        break :blk dest == loop.target or dest == loop.step;
+    } else false;
     if (s.inline_loop != null and (p.tag(last) == .break_inline or to_label or to_unrolled) and inner.len != 0) {
         const dest = if (to_label or to_unrolled) try p.breakTarget(last) else try p.exitTarget(last, .break_inline);
         var loop = s.inline_loop.?;
