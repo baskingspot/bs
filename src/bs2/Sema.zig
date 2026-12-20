@@ -48526,7 +48526,32 @@ const PointerLayout = struct {
                 reached.* = walk.reached;
                 return storage(s, file, scope, selected, field, level, reached);
             };
-            const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+            const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
+                if (err != error.ExpectedNamespace or path.fields.len == 0) return err;
+                // A computed scalar alias needs its declaring scope for the call arguments.
+                const target = try s.files.bindScoped(.scalar, s.arena, file, scope, path, reached, &origin);
+                if (target.field != null or target.receiver != null) return err;
+                const owner = target.owner orelse return err;
+                const program = &target.file.program;
+                const decl = target.decl;
+                if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
+                const call = (try program.scalarBody(decl.value_body orelse return err)).toIndex() orelse return err;
+                if (program.tag(call) != .call and program.tag(call) != .field_call) return err;
+                var parts: [64][]const u8 = undefined;
+                const container = try namespace.containerPath(&program.zir, owner, &parts);
+                const alias_scope: Program.Enclosing = .{
+                    .owner = owner,
+                    .parent = container.parent,
+                    .source = null,
+                    .factory = null,
+                    .prefix = try std.mem.join(s.arena, ":", container.names),
+                };
+                const value = try s.scopedTypeCall(target.file, alias_scope, decl, call, depth) orelse return err;
+                if (value != .type_value) return err;
+                const scalar = try value.type_value.scalar();
+                if (field) |f| f.value = .{ .scalar = scalar };
+                return scalar.layout();
+            };
             const inst = member.ref.toIndex() orelse return storage(s, member.file, null, member.ref, field, depth, reached);
             if (member.file.program.tag(inst) == .array_type) {
                 const container: ?names.Container = if (member.parent == .main_struct_inst) null else .{ .owner = member.parent, .scope = .file };

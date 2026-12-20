@@ -7323,6 +7323,36 @@ test "type info distinguishes named, local and inline tagged unions and observes
     , "start", 2);
 }
 
+test "a qualified field type call uses the declaring namespace across width edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Entry = @import("entry.zig").Entry;
+        \\export fn start() usize { return @sizeOf(Entry); }
+    };
+    const head =
+        \\const math = @import("math.zig");
+        \\pub const Entry = struct {
+        \\    index: Set.Index,
+        \\    const Set = struct {
+        \\        const Index = math.Count(@Int(.unsigned, count * @bitSizeOf(usize)));
+        \\        const count =
+    ;
+    const math: Session.Source = .{ .path = "math.zig", .bytes =
+        \\pub fn Count(comptime T: type) type {
+        \\    const bits: u16 = @typeInfo(T).int.bits;
+        \\    const width = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, width);
+        \\}
+    };
+    inline for (.{ "4", "5", "4" }, .{ 1, 2, 1 }) |count, size| {
+        const entry: Session.Source = .{ .path = "entry.zig", .bytes = head ++ count ++ "; }; };" };
+        try tests.checkFiles(&s, &.{ root, entry, math }, "start", size);
+    }
+    const bad: Session.Source = .{ .path = "entry.zig", .bytes = head ++ "4; comptime { @compileError(\"bad set\"); } }; };" };
+    try testing.expectError(error.ComptimeError, s.compileFiles(&.{ root, bad, math }, "start"));
+}
+
 test "a computed shift type wraps the complementary count at its own width" {
     var session = Session.init(gpa);
     defer session.deinit();
