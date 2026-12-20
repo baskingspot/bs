@@ -4710,8 +4710,7 @@ pub const Anonymous = struct {
     }
 
     pub fn index(a: Anonymous, name: []const u8) !usize {
-        for (a.labels, 0..) |label, i| if (std.mem.eql(u8, label, name)) return i;
-        return error.MissingMember;
+        return aggregate.Assignment.namedIndex(a.labels, name);
     }
 };
 

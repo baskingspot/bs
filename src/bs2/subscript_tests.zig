@@ -4856,6 +4856,26 @@ test "anonymous initializers keep field names, fixed values and auto layout" {
     try testing.expectError(error.MissingMember, s.compile(prefix ++ ".y = 7" ++ suffix, "main"));
 }
 
+test "saved aggregates retain declaration identity across assignment edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u8 };
+        \\export fn main() u8 { const a = A{ .n = 37 }; const b = @as(
+    ;
+    const tail = ", a); return b.n; }";
+    try tests.checkSource(&s, head ++ "A" ++ tail, "main", 37);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "B" ++ tail, "main"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'root.B', found 'root.A'", d.reason.lowering);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    const anon = "export fn main() u8 { const a = .{ .n = @as(u8, 37) }; ";
+    try testing.expectError(error.TypeMismatch, s.begin(anon ++ "const c = .{ .n = @as(u8, 37) }; const b = @as(@TypeOf(a), c); return b.n; }", "main"));
+    try tests.checkSource(&s, anon ++ "const b = @as(@TypeOf(a), a); return b.n; }", "main", 37);
+}
+
 test "tuple initialization checks even unread fields" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4865,6 +4885,16 @@ test "tuple initialization checks even unread fields" {
     try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "1,2,3" ++ suffix, "main"));
     try testing.expectError(error.OutOfRange, s.compile(prefix ++ "1,256" ++ suffix, "main"));
     try testing.expectError(error.TypeMismatch, s.compile("export fn main() u8 { const t = struct { u8, comptime u8 = 1 }{ 2, 3" ++ suffix, "main"));
+    const body = "var x: u32 = 7; _ = &x; const T = @TypeOf(.{ 13, x }); var t = T{";
+    const end = "}; _ = &t; }";
+    const runtime = "export fn main() void { " ++ body;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.ArrayLengthMismatch, s.supply(runtime ++ end));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.IndexOutOfBounds, s.supply(runtime ++ ".@\"0\" = 13, .@\"2\" = 5, .@\"1\" = 7" ++ end));
+    try testing.expectEqualStrings("index '2' out of bounds of tuple 'struct { comptime comptime_int = 13, u32 }'", s.diagnostic.?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("comptime { " ++ body ++ end));
 }
 
 test "tuple literal indices must be static and in range" {

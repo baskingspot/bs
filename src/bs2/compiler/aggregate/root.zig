@@ -277,6 +277,51 @@ pub const Tuple = struct {
     }
 };
 
+/// Map source fields to destination slots before touching their values. A
+/// numeric label is an index only on tuples. Defaults may be supplied once.
+pub const Assignment = struct {
+    slots: []Slot,
+    labels: ?[]const []const u8,
+
+    pub const Slot = enum { required, defaulted, supplied };
+
+    pub fn namedIndex(labels: []const []const u8, name: []const u8) !usize {
+        for (labels, 0..) |label, i| if (std.mem.eql(u8, label, name)) return i;
+        return error.MissingMember;
+    }
+
+    pub fn claim(a: Assignment, position: usize, label: ?[]const u8) !usize {
+        const i = if (label) |name| blk: {
+            if (a.labels) |labels| break :blk try namedIndex(labels, name);
+            break :blk try Tuple.memberIndex(a.slots.len, name);
+        } else position;
+        if (i >= a.slots.len) return error.ArrayLengthMismatch;
+        if (a.slots[i] == .supplied) return error.TypeMismatch;
+        a.slots[i] = .supplied;
+        return i;
+    }
+
+    pub fn missing(a: Assignment) ?usize {
+        return std.mem.findScalar(Slot, a.slots, .required);
+    }
+};
+
+test "assignment distinguishes numeric names, tuple indices and omitted defaults" {
+    var slots = [_]Assignment.Slot{ .defaulted, .required };
+    const named: Assignment = .{ .slots = &slots, .labels = &.{ "1", "0" } };
+    try testing.expectEqual(1, try named.claim(0, "0"));
+    try testing.expectEqual(null, named.missing());
+    try testing.expectError(error.TypeMismatch, named.claim(1, "0"));
+    try testing.expectError(error.MissingMember, named.claim(1, "2"));
+    slots = .{ .defaulted, .required };
+    const tuple: Assignment = .{ .slots = &slots, .labels = null };
+    try testing.expectEqual(0, try tuple.claim(0, "0"));
+    try testing.expectError(error.IndexOutOfBounds, tuple.claim(1, "2"));
+    try testing.expectEqual(1, tuple.missing().?);
+    try testing.expectEqual(1, try tuple.claim(1, null));
+    try testing.expectError(error.ArrayLengthMismatch, tuple.claim(2, null));
+}
+
 /// A literal writes its results one by one, including an explicit discard.
 /// A value instead has one validation and projections only for used fields.
 /// Declarations become visible after the last store in either form.
