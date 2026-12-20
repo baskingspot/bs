@@ -2356,6 +2356,7 @@ incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
 factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
 pointer_layouts: std.AutoHashMapUnmanaged(*const Inst.Data, ?PointerLayout),
 enum_factories: std.AutoHashMapUnmanaged(struct { *const Files.File, usize, *const Enum }, Program.Factory),
+factory_enums: std.StringHashMapUnmanaged(*const Enum) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 anonymous_blocks: std.AutoHashMapUnmanaged(Inst.Index, Program.Anonymous),
 comptime_argument: bool,
@@ -3837,10 +3838,15 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
         // returned. Its reflected lists and type calls still use that factory.
         if (s.caller.enclosing.?.factory_parent) |parent| {
             const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
-            if (capture == .decl_val) {
-                const name = p.zir.nullTerminatedString(capture.decl_val);
+            if (capture == .decl_val or capture == .decl_ref) {
+                const name = p.zir.nullTerminatedString(if (capture == .decl_val) capture.decl_val else capture.decl_ref);
                 const index = try names.findMember(&p.zir, parent.container().scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
                 const decl = p.zir.getDeclaration(index);
+                // @field captures its type operand by reference.
+                if (capture == .decl_ref) {
+                    try p.checkDecl(decl);
+                    return .{ .enum_type = try s.factoryReifiedEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
+                }
                 if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if ((try p.result(decl.value_body.?)).toIndex()) |root| if (p.tag(root) == .call or p.tag(root) == .field_call) {
                         try p.checkDecl(decl);
@@ -18039,9 +18045,11 @@ const NamedParams = struct {
         child.baseline = decl.src_node;
         const capture = try child.selectedCapture(ref) orelse ref;
         const slot = Program.generic.captureSlot(p.zir, capture.toIndex() orelse return null) orelse return null;
-        const arg = try parent.capture(p, slot);
-        if (arg != .inline_struct) return null;
-        return @intCast(arg.inline_struct.len());
+        return switch (try parent.capture(p, slot)) {
+            .record_type => |ty| @intCast(ty.record.fields.len),
+            .inline_struct => |fields| @intCast(fields.len()),
+            else => null,
+        };
     }
 
     pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
@@ -22422,9 +22430,15 @@ fn factoryReifiedEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosin
     const p = &file.program;
     const root = (try p.result(decl.value_body.?)).toIndex() orelse return null;
     if (p.tag(root) != .call and p.tag(root) != .field_call) return null;
+    // Each specialization owns its constant. Repeated parameter lookups in
+    // this lowering share its evaluation and the original dependency reads.
+    const key = try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(decl.name));
+    if (s.factory_enums.get(key)) |ty| return ty;
     _ = try p.scalarBody(decl.value_body.?);
     const value = try s.scopedTypeCall(file, scope, decl, root, 0) orelse return null;
-    return if (value == .enum_type) value.enum_type else null;
+    if (value != .enum_type) return null;
+    try s.factory_enums.put(s.arena, key, value.enum_type);
+    return value.enum_type;
 }
 
 fn localReifiedEnum(s: *Sema, owner: Inst.Index, name: []const u8) !?*const Enum {
@@ -26398,7 +26412,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         }
                         return err;
                     };
-                    if (cast.operand == .undef and (ty.passing == .many or ty.passing == .mutable_many) and (elem != .scalar or elem.scalar == .void_value))
+                    if (cast.operand == .undef and (ty.passing == .many or ty.passing == .mutable_many) and (elem != .scalar or elem.layout().size == 0))
                         return .{ .undef_many = .{ .elem = elem, .attrs = .{ .is_const = ty.passing == .many, .is_volatile = false, .allow_zero = false } } };
                     return s.sliceConversion(i, cast.operand, .{ .elem = elem, .passing = ty.passing }, depth + 1);
                 }
@@ -39367,17 +39381,20 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             if (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) != .param) return error.UnsupportedBody;
             s.retention.stores_descriptor = true;
         } else {
-            if (s.evaluation.depth != 0 or s.inline_depth != 0 or s.query_depth != 0 or s.caller.decl.linkage == .@"export") return error.UnsupportedBody;
+            if (s.evaluation.depth != 0 or s.query_depth != 0 or s.caller.decl.linkage == .@"export") return error.UnsupportedBody;
             const table = slot.table orelse return error.UnsupportedBody;
             const base = std.math.cast(ir.Ref, @backingInt(table)) orelse return error.UnsupportedBody;
             switch (s.values.items[base].kind) {
-                // A table loaded from a fallible call can publish its children.
-                .load => {
+                // A table returned directly, through a result slot or by an
+                // inlined branch can publish its children to another frame.
+                .call, .load, .merge => {
                     if (slot.local_storage) return error.UnsupportedBody;
+                    if (seq.table != null and s.values.items[base].kind != .load) return error.UnsupportedBody;
                     s.retention.stores_descriptor = true;
                 },
                 // Require the caller to supply private storage at this ABI slot.
                 .parameter => |index| {
+                    if (s.inline_depth != 0) return error.UnsupportedBody;
                     if (s.retention.scratch_output) |other| if (other.slot != index) return error.UnsupportedBody;
                     s.retention.scratch_output = .{ .slot = index, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
                 },
@@ -45102,7 +45119,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             if (p.tag(inst) != .memcpy or tagged.mayBorrowPointer()) return error.UnsupportedBody;
             break :blk tagged.has_slice;
         },
-        .slice => if (p.tag(inst) == .memset) return error.UnsupportedBody else false,
+        .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
         else => return error.UnsupportedBody,
     };
     // Snapshot both operands before entering the loop, even for an empty range.
@@ -61490,6 +61507,11 @@ fn optionalVector(local: Local) ?Program.Vector {
     };
 }
 
+fn queryAggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+    if (local == .optional_record) return .{ .record = local.optional_record.ty };
+    return s.aggregatePeer(local);
+}
+
 fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local.exactVector()) |v| return .{ .exact_vector = v };
     if (optionalVector(local)) |v| return .{ .vector = .{ .len = v.len, .elem = try v.lane.child().scalar() } };
@@ -62251,18 +62273,19 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = (try s.aggregateLoadType(local)).? };
         }
-        if (args.len > 1 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
+        if (args.len > 1 and index == 0) if (try s.queryAggregatePeer(local)) |lhs| {
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len == 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len);
             operands[0] = lhs;
-            var nullable = optionalVector(local) != null;
+            var nullable = local == .optional_record or optionalVector(local) != null;
             for (args[1..], operands[1..]) |other, *operand| {
                 const next = try s.queryOperand(other);
-                nullable = nullable or optionalVector(next) != null;
-                operand.* = try s.aggregatePeer(next) orelse return error.TypeMismatch;
+                nullable = nullable or next == .optional_record or optionalVector(next) != null;
+                operand.* = try s.queryAggregatePeer(next) orelse return error.TypeMismatch;
             }
             const result = try Program.AggregatePeer.resolve(operands, s.evaluation.scratch);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            if (nullable and result == .record) return .{ .optional_record_type = result.record };
             if (nullable) return .{ .type_value = (try optionalScalarType(try vectorTypeValue(result.vector.len, result.vector.elem))).? };
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
@@ -62939,7 +62962,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
-        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_enum_type, .error_union_type, .error_set, .inline_array_type => blk: {
+        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_enum_type, .optional_record_type, .error_union_type, .error_set, .inline_array_type => blk: {
             const local = try s.arena.create(Local);
             local.* = ty;
             saved.* = local;
@@ -70981,6 +71004,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     instance[index] = try named.inlineLocal(index, value);
                     continue;
                 }
+                if (binding == .optional_record_type) {
+                    const record = try s.optionalRecordValue(binding.optional_record_type, arg, null);
+                    if (record.borrows_local) frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, .{ .optional_record = record });
+                    continue;
+                }
                 if (binding == .optional_enum_type) {
                     const value = try s.inferArgument(i, arg, depth + 1);
                     var opt = try s.optionalEnum(i, binding.optional_enum_type, if (value == .null_value) null else value);
@@ -72042,6 +72071,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.factory_pointers = from.factory_pointers;
     s.pointer_layouts = from.pointer_layouts;
     s.enum_factories = from.enum_factories;
+    s.factory_enums = from.factory_enums;
     s.values = from.values;
     s.arguments = from.arguments;
     s.blocks = from.blocks;

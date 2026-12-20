@@ -648,7 +648,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .memset, .memcpy, .memmove, .atomic_store => {
-                if (scope != .runtime_body or n == statements.len or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
+                if (scope == .step or n == statements.len) return error.UnsupportedBody;
+                const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                if (z.data(inst).pl_node.src_node.toAbsolute(baseline) != statements[n]) return error.UnsupportedBody;
                 n += 1;
                 continue;
             },

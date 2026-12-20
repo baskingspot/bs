@@ -7,6 +7,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline loop memory operations use each iteration's range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        \\    inline for (0..2) |i| {
+        \\        @memmove(bytes[i..][0..3], bytes[i + 1 ..][0..3]);
+        \\    }
+        \\    return bytes[0] * 10 + bytes[3];
+        \\}
+    , "start", 25);
+}
+
 test "memcpy rejects a shared global element but permits adjacent ranges" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -242,6 +242,19 @@ test "undefined element stores reject comptime reads and allow reinitialization"
     , "main"));
 }
 
+test "undefined memset on a slice table preserves adjacent descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(rows: [][]const u8) void { @memset(rows[1..3], undefined); }
+        \\export fn start() usize {
+        \\    var rows = [_][]const u8{ "ab", "c", "d", "efghi" };
+        \\    clear(&rows);
+        \\    return rows[0].len * 10 + rows[3].len;
+        \\}
+    , "start", 25);
+}
+
 test "undefined memset on an enum slice preserves adjacent elements" {
     var session = Session.init(gpa);
     defer session.deinit();

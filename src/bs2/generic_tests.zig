@@ -29,6 +29,69 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "nested methods look up enum fields by name in their parent factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tags(comptime T: type) type {
+        \\    return @Enum(u1, .exhaustive, @typeInfo(T).@"struct".field_names, &.{0, 1});
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Key = Tags(T);
+        \\        const View = struct {
+        \\            n: usize,
+        \\            fn code(self: View) usize {
+        \\                var sum = self.n;
+        \\                inline for (@typeInfo(Key).@"enum".field_names) |name| {
+        \\                    sum += @backingInt(@field(Key, name)) * name.len;
+        \\                }
+        \\                return sum;
+        \\            }
+        \\        };
+        \\        fn read() usize { const v: View = .{ .n = 10 }; return v.code(); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(struct { a: u8, beta: u8 }).read(); }
+    , "start", 14);
+}
+
+test "factory enum constants spend the branch quota once per specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tags(comptime T: type) type {
+        \\    inline for (0..350) |_| {}
+        \\    return @Enum(u1, .exhaustive, @typeInfo(T).@"struct".field_names, &.{0, 1});
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Key = Tags(T);
+        \\        fn index(comptime k: Key) usize { return @backingInt(k); }
+        \\    };
+        \\}
+        \\const A = struct { a: u8, b: u8 };
+        \\const B = struct { b: u8, a: u8 };
+        \\export fn start() usize { return Table(A).index(.b) + Table(A).index(.a) + Table(B).index(.a); }
+    , "start", 2);
+}
+
+test "nested factory record sizes an array from reflected names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => unreachable };
+        \\        const names = @typeInfo(Elem).@"struct".field_names;
+        \\        const View = struct { ptrs: [names.len][*]u8 };
+        \\        fn count() usize { const v: View = undefined; return v.ptrs.len; }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(struct { a: u8, b: u32 }).count(); }
+    , "start", 2);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

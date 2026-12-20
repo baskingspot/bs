@@ -3260,6 +3260,18 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "a zero stride slice needs no backing storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(n: usize) []u0 {
+        \\    const p: [*]u0 = if (@sizeOf(u0) == 0) undefined else unreachable;
+        \\    return p[0..n];
+        \\}
+        \\export fn start() usize { return view(13).len; }
+    , "start", 13);
+}
+
 test "zero stride preserves element count, index and value effects, and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4192,6 +4204,31 @@ test "nested slice calls preserve independent access to slots and bytes" {
         \\    return empty(&.{}) + read(&rows) + read(&.{"AB"}) + words[1][1] + size([]const u8, &.{"z", "cat"});
         \\}
     , "main", 232);
+}
+
+test "an inline store to a returned table publishes its slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn view(rows: [][]const u8) [][]const u8 {
+        \\    if (rows.len == 0) return &.{};
+        \\    return rows[1..];
+        \\}
+        \\inline fn set(rows: [][]const u8, bytes: []const u8) void {
+    ;
+    const tail =
+        \\}
+        \\fn put(rows: [][]const u8, bytes: []const u8) void { set(rows, bytes); }
+        \\export fn start() usize {
+        \\    var rows = [_][]const u8{ "x", "y" };
+        \\    put(&rows, "abc");
+        \\    return rows[1].len;
+        \\}
+    ;
+    inline for (.{ "", "inline " }) |prefix| {
+        try tests.checkSource(&s, prefix ++ head ++ "view(rows)[0] = bytes;" ++ tail, "start", 3);
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf: [3]u8 = undefined; buf[0] = bytes[0]; view(rows)[0] = &buf;" ++ tail, "start"));
 }
 
 test "returned nested slices alias the caller's descriptors across edits" {

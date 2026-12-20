@@ -1041,6 +1041,26 @@ test "reset through a pointer restores nested defaults and clears a cached recor
     , "start", 42);
 }
 
+test "optional record peers retain their payload through a generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, x: T, y: T) usize {
+        \\    if (x != null) return 1;
+        \\    return if (y) |row| row.name.len else 17;
+        \\}
+        \\inline fn pair(x: anytype, y: anytype) usize {
+        \\    const T = @TypeOf(x, y);
+        \\    return read(T, x, y);
+        \\}
+        \\export fn start() usize {
+        \\    const Row = struct { name: []const u8, id: u32 };
+        \\    const row = Row{ .name = "abc", .id = 8 };
+        \\    return pair(@as(?Row, null), @as(?Row, null)) + pair(@as(?Row, null), row);
+        \\}
+    , "start", 20);
+}
+
 test "testing an optional anonymous record for null does not read its slice" {
     var s = Session.init(gpa);
     defer s.deinit();
