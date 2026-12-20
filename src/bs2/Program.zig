@@ -1261,7 +1261,7 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
     return p.resolvedTuple(arena, inst, baseline, fields, offsets, layout);
 }
 
-pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, baseline: Ast.Node.Index, fields: []Record.Field, offsets: []const u32, layout: Layout) !*const Record {
+pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, baseline: Ast.Node.Index, fields: []Record.Field, offsets: []const u32, layout: Layout) !*Record {
     for (fields, offsets) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
     record.* = .{
@@ -1857,6 +1857,7 @@ pub const Record = struct {
     kind: Layout.Order,
     projected: bool,
     reified: ?*const StructFields.Reified = null,
+    tuple_schema: ?[]const TupleField = null,
 
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
         const natural = switch (field.ty) {
@@ -2404,6 +2405,7 @@ pub const Record = struct {
     pub fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
         if (a.kind != b.kind) return false;
+        if (!TupleField.same(a.tuple_schema orelse &.{}, b.tuple_schema orelse &.{})) return false;
         if (!std.mem.eql(u8, a.file, b.file)) return false;
         if (!std.mem.eql(u8, a.literal, b.literal)) return false;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
@@ -5056,7 +5058,7 @@ pub const Argument = union(enum) {
     many_payload: union(enum) { address: u64, literal: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     captured_enum: @FieldType(Option.Value, "tag"),
-    tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null },
+    tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null, record: ?*const Record = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
@@ -6208,6 +6210,7 @@ pub const Factory = struct {
         if (generic.captureSlot(p.zir, ty)) |slot| {
             const arg = try f.capture(p, slot);
             if (arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout != .@"packed") return arg;
+            if (arg == .tuple_layout and arg.tuple_layout.record != null) return arg;
             if (arg != .type_arg and arg != .record_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
             return arg;
         }
@@ -10072,10 +10075,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     .inline_struct => |t| try resolver.capturedStruct(t.declared.file, t.declared.inst),
                     else => unreachable,
                 });
-            } else if (arg == .record_type) {
+            } else if (arg == .record_type or arg == .tuple_layout) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
                 sig.passing[index] = .value;
-                sig.setElement(index, .{ .record = arg.record_type.record });
+                sig.setElement(index, .{ .record = if (arg == .record_type) arg.record_type.record else arg.tuple_layout.record.? });
             } else if (arg == .type_arg and arg.type_arg == .array and arg.type_arg.array.sentinel == null) {
                 sig.arrayParameter(index, arg.type_arg.array.ty, .value);
             } else if (arg == .type_arg and arg.type_arg == .vector) {

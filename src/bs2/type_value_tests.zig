@@ -1107,6 +1107,67 @@ test "address of runtime field in comptime-only record" {
     , "start", 42);
 }
 
+test "equal stores preserve inferred defaults across global, local and captured tuples" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const base: u8 = 9;
+        \\var t = .{ base, base };
+        \\var r = .{ .k = base };
+        \\export fn start() u8 {
+        \\    t[1] = 9;
+        \\    r.k = base;
+        \\    comptime var z = .{ 3, 8 };
+        \\    z = .{ 3, 8 };
+        \\    var x: u8 = 12;
+        \\    _ = &x;
+        \\    const T = @TypeOf(.{ @as(u8, 30), x });
+        \\    const S = struct { fn sum(v: T) u8 { return v[0] + v[1]; } };
+    ;
+    try tests.checkSource(&s, head ++ "return S.sum(.{ 30, x }); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return S.sum(.{ 31, x }); }", "start"));
+    try testing.expectEqualStrings("value stored in comptime field does not match the default value of the field", s.diagnostic.?.reason.lowering);
+}
+
+test "a mutable function pointer carries an address but cannot store a function at runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const p: *align(1) fn () void = @ptrFromInt(37);
+    ;
+    try tests.checkSource(&s, head ++ "return @intCast(@intFromPtr(p)); }", "start", 37);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "p.* = undefined; return 0; }", "start"));
+    try testing.expectEqualStrings("cannot store comptime-only type 'fn () void' at runtime", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("operation is runtime due to this pointer", s.diagnostic.?.notes[0].message);
+}
+
+test "object errors include fixed fields checked in a later specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn first() void {
+        \\    const p: *comptime_int = @ptrFromInt(16);
+        \\    p.* = undefined;
+        \\}
+        \\export fn second() void {
+        \\    const S = struct {
+        \\        comptime k: bool = true,
+        \\        fn make(comptime k: bool) @This() { return @This(){ .k = k }; }
+        \\    };
+        \\    _ = S.make(false);
+        \\}
+    ));
+    try testing.expectEqualStrings("cannot store comptime-only type 'comptime_int' at runtime", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("operation is runtime due to this pointer", s.diagnostic.?.notes[0].message);
+    const d = s.diagnosticAt(1) orelse return error.ExpectedDiagnostic;
+    try testing.expectEqual(8, d.location.line);
+    try testing.expectEqual(7, d.notes[0].location.line);
+    try testing.expectEqualStrings("default value set here", d.notes[0].message);
+}
+
 test "an inactive comptime-only union field requires a known payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1120,6 +1181,11 @@ test "an inactive comptime-only union field requires a known payload" {
         \\    return 0;
         \\}
     , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(3, d.notes.len);
+    try testing.expectEqualStrings("unable to resolve comptime value", d.reason.lowering);
+    try testing.expectEqualStrings("initializer of comptime-only union 'root.U' must be comptime-known", d.notes[0].message);
+    try testing.expectEqualStrings("types are not available at runtime", d.notes[2].message);
 }
 
 test "unionInit requires a known payload for comptime-only tagged unions" {
@@ -1174,6 +1240,8 @@ test "comptime-only record rejects runtime fields" {
         \\    return m.n;
         \\}
     , "start"));
+    try testing.expectEqual(3, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("struct requires comptime because of this field", s.diagnostic.?.notes[1].message);
     try testing.expectError(error.RuntimeArgument, s.begin(
         \\const Wrapper = struct { T: type, n: comptime_int };
         \\export fn start() u8 {

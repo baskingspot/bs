@@ -591,14 +591,17 @@ const Snapshot = struct {
         return file.declaration(file.program.decls.getIndex("start").?);
     }
 
-    // The object has already failed. Check pending functions against the
-    // files in hand, without following demands or publishing any more units.
-    fn remainingFunctions(s: *Snapshot, session: *Session, queue: *Queue, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
+    // Check pending functions against the files in hand without publishing
+    // units. A successful caller can still expose an error in a specialization.
+    // Bound additional work even if every specialization creates another.
+    fn remainingFunctions(s: *Snapshot, session: *Session, queue: *Queue, start: usize, temporary: *std.heap.ArenaAllocator) !void {
         errdefer session.clearDiagnostic();
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
-        for (pending) |work| {
-            const f = work.function;
+        const limit = queue.work.count() + Program.Diagnostics.limit;
+        var i = start;
+        while (i < queue.work.count()) : (i += 1) {
+            const f = queue.work.values()[i].function;
             _ = temporary.reset(.retain_capacity);
             s.files.reads_output_mode = false;
             var evaluation = queue.startEvaluation(scratch, a);
@@ -609,6 +612,10 @@ const Snapshot = struct {
                 continue;
             };
             try queue.logs.collect(queue.scratch, evaluation.log);
+            for (sema.bindings.items) |binding| {
+                if (queue.work.count() >= limit) break;
+                if (binding.dependency.kind == .call) try queue.demand(binding.decl, binding.dependency.instance_quota);
+            }
         }
     }
 
@@ -690,7 +697,7 @@ const Snapshot = struct {
             }
             if (failed_check) |err| {
                 if (session.diagnosticAt(Program.Diagnostics.limit - 1) == null)
-                    try s.remainingFunctions(session, queue, queue.work.values()[s.units.count()..], temporary);
+                    try s.remainingFunctions(session, queue, s.units.count(), temporary);
                 return err;
             }
             // Global initializers own their callback queries, independently
@@ -813,7 +820,7 @@ const Snapshot = struct {
                     try queue.logs.collect(queue.scratch, evaluation.log);
                     try session.saveFailure(&sema, err);
                     if (collect_errors and session.diagnostic != null)
-                        try s.remainingFunctions(session, queue, queue.work.values()[i + 1 ..], temporary);
+                        try s.remainingFunctions(session, queue, i + 1, temporary);
                     return err;
                 };
             }

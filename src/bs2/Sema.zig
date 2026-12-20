@@ -682,6 +682,7 @@ const FunctionPointer = struct {
     ptr: ir.Ref,
     signature: *const Program.Signature,
     allocator: ?call_borrow.Callbacks.AllocatorMethod = null,
+    writable: bool = false,
 };
 
 const FunctionPointerType = union(enum) {
@@ -1397,6 +1398,7 @@ const Local = union(enum) {
     inline_slot: *const FunctionType,
     runtime_inline: *const FunctionType,
     function_slot: FunctionPointer,
+    runtime_comptime_ptr: struct { child: Inst.Ref, writable: bool },
     incomplete_pointer: struct {
         ptr: ir.Ref,
         identity: ?*const Inst.Data,
@@ -6611,6 +6613,7 @@ fn minimalParameter(s: *Sema, start: u8) !Local {
 }
 
 fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField {
+    if (record.tuple_schema) |schema| return schema;
     const fields = try s.evaluation.scratch.alloc(TupleField, record.fields.len);
     for (fields, record.fields) |*field, member| {
         field.* = .{ .ty = switch (member.ty) {
@@ -21645,8 +21648,37 @@ fn unionLiteral(s: *Sema, i: Inst.Index, owner: *const UnionType, items: []const
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const value = try s.unionLiteralValue(owner, items, stores, depth);
     // Even an inactive field can require the whole union to be comptime-known.
-    if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) try s.checkUnionConstant(value.union_value);
+    if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) s.checkUnionConstant(value.union_value) catch |err| {
+        if (err == error.RuntimeArgument and !owner.reified()) try s.runtimeInitializer(owner.file, owner.owner, items[0]);
+        return err;
+    };
     return value;
+}
+
+fn initializerSpan(s: *Sema, item: aggregate.InitField) ?Ast.Span {
+    const p = &s.file.program;
+    const i = item.result_location.toIndexAllowNone() orelse return null;
+    if (p.tag(i) != .struct_init_field_type and p.tag(i) != .struct_init_field_ptr) return null;
+    const node = expression_site.instruction(p.zir, s.baseline, item.result_location) orelse return null;
+    return p.tree.tokenToSpan(p.tree.firstToken(node) - 2);
+}
+
+fn runtimeInitializer(s: *Sema, file: *const Files.File, owner: Inst.Index, item: aggregate.InitField) !void {
+    if (s.diagnostic != null) return;
+    const span = s.initializerSpan(item) orelse return;
+    const p = &file.program;
+    const field = aggregate.comptimeCause(&p.zir, owner) orelse return;
+    const name = s.containerName(file, owner) catch |err| return if (err == error.OutOfMemory) err else {};
+    s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
+    const scratch = s.evaluation.scratch;
+    const reason = try scratch.print("initializer of comptime-only {s} '{s}' must be comptime-known", .{ field.kind, name });
+    try s.addNote(&s.diagnostic.?, s.file, span, reason);
+    const node = fieldTypeNode(&p.tree, field.node, field.index);
+    const cause = p.tree.nodeToSpan(node);
+    try s.addNote(&s.diagnostic.?, file, cause, try scratch.print("{s} requires comptime because of this field", .{field.kind}));
+    if (field.ty == .type_type) try s.addNote(&s.diagnostic.?, file, cause, "types are not available at runtime");
+    if (LayoutQuery.prototypeInst(p, field.ty) != null)
+        try s.addNote(&s.diagnostic.?, file, cause, try scratch.print("use '*const {s}' for a function pointer type", .{p.tree.getNodeSource(node)}));
 }
 
 fn checkUnionConstant(s: *Sema, value: UnionValue) !void {
@@ -25853,10 +25885,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 else => {},
             };
             if (try s.optionalCallbackValue(cast.dest_type, cast.operand, depth)) |value| return value;
-            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) if (try s.localCallbackType(dest, cast.operand)) |sig| return .{ .function_pointer = .{
-                .signature = sig,
-                .ptr = try s.callbackArgument(cast.operand, sig, depth),
-            } };
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) {
+                if (try s.localCallbackType(dest, cast.operand)) |sig| return .{ .function_pointer = .{
+                    .signature = sig,
+                    .ptr = try s.callbackArgument(cast.operand, sig, depth),
+                    .writable = p.data(dest).ptr_type.flags.is_mutable,
+                } };
+            };
             if (try s.opaqueTarget(cast.dest_type, depth)) |target| {
                 if (target.optional) return .{ .optional_single = try s.optionalSingleValue(target.ty, cast.operand, depth) };
                 return s.opaqueValue(target.ty, cast.operand, depth);
@@ -29214,6 +29249,7 @@ fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Lo
             .ptr_type => if (try s.localCallbackType(i, arg)) |sig| return .{ .optional_callback = .{
                 .signature = sig,
                 .ptr = try s.optionalCallbackArgument(arg, sig, depth),
+                .writable = p.data(i).ptr_type.flags.is_mutable,
             } },
             .func, .func_fancy => {
                 const proto = try s.prototype(i);
@@ -40242,7 +40278,20 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
         }
         field.ty = try s.fieldValueType(record, field.ty, .init);
         if (field.fixed) {
-            try s.checkFixed(record, field, init_field.operand, stores, depth);
+            s.checkFixed(record, field, init_field.operand, stores, depth) catch |err| {
+                if (err == error.TypeMismatch and s.reason != null and s.diagnostic == null) {
+                    const span = s.initializerSpan(init_field) orelse return err;
+                    s.report(s.file, span, s.reason.?);
+                    const t = s.recordOwner(record) orelse return err;
+                    const p = &t.file.program;
+                    const node = p.zir.getStructDecl(t.index).src_node;
+                    if (node == .root) return err;
+                    const f = containerFieldAt(&p.tree, node, try record.fieldIndex(field.name));
+                    const default = f.ast.value_expr.unwrap() orelse return err;
+                    try s.addNote(&s.diagnostic.?, t.file, p.tree.nodeToSpan(default), "default value set here");
+                }
+                return err;
+            };
             continue;
         }
         if (stores != null and (field.ty == .optional_record or field.ty == .optional_storage)) {
@@ -40715,8 +40764,10 @@ fn fixedComponents(s: *Sema, record: *const Program.Record, field: Program.Recor
 fn checkFixedWord(s: *Sema, ty: Program.Scalar, expected: u64, rhs: Inst.Ref, depth: u32) !void {
     const got = try s.scalarValue(ty, rhs, depth + 1);
     const kind = s.values.items[got].kind;
-    if (kind != .constant) return error.RuntimeArgument;
-    if (kind.constant != expected) return error.TypeMismatch;
+    aggregate.checkFixed(if (kind == .constant) kind.constant == expected else null) catch |err| {
+        if (err == error.TypeMismatch) s.reason = .{ .lowering = fixed_mismatch };
+        return err;
+    };
 }
 
 fn checkFixed(s: *Sema, record: *const Program.Record, field: Program.Record.Field, rhs: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !void {
@@ -45052,13 +45103,21 @@ fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?s
     const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
     const body = p.zir.bodySlice(extra.end, extra.data.body_len);
     for (body) |it| switch (p.tag(it)) {
-        .array_type, .int, .array_init, .break_inline, .ptr_type, .ptr_cast, .as_node, .size_of, .decl_val => {},
+        .array_type, .int, .array_init, .array_init_anon, .break_inline, .ptr_type, .ptr_cast, .as_node, .size_of, .decl_val => {},
         .struct_init_empty_result, .struct_init_empty, .struct_init, .struct_init_field_type, .validate_struct_init_result_ty, .validate_struct_init_ty, .array_init_elem_type => {},
         else => return false,
     };
     const result = try p.result(body);
     const rhs = result.toIndex() orelse return false;
     const addr: ComptimeAddress = switch (p.tag(rhs)) {
+        .array_init_anon => {
+            if (alignment != null) return false;
+            const literal = try aggregate.arrayInit(&p.zir, rhs);
+            const value = try s.tupleInit(literal.operands, 0, .stored);
+            for (value.tuple.fields orelse return false) |field| if (field.fixed == null) return error.RuntimeArgument;
+            try s.bindMutableAggregate(ref, value);
+            return true;
+        },
         .array_init => blk: {
             const literal = try aggregate.arrayInit(&p.zir, rhs);
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -45520,7 +45579,15 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         if (ptrs.len != t.fields.len) return error.ArrayLengthMismatch;
         for (ptrs, t.fields, 0..) |ptr, field, index| {
             const value = try s.tupleOperand(field.ty, try stores.take(ptr.toRef()), 0);
-            try s.checkTupleField(field, value);
+            s.checkTupleField(field, value) catch |err| {
+                if (err == error.TypeMismatch) {
+                    const node = expression_site.instruction(p.zir, s.baseline, inst.toRef()) orelse return err;
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const literal = p.tree.fullArrayInit(&buf, node) orelse return err;
+                    if (literal.ast.elements.len == ptrs.len) s.report(s.file, p.tree.nodeToSpan(literal.ast.elements[index]), .{ .lowering = fixed_mismatch });
+                }
+                return err;
+            };
             try t.write(s, index, value);
         }
         if (local == .optional_tuple_slot) try s.storeScalar(local.optional_tuple_slot.tag, 0, .{ .integer = byte }, .one, 0);
@@ -51232,6 +51299,10 @@ fn sliceDestination(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
 // projection through a pointer uses the pointee's access, not the binding's.
 fn assignmentFailure(s: *Sema, stmt: Ast.Node.Index, dest: Inst.Ref, err: anyerror) anyerror {
     const p = &s.file.program;
+    if (err == error.TypeMismatch and s.diagnostic == null and s.failed_expr == null) if (s.reason) |reason| if (reason == .lowering) {
+        s.report(s.file, p.tree.nodeToSpan(stmt), reason);
+        return err;
+    };
     if (s.elementTarget(dest)) |element| {
         const failure = s.elementFailure(dest.toIndex().?, element, err);
         if (s.diagnostic != null or failure != err) return failure;
@@ -51288,6 +51359,53 @@ fn immutableDestination(s: *Sema, dest: Inst.Ref) bool {
     };
 }
 
+// Inferred global literals have no runtime storage for their fixed fields.
+// Resolve the selected default before asking the linker for a global.
+fn inferredGlobalField(s: *Sema, dest: Inst.Ref) !?TupleField {
+    const p = &s.file.program;
+    const i = dest.toIndex() orelse return null;
+    const base = switch (p.tag(i)) {
+        .field_ptr => p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs,
+        .elem_ptr_node => p.storeOperands(i).lhs,
+        else => return null,
+    };
+    const root = base.toIndex() orelse return null;
+    if (p.tag(root) != .decl_ref) return null;
+    const found = try s.caller.lookup(p.data(root).str_tok.get(p.zir));
+    if (found != .file) return null;
+    const decl = p.decls.values()[found.file];
+    if (decl.kind != .@"var" or decl.type_body != null or decl.linkage != .normal) return null;
+    const literal = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+    const operand = switch (p.tag(literal)) {
+        .array_init_anon => blk: {
+            if (p.tag(i) != .elem_ptr_node) return null;
+            const args = (try aggregate.arrayInit(&p.zir, literal)).operands;
+            const index = p.integer(p.storeOperands(i).rhs) catch return null;
+            if (index < 0 or index >= args.len) return null;
+            break :blk args[@intCast(index)];
+        },
+        .struct_init_anon => blk: {
+            if (p.tag(i) != .field_ptr) return null;
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            for (try s.readAnonymous(literal)) |item| if (std.mem.eql(u8, item.name, name)) break :blk item.operand;
+            return null;
+        },
+        else => return null,
+    };
+    if (operand.toIndex()) |op| switch (p.tag(op)) {
+        .int, .decl_val, .float => {},
+        else => return null,
+    };
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, found.file));
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
+    const fields = try s.inferredTupleFields(&.{try s.infer(operand, 0, null)}) orelse return null;
+    return if (fields[0].fixed != null) fields[0] else null;
+}
+
 fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Program.Result, depth: u32) !bool {
     // A scalar local has no address evaluation to reorder across the call.
     // Only its success edge reaches assign.
@@ -51298,6 +51416,49 @@ fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Prog
         try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[0]), "operation is runtime due to this operand");
         return error.RuntimeArgument;
     }
+    if (tag == .assign) if (try s.inferredGlobalField(store.lhs)) |field| {
+        const value = try s.tupleOperand(field.ty, store.rhs, depth);
+        s.checkTupleField(field, value) catch |err| {
+            const msg = switch (err) {
+                error.RuntimeArgument => "cannot store runtime value in compile time variable",
+                error.TypeMismatch => fixed_mismatch,
+                else => return err,
+            };
+            s.report(s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[0]), .{ .lowering = msg });
+            return err;
+        };
+        return false;
+    };
+    if (tag == .assign) if (store.lhs.toIndex()) |lhs| if (p.tag(lhs) == .ref_deref) if (s.pointerLocal(store.lhs)) |dest| {
+        const left, const right = p.tree.nodeData(node).node_and_node;
+        const comptime_type: ?[]const u8 = switch (dest) {
+            .runtime_comptime_ptr => |ptr| if (ptr.writable) try s.typeSpelling(.{ .ref = ptr.child }) else null,
+            .function_pointer => |fp| if (fp.writable) try s.functionName(try s.callbackPrototype(fp.signature)) else null,
+            else => null,
+        };
+        if (comptime_type) |name| {
+            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("cannot store comptime-only type '{s}' at runtime", .{name}) });
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(left), "operation is runtime due to this pointer");
+            return error.TypeMismatch;
+        }
+        if (dest == .incomplete_pointer and !dest.incomplete_pointer.optional and dest.incomplete_pointer.writable) opaque_store: {
+            const owner: ?NominalType = if (dest.incomplete_pointer.identity) |key| blk: {
+                const ns = s.incomplete_types.get(key) orelse break :opaque_store;
+                const t: NominalType = .{ .file = s.files.by_path.values()[ns.file], .index = ns.container };
+                if (!t.isOpaque()) break :opaque_store;
+                break :blk t;
+            } else null;
+            if (store.rhs != .undef) {
+                _ = try s.infer(store.rhs, depth + 1, null);
+                return error.TypeMismatch;
+            }
+            const name = if (owner) |t| try s.containerName(t.file, t.index) else "anyopaque";
+            const note = try s.evaluation.scratch.print("cannot coerce to uninstantiable type '{s}'", .{name});
+            const failure = s.typeDiagnostic(right, "expected type '{s}', found '@TypeOf(undefined)'", .{name}, &.{note});
+            if (failure == error.TypeMismatch) if (owner) |t| try s.containerNote(t.file, t.index);
+            return failure;
+        }
+    };
     if ((tag == .assign_add or tag == .assign_sub) and s.variables.contains(store.lhs)) {
         const rhs = p.tree.nodeData(node).node_and_node[1];
         if (isCapture(p.tree, rhs)) {
@@ -63757,6 +63918,11 @@ fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .array_pointer) {
+        const value = try s.infer(ref, depth + 1, null);
+        if (value != .sequence or !std.meta.eql(ty.array_pointer, try value.sequence.arrayInfo(s))) return error.TypeMismatch;
+        return value;
+    }
     if (ty == .tuple_enum) return .{ .enum_value = .{ .ty = ty.tuple_enum, .ref = try s.enumFieldValue(ty.tuple_enum, ref, depth) } };
     if (ty == .tuple_record) {
         const record = try s.tupleFieldRecord(ty);
@@ -63809,8 +63975,7 @@ fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
 
 fn checkTupleField(s: *Sema, field: TupleField, value: Local) !void {
     if (field.fixed) |expected| {
-        const got = try s.tupleConstant(value) orelse return error.RuntimeArgument;
-        if (!got.eql(expected)) return error.TypeMismatch;
+        try aggregate.checkFixed(if (try s.tupleConstant(value)) |got| got.eql(expected) else null);
     }
 }
 
@@ -63943,7 +64108,19 @@ fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, li
                     if (kind == .positional and err == error.TypeMismatch) try s.tupleFloatFailure(input, n, fields[i].ty);
                     return err;
                 };
-                try s.checkTupleField(fields[i], values[i]);
+                s.checkTupleField(fields[i], values[i]) catch |err| {
+                    if (err != error.TypeMismatch) return err;
+                    const p = &s.file.program;
+                    const node = expression_site.instruction(p.zir, s.baseline, input.owner.toRef()) orelse return err;
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const span = if (kind == .named) s.initializerSpan(item) orelse return err else blk: {
+                        const array = p.tree.fullArrayInit(&buf, node) orelse return err;
+                        if (array.ast.elements.len != input.items.len) return err;
+                        break :blk p.tree.nodeToSpan(array.ast.elements[n]);
+                    };
+                    s.report(s.file, span, .{ .lowering = fixed_mismatch });
+                    return err;
+                };
             }
             if (anon == null) try s.tupleOmissions(input.owner, assignment);
         },
@@ -66715,7 +66892,7 @@ const CallOperand = struct {
                 return values;
             }
             if (literal.ty == op.call.toRef()) for (fields) |field| {
-                if (field.ty != .tuple_record) continue;
+                if (field.ty != .tuple_record and field.fixed == null) continue;
                 return s.initFields(fields, null, .{ .positional = .{ .owner = i, .items = literal.operands } }, depth);
             };
         };
@@ -70038,18 +70215,6 @@ const ComptimeField = struct {
         const message = if (field.prototype) |name| try s.evaluation.scratch.print("use '*const {s}' for a function pointer type", .{name}) else "types are not available at runtime";
         try s.addNote(&s.diagnostic.?, file, field.span, message);
     }
-
-    fn initializer(s: *Sema, owner: Inst.Index, location: Inst.Ref) !void {
-        const p = &s.file.program;
-        const inst = location.toIndex() orelse return;
-        if (p.tag(inst) != .struct_init_field_type and p.tag(inst) != .struct_init_field_ptr) return;
-        const node = expression_site.instruction(p.zir, s.baseline, location) orelse return;
-        const reason = try ComptimeField.resolve(s, s.file, owner, null) orelse return;
-        const span = p.tree.tokenToSpan(p.tree.firstToken(node) - 2);
-        s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
-        try s.addNote(&s.diagnostic.?, s.file, span, try s.evaluation.scratch.print("initializer of comptime-only struct '{s}' must be comptime-known", .{reason.name}));
-        try reason.notes(s, s.file);
-    }
 };
 
 fn explainComptimeCall(s: *Sema, i: Inst.Index, decl: Files.Decl, args: *const CallOperands, factory: ?Program.generic.Call) !void {
@@ -71747,6 +71912,28 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
             else => return err,
         };
         var result: Program.Argument = .{ .tuple_layout = .{ .layout = shape.layout } };
+        // Methods taking the captured tuple by value need its logical fields,
+        // including defaults that occupy no space in the argument slot.
+        if (value.struct_type.tuple.fields) |schema| scalar_tuple: {
+            for (schema) |field| {
+                if (field.ty != .ref and field.ty != .small) break :scalar_tuple;
+                _ = field.ty.scalar() catch break :scalar_tuple;
+                if (field.fixed) |fixed| if (fixed != .bits) break :scalar_tuple;
+            }
+            const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
+            for (schema, fields, 0..) |field, *out, index| out.* = .{
+                .name = try s.symbols.print("{d}", .{index}),
+                .ty = .{ .scalar = try field.ty.scalar() },
+                .fixed = field.fixed != null,
+                .offset = undefined,
+                .default_body = null,
+                .empty_slice_default = false,
+            };
+            const record = try p.resolvedTuple(s.symbols, i, s.baseline, fields, shape.offsets, shape.layout);
+            record.tuple_schema = try s.symbols.dupe(TupleField, schema);
+            result.tuple_layout.record = record;
+            return result;
+        }
         const arg = s.locals.get(try s.file.program.result(s.file.program.blockBody(i))) orelse return result;
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return result;
         for (arg.tuple.values) |v| {
@@ -73000,6 +73187,10 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
     const extra = p.zir.extraData(Inst.PtrType, ty.payload_index);
     const child = extra.data.elem_type;
     const alignment = if (ty.flags.has_align) try s.explicitAlignment(p.zir.refSlice(extra.end, 1)[0]) else null;
+    if (Program.generic.comptimeOnly(p.zir, child)) {
+        _ = try s.addressFromInt(op, if (alignment) |a| a.toByteUnits() else 1, depth, ty.flags.is_allowzero);
+        return .{ .runtime_comptime_ptr = .{ .child = child, .writable = ty.flags.is_mutable } };
+    }
     if (try pointer.decode(&p.zir, child)) |ptr| {
         const elem = try Program.Element.sliceType(ptr);
         if (alignment != null or ty.flags.is_allowzero or ty.flags.is_volatile) return error.UnsupportedSignature;
@@ -74032,14 +74223,7 @@ fn constantFieldAddress(s: *Sema, obj: Local, name: []const u8) !Local {
 }
 
 fn comptimeField(p: *const Program, ref: Inst.Ref) bool {
-    if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;
-    const i = ref.toIndex() orelse return false;
-    if (p.tag(i) == .optional_type) return comptimeField(p, p.data(i).un_node.operand);
-    if (p.tag(i) == .block_inline) return (functionPrototype(p, ref) catch null) != null;
-    const owner = namespace.structIndex(&p.zir, ref) orelse return false;
-    var it = p.zir.getStructDecl(owner).iterateFields();
-    while (it.next()) |f| if (!f.is_comptime and f.type_body.len != 0 and comptimeField(p, p.result(f.type_body) catch continue)) return true;
-    return false;
+    return aggregate.requiresComptime(&p.zir, ref);
 }
 
 // Check the default in the record's namespace even when the caller supplies
@@ -74101,6 +74285,10 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             value.* = callback_value;
             continue;
         };
+        if (input == null and field.ty == .comptime_int_type and field.default_body != null) {
+            value.* = numberLocal(try p.integerLiteral(s.arena, try p.result(field.default_body.?)));
+            continue;
+        }
         const ref = input orelse return error.MissingMember;
         if (scope) |e| {
             if (field.align_body != null) return error.UnsupportedDeclaration;
@@ -74126,6 +74314,18 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         if (field.type_body.len == 2 and field.ty == field.type_body[0].toRef() and p.tag(field.type_body[0]) == .ptr_type) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedDeclaration;
+            if (ptr.passing.isSingle()) {
+                value.* = try s.infer(ref, depth + 1, null);
+                const addr = try FieldAddress.fromLocal(value.*);
+                const file = s.files.by_path.get(p.file_path).?;
+                const query: LayoutQuery = .{ .sema = s, .file = file };
+                try s.checkPointee(addr, try query.element(ptr.elem), ptr.passing.writableSingle());
+                if (try s.staticAddress(addr.ptr) == null) {
+                    try s.runtimeInitializer(file, owner, init_field.?);
+                    return error.RuntimeArgument;
+                }
+                continue;
+            }
             if ((ptr.passing != .slice_z and ptr.passing != .slice) or ptr.elem != .u8_type) return error.UnsupportedDeclaration;
             value.* = try s.infer(ref, depth + 1, null);
             if (value.* != .sequence or value.sequence.sentinel != 0 or !value.sequence.elem.same(.byte)) return error.TypeMismatch;
@@ -74138,7 +74338,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             const int = Program.intType(field.ty) catch return error.UnsupportedDeclaration;
             const word = try s.scalarValue(.{ .integer = int }, ref, depth + 1);
             if (s.values.items[word].kind != .constant) {
-                if (p == &s.file.program) try ComptimeField.initializer(s, owner, init_field.?.result_location);
+                try s.runtimeInitializer(s.files.by_path.get(p.file_path).?, owner, init_field.?);
                 return error.RuntimeArgument;
             }
             value.* = .typed(.{ .integer = int }, word);

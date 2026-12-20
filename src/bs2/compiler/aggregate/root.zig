@@ -9,6 +9,80 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+/// Compare after coercion. A runtime value has no equality result, even
+/// when an optimizer could predict the bits it will produce.
+pub fn checkFixed(equal: ?bool) !void {
+    if (!(equal orelse return error.RuntimeArgument)) return error.TypeMismatch;
+}
+
+test "fixed fields require a known equal value" {
+    try checkFixed(true);
+    try testing.expectError(error.RuntimeArgument, checkFixed(null));
+    try testing.expectError(error.TypeMismatch, checkFixed(false));
+}
+
+fn resultRef(zir: *const Zir, body: []const Inst.Index) ?Inst.Ref {
+    if (body.len == 0) return null;
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    return switch (last.tag) {
+        .break_inline, .@"break" => last.data.@"break".operand,
+        else => null,
+    };
+}
+
+/// Only direct type expressions. Named or computed types need resolution.
+pub fn requiresComptime(zir: *const Zir, ref: Inst.Ref) bool {
+    if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;
+    const i = ref.toIndex() orelse return false;
+    const inst = zir.instructions.get(@backingInt(i));
+    return switch (inst.tag) {
+        .optional_type => requiresComptime(zir, inst.data.un_node.operand),
+        .block_inline => blk: {
+            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            const child = resultRef(zir, zir.bodySlice(block.end, block.data.body_len)) orelse return false;
+            break :blk zir.instructions.items(.tag)[@backingInt(child.toIndex() orelse return false)] == .func;
+        },
+        .extended => inst.data.extended.opcode == .struct_decl and comptimeCause(zir, i) != null,
+        else => false,
+    };
+}
+
+/// A fixed struct field occupies no storage. Union alternatives, even
+/// inactive ones, participate in deciding whether the value can exist at runtime.
+pub fn comptimeCause(zir: *const Zir, owner: Inst.Index) ?struct { index: usize, ty: Inst.Ref, node: frontend.Ast.Node.Index, kind: []const u8 } {
+    switch (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode) {
+        inline .struct_decl, .union_decl => |op| {
+            const record = op == .struct_decl;
+            const decl = if (record) zir.getStructDecl(owner) else zir.getUnionDecl(owner);
+            var it = decl.iterateFields();
+            var index: usize = 0;
+            while (it.next()) |field| : (index += 1) {
+                if (record and field.is_comptime) continue;
+                const body = if (record) field.type_body else field.type_body orelse continue;
+                const child = resultRef(zir, body) orelse continue;
+                if (requiresComptime(zir, child)) return .{ .index = index, .ty = child, .node = decl.src_node, .kind = if (record) "struct" else "union" };
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+test "fixed fields do not force runtime siblings to be known" {
+    var zir = try lower(
+        \\const A = struct { comptime T: type = u8, x: u8 };
+        \\const B = struct { x: u8, n: comptime_int = 1 };
+        \\const C = union { n: u8, T: type };
+        \\const D = union { n: u8, p: *const fn () void };
+    );
+    defer zir.deinit(testing.allocator);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    try testing.expect(comptimeCause(&zir, value(&zir, decls[0])) == null);
+    try testing.expectEqual(1, comptimeCause(&zir, value(&zir, decls[1])).?.index);
+    try testing.expectEqual(Inst.Ref.type_type, comptimeCause(&zir, value(&zir, decls[2])).?.ty);
+    try testing.expect(comptimeCause(&zir, value(&zir, decls[3])) == null);
+}
+
 pub const Field = struct {
     fixed: bool,
     name: []const u8,

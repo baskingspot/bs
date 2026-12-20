@@ -368,6 +368,11 @@ pub const Decl = struct {
             .record_slice => |r| try name.writer.print("R{d}:{s}{d}:{s}{d}:", .{ r.ty.symbol.len, r.ty.symbol, r.symbol.len, r.symbol, r.len }),
             .tuple_layout => |tuple| {
                 try name.writer.print("T{d}:{d};", .{ tuple.layout.size, tuple.layout.alignment });
+                if (tuple.record) |record| for (record.tuple_schema.?) |field| {
+                    try writeType(&name.writer, field.ty);
+                    if (field.fixed) |fixed| try name.writer.print("={d}", .{fixed.bits});
+                    try name.writer.writeByte(';');
+                };
                 if (tuple.pointers) |fields| for (fields) |field| {
                     const r = field.record;
                     try name.writer.print("*{d}:{d}:{s}{d}:{s}", .{ @intFromBool(field.writable), r.file.len, r.file, r.name.len, r.name });
