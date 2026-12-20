@@ -94,7 +94,7 @@ pub const GlobalTable = struct {
 
 pub const Address = union(enum) {
     named: NamedAddress,
-    evaluated: struct { offset: u32, binding: *const Sema.Binding },
+    evaluated: struct { offset: u32, binding: *const Sema.Binding, target_offset: u32 = 0 },
 };
 
 const NamedAddress = struct {
@@ -208,7 +208,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                     },
                     else => return error.UnsupportedSignature,
                 };
-                ptr.* = .{ .offset = entry.evaluated.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
+                ptr.* = .{ .offset = entry.evaluated.offset, .target = target, .target_offset = entry.evaluated.target_offset, .encoding = .abs64 };
                 continue;
             }
             const address = entry.named;
@@ -569,13 +569,13 @@ const GlobalWriter = struct {
 
     fn evaluateRecord(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, i: Inst.Index, factory_receiver: ?Ref) !void {
         const sema = w.sema orelse return error.UnsupportedDeclaration;
-        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = child, .local = false, .factory_receiver = factory_receiver } });
+        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = child, .local = false, .static_slices = true, .factory_receiver = factory_receiver } });
         const record = value.result.record;
         if (!record.ty.sameType(child)) return error.TypeMismatch;
         for (record.words.items) |word| {
             if (word.bytes != null or word.interior != null) return error.UnsupportedSignature;
             if (word.global) |binding| {
-                try w.addresses.append(scratch, .{ .evaluated = .{ .offset = w.offset + word.offset, .binding = binding } });
+                try w.addresses.append(scratch, .{ .evaluated = .{ .offset = w.offset + word.offset, .binding = binding, .target_offset = @intCast(word.bits) } });
                 continue;
             }
             const dest = bytes[word.offset..][0 .. @backingInt(word.width) / 8];

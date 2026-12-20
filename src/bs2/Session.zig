@@ -518,7 +518,7 @@ const Snapshot = struct {
                     },
                     else => return error.UnsupportedSignature,
                 };
-                ptr.* = .{ .offset = address.evaluated.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
+                ptr.* = .{ .offset = address.evaluated.offset, .target = target, .target_offset = address.evaluated.target_offset, .encoding = .abs64 };
             }
             std.mem.sort(Pointer, pointers, {}, constant_data.Table.lessThan);
             data.pointers = pointers;

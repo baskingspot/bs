@@ -5453,6 +5453,10 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             if (!view.hasBorrow(.slice)) continue;
             // RecordOutput checks the actual optional payload after execution.
             if (field.ty == .slice and field.ty.slice.optional) continue;
+            if (initializer.static_slices and field.ty == .slice and field.ty.slice.elem.same(.byte) and field.ty.slice.alignment == null) {
+                outputs.static_slices = true;
+                continue;
+            }
             if (field.ty != .slice and field.ty != .sentinel_slice and field.ty != .record_slice) return error.UnsupportedSignature;
             for ((literal orelse return error.UnsupportedSignature).fields) |item| {
                 if (!std.mem.eql(u8, item.name, field.name)) continue;

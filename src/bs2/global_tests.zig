@@ -4743,6 +4743,58 @@ test "singleton predicates project a selected const in its own namespace across 
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "a global constructor preserves static byte slice addresses and bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const data = [_]u8{ 91, 13, 37, 82, 99 };
+        \\const Reader = struct {
+        \\    buffer: []u8,
+        \\    end: usize,
+        \\    fn fixed(input: []const u8) Reader {
+        \\        return .{ .buffer = @constCast(input), .end = input.len };
+        \\    }
+        \\};
+        \\var reader: Reader = .fixed(
+    ;
+    const tail =
+        \\);
+        \\export fn start() usize {
+        \\    const bytes = reader.buffer;
+        \\    if (bytes.len != reader.end) return 0;
+        \\    if (bytes.len == 0) return @intFromBool(@intFromPtr(bytes.ptr) == 0xaaaa_aaaa_aaaa_aaaa);
+        \\    if (@intFromPtr(bytes.ptr) != @intFromPtr(&data[1])) return 2;
+        \\    return bytes.len * 100 + bytes[0] + bytes[bytes.len - 1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "data[1..4]" ++ tail, "start", 395);
+    const reader = s.committed.?.data.get("root.zig:reader").?;
+    try testing.expectEqual(1, reader.pointers.len);
+    try testing.expectEqualStrings("root.zig:data", reader.pointers[0].target);
+    try testing.expectEqual(1, reader.pointers[0].target_offset);
+    try tests.checkSource(&s, head ++ "&.{}" ++ tail, "start", 1);
+    try tests.checkSource(&s, head ++ "data[1..5]" ++ tail, "start", 512);
+    try tests.checkSource(&s, head ++ "data[1..4]); export fn start() usize { return reader.buffer[3]; }", "start", error.OutOfBounds);
+    try tests.checkSource(&s, head ++ "data[1..1]); export fn start() usize { return @intFromBool(reader.buffer.len == 0 and @intFromPtr(reader.buffer.ptr) == @intFromPtr(&data[1])); }", "start", 1);
+}
+
+test "a global constructor cannot retain a slice of local storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Reader = struct {
+        \\    buffer: []u8,
+        \\    fn make(n: u8) Reader {
+        \\        var local = [_]u8{n};
+        \\        return .{ .buffer = &local };
+        \\    }
+        \\};
+        \\var reader: Reader = .make(42);
+        \\export fn start() usize { return reader.buffer.len; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compile(source, "start"));
+}
+
 test "a global default calls a file constructor with an empty buffer and a private callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

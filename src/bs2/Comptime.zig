@@ -523,6 +523,13 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 }
+                if (graph.outputs.static_slices and field.ty == .slice and !ty.slice.optional and ty.slice.elem.same(.byte)) {
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    try out.words.append(arena, try graph.staticSlice(parent, base, ptr, len));
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                }
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (rows_base) |offset| {
                     const ptr = try mem.load(address + base, 8);
@@ -580,6 +587,7 @@ fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) 
 
 pub const Outputs = struct {
     returned: bool,
+    static_slices: bool = false,
     result: union(enum) {
         direct: Result,
         words: Int,
@@ -618,6 +626,7 @@ pub const Initializer = struct {
     ty: ?*const Program.Record,
     local: bool,
     named_storage: bool = false,
+    static_slices: bool = false,
     factory_receiver: ?Inst.Ref = null,
 };
 pub const Expression = struct {
@@ -1174,6 +1183,7 @@ const Graph = struct {
     inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
     constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
+    static_bytes: std.ArrayList(struct { base: u64, symbol: []const u8, bytes: []const u8, alignment: u32 }) = .empty,
     named_records: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
@@ -1228,6 +1238,27 @@ const Graph = struct {
             const bytes = entry.value_ptr.*;
             if (offset >= bytes.len or len >= bytes.len - offset) continue;
             return .{ .base = try arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len };
+        }
+        return error.UnsupportedBody;
+    }
+
+    // A constructor may return a subslice. Relocate the original allocation,
+    // never a copy of the view or an address in the evaluator's stack.
+    fn staticSlice(g: *const Graph, parent: *Sema, slot: u32, ptr: u64, len: u64) !RecordOutput.Word {
+        if (len == 0 and ptr == Sema.zeroSizeAddress(1)) return .scalar(slot, .qword, ptr);
+        for (g.static_bytes.items) |input| {
+            const offset = ptr -% input.base;
+            if (offset > input.bytes.len or len > input.bytes.len - offset) continue;
+            const binding = try parent.arena.create(Sema.Binding);
+            binding.* = parent.inlineData(.{ .literal_aggregate = .{
+                .symbol = try parent.symbols.dupe(u8, input.symbol),
+                .bytes = try parent.arena.dupe(u8, input.bytes),
+                .alignment = input.alignment,
+                .slots = &.{},
+            } });
+            var word = RecordOutput.Word.scalar(slot, .qword, offset);
+            word.global = binding;
+            return word;
         }
         return error.UnsupportedBody;
     }
@@ -1552,6 +1583,11 @@ const Graph = struct {
                         }
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         const base = try g.mem.input(input.bytes, input.alignment);
+                        if (g.outputs.static_slices and binding.dependency.target != null and decl.decl.kind == .@"const" and
+                            array.elem.same(.byte) and array.sentinel == null and input.bytes.len == array.len() and input.pointers.len == 0)
+                        {
+                            try g.static_bytes.append(a, .{ .base = base, .symbol = decl.symbol, .bytes = input.bytes, .alignment = @intCast(input.alignment) });
+                        }
                         for (input.pointers) |ptr| {
                             assert(ptr.encoding == .abs64 and std.mem.eql(u8, ptr.target, input.name));
                             g.relocate(input.bytes.len, ptr.offset, base + ptr.target_offset);
