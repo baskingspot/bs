@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "iterate an unaligned array pointer cast from const bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(bytes: *const [8]u8) u32 {
+        \\    var total: u32 = 0;
+        \\    for (@as(
+    ;
+    const tail =
+        \\u32, @ptrCast(bytes)), 0..) |*word, i| {
+        \\        total += word.* * @as(u32, @intCast(i + 1));
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u32 { return read(&.{ 2, 0, 0, 0, 20, 0, 0, 0 }); }
+    ;
+    try tests.checkSource(&s, head ++ "*align(1) const [2]" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const [2]" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*align(1) [2]" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "*align(1) const [3]" ++ tail, "start"));
+}
+
 test "copy an extern header from a local byte view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
