@@ -63028,7 +63028,10 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
             for (s.locals.values()) |*local| {
                 if (local.* == .record_type and local.record_type.record == record) return local.record_type;
             }
-            const scope = s.caller.enclosing orelse return error.UnsupportedSignature;
+            // Outside the parent there is no member symbol. A by-value
+            // argument can still carry the exact record into an expansion.
+            const scope = s.caller.enclosing orelse return null;
+            if (scope.factory != f.parent) return null;
             const member = try scope.factoryMember(s.symbols, record);
             return member;
         }

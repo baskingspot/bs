@@ -11714,6 +11714,24 @@ test "inferred tuple arguments preserve integer slice width and signedness" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a tuple forwards factory members outside their declaring specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { tag: T };
+        \\        fn entry(x: T) Entry { return .{ .tag = x }; }
+        \\    };
+        \\}
+        \\fn read(v: anytype) u8 { return @intCast(v.tag); }
+        \\fn pass(args: anytype) u8 { return read(args[0]); }
+        \\export fn start() u8 {
+        \\    return pass(.{Table(u8).entry(19)}) + pass(.{Table(u16).entry(23)});
+        \\}
+    , "start", 42);
+}
+
 test "a direct tuple call lends a record's pointer without letting it escape" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
