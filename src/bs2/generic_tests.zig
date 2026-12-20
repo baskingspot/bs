@@ -1058,6 +1058,43 @@ test "a sentinel array parameter takes its length from an anytype namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
 }
 
+test "runtime sentinel array pointer depends on a comptime namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shape = struct { const size = 2; };
+        \\fn last(comptime Maker: anytype, text: *const [Maker.size * 2:0]u8) u8 {
+        \\    return text[text.len - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes:
+    ;
+    const tail =
+        \\u8 = .{ 1, 2, 3, 4 };
+        \\    bytes[3] = 42;
+        \\    return last(Shape, &bytes);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "[4:0]" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[4]" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[4:1]" ++ tail, "start"));
+}
+
+test "dependent sentinel array pointer forwards to a comptime sentinel slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shape = struct { const size = 2; };
+        \\fn read(comptime text: [:0]const u8) u8 { return text[3] + text[text.len]; }
+        \\fn last(comptime Maker: anytype, comptime text: *const [Maker.size * 2:0]u8) u8 {
+        \\    return read(text);
+        \\}
+        \\export fn start() u8 { return
+    ;
+    try tests.checkSource(&s, source ++ " last(Shape, \"abc*\"); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ " read(&[4]u8{1,2,3,4}); }", "start"));
+}
+
 test "imported dependent label takes its length from a factory type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

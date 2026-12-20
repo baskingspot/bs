@@ -8161,6 +8161,15 @@ pub const Signature = struct {
         sig.scalars[index] = ty.elem;
     }
 
+    fn arrayPointerParameter(sig: *Signature, index: usize, p: *const Program, ty: FixedArray, mode: generic.Array.Mode, sentinel: ?u64) !void {
+        sig.arrayParameter(index, ty, mode);
+        if (sentinel) |end| {
+            const shape: NestedArray = .{ .len = ty.len, .elem = .{ .scalar = ty.elem }, .sentinel = end };
+            sig.nested_arrays.set(index);
+            sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+        }
+    }
+
     pub fn namedComptime(p: *const Program, param: generic.Parameter) bool {
         if (!param.is_comptime or param.ty != .ref) return false;
         const i = param.ty.ref.toIndex() orelse return false;
@@ -8607,7 +8616,14 @@ pub const Signature = struct {
         }
         if (param.ty == .array) {
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
-            return sig.fixedArrayParameter(index, p, param.ty.array, resolver);
+            const array = param.ty.array;
+            if (array.computed) |root| {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                const len = try resolver.resultDimension(decl, root, sig.instance[0..index]);
+                const ty = try fixedArrayLen(sig.instance, p, array, len, resolver);
+                return sig.arrayPointerParameter(index, p, ty, array.mode, array.sentinel);
+            }
+            return sig.fixedArrayParameter(index, p, array, resolver);
         }
         if (param.ty == .callback) {
             if (param.is_comptime or arg != .fixed or @TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -8701,13 +8717,7 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional) {
                     const array = arg_type.type_arg.array;
-                    sig.arrayParameter(index, array.ty, if (ptr.writable) .writable else .read_only);
-                    if (array.sentinel) |sentinel| {
-                        const shape: NestedArray = .{ .len = array.ty.len, .elem = .{ .scalar = array.ty.elem }, .sentinel = sentinel };
-                        sig.nested_arrays.set(index);
-                        sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
-                    }
-                    return;
+                    return sig.arrayPointerParameter(index, p, array.ty, if (ptr.writable) .writable else .read_only, array.sentinel);
                 }
                 if (!ptr.many and !param.optional and arg_type.type_arg.extendedFloat()) {
                     sig.extended[index] = arg_type.type_arg.ref;

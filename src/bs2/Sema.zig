@@ -81213,8 +81213,9 @@ const ArgumentBinding = struct {
                 break :array .{ .elem = try callee.element(a.elem), .passing = .const_array, .sentinel_bits = a.sentinel };
             } else slice: {
                 const slice = param.ty.slice;
-                if (slice.writable or slice.parameter != null or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
-                break :slice .{ .elem = try callee.element(slice.elem), .passing = .slice };
+                if (slice.writable or slice.parameter != null or slice.aligned != null) return error.UnsupportedSignature;
+                if (slice.sentinel) |end| if (end != .zero) return error.UnsupportedSignature;
+                break :slice .{ .elem = try callee.element(slice.elem), .passing = .forSlice(true, slice.sentinel != null) };
             };
             const seq = try s.sequenceAs(arg, target, depth + 1);
             const len = try seq.fixedLen(s);
