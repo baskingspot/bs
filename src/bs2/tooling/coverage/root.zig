@@ -672,22 +672,44 @@ fn measureFiles(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const 
 
     var dependencies: DependencySyntax = .{};
     defer dependencies.deinit(gpa);
-    var i: usize = 0;
-    while (i < files.len) : (i += 2) {
-        const full = files[i];
-        if (!import_path.isMain(full) or !import_path.canonical(full) or !std.mem.endsWith(u8, full, ".zig"))
-            return error.ExpectedBehaviorFile;
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        var report: Report = .{
-            .dependencies = &dependencies,
-            .mode = .execute,
-            .jsonl = out,
-            .suite = if (standard) .standard else if (std.mem.startsWith(u8, full, "behavior/")) .{ .subtree = "behavior/" } else .standalone,
-            .target = if (files.len == 1) null else files[i + 1],
-        };
-        try report.measure(arena.allocator(), gpa, io, dir, full);
+    if (files.len <= 2) return measureFile(gpa, io, dir, standard, files, &dependencies, out);
+
+    // Bound both live sessions and buffered rows, even for a long inventory.
+    const count: usize = @min(files.len / 2, std.Thread.getCpuCount() catch 1, max_workers);
+    dependencies.limit *= count;
+    dependencies.remaining *= count;
+    var batches = std.mem.window([:0]const u8, files, 2 * count, 2 * count);
+    while (batches.next()) |batch| {
+        var rows: [max_workers]Io.Writer.Allocating = undefined;
+        var workers: [max_workers]Io.Future(anyerror!void) = undefined;
+        const n = batch.len / 2;
+        for (0..n) |i| {
+            rows[i] = .init(gpa);
+            workers[i] = io.async(measureFile, .{ gpa, io, dir, standard, batch[2 * i ..][0..2], &dependencies, &rows[i].writer });
+        }
+        defer for (rows[0..n]) |*row| row.deinit();
+        errdefer for (workers[0..n]) |*worker| worker.cancel(io) catch continue;
+        for (workers[0..n], rows[0..n]) |*worker, *row| {
+            try worker.await(io);
+            try out.writeAll(row.written());
+        }
     }
+}
+
+fn measureFile(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const [:0]const u8, dependencies: *DependencySyntax, out: *Io.Writer) anyerror!void {
+    const full = args[0];
+    if (!import_path.isMain(full) or !import_path.canonical(full) or !std.mem.endsWith(u8, full, ".zig"))
+        return error.ExpectedBehaviorFile;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var report: Report = .{
+        .dependencies = dependencies,
+        .mode = .execute,
+        .jsonl = out,
+        .suite = if (standard) .standard else if (std.mem.startsWith(u8, full, "behavior/")) .{ .subtree = "behavior/" } else .standalone,
+        .target = if (args.len == 1) null else args[1],
+    };
+    try report.measure(arena.allocator(), gpa, io, dir, full);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1073,12 +1095,19 @@ test "std supplements isolate a nested test even when only the suite reaches its
         "other.test_0",
         "sub/model.zig",
         "model.Outer.Inner.test_0",
+        // Keep duplicate requests in order across a short final batch.
+        "sub/model.zig",
+        "model.Outer.Inner.test.same",
+        "sub/model.zig",
+        "model.Outer.Inner.test_0",
     };
     try testing.expectError(error.ExpectedFileAndName, measureFiles(testing.allocator, testing.io, tmp.dir, true, args[0..6], &rows.writer));
     try measureFiles(testing.allocator, testing.io, tmp.dir, true, &args, &rows.writer);
     try testing.expectEqualStrings(
         \\{"path":"sub/model.zig","name":"model.Outer.Inner.test.same","result":"skip","blocker":null}
         \\{"path":"other.zig","name":"other.test_0","result":"trap","blocker":null}
+        \\{"path":"sub/model.zig","name":"model.Outer.Inner.test_0","result":"pass","blocker":null}
+        \\{"path":"sub/model.zig","name":"model.Outer.Inner.test.same","result":"skip","blocker":null}
         \\{"path":"sub/model.zig","name":"model.Outer.Inner.test_0","result":"pass","blocker":null}
         \\
     , rows.written());
