@@ -74719,10 +74719,11 @@ const Peer = union(enum) {
     integer: Operand,
     float_literal: f128,
     float: ir.Ref,
+    extended_pair: @FieldType(Local, "extended_pair"),
 
     fn known(arg: Peer, s: *const Sema) ?ScalarValue {
         return switch (arg) {
-            .undef => null,
+            .undef, .extended_pair => null,
             .integer => |n| .{ .integer = .{ .number = s.knownInt(n) orelse return null, .ty = null } },
             .float_literal => |x| .literal(x),
             .float => |ref| blk: {
@@ -74825,6 +74826,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     // both the comparison width and whether the final type is representable.
     var args = try s.arena.alloc(Peer, op.refs.len);
     var fold: ConstantExtrema = .{};
+    var extended: ?Inst.Ref = null;
     var dynamic = false;
     var has_undef = false;
     var integers = IntegerExtrema.Scalar.init(op.minimum);
@@ -74835,15 +74837,12 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
         const arg = &args[used];
         arg.* = switch (value) {
             .int_vector, .byte_vector, .float_vector => return if (index == 0) s.vectorMinMax(op, &.{value}, args, depth) else error.TypeMismatch,
-            .extended_pair, .extended_float => {
-                if (index != 0) return error.TypeMismatch;
+            .extended_pair, .extended_float => blk: {
                 const target = value.extendedType().?;
-                var best = try s.extendedOperand(target, value);
-                for (op.refs[1..]) |next| {
-                    const peer = try s.bindingValue(next, depth + 1);
-                    best = try s.extendedExtremum(best, try s.extendedOperand(target, peer), op.minimum);
-                }
-                return .{ .extended_pair = .{ .ty = target, .bits = best } };
+                if (extended == null or target == .f128_type) extended = target;
+                fold.has_float = true;
+                if (value == .extended_pair) break :blk .{ .extended_pair = value.extended_pair };
+                break :blk .{ .float_literal = value.extended_float.widen() };
             },
             .indirect_vector => |v| {
                 if (index != 0 or (v.ty.lane != .layout_int and !v.ty.lane.child().extendedFloat())) return error.TypeMismatch;
@@ -74969,6 +74968,20 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
             continue;
         };
         try fold.include(known, op.minimum);
+    }
+    if (extended) |target| {
+        if (has_undef) return error.TypeMismatch;
+        if (count == 0) return s.coerceExtended(target, try s.scalarLocal(fold.best.?));
+        var best: ?Wide = if (fold.best) |v| try s.extendedOperand(target, try s.scalarLocal(v)) else null;
+        for (args[0..count]) |arg| {
+            const input: Local = switch (arg) {
+                .undef => unreachable,
+                inline else => |v, tag| @unionInit(Local, @tagName(tag), v),
+            };
+            const next = try s.extendedOperand(target, input);
+            best = if (best) |lhs| try s.extendedExtremum(lhs, next, op.minimum) else next;
+        }
+        return .{ .extended_pair = .{ .ty = target, .bits = best.? } };
     }
     const width = fold.width orelse {
         if (count != 0) return error.TypeMismatch;

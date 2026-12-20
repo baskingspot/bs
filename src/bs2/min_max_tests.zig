@@ -6,6 +6,24 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extended float extrema fold constants before comparing runtime peers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clamp(x: f80) f80 { return @min(2.0, x, 1.5); }
+        \\export fn start() u8 {
+        \\    inline for ([_]type{ f80, f128 }) |T| {
+        \\        const x: comptime_float = @max(1e-6, @as(T, 0.5));
+        \\        if (x != 0.5) return 1;
+        \\        const y = @min(@as(T, 3.0), -0.25);
+        \\        if (@TypeOf(y) != T or y != -0.25) return 2;
+        \\    }
+        \\    if (clamp(3.0) != 1.5 or clamp(-1.0) != -1.0) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "field defaults read extrema of calls in sibling constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
