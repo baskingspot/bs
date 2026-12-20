@@ -149,6 +149,24 @@ test "extended float field supplies the bit cast destination" {
     , "start", 42);
 }
 
+test "factory vector fields preserve lane values across record returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return struct { x: T, y: T }; }
+        \\fn make(x: anytype) Pair(@TypeOf(x)) { return .{ .x = x, .y = @trunc(x) }; }
+        \\export fn start() u8 {
+        \\    inline for ([_]type{ f32, f80 }) |T| {
+        \\        const V = @Vector(2, T);
+        \\        var p: Pair(V) = undefined;
+        \\        p = make(V{ 1.5, -2.75 });
+        \\        if (p.x[0] != 1.5 or p.y[1] != -2.0) return 1;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "extended float fields survive assignment and a record return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

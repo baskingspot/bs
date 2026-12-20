@@ -5866,6 +5866,13 @@ pub const Factory = struct {
                         return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
                     }
                     if (arg.type_arg.extendedFloat()) return .{ .extended = arg.type_arg.ref };
+                    if (arg.type_arg == .vector) {
+                        const v = arg.type_arg.vector;
+                        if (v.lane.child().extendedFloat()) {
+                            if (v.len == 0 or v.len > Vector.max_lanes) return error.UnsupportedSignature;
+                        } else _ = try v.storageLane();
+                        return .{ .vector = v };
+                    }
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
                     if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
                         return .{ .single = try arg.type_arg.single_pointer.address() };

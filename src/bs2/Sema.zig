@@ -30204,7 +30204,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         .writable = obj.record.writable(field.lhs),
                     } };
                 }
-                if (member.ty == .vector and p.tag(inst) == .field_ptr) {
+                if (member.ty == .vector and p.tag(inst) == .field_ptr and !member.ty.vector.indirect()) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
                 if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .optional_many and member.ty != .context and member.ty != .descriptor_ptr and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .sentinel_slice and member.ty != .many and member.ty != .record_many and member.ty != .array and member.ty != .vector) return null;
@@ -39171,6 +39171,10 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         .vector => |v| {
             const dst = try s.fieldPtr(ptr, offset);
             if (operand == .undef) return s.poisonElement(dst, .{ .vector = v });
+            if (v.lane.child().extendedFloat()) {
+                const src = try s.indirectValue(.{ .vector = v }, try s.infer(operand, depth + 1, null));
+                return s.copyToFreshArray(dst, src, try IndirectVector.sizeOf(v));
+            }
             try s.assignVector(try s.vectorSlots(dst, v), operand, depth);
         },
         .extended => |target| {
@@ -46386,6 +46390,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         }
         if (field.ty == .vector) {
             const v = field.ty.vector;
+            if (v.lane.child().extendedFloat()) {
+                try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, v.len * 2);
+                continue;
+            }
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), try v.storageLane(), v.len);
             continue;
         }
@@ -62888,6 +62896,13 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     }
                 };
                 if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
+                if (ptr.toIndex()) |dest| if (p.tag(dest) == .struct_init_field_ptr) {
+                    if (try s.resultField(ptr, 0)) |field| switch (field.ty) {
+                        .vector => |v| return .{ .type_value = .{ .vector = v } },
+                        .extended => |ty| return .{ .type_value = .{ .ref = ty } },
+                        else => {},
+                    };
+                };
                 const wide: ?Int = if (s.pointerLocal(ptr)) |local| switch (local) {
                     inline .integer_slot, .comptime_pair => |slot| slot.ty,
                     .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
@@ -62998,7 +63013,7 @@ fn resultLocationPtr(s: *const Sema, dest: Inst.Index) !Inst.Ref {
     return p.data(source).un_node.operand;
 }
 
-fn resultField(s: *Sema, ptr: Inst.Ref, depth: u32) !?struct { record: *const Program.Record, ty: Program.Record.FieldType } {
+fn resultField(s: *Sema, ptr: Inst.Ref, depth: u32) anyerror!?struct { record: *const Program.Record, ty: Program.Record.FieldType } {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const i = ptr.toIndex() orelse return null;
@@ -72070,7 +72085,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
-            .small, .array => {},
+            .small, .array, .vector => {},
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
             .single_pointer => |ptr| _ = try ptr.addressElement(),
@@ -76805,7 +76820,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             break :blk value;
         },
         .array_storage, .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
-        .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
+        .vector => |v| blk: {
+            const ptr = try s.fieldPtr(record.ptr, f.offset);
+            if (!v.lane.child().extendedFloat()) break :blk s.loadLanes(ptr, try v.storageLane(), v.len, false);
+            const view: IndirectVector = .{ .ptr = ptr, .ty = v };
+            break :blk .{ .indirect_vector = try view.snapshot(s) };
+        },
         .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
         .tagged => |ty| blk: {
             if (ty.captured) {
