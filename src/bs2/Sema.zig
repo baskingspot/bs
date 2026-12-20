@@ -64814,7 +64814,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 if (r.borrow == .none and r.writer == null and !r.local_projection and r.borrows_local and switch (use) {
                     .stored => false,
                     .concat => r.ty.hasBorrow(.context),
-                    .argument => r.context_owner == null and try s.tupleSliceRecord(r.ty),
+                    .argument => r.context_owner == null and try s.tupleRecordAllowed(r.ty, true),
                 }) {
                     try s.lendStorage(.{ .descriptor = r.ptr });
                     continue;
@@ -64829,7 +64829,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 }
                 if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
                 if (r.borrow == .none) {
-                    if (!try s.tupleSliceRecord(r.ty)) return error.UnsupportedExpression;
+                    if (!try s.tupleRecordAllowed(r.ty, use == .argument)) return error.UnsupportedExpression;
                     if (r.writer != null) element.* = try s.recordCopy(r);
                     continue;
                 }
@@ -64861,13 +64861,14 @@ fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
     try s.retention.loan_roots.append(s.symbols, root);
 }
 
-// A slice of scalars can share its data without sharing a writer for the
-// descriptor. Nested tables and pointer-bearing variants need their own proof.
-fn tupleSliceRecord(s: *Sema, ty: *const Program.Record) !bool {
+// A direct call checks the frame loan through the copied pointer words.
+// Stored tuples cannot rely on that check when a later call uses them.
+fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
+        .single, .descriptor_ptr => if (!direct) return false,
         .slice => |view| if (view.elem != .scalar) return false,
-        .record => |child| if (!try s.tupleSliceRecord(child)) return false,
+        .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,
         .tagged => |tagged| if (!tagged.read_only_bytes and (tagged.has_slice or tagged.mayBorrowPointer())) return false,
         .optional_storage => |opt| if (opt.view != .read_only_bytes) return false,
         .layout_only => {

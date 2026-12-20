@@ -11714,6 +11714,28 @@ test "inferred tuple arguments preserve integer slice width and signedness" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a direct tuple call lends a record's pointer without letting it escape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var sink: *u8 = undefined;
+        \\const Entry = struct { value: *u8 };
+        \\fn read(args: anytype) u8 {
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 42;
+        \\    const e = Entry{ .value = &x };
+        \\    return read(.{e});
+        \\}
+    ;
+    const read = head ++ "return args[0].value.*;" ++ tail;
+    try tests.checkSource(&s, read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = args[0].value; return 42;" ++ tail, "start"));
+    try tests.checkSource(&s, read, "start", 42);
+}
+
 test "tuple slices count both words and preserve caller borrows through forwarding" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
