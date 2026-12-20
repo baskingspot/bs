@@ -1757,6 +1757,36 @@ test "qualified callback prototypes resolve sibling errors and preserve slice se
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "[]" ++ body, "start"));
 }
 
+test "returned local callback resolves an enclosing enum's merged error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum {
+        \\    echo,
+        \\    const Err = error{Empty} || error{Full};
+        \\    const Op = fn ([:0]const u8) Err![:0]const u8;
+        \\    fn get(comptime mode: Mode) Op {
+        \\        switch (mode) {
+        \\            .echo => return struct {
+        \\                fn run(s: [:0]const u8) Err![:0]const u8 {
+        \\                    if (s.len == 0) return error.Empty;
+        \\                    return s;
+        \\                }
+        \\            }.run,
+        \\        }
+        \\    }
+        \\};
+        \\fn apply(f: *const Mode.Op, s: [:0]const u8) u8 {
+        \\    const bytes = f(s) catch |err| return if (err == error.Empty) 9 else 1;
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const mode = Mode.echo;
+        \\    return apply(mode.get(), "!") + apply(mode.get(), "");
+        \\}
+    , "start", 42);
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();

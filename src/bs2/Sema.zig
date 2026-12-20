@@ -16144,11 +16144,16 @@ const NamedParams = struct {
     pub fn siblingSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
         const scope = params.enclosing orelse return null;
         const p = &params.file.program;
-        const member = try p.signatureMember(scope.container(), ref) orelse return null;
+        var container = scope.container();
+        const member = try p.signatureMember(container, ref) orelse blk: {
+            if (scope.source == null) return null;
+            container = .{ .owner = scope.parent orelse return null, .scope = .file };
+            break :blk try p.signatureMember(container, ref) orelse return null;
+        };
         const s = params.sema;
         var walk: SetWalk = .{ .sema = s };
         var builder: Program.SetBuilder = .empty;
-        builder.visit(p, p.zir.getDeclaration(member), scope.owner, &walk) catch |err| {
+        builder.visit(p, p.zir.getDeclaration(member), container.owner, &walk) catch |err| {
             // Parameter classification also probes aliases like Order.Item,
             // where Order is another specialization, not a file namespace.
             if (scope.factory != null and err == error.UnknownNamespace) return error.UnsupportedSignature;
@@ -22860,7 +22865,13 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .error_set_decl => return .{ .error_set = (try Program.ErrorSet.literal(p, i)).explicit() },
         .error_union_type => {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const set = try s.typeBinding(bin.lhs);
+            const set: Local = blk: {
+                if (bin.lhs.toIndex()) |lhs| if (p.tag(lhs) == .decl_val) {
+                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                    if (try params.siblingSet(bin.lhs)) |errors| break :blk .{ .error_set = errors.explicit() };
+                };
+                break :blk try s.typeBinding(bin.lhs);
+            };
             if (set != .error_set) return s.badErrorOperand(i, set, null);
             if (closedSet(set.error_set)) |errors| if (try p.optionalPointer(bin.rhs)) |opt| {
                 if (opt == .optional_single) return AddressJoin.shape(errors, opt.optional_single, s);
@@ -33653,6 +33664,9 @@ fn localScope(s: *Sema, ordinal: usize) !Program.Enclosing {
 fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures: []const Inst.Capture) !Program.Enclosing {
     const p = &s.file.program;
     var scope: Program.Enclosing = .{ .source = s.caller.source(), .prefix = prefix, .owner = owner, .factory = null };
+    if (s.caller.enclosing) |outer| if (outer.source == null) {
+        scope.parent = outer.owner;
+    };
     if (captures.len == 0) return scope;
     if (p.data(owner).extended.opcode != .struct_decl) return if (s.caller.instance.len == 0) scope else error.UnsupportedCapture;
     const params: []const Inst.Index = if (s.caller.instance.len == 0) &.{} else blk: {
