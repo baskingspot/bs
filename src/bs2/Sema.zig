@@ -87311,7 +87311,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (s.locals.get(referenceBase(p, field.lhs))) |obj| if (obj == .undef and obj.undef == .pointer)
         try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
     if (try s.caughtUnionField(field)) |value| return value;
-    if (s.evaluation.depth != 0 and std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) {
+    const is_len = std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len");
+    if (s.evaluation.depth != 0 and is_len) {
         if (try s.comptimeArrayLen(field.lhs)) |len| return len;
     }
     // A fixed field belongs to the type. Do not capture the outer frame's storage.
@@ -87330,8 +87331,15 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     var enclosing = s.outer;
     while (enclosing) |outer| : (enclosing = outer.outer) {
         if (outer.file != s.file) break;
+        if (is_len) {
+            if (outer.localProjection(field.lhs)) |parent| if (parent.obj == .record) {
+                const record = parent.obj.record.ty;
+                const ty = record.fields[try record.fieldIndex(parent.name)].ty;
+                if (ty == .array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(ty.array.len, usize_type)));
+            };
+        }
         const projection = outer.localProjection(i.toRef()) orelse continue;
-        if (projection.obj == .sequence and std.mem.eql(u8, projection.name, "len")) {
+        if (projection.obj == .sequence and is_len) {
             const seq = projection.obj.sequence;
             if (seq.array or seq.array_ptr) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(try seq.fixedLen(outer), usize_type)));
         }

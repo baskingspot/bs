@@ -2489,6 +2489,21 @@ test "comptime knows the array extent without knowing its storage" {
     try testing.expectError(error.RuntimeArgument, s.begin(head ++ " const n = comptime first(a); return n; }", "start"));
 }
 
+test "comptime knows a runtime record's array field length but not its slice length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\const Buffer = struct { data: [3]u16, view: []const u8 };
+        \\export fn start() usize {
+        \\    var buf: Buffer = .{ .data = undefined, .view = "ab" };
+        \\    buf.data[2] = 7;
+        \\    comptime assert(buf.data.len == 3);
+    ;
+    try tests.checkSource(&s, head ++ " return buf.data[2]; }", "start", 7);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ " comptime assert(buf.view.len == 2); return 0; }", "start"));
+}
+
 test "comptime expression: integer cast keeps the destination type" {
     var s = Session.init(gpa);
     defer s.deinit();
