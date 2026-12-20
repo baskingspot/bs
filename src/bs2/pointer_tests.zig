@@ -3612,6 +3612,18 @@ test "a byte allocation can become a sentinel array pointer before initializatio
     try tests.checkSource(&s, body, "start", 42);
 }
 
+test "a many pointer field gives ptrCast its sentinel and const access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { data: [*:0]const u8 };
+        \\fn read(v: View) u8 { return v.data[1]; }
+        \\fn view(p: [*]const u8) u8 { return read(@as(View, .{ .data = @ptrCast(p) })); }
+        \\export fn start() u8 { return view("a*"); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "explicit many pointer casts can promise a zero sentinel without gaining write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

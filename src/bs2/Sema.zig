@@ -38402,12 +38402,12 @@ const PointerCast = struct {
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
-            .struct_init_field_type => if (!target.passing.isSlice() and target.elem != .enumeration) return error.UnsupportedExpression,
+            .struct_init_field_type => if (!target.passing.isSlice() and !target.passing.isMany() and target.elem != .enumeration) return error.UnsupportedExpression,
             .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC() and target.elem != .enumeration) {
                 const dest = try s.resultLocationPtr(cast.dest.toIndex().?);
                 switch (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression)) {
                     .field_ptr, .elem_ptr_node => if (!target.passing.isMany()) return error.UnsupportedExpression,
-                    .struct_init_field_ptr => if (!target.passing.isSlice()) return error.UnsupportedExpression,
+                    .struct_init_field_ptr => if (!target.passing.isSlice() and !target.passing.isMany()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
                 }
             },
