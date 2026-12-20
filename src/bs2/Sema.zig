@@ -17001,7 +17001,7 @@ const NamedParams = struct {
         return params.enumResult(ty.enum_type, false);
     }
 
-    pub fn declaredRecord(params: *NamedParams, child: Program.StructFields.Declaration) !*const Program.Record {
+    pub fn declaredRecord(params: *NamedParams, child: Program.StructFields.Declaration) anyerror!*const Program.Record {
         const s = params.sema;
         if (child.schema().captures.len != 0) if (params.enclosing) |scope| if (RecordAttributes.elementOwner(scope, child)) |outer| {
             const p = &child.file.program;
@@ -43108,14 +43108,18 @@ const PointerLayout = struct {
                 continue;
             };
             const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
-            if (destination == null and output != .local) if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
-                try checkFactory(&ty.file.program.zir, inst);
+            if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
                 if (ty.file.program.zir.getStructDecl(inst).captures.len != 0) return error.UnsupportedCapture;
+                if (destination != null or output == .local) {
+                    arg.* = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
+                    continue;
+                }
+                try checkFactory(&ty.file.program.zir, inst);
                 const record = try ty.file.program.recordType(inst) orelse return error.UnsupportedSignature;
                 const symbol = try s.symbols.print(":nested:{d}:{s}:{d}", .{ ty.file.path.len, ty.file.path, @backingInt(inst) });
                 arg.* = .{ .record_type = .{ .record = record, .symbol = symbol } };
                 continue;
-            };
+            }
             arg.* = if (ty.ref.toIndex()) |idx| .{ .inline_enum = try s.fileEnum(ty.file, idx, null) } else .{ .type_arg = .{ .ref = ty.ref } };
         }
         // The returned factory, not the forwarding declaration, owns the methods.

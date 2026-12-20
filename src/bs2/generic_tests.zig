@@ -1453,6 +1453,34 @@ test "factory specializations distinguish nested records with the same leaf name
     try tests.checkSource(&s, source ++ "u32 }; };", "start", 20);
 }
 
+test "a direct table field keeps a named struct argument and its checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const tables = @import("tables.zig");
+        \\const Cache = struct { table: tables.auto(u64, Entry), version: u16 };
+        \\fn offset(bytes: []u8) usize {
+        \\    const p: *Cache = @ptrCast(@alignCast(bytes));
+        \\    return @intFromPtr(&p.version) - @intFromPtr(p);
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [64]u8 align(8) = undefined;
+        \\    return offset(&buf);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const Entry = struct { line: u32 };" },
+        .{ .path = "tables.zig", .bytes =
+        \\pub fn auto(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[0].bytes = root ++ "const Entry = struct { line: u32, comptime { @compileError(\"bad entry\"); } };";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
 test "a sibling table alias follows the returned factory's field namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

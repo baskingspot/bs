@@ -5623,7 +5623,7 @@ pub const Factory = struct {
             }
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
-                if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+                if (field.ty == body[0].toRef()) if (try Factory.resultRecord(arg, resolver)) |record| return .{ .record = record };
                 if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union and field.ty == body[0].toRef()) {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
