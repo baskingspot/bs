@@ -8612,6 +8612,46 @@ test "conditional slices preserve a borrow from either arm through a call and al
     }
 }
 
+test "copying a record keeps a qualified many pointer and its borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { pub const Entry = struct { n: u8 }; };
+        \\const Info = struct { entries: [*]const Ns.Entry, count: u8 };
+        \\const Wrapper = struct { info: Info };
+        \\fn wrap(info: Info) Wrapper { return .{ .info = info }; }
+        \\export fn start() u8 {
+        \\    var info: Info = undefined;
+        \\    info.count = 42;
+        \\    return wrap(info).info.count;
+        \\}
+    , "start", 42);
+    const types =
+        \\const Ns = struct { pub const Entry = extern struct { tag: u8, pad: usize }; };
+        \\const Info = struct { entries: [*]Ns.Entry };
+        \\const Wrapper = struct { info: Info };
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn wrap(info: Info) Wrapper { return .{ .info = info }; }
+        \\export fn start() u8 {
+        \\    var a: [2]Ns.Entry = undefined;
+        \\    a[0].tag = 7;
+        \\    a[1].tag = 35;
+        \\    const info: Info = .{ .entries = &a };
+        \\    const w = wrap(info);
+        \\    return w.info.entries[0].tag + w.info.entries[1].tag;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+        \\fn leak() Wrapper {
+        \\    var a: [2]Ns.Entry = undefined;
+        \\    const info: Info = .{ .entries = &a };
+        \\    return .{ .info = info };
+        \\}
+        \\export fn start() u8 { return leak().info.entries[0].tag; }
+    , "start"));
+}
+
 test "an extern many pointer field retains the qualified record target" {
     var s = Session.init(gpa);
     defer s.deinit();

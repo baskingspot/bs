@@ -56071,8 +56071,8 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             if (dest == s.return_ptr) try s.copyToFreshArray(to, from, layout.size) else try s.snapshotStorage(to, from, layout);
             continue;
         }
-        if (field.default_body != null and (field.ty == .many or
-            (field.ty == .slice and try s.files.by_path.get(record.ty.file).?.program.undefinedDefault(field.default_body.?))))
+        if (field.ty == .record_many or (field.ty == .many and field.default_body != null) or
+            (field.ty == .slice and field.default_body != null and try s.files.by_path.get(record.ty.file).?.program.undefinedDefault(field.default_body.?)))
         {
             // Copying a record need not read an undefined pointer or slice.
             const word = (Program.Scalar{ .integer = usize_type }).layout();
@@ -57257,10 +57257,15 @@ const PointerLayout = struct {
                 return layout;
             };
             // A copy needs only the descriptor. Keep the element path for access.
-            if (field != null and child == ref and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
+            const many = ptr.passing == .many or ptr.passing == .mutable_many;
+            if (field != null and child == ref and (many or ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                 var parts: [names.max_fields][]const u8 = undefined;
                 if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| descriptor: {
                     if (path.fields.len != 0 and try namespace.siblingDecl(&p.zir, scope, path) != null) break :descriptor;
+                    if (many) {
+                        if (path.fields.len != 0) field.?.value = .{ .record_many = .{ .target = try path.clone(s.evaluation.symbols), .passing = ptr.passing } };
+                        break :descriptor;
+                    }
                     if (path.fields.len == 0) nominal: {
                         if (path.start != .decl) break :descriptor;
                         const decl = p.decls.get(path.start.decl) orelse {
