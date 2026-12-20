@@ -973,9 +973,16 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     };
     if (try p.optionalField(f.ty)) |ty| return ty;
     const name = try p.declName(f.ty);
-    if (container != .main_struct_inst and f.default_body == null) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
-        if (try p.alignedSelfDecl(member)) |ty| return ty;
-        if (try p.optionalCallbackDecl(p.zir.getDeclaration(member))) |ptr| return .{ .callback = .{ .optional = ptr } };
+    if (container != .main_struct_inst) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
+        // A union payload can demand this record before it has a qualified
+        // name. Its own enum still takes precedence over file declarations.
+        if (prefix.len == 0) if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| {
+            if (p.data(child).extended.opcode == .enum_decl) return p.enumField("", child);
+        };
+        if (f.default_body == null) {
+            if (try p.alignedSelfDecl(member)) |ty| return ty;
+            if (try p.optionalCallbackDecl(p.zir.getDeclaration(member))) |ptr| return .{ .callback = .{ .optional = ptr } };
+        }
     };
     if (prefix.len != 0) {
         if (try p.nestedField(p.zir.getStructDecl(container).decls, prefix, name)) |nested| {

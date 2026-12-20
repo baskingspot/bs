@@ -7616,6 +7616,38 @@ test "a nested method returns its sibling union with an enclosing record payload
     try testing.expectError(error.TypeMismatch, s.compile(head ++ "item" ++ tail, "start"));
 }
 
+test "a returned union snapshots a sibling record with a nested enum default and borrowed bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct {
+        \\    bytes: []const u8,
+        \\    index: usize,
+        \\    const Token = union(enum) { tag: Tag, content: []const u8 };
+        \\    const Tag = struct {
+        \\        kind: Kind = .unknown,
+        \\        name: []const u8 = "",
+        \\        const Kind = enum { start, unknown, end };
+        \\    };
+        \\    fn next(self: *@This()) !?Token {
+        \\        var tag = Tag{};
+        \\        if (self.index == 0) return error.Bad;
+        \\        if (self.index == 1) tag.kind = .end;
+    ;
+    const tail =
+        \\        return Token{ .tag = tag };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var r = Reader{ .bytes = "xyz", .index = 2 };
+        \\    const t = (r.next() catch return 3) orelse return 4;
+        \\    return if (t.tag.kind == .unknown and t.tag.name[1] == 'y') 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "tag.name = self.bytes[0..self.index];" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf: [3]u8 = .{1, 2, 3}; tag.name = &buf;" ++ tail, "start"));
+}
+
 test "a sibling union's record can borrow input bytes but not the callee's stack" {
     var s = Session.init(gpa);
     defer s.deinit();

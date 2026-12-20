@@ -46393,6 +46393,20 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 // initRecordElement copies the record and reports the borrow.
                 if (owner != null and owner.? == .local_array and
                     (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(item.operand)))) break :direct;
+                // As for a record return, prove that every descriptor copied
+                // from a mutable payload outlives the frame, including loop writes.
+                if (ptr == s.return_ptr and p.tag(i) == .load and s.locals.contains(s.recordSource(item.operand))) {
+                    const value = try s.recordOperand(item.operand, r, depth + 1);
+                    if (s.values.items[value.ptr].kind != .alloc) return error.UnsupportedUnionType;
+                    for (r.fields) |field| switch (field.ty) {
+                        .scalar, .tag => {},
+                        .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedUnionType,
+                        else => return error.UnsupportedUnionType,
+                    };
+                    try s.checkCursorReturn();
+                    try s.copyToFreshArray(try s.fieldPtr(ptr, base), value.ptr, r.layout.size);
+                    return false;
+                }
                 if (s.locals.contains(item.operand)) return error.UnsupportedUnionType;
                 // initRecordElement tracks each literal field's borrow even
                 // when the destination belongs to the caller.
