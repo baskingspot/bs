@@ -384,6 +384,33 @@ test "layout loop diagnostics follow field edits and ignore unused declarations"
     try testing.expect(s.diagnostic == null);
 }
 
+test "runtime storage distinguishes inferred literals from coerced values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { var n";
+    const tail = "; _ = &n; return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " = 42" ++ tail, "start"));
+    try testing.expectEqualStrings("variable of type 'comptime_int' must be const or comptime", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(head.len, s.diagnostic.?.location.column);
+    try tests.checkSource(&s, head ++ " = @as(u8, 42)" ++ tail, "start", 42);
+}
+
+test "runtime storage follows nested by-value fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Outer = struct { inner: Inner };
+        \\const Inner = struct { callback: fn () u8 };
+        \\export fn start() u8 { var obj: Outer = undefined; _ = &obj; return 42; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("variable of type 'root.Outer' must be const or comptime", d.reason.lowering);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    try testing.expectEqualStrings("use '*const fn () u8' for a function pointer type", d.notes[2].message);
+}
+
 test "only demanded function types and runtime fields require a complete declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

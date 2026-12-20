@@ -30,6 +30,40 @@ fn resultRef(zir: *const Zir, body: []const Inst.Index) ?Inst.Ref {
     };
 }
 
+/// The uncoerced type of a literal. Do not look through casts: even a
+/// compile-time known constant can have a runtime representation.
+pub fn literalType(zir: *const Zir, ref: Inst.Ref) ?Inst.Ref {
+    if (ref.toIndex()) |i| {
+        const inst = zir.instructions.get(@backingInt(i));
+        return switch (inst.tag) {
+            .int, .int_big => .comptime_int_type,
+            .float, .float128 => .comptime_float_type,
+            .negate => literalType(zir, inst.data.un_node.operand),
+            else => null,
+        };
+    }
+    return switch (ref) {
+        .null_value => .null_type,
+        .undef => .undefined_type,
+        .zero, .one, .negative_one => .comptime_int_type,
+        .bool_true, .bool_false, .undef_bool => .bool_type,
+        .zero_u8, .one_u8, .four_u8 => .u8_type,
+        .zero_usize, .one_usize => .usize_type,
+        .zero_u1, .one_u1 => .u1_type,
+        else => if (@backingInt(ref) <= @backingInt(Inst.Ref.noreturn_type)) .type_type else null,
+    };
+}
+
+test "literal inference preserves explicit widths" {
+    var zir = try lower("var a = 42; var b = -2.5; var c = @as(u32, 42);");
+    defer zir.deinit(testing.allocator);
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    try testing.expectEqual(Inst.Ref.comptime_int_type, literalType(&zir, value(&zir, decls[0]).toRef()).?);
+    try testing.expectEqual(Inst.Ref.comptime_float_type, literalType(&zir, value(&zir, decls[1]).toRef()).?);
+    try testing.expect(literalType(&zir, value(&zir, decls[2]).toRef()) == null);
+    try testing.expectEqual(Inst.Ref.u8_type, literalType(&zir, .one_u8).?);
+}
+
 /// Only direct type expressions. Named or computed types need resolution.
 pub fn requiresComptime(zir: *const Zir, ref: Inst.Ref) bool {
     if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;

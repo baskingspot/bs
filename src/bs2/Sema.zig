@@ -6363,7 +6363,10 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     var walk: ScalarWalk = .{ .reached = reached };
     const p = &bound.file.program;
     const decl = bound.decl;
-    if (decl.kind == .@"var" and !s.replaying) try comptime_reference.check(s, bound.file, decl);
+    if (decl.kind == .@"var" and !s.replaying) {
+        try s.checkGlobalStorage(bound.file, decl);
+        try comptime_reference.check(s, bound.file, decl);
+    }
     const str = try p.constantString(decl) orelse try s.computedString(bound, &walk);
     const block = if (scope == .lexical) p.arrayBlock(decl) orelse try s.qualifiedArrayCall(bound) else null;
     const cell = p.hasStorage(decl);
@@ -6558,41 +6561,98 @@ fn checkDefaultCaptures(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void 
     }
 }
 
-// A runtime variable demands storage. Inspect direct fields only: following
-// pointees here would force declarations that need no layout.
+fn checkStorageType(s: *Sema, file: *const Files.File, span: Ast.Span, ty: Inst.Ref) !void {
+    const notes: []const []const u8 = switch (ty) {
+        .type_type => &.{"types are not available at runtime"},
+        .comptime_int_type, .comptime_float_type => &.{"to modify this variable at runtime, it must be given an explicit fixed-size number type"},
+        .null_type, .undefined_type => &.{},
+        else => return,
+    };
+    return s.typeDiagnosticAt(file, span, "variable of type '{s}' must be const or comptime", .{try s.typeSpelling(.{ .ref = ty })}, notes);
+}
+
+fn checkGlobalStorage(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    const p = &file.program;
+    const explicit = decl.type_body != null;
+    const ref = p.result(decl.type_body orelse decl.value_body orelse return) catch return;
+    const ty = if (explicit) ref else aggregate.literalType(&p.zir, ref) orelse return;
+    const variable = p.tree.fullVarDecl(decl.src_node) orelse return;
+    const node = if (explicit) variable.ast.type_node else variable.ast.init_node;
+    try s.checkStorageType(file, p.tree.nodeToSpan(node.unwrap() orelse return), ty);
+}
+
+fn opaqueStorageFailure(s: *Sema, node: Ast.Node.Index, file: *const Files.File, owner: Inst.Index, comptime prefix: []const u8) anyerror {
+    const failure = s.typeDiagnostic(node, prefix ++ " '{s}'", .{try s.containerName(file, owner)}, &.{});
+    if (s.diagnostic != null) try s.containerNote(file, owner);
+    return failure;
+}
+
+// Only by-value fields demand storage. Leave cycles and computed types to layout.
 fn checkRuntimeFields(s: *Sema, ty: Inst.Ref, site: Ast.Node.Index) !void {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
+    try s.checkStorageType(s.file, p.tree.nodeToSpan(site), ref);
     if (p.tag(ref.toIndex() orelse return) != .decl_val) return;
     const name = try p.declName(ref);
     const decl = p.decls.get(name) orelse return;
     const owner = namespace.container(&p.zir, decl) orelse return;
-    switch (p.data(owner).extended.opcode) {
-        .struct_decl => try s.runtimeFields(p.zir.getStructDecl(owner), name, site, "struct"),
-        .union_decl => try s.runtimeFields(p.zir.getUnionDecl(owner), name, site, "union"),
-        else => {},
-    }
+    if (p.data(owner).extended.opcode == .opaque_decl) return s.opaqueStorageFailure(site, s.file, owner, "non-extern variable with opaque type");
+    var walk: RuntimeFields = .{ .name = name, .site = site };
+    try walk.check(s, owner, 0);
 }
 
-fn runtimeFields(s: *Sema, decl: anytype, name: []const u8, site: Ast.Node.Index, kind: []const u8) !void {
-    const p = &s.file.program;
-    var fields = decl.iterateFields();
-    while (fields.next()) |field| {
-        const maybe_body: ?[]const Inst.Index = field.type_body;
-        const body = maybe_body orelse continue;
-        const ref = p.result(body) catch continue;
-        if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) try s.checkPointerChild(s.file, decl.fields_baseline_src_node, i);
-        if (@hasField(@TypeOf(field), "is_comptime") and field.is_comptime) continue;
-        if (LayoutQuery.prototypeInst(p, ref) == null) continue;
-        const node = fieldTypeNode(&p.tree, decl.src_node, field.idx);
-        const span = p.tree.nodeToSpan(node);
-        const a = s.evaluation.symbols;
-        s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = try a.print("variable of type '{s}.{s}' must be const or comptime", .{ try s.file.typePrefix(a), name }) });
-        try s.addNote(&s.diagnostic.?, s.file, span, try a.print("{s} requires comptime because of this field", .{kind}));
-        try s.addNote(&s.diagnostic.?, s.file, span, try a.print("use '*const {s}' for a function pointer type", .{p.tree.getNodeSource(node)}));
+const RuntimeFields = struct {
+    name: []const u8,
+    site: Ast.Node.Index,
+    path: [64]struct { owner: Inst.Index, node: Ast.Node.Index, index: usize } = undefined,
+    remaining: usize = 1024,
+
+    fn check(walk: *RuntimeFields, s: *Sema, owner: Inst.Index, depth: usize) anyerror!void {
+        if (depth == walk.path.len or walk.remaining == 0) return;
+        for (walk.path[0..depth]) |ancestor| if (ancestor.owner == owner) return;
+        walk.remaining -= 1;
+        const p = &s.file.program;
+        switch (p.data(owner).extended.opcode) {
+            inline .struct_decl, .union_decl => |op| {
+                const decl = if (op == .struct_decl) p.zir.getStructDecl(owner) else p.zir.getUnionDecl(owner);
+                var fields = decl.iterateFields();
+                while (fields.next()) |field| {
+                    const body = if (op == .struct_decl) field.type_body else field.type_body orelse continue;
+                    const ref = p.result(body) catch continue;
+                    if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) try s.checkPointerChild(s.file, decl.fields_baseline_src_node, i);
+                    if (op == .struct_decl and field.is_comptime) continue;
+                    const child = LayoutQuery.directType(p, ref, .{ .owner = owner, .scope = .checked }) orelse continue;
+                    walk.path[depth] = .{ .owner = owner, .node = decl.src_node, .index = field.idx };
+                    if (namespace.containerIndex(&p.zir, child)) |next| {
+                        try walk.check(s, next, depth + 1);
+                    } else if (LayoutQuery.prototypeInst(p, child) != null or Program.generic.comptimeOnly(p.zir, child)) {
+                        return walk.reject(s, depth, child);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn reject(walk: *const RuntimeFields, s: *Sema, depth: usize, child: Inst.Ref) !void {
+        const p = &s.file.program;
+        const a = s.evaluation.scratch;
+        s.report(s.file, p.tree.nodeToSpan(walk.site), .{ .lowering = try a.print("variable of type '{s}.{s}' must be const or comptime", .{ try s.file.typePrefix(a), walk.name }) });
+        for (walk.path[0 .. depth + 1], 0..) |step, i| {
+            const node = fieldTypeNode(&p.tree, step.node, step.index);
+            const span = p.tree.nodeToSpan(node);
+            const kind = if (p.data(step.owner).extended.opcode == .struct_decl) "struct" else "union";
+            try s.addNote(&s.diagnostic.?, s.file, span, try a.print("{s} requires comptime because of this field", .{kind}));
+            if (i != depth) continue;
+            if (LayoutQuery.prototypeInst(p, child) != null) {
+                const spelling = s.prototypeName(child.toIndex().?, 0) catch |err| if (err == error.OutOfMemory) return err else p.tree.getNodeSource(node);
+                try s.addNote(&s.diagnostic.?, s.file, span, try a.print("use '*const {s}' for a function pointer type", .{spelling}));
+            }
+            if (child == .type_type) try s.addNote(&s.diagnostic.?, s.file, span, "types are not available at runtime");
+        }
         return error.TypeMismatch;
     }
-}
+};
 
 fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
     if (decl.captures.len == 0) return;
@@ -9381,6 +9441,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
                     const alloc = init_store.lhs.toIndex() orelse return unsupported;
                     const aligned = if (extendedAlloc(p, alloc)) try s.alignedLocal(alloc, addressed_comptime) else null;
+                    if (local.comptime_token == null and s.evaluation.depth == 0 and p.tree.tokenTag(local.ast.mut_token) == .keyword_var) {
+                        if (aggregate.literalType(&p.zir, init_store.rhs)) |ty| try s.checkStorageType(s.file, p.tree.tokenToSpan(local.ast.mut_token + 1), ty);
+                    }
                     if (addressed_comptime) {
                         if (aligned == null and p.tag(alloc) != .alloc_inferred_comptime_mut) return unsupported;
                         if (try s.bindComptimeRecord(ref, init_node, null, init_store.rhs, if (aligned) |a| a.alignment else null)) continue;
@@ -21218,6 +21281,7 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         file = bound.file;
         const parent = if (bound.index == null) reached.items[reached.items.len - 1] else null;
         const decl = if (parent) |ns| try file.program.nestedAlias(.local, file.program.zir.typeDecls(ns.container), bound.decl, s.files.platform()) else bound.decl;
+        if (decl.kind == .@"var" and !s.replaying) try s.checkGlobalStorage(file, decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
         const body = s.files.selectedBody(s.arena, &file.program, decl.value_body orelse return error.UnsupportedSignature, reached) catch |err| switch (err) {
             error.UnsupportedExpression => if (parent == null) try TypeDefinition.selectedBody(s, file, decl, reached) else return err,
@@ -30995,19 +31059,7 @@ fn projectionOperand(s: *Sema, ref: Inst.Ref, value: ?Local) !?Program.TypeValue
         .pointer, .scalar_ptr => (try s.localShape(v)).?.type_value,
         else => null,
     };
-    if (ref.toIndex()) |i| return switch (p.tag(i)) {
-        .int, .int_big => .{ .ref = .comptime_int_type },
-        .float, .float128 => .{ .ref = .comptime_float_type },
-        else => null,
-    };
-    return switch (ref) {
-        .bool_true, .bool_false, .undef_bool => .{ .ref = .bool_type },
-        .zero, .one, .negative_one => .{ .ref = .comptime_int_type },
-        .zero_u8, .one_u8, .four_u8 => .{ .ref = .u8_type },
-        .zero_usize, .one_usize => .{ .ref = .usize_type },
-        .zero_u1, .one_u1 => .{ .ref = .u1_type },
-        else => if (@backingInt(ref) <= @backingInt(Inst.Ref.noreturn_type)) .{ .ref = .type_type } else null,
-    };
+    return .{ .ref = aggregate.literalType(&p.zir, ref) orelse return null };
 }
 
 fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err: anyerror) anyerror {
@@ -31030,7 +31082,12 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
                 const elem = s.typeSpelling(scalarTypeValue(seq.elem.scalar) catch return err) catch return err;
                 return s.typeDiagnostic(node, "cannot dereference non-pointer type '[{d}]{s}'", .{ seq.fixedLen(s) catch return err, elem }, &.{});
             },
-            .incomplete_pointer => |ptr| if (ptr.identity == null and !ptr.optional) return s.typeDiagnostic(node, "cannot load opaque type 'anyopaque'", .{}, &.{}),
+            .incomplete_pointer => |ptr| if (!ptr.optional) {
+                const id = ptr.identity orelse return s.typeDiagnostic(node, "cannot load opaque type 'anyopaque'", .{}, &.{});
+                const ns = s.incomplete_types.get(id) orelse return err;
+                const file = s.files.by_path.values()[ns.file];
+                if (file.program.data(ns.container).extended.opcode == .opaque_decl) return s.opaqueStorageFailure(node, file, ns.container, "cannot load opaque type");
+            },
             else => {},
         };
     }
