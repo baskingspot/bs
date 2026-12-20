@@ -5905,6 +5905,22 @@ test "a record address joined with null keeps its pointee and local lifetime" {
     , "start"));
 }
 
+test "optional opaque argument borrows an explicitly erased record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const R = extern struct { n: u32 };
+        \\    var r = R{ .n = 42 };
+        \\    const p: *const anyopaque = @ptrCast(&r);
+        \\    if (read(p) != @intFromPtr(&r)) return 0;
+        \\    return @intFromBool(read(@as(*const anyopaque, @ptrCast(&r))) == @intFromPtr(&r));
+        \\}
+    ;
+    try tests.checkSource(&s, "fn read(p: ?*const anyopaque) usize { return @intFromPtr(p); }\n" ++ body, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin("fn read(p: ?*anyopaque) usize { return @intFromPtr(p); }\n" ++ body, "start"));
+}
+
 test "optional pointer coercion rejects incompatible children, lost const and escaping storage" {
     var s = Session.init(gpa);
     defer s.deinit();

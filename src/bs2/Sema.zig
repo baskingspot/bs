@@ -80252,9 +80252,20 @@ const CallArguments = struct {
         }
         const record_borrow = ty.passing.isC() and ty.elem == .record and
             if (arg.toIndex()) |i| isAddress(&s.file.program, i) or (s.locals.get(arg) orelse .void_value) == .record else false;
-        // Passing &record to ?*anyopaque borrows the same storage as *anyopaque.
+        // A non-null erased address still borrows its record when passed to
+        // ?*anyopaque. Keep the writer even through an explicit pointer cast.
         const erased_record = ty.elem == .incomplete and ty.elem.incomplete == null and !ty.tagged_optional and
-            (ty.passing == .read_only or ty.passing == .writable) and (s.locals.get(arg) orelse .void_value) == .record;
+            (ty.passing == .read_only or ty.passing == .writable) and blk: {
+            if (s.locals.get(arg)) |v| break :blk v == .record or
+                (sig.optional_pointers.isSet(index) and v == .incomplete_pointer and !v.incomplete_pointer.optional and v.incomplete_pointer.base != null);
+            if (!sig.optional_pointers.isSet(index)) break :blk false;
+            const p = &s.file.program;
+            const i = arg.toIndex() orelse break :blk false;
+            if (p.tag(i) != .as_node) break :blk false;
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            const target = try s.opaqueTarget(cast.dest_type, depth) orelse break :blk false;
+            break :blk !target.optional and target.ty.child.incomplete == null;
+        };
         if (ty.wideInteger()) |int| {
             const value = if (op.inferred == .wide) op.inferred.wide else if (sig.extended[index] != .none) blk: {
                 if (op.value == null and arg == .undef and sig.discarded.isSet(index)) {
