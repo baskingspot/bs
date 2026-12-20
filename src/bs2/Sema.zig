@@ -45767,6 +45767,8 @@ const PointerLayout = struct {
             }
             if (p.tag(call) != .field_call) break :alias;
             try p.checkDecl(decl);
+            const c = p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index);
+            if (c.data.flags.args_len > 2) return try specializedLayout(s, file, null, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);
             if (field) |f| f.factory_alias = record;
@@ -46051,7 +46053,17 @@ const PointerLayout = struct {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;
-                record = try s.files.bind(.alias, s.arena, file, path, reached, &origin) orelse return error.UnsupportedUnionType;
+                record = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| {
+                    // Value variants use declaredVariants for the enum's full
+                    // identity. A storage query only needs its backing integer.
+                    if (err != error.ExpectedNamespace or variants != null) return err;
+                    const member = try s.files.memberType(s.arena, file, walk.container, path, reached, &origin);
+                    const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
+                    if (member.file.program.data(inst).extended.opcode != .enum_decl) return err;
+                    const e = try s.fileEnum(member.file, inst, null);
+                    payload.add(integerLayout(s, e.tag), null);
+                    continue;
+                } orelse return error.UnsupportedUnionType;
             }
             const layout = if (factory_layout) |storage_layout| blk: {
                 // A recursive factory can store a slice of the unfinished union.
@@ -46565,6 +46577,10 @@ const PointerLayout = struct {
                 arg.* = binding.value;
                 continue;
             };
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
+                arg.* = try BoundFactory.forwardedArgument(argument, s, file, scope, call.inst, reached);
+                continue;
+            };
             if (try BoundFactory.sliceArgument(p, argument, ref)) |slice| {
                 arg.* = slice;
                 continue;
@@ -46608,6 +46624,8 @@ const PointerLayout = struct {
             .value = arg,
         }, reached);
         var factory = try target.file.program.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
+        if (arg == .inline_enum) return scratchLayout(s, ns, &factory, reached);
         try checkFactory(&target.file.program.zir, factory.owner);
         if (arg == .type_arg and arg.type_arg == .single_pointer) {
             const ptr = arg.type_arg.single_pointer;
@@ -46615,8 +46633,19 @@ const PointerLayout = struct {
             factory.field_scope = .{ .prefix = try s.pointerFactorySymbol(wrapper.symbol, ptr.writable, n) };
         }
         const enclosing = try s.factoryScope(target.file, factory);
-        const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
         return specializedFields(s, ns, enclosing.factory.?, destination, reached);
+    }
+
+    // Scratch identities cannot name a method receiver or a queued test.
+    // Only the dimensions escape this query.
+    fn scratchLayout(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const zir = &s.files.by_path.values()[ns.file].program.zir;
+        try checkFactory(zir, factory.owner);
+        if (s.files.is_test) for (zir.typeDecls(factory.owner)) |member| switch (zir.getDeclaration(member).kind) {
+            .@"test", .decltest, .unnamed_test => return error.UnsupportedSignature,
+            else => {},
+        };
+        return (try factoryFields(s, ns, factory, reached)).layout;
     }
 
     fn specializedFields(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, destination: ?*Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
@@ -46665,7 +46694,7 @@ const PointerLayout = struct {
                 element = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             } else if (tag != .struct_init and tag != .struct_init_empty_result) return null;
             break :blk argument;
-        } else if (c.data.flags.args_len == 2 or (output == .sibling and c.data.flags.args_len > 2)) null else return null;
+        } else if (c.data.flags.args_len >= 2) null else return null;
         if (body.len < 4 or body[body.len - 2] != i or p.tag(body[body.len - 3]) != .dbg_stmt or
             c.data.flags.packed_modifier != 0 or c.data.flags.ensure_result_used) return error.UnsupportedSignature;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -46680,7 +46709,7 @@ const PointerLayout = struct {
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
                 break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, reached);
             };
-            const factory = try callee.returnedStruct(target.index, instance) orelse {
+            var factory = try callee.returnedStruct(target.index, instance) orelse {
                 if (element == null or destination == null) return null;
                 const info = try typeFactoryInfo(s, callee, target.index);
                 const inner = try tailCall(callee, info);
@@ -46689,6 +46718,11 @@ const PointerLayout = struct {
             };
             // Direct scalar factories use factoryRecord's capture-aware layout.
             if (element != null and element.? != .inline_struct) return null;
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
+            for (instance) |arg| if (arg == .type_arg and arg.type_arg == .single_pointer) {
+                if (output != .direct) return error.UnsupportedSignature;
+                return try scratchLayout(s, ns, &factory, reached);
+            };
             const enclosing = try s.factoryScope(target.file, factory);
             if (output == .member) {
                 const child = output.member;
@@ -46700,7 +46734,6 @@ const PointerLayout = struct {
                 child.record.* = record;
                 return record.layout;
             }
-            const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             if (output == .sibling) {
                 const sibling = try siblingLayout(s, ns, enclosing, output.sibling, reached);
                 return sibling;

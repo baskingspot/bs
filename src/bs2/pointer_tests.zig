@@ -1473,12 +1473,31 @@ test "tuple pointer aliases reserve one word for an address and two for a slice"
     try tests.checkSource(&s, "const Rows = *const struct { []const u8, []const u8 };" ++ body, "start", 87);
 }
 
+test "a qualified enum determines the payload layout of an optional tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Value = union(enum) { mode: Types.Mode, other: u8 };
+        \\const State = struct { value: ?Value, marker: u8 };
+        \\fn put(memory: []u8) void {
+        \\    const p: *State = @ptrCast(@alignCast(memory.ptr));
+        \\    p.marker = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = @splat(3);
+        \\    put(&bytes);
+        \\    return bytes[12] + 2 * bytes[24];
+        \\}
+    ;
+    try tests.checkSource(&s, "const Types = struct { const Mode = enum(u32) { a, b }; };" ++ body, "start", 48);
+    try tests.checkSource(&s, "const Types = struct { const Mode = enum(u64) { a, b }; };" ++ body, "start", 87);
+}
+
 test "forwarded factory fields bind the caller's recursive pointer and the wrapper's fixed arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const root =
-        \\const lib = @import("lib.zig");
-        \\const Node = struct { children: lib.Table(*Node), marker: u8 };
+    const root = "const lib = @import(\"lib.zig\");";
+    const body =
         \\fn put(memory: []u8) void {
         \\    const p: *Node = @ptrCast(@alignCast(memory.ptr));
         \\    p.marker = 42;
@@ -1491,16 +1510,20 @@ test "forwarded factory fields bind the caller's recursive pointer and the wrapp
     ;
     const lib =
         \\pub fn Table(comptime V: type) type { return Custom([]const u8, V, true); }
-        \\fn Custom(comptime K: type, comptime V: type, comptime flag: bool) type {
+        \\pub fn Custom(comptime K: type, comptime V: type, comptime flag: bool) type {
         \\    return struct {
         \\        const Slice = []V;
         \\        const Key = if (flag) K else void;
         \\        items: Slice,
     ;
     var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "root.zig", .bytes = root ++ "const Node = struct { children: lib.Table(*Node), marker: u8 };" ++ body },
         .{ .path = "lib.zig", .bytes = lib ++ " count: usize, }; }" },
     };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const Flag = enum { a, b }; const Node = struct { children: lib.Table(Flag), marker: u8 };" ++ body;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const Index = lib.Custom([]const u8, *Node, true); const Node = struct { children: Index, marker: u8 };" ++ body;
     try tests.checkFiles(&s, &files, "start", 42);
     files[1].bytes = lib ++ " }; }";
     try tests.checkFiles(&s, &files, "start", 3);
