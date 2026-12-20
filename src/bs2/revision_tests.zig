@@ -292,6 +292,37 @@ test "frame proof checks a method result stored in a nested record after edits" 
     try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
 }
 
+test "frame proof rechecks a dereferenced record copy after slice source edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const View = struct { bytes: []const u8 };
+        \\const Box = struct { ptr: *View };
+        \\fn update(out: *View) void {
+        \\    var bytes = [_]u8{17};
+        \\    var view = View{ .bytes = choose(&bytes) };
+        \\    const box = Box{ .ptr = &view };
+        \\    out.* = box.ptr.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: View = undefined;
+        \\    update(&out);
+        \\    return out.bytes[0];
+        \\}
+        \\fn choose(bytes: []const u8) []const u8 {
+        \\    if (bytes.len == 0) return "";
+    ;
+    try tests.checkSource(&s, body ++ "return \"*\"; }", "start", 42);
+    inline for (.{ "return bytes; }", "return if (bytes[0] == 17) bytes else \"*\"; }" }) |edit| {
+        try testing.expectError(error.UnsupportedBody, s.begin(body ++ edit, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(body ++ edit, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, body ++ "return \"!\"; }", "start", 33);
+}
+
 test "borrow a writable slice descriptor without copying its bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
