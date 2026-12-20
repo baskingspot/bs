@@ -6757,7 +6757,7 @@ pub const Factory = struct {
         return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
     }
 
-    fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
+    fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) anyerror!Record.FieldType {
         const body = field.type_body;
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
@@ -6871,6 +6871,14 @@ pub const Factory = struct {
                 const name = try p.declName(field.ty);
                 const decls = p.zir.getStructDecl(f.owner).decls;
                 const idx = try names.findMember(&p.zir, f.scope, decls, name) orelse {
+                    if (f.origin == .local and f.origin.local.signature_slot != null) {
+                        if (try resolver.siblingResult(field.ty)) |ty| return switch (ty) {
+                            .record => .{ .record = ty.record },
+                            .array => .{ .array = .{ .elem = ty.array.element(), .len = ty.array.len } },
+                            .integer => if (ty.integer.bits() > 64) .{ .wide = ty.integer } else .{ .scalar = .{ .integer = ty.integer } },
+                            else => error.UnsupportedSignature,
+                        };
+                    }
                     if (try resolver.fileRecord(field.ty, .value)) |r| return .{ .record = r };
                     return resolver.namedField(arena, field);
                 };

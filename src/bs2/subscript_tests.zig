@@ -1876,6 +1876,59 @@ test "inline struct results carry named records across ordinary and comptime cal
     , "start", 30);
 }
 
+test "inline struct results resolve an outer array alias and only the array destructures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Store = struct {
+        \\    const Row = [2]u8;
+        \\    const Item = struct {
+        \\        value: Row,
+        \\        fn parts(self: Item) struct { row: Row, count: u16 } {
+        \\            return .{ .row = self.value, .count = 12 };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u16 {
+        \\    const item = Store.Item{ .value = .{ 10, 30 } };
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const result = item.parts();
+        \\    const a, const b = result.row;
+        \\    return a + b + result.count;
+        \\}
+    , "start", 52);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    const row, const count = item.parts();
+        \\    return row[1] + count;
+        \\}
+    , "start"));
+}
+
+test "inline struct results keep the method's imported record alias across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Catalog = struct {
+        \\    const Entry = @import("entry.zig").Entry;
+        \\    fn pair(a: Entry, b: Entry) struct { left: Entry, right: Entry, swapped: bool } {
+        \\        return .{ .left = b, .right = a, .swapped = true };
+        \\    }
+        \\};
+        \\export fn start() u16 {
+        \\    const pair = Catalog.pair(.{ .code = 7 }, .{ .code = 49 });
+        \\    return if (pair.swapped) pair.left.code - pair.right.code else 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "entry.zig", .bytes = "pub const Entry = struct { code: u16 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Entry = struct { code: u8 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "index and mask from a function's inline struct result update the selected word" {
     var s = Session.init(gpa);
     defer s.deinit();

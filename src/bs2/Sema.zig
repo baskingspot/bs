@@ -22210,6 +22210,16 @@ pub const NamedParams = struct {
         return if (role == .value) record else .{ .record = record };
     }
 
+    fn arrayAliasType(params: *const NamedParams, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, reached: std.ArrayList(Files.Namespace)) anyerror!Program.ArrayType {
+        const s = params.sema;
+        var walk: ScalarWalk = .{ .reached = reached };
+        const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
+        const sequence = try query.sequenceType(i, 0);
+        if (sequence != .array) return error.UnsupportedSignature;
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        return sequence.array;
+    }
+
     pub fn namedField(params: *NamedParams, arena: Allocator, field: aggregate.Field) anyerror!Program.Record.FieldType {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -22238,12 +22248,7 @@ pub const NamedParams = struct {
             return .{ .scalar = try Program.Scalar.fromRef(def.ref) };
         }
         if (def.ref.toIndex()) |i| if (def.file.program.tag(i) == .array_type) {
-            var walk: ScalarWalk = .{ .reached = reached };
-            const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
-            const sequence = try query.sequenceType(i, 0);
-            if (sequence != .array) return error.UnsupportedSignature;
-            if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
-            return sequence.array.asField();
+            return (try params.arrayAliasType(def.file, def.baseline, i, reached)).asField();
         };
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
@@ -22968,6 +22973,9 @@ pub const NamedParams = struct {
             try s.visit(reached.items);
             return .{ .integer = int };
         } else |_| {}
+        if (member.ref.toIndex()) |i| if (member.file.program.tag(i) == .array_type) {
+            return .{ .array = (try params.arrayAliasType(member.file, member.baseline, i, reached)).ty };
+        };
         if (member.ref.toIndex()) |i| if (member.file.program.tag(i) == .vector_type) {
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return .{ .vector = try member.file.program.literalVector(i) };
