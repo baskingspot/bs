@@ -87,10 +87,16 @@ pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Bindi
 pub const Inputs = struct {
     words: []const u64,
     strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
+    observed: *bool,
+
+    pub fn word(inputs: Inputs, slot: usize) u64 {
+        inputs.observed.* = true;
+        return inputs.words[slot];
+    }
 
     pub fn string(inputs: Inputs, ptr: u8, len: u8) ?Program.Argument.String {
-        const bytes = inputs.strings.get(inputs.words[ptr]) orelse return null;
-        const size = inputs.words[len];
+        const bytes = inputs.strings.get(inputs.word(ptr)) orelse return null;
+        const size = inputs.word(len);
         if (size >= bytes.len) return null;
         return .{ .base = bytes[0 .. bytes.len - 1], .start = 0, .len = size };
     }
@@ -114,6 +120,7 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
 frame_errors: std.StringHashMapUnmanaged(Program.ErrorSet),
 frame_parent: ?*Comptime = null,
+memo: std.array_hash_map.String(Memo) = .empty,
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
 receiver_wrappers: usize = 0,
@@ -124,6 +131,23 @@ branches_left: u32,
 reads_error_codes: bool,
 
 pub const default_quota = 1000;
+
+// A declaration gets a fresh branch counter, but shares exhaustion
+// controls with its requester. Restore only after successful analysis so
+// failures report the active declaration's quota.
+pub const Budget = struct { quota: u32, left: u32 };
+
+pub fn beginDeclaration(ctx: *Comptime, quota: u32) Budget {
+    const saved: Budget = .{ .quota = ctx.quota, .left = ctx.branches_left };
+    ctx.quota = quota;
+    ctx.branches_left = quota;
+    return saved;
+}
+
+pub fn restore(ctx: *Comptime, saved: Budget) void {
+    ctx.quota = saved.quota;
+    ctx.branches_left = saved.left;
+}
 
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     return .{
@@ -562,7 +586,9 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const queries = ctx.queries.items.len;
     const sites = ctx.overflow_sites.items.len;
     const snapshots = ctx.snapshots.items.len;
+    const memo = ctx.memo.count();
     defer {
+        ctx.memo.shrinkRetainingCapacity(memo);
         ctx.checked_namespaces = checked;
         ctx.templates.shrinkRetainingCapacity(templates);
         ctx.queries.shrinkRetainingCapacity(queries);
@@ -614,6 +640,52 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression.node else owner.decl.src_node });
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
+
+// Only memoize a wrapper's final call. Its specialization owns immutable
+// strings and tuple literals; integer tuple slots are the only other inputs.
+// An indirect record result has one extra, fresh destination address.
+const Memo = struct {
+    bits: u64,
+    words: ?[]const RecordOutput.Word,
+    branches: u32,
+
+    const Pending = struct { key: []const u8, left: u32, quota: u32, log: usize };
+
+    fn key(a: Allocator, decl: Files.Decl, args: []const u64, record: bool, quota: u32) !?[]const u8 {
+        if (decl.instance.len == 0) return null;
+        var n: usize = 0;
+        for (decl.instance) |arg| switch (arg) {
+            .string => {},
+            .tuple => |fields| for (fields) |field| switch (field) {
+                .literal, .void_value => {},
+                .runtime => |ty| if (ty == .integer and ty.integer.bits() <= 64) {
+                    n += 1;
+                } else return null,
+                else => return null,
+            },
+            else => return null,
+        };
+        if (args.len != n + @as(usize, @intFromBool(record))) return null;
+        const words = std.mem.sliceAsBytes(args[0..n]);
+        // A quota increase that was a no-op here may matter in another declaration.
+        return try a.print("{d}:{d}:{s}{s}", .{ quota, decl.symbol.len, decl.symbol, words });
+    }
+
+    fn save(ctx: *Comptime, pending: Pending, bits: u64, result: Result) !void {
+        if (pending.quota != ctx.quota or pending.log != ctx.log.text.items.len) return;
+        var words: ?[]RecordOutput.Word = null;
+        if (result == .record) {
+            const out = result.record;
+            if (out.storage != null) return;
+            for (out.words.items) |w| if (w.global != null or w.interior != null) return;
+            words = try ctx.scratch.dupe(RecordOutput.Word, out.words.items);
+            for (words.?) |*w| if (w.bytes) |bytes| {
+                w.bytes = try ctx.scratch.dupe(u8, bytes);
+            };
+        }
+        try ctx.memo.put(ctx.scratch, try ctx.scratch.dupe(u8, pending.key), .{ .bits = if (words == null) bits else 0, .words = words, .branches = pending.left - ctx.branches_left });
+    }
+};
 
 fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Definition, requirement: ?Requirement) anyerror!struct { bits: u64, slots: []const u64 } {
     const ctx = parent.evaluation;
@@ -700,11 +772,38 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 return error.ComptimeExtern;
             }
             const decl = bound.?;
-            const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = call.arguments });
+            if (call.caller == 0 and call.target == null and graph.outputs.receiver == null) memo: {
+                const body = wrapper.body;
+                const exit = body.blocks[0].exit;
+                const final = requirement != null and body.blocks.len == 1 and call.site + 1 == body.values.len and exit == .ret and exit.ret == call.site;
+                const record = final and graph.outputs.result == .record;
+                const key = try Memo.key(a, decl, call.arguments, record, ctx.quota) orelse break :memo;
+                defer if (!final) a.free(key);
+                if (ctx.memo.get(key)) |hit| {
+                    // The machine has already charged the call. Run normally
+                    // near exhaustion to diagnose the exact failing branch.
+                    if ((hit.words != null) != record or hit.branches > ctx.branches_left) break :memo;
+                    ctx.branches_left -= hit.branches;
+                    if (!record) {
+                        try machine.returnWord(hit.bits);
+                        continue;
+                    }
+                    graph.memo_words = hit.words;
+                    return .{ .bits = hit.bits, .slots = machine.scratch };
+                }
+                if (!final or ctx.memo.count() >= 1024) break :memo;
+                const output = graph.outputs.result;
+                if (!record and (output != .direct or output.direct != .word or output.direct.word != .scalar or output.direct.word.scalar != .integer)) break :memo;
+                graph.pending = .{ .key = key, .left = ctx.branches_left, .quota = ctx.quota, .log = ctx.log.text.items.len };
+            }
+            const words = graph.shared.get(target) orelse call.arguments;
+            const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = words });
             if (!slot.found_existing) {
                 // The machine reuses its argument staging area on resume.
                 slot.key_ptr.words = try a.dupe(u64, call.arguments);
-                slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = call.arguments }) catch |err| {
+                var observed = false;
+                const inputs: Inputs = .{ .words = call.arguments, .strings = &graph.strings, .observed = &observed };
+                slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = inputs }) catch |err| {
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
                     switch (err) {
@@ -721,6 +820,9 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     }
                     return err;
                 };
+                // When Sema left every parameter in IR, even a different
+                // address can run this body with fresh interpreter slots.
+                if (!observed and words.len != 0) try graph.shared.put(a, target, slot.key_ptr.words);
             }
             const def = slot.value_ptr.*;
             // Keep room for the next suspension's staged arguments. No
@@ -847,10 +949,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
-            try out.read(parent.arena, parent, graph, bits);
+            if (graph.memo_words) |words| try out.words.appendSlice(parent.arena, words) else try out.read(parent.arena, parent, graph, bits);
             break :blk .{ .record = out };
         },
     };
+    if (graph.pending) |pending| try Memo.save(ctx, pending, bits, result);
     if (graph.outputs.receiver) |r| {
         // Stage writeback in scratch. Keep only changed bytes in the caller:
         // an iterator often retains its entire input across every poll.
@@ -886,7 +989,7 @@ const Graph = struct {
     };
     const Input = union(enum) {
         wrapper: struct { root: Inst.Index, request: Request },
-        arguments: []const u64,
+        arguments: Inputs,
     };
 
     arena: Allocator,
@@ -898,6 +1001,9 @@ const Graph = struct {
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
     factory_constants: Sema.FactoryConstants = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
+    shared: std.AutoHashMapUnmanaged(ir.Ref, []const u64) = .empty,
+    pending: ?Memo.Pending = null,
+    memo_words: ?[]const RecordOutput.Word = null,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
     mem: memory.Memory,
@@ -1031,7 +1137,7 @@ const Graph = struct {
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
             else
                 sema.wrapComptime(parent, w.root, w.request.expression.tuples, &g.outputs),
-            .arguments => |words| sema.analyze(.{ .words = words, .strings = &g.strings }),
+            .arguments => |inputs| sema.analyze(inputs),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;

@@ -192,7 +192,7 @@ test "nested methods look up enum fields by name in their parent factory" {
     , "start", 14);
 }
 
-test "factory enum constants spend the branch quota once per specialization" {
+test "factory enum constants and expanded runtime specializations own their quotas" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -203,12 +203,18 @@ test "factory enum constants spend the branch quota once per specialization" {
         \\fn Table(comptime T: type) type {
         \\    return struct {
         \\        const Key = Tags(T);
-        \\        fn index(comptime k: Key) usize { return @backingInt(k); }
+        \\        fn index(comptime k: Key) usize {
+        \\            inline for (0..400) |_| {}
+        \\            return @backingInt(k);
+        \\        }
         \\    };
         \\}
         \\const A = struct { a: u8, b: u8 };
         \\const B = struct { b: u8, a: u8 };
-        \\export fn start() usize { return Table(A).index(.b) + Table(A).index(.a) + Table(B).index(.a); }
+        \\export fn start() usize {
+        \\    inline for (0..400) |_| {}
+        \\    return Table(A).index(.b) + Table(A).index(.a) + Table(B).index(.a);
+        \\}
     , "start", 2);
 }
 

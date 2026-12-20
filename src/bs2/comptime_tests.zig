@@ -3896,6 +3896,105 @@ test "generic format calls compute the branch quota from the specialized slice" 
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { @setEvalBranchQuota(1 << 32); return 0; }", "start"));
 }
 
+test "namespace aggregate initializers have their own branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const data = blk: {
+        \\    var n: usize = 0;
+        \\    while (n < 600) n += 1;
+        \\    break :blk .{ .x = n, .y = n + 1 };
+        \\};
+        \\export fn start() usize {
+        \\    inline for (0..600) |_| {}
+        \\    return data.x + data.y;
+        \\}
+    , "start", 1201);
+}
+
+fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    try files.enqueue(a, Files.root);
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
+    const file = files.by_path.get(Files.root).?;
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    var evaluation = Comptime.init(gpa, a, a);
+    var sema = Sema.init(a, a, &files, start, &evaluation);
+    _ = try sema.analyze(null);
+    try testing.expectEqual(expected, evaluation.lowering_limit - evaluation.remaining);
+    try testing.expectEqual(branches, evaluation.quota - evaluation.branches_left);
+}
+
+test "closed tuple calls distinguish integer slots and charge nested branches on reuse" {
+    const source =
+        \\fn plus(x: usize) usize { return x + 1; }
+        \\fn count(comptime text: []const u8, args: anytype) usize { return plus(args[0]) + text.len; }
+        \\export fn start() usize {
+        \\    const a = comptime count("a", .{@as(usize, 2)});
+        \\    const b = comptime count("a", .{@as(usize, 4)});
+        \\    const c = comptime count("a", .{@as(usize, 2)}) + 3;
+        \\    return a + b + c;
+        \\}
+    ;
+    try checkLowerings(source, 7, 6);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 17);
+}
+
+test "closed calls under a different branch quota run again" {
+    try checkLowerings(
+        \\fn count(comptime bytes: []const u8) usize {
+        \\    @setEvalBranchQuota(1000);
+        \\    return bytes.len;
+        \\}
+        \\export fn start() usize {
+        \\    const a = comptime count("a");
+        \\    @setEvalBranchQuota(2000);
+        \\    const b = comptime count("a");
+        \\    return a + b;
+        \\}
+    , 4, 2);
+}
+
+test "closed string calls replay branch cost and return fresh record storage" {
+    const source =
+        \\const Item = struct { text: []const u8 };
+        \\fn parse(comptime bytes: []const u8) Item { return .{ .text = bytes }; }
+        \\export fn start() usize {
+        \\    const a = comptime parse("a");
+        \\    const b = comptime parse("bc");
+        \\    const c = comptime parse("a");
+        \\    return a.text.len + 10 * b.text.len + 100 * c.text.len;
+        \\}
+    ;
+    try checkLowerings(source, 5, 3);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 121);
+}
+
+test "changing an interpreted address reuses the body but executes every store" {
+    const source =
+        \\fn bump(p: *u32) void { p.* += 1; }
+        \\fn count() u32 {
+        \\    var a: [4]u32 = @splat(0);
+        \\    for (&a) |*p| bump(p);
+        \\    return a[0] + a[3];
+        \\}
+        \\export fn start() u32 { return comptime count(); }
+    ;
+    try checkLowerings(source, 3, 9);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 2);
+}
+
 test "integer vector lanes share wrapper graphs but pay for every source call" {
     const source =
         \\fn high(comptime T: type) comptime_int { return @bitSizeOf(T) * 3; }

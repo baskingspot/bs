@@ -2406,8 +2406,9 @@ factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
 pointer_layouts: std.AutoHashMapUnmanaged(*const Inst.Data, ?PointerLayout),
 enum_factories: std.AutoHashMapUnmanaged(struct { *const Files.File, usize, *const Enum }, Program.Factory),
 factory_enums: std.StringHashMapUnmanaged(*const Enum) = .empty,
+field_types: std.StringHashMapUnmanaged(Program.TypeValue) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
-anonymous_blocks: std.AutoHashMapUnmanaged(Inst.Index, Program.Anonymous),
+anonymous_blocks: std.StringHashMapUnmanaged(Program.Anonymous),
 comptime_argument: bool,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 expansions: u32,
@@ -5816,7 +5817,12 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
     const body = decl.value_body orelse return null;
     if (body.len != 2 or p.tag(body[0]) != .block) return null;
     const root = body[0];
-    const shape = s.anonymous_blocks.get(root) orelse blk: {
+    // A comptime expression borrows its enclosing declaration. Keep the
+    // frozen fields there so sibling expressions share the initializer.
+    var parent = s;
+    while (parent.outer) |outer| parent = outer;
+    const key = if (binding == .file) s.file.declaration(binding.file).symbol else try scope.?.memberSymbol(parent.arena, base_name);
+    const shape = parent.anonymous_blocks.get(key) orelse blk: {
         if (try p.result(body) != root.toRef()) return null;
         const literal = (p.result(p.blockBody(root)) catch return null).toIndex() orelse return null;
         if (p.tag(literal) != .struct_init_anon) return null;
@@ -5825,16 +5831,21 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
         const node = p.data(root).pl_node.src_node.toAbsolute(decl.src_node);
         const owner = if (binding == .file) s.file.declaration(binding.file) else blk_owner: {
             const e = scope.?;
-            var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, base_name }));
+            var member: Files.Decl = .init(s.file, decl, key);
             member.enclosing = e;
             break :blk_owner member;
         };
-        const value = try s.evaluate(owner, root, node);
+        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const value = parent.evaluate(owner, root, node) catch |err| {
+            s.diagnostic = parent.diagnostic;
+            return err;
+        };
+        s.evaluation.restore(saved);
         if (value.result != .aggregate) return error.TypeMismatch;
         const result = value.result.aggregate;
         // Freeze the whole initializer once, but emit only the requested field in each branch.
         const ty: Program.Anonymous = .{ .labels = result.labels orelse return error.TypeMismatch, .fields = result.fields };
-        try s.anonymous_blocks.put(s.arena, root, ty);
+        try parent.anonymous_blocks.put(parent.arena, key, ty);
         break :blk ty;
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
@@ -6933,12 +6944,11 @@ pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
 pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     s.inputs = inputs;
     defer s.inputs = null;
-    const known = if (inputs) |args| args.words else null;
     const p = &s.file.program;
     const decl = s.caller.decl;
     s.beginFunction();
     try s.checkDeclAttributes(s.file, decl);
-    if (known == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
+    if (inputs == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
     for (s.caller.instance) |arg| if (arg == .inline_enum) {
@@ -6946,7 +6956,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         try s.visit(&.{});
         try s.resolved_enums.put(s.arena, arg.inline_enum.key, arg.inline_enum);
     };
-    const inline_body = if (known != null) p.inlineBody(decl) else null;
+    const inline_body = if (inputs != null) p.inlineBody(decl) else null;
     var deferred_abi: ?Program.generic.Site = null;
     var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing, .deferred_abi = &deferred_abi };
     var site: Program.generic.Site = .declaration;
@@ -7111,7 +7121,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var result = info.signature.result;
     // A recursive iterator can cross a real frame even inside an error
     // capture. Give that frame the same ranked statuses as its callers.
-    if (known == null and s.evaluation.depth == 0 and s.evaluation.frame_parent == null and
+    if (inputs == null and s.evaluation.depth == 0 and s.evaluation.frame_parent == null and
         s.caller.instance.len == 0 and rankedOptional(result) and result.errors() == null)
     {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
@@ -7135,15 +7145,15 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     // IR numbers parameters by value index. Emit constants only after
     // all runtime parameters, even when the source interleaves them.
     assert(layout.count == s.values.items.len);
-    if (known) |words| {
-        if (words.len != layout.count) return error.ArgumentCount;
+    if (inputs) |args| {
+        if (args.words.len != layout.count) return error.ArgumentCount;
         for (info.params, 0..) |param, index| {
             if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
-                for (tuples[index]) |*element| try s.bindKnown(element, words);
+                for (tuples[index]) |*element| try s.bindKnown(element, args);
                 continue;
             }
             const local = s.locals.getPtr(param.toRef()) orelse continue;
-            try s.bindKnown(local, words);
+            try s.bindKnown(local, args);
         }
     }
     if (s.record_result != null or (result == .record and result.record.fields.len == 0)) s.return_ptr = try s.stackSpace(result.record.layout);
@@ -7192,12 +7202,12 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     try s.bindInstance(info.params, &info.signature);
     try s.borrowParameters(info.params);
     if (info.signature.variadic) {
-        if (known != null) return error.UnsupportedSignature;
+        if (inputs != null) return error.UnsupportedSignature;
         s.variadic_prefix = layout.count;
     }
     var input = try s.functionBody(info.body, result);
     if (deferred_abi) |slot| return s.signatureFailure(s.caller, slot, error.UnsupportedSignature);
-    if (known == null and !info.signature.variadic and !info.signature.c_abi) {
+    if (inputs == null and !info.signature.variadic and !info.signature.c_abi) {
         s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
@@ -7279,15 +7289,15 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             s.retention.storage = call_borrow.Storage.analyze(input, s.bindings.items, output, allocators);
         };
     }
-    if (known == null and result == .slice and result.slice.passing.isMany() and result.slice.elem.same(.byte)) {
+    if (inputs == null and result == .slice and result.slice.passing.isMany() and result.slice.elem.same(.byte)) {
         s.retention.returns_view = returnsReceiverView(input);
     }
-    if (check_unused and known == null and !info.signature.variadic) s.retention.unused_inputs = call_borrow.unusedInputs(input);
+    if (check_unused and inputs == null and !info.signature.variadic) s.retention.unused_inputs = call_borrow.unusedInputs(input);
     // The dispatch proof checks the receiver separately. Neither the
     // erased context nor the hidden result may expose another address.
     s.retention.ignores_context = context_receiver and result == .error_record and s.return_ptr == 2 and info.signature.count == 2 and
         s.retention.unused_inputs.isSet(0) and info.signature.passing[1] == .read_only and call_borrow.readAddresses(input).isSet(2);
-    if (check_bytes and known == null and !info.signature.variadic and !info.signature.c_abi) s.retention.byte_uses = call_borrow.byteUses(input);
+    if (check_bytes and inputs == null and !info.signature.variadic and !info.signature.c_abi) s.retention.byte_uses = call_borrow.byteUses(input);
     if (info.signature.c_abi or layout.vectors.count() != 0) {
         input.floats = info.signature.floats;
         input.floats.?.vectors = layout.vectors;
@@ -7401,28 +7411,28 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
     return input;
 }
 
-fn bindKnown(s: *Sema, local: *Local, words: []const u64) !void {
+fn bindKnown(s: *Sema, local: *Local, words: Comptime.Inputs) !void {
     if (local.* == .extended_pair) {
         const ty = local.extended_pair.ty;
         const pair = local.extended_pair.bits;
-        const bits = @as(u128, words[pair.hi]) << 64 | words[pair.lo];
+        const bits = @as(u128, words.word(pair.hi)) << 64 | words.word(pair.lo);
         local.* = .{ .extended_float = .fromBits(ty, bits) };
         return;
     }
     if (local.* == .wide) {
-        local.wide.lo = try s.add(.{ .width = .qword, .kind = .{ .constant = words[local.wide.lo] } });
-        local.wide.hi = try s.add(.{ .width = .qword, .kind = .{ .constant = words[local.wide.hi] } });
+        local.wide.lo = try s.add(.{ .width = .qword, .kind = .{ .constant = words.word(local.wide.lo) } });
+        local.wide.hi = try s.add(.{ .width = .qword, .kind = .{ .constant = words.word(local.wide.hi) } });
         return;
     }
     if (local.* == .optional) {
         if (local.optional.status) |status| {
-            local.optional.ref = try s.add(.{ .width = .qword, .kind = .{ .constant = words[local.optional.ref] } });
-            local.optional.status = try s.add(.{ .width = .byte, .kind = .{ .constant = words[status] } });
+            local.optional.ref = try s.add(.{ .width = .qword, .kind = .{ .constant = words.word(local.optional.ref) } });
+            local.optional.status = try s.add(.{ .width = .byte, .kind = .{ .constant = words.word(status) } });
             return;
         }
     }
     const ty, const slot = s.localWord(local.*) catch return;
-    const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = words[slot] } });
+    const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = words.word(slot) } });
     local.* = .typed(ty, ref);
 }
 
@@ -15763,7 +15773,7 @@ fn logValue(s: *Sema, value: Local, depth: u32) anyerror!LogValue {
             const n = s.knownEnumTag(value) orelse input: {
                 if (value == .enum_value) if (s.inputs) |args| {
                     const word = s.values.items[value.enum_value.ref].kind;
-                    if (word == .parameter) break :input decode(ty.tag, args.words[word.parameter]);
+                    if (word == .parameter) break :input decode(ty.tag, args.word(word.parameter));
                 };
                 return .{ .ty = name, .payload = .runtime };
             };
@@ -23051,7 +23061,10 @@ fn factoryReifiedEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosin
     const key = try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(decl.name));
     if (s.factory_enums.get(key)) |ty| return ty;
     _ = try p.scalarBody(decl.value_body.?);
-    const value = try s.scopedTypeCall(file, scope, decl, root, 0) orelse return null;
+    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+    const result = try s.scopedTypeCall(file, scope, decl, root, 0);
+    s.evaluation.restore(saved);
+    const value = result orelse return null;
     if (value != .enum_type) return null;
     try s.factory_enums.put(s.arena, key, value.enum_type);
     return value.enum_type;
@@ -49313,14 +49326,9 @@ const PointerLayout = struct {
         var signature = try Program.Signature.init(s.arena, instance.len, .plain_void, instance);
         // Field types and namespace constants are independent evaluations.
         // Leave the failing budget in place for the diagnostic.
-        const ctx = s.evaluation;
-        const quota = ctx.quota;
-        const left = ctx.branches_left;
-        ctx.quota = Comptime.default_quota;
-        ctx.branches_left = Comptime.default_quota;
+        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
         const result = try s.expand(owner, info, &signature, &named, &.{}, kind, &.{}, null, null, false, false);
-        ctx.quota = quota;
-        ctx.branches_left = left;
+        s.evaluation.restore(saved);
         return result;
     }
 
@@ -70144,9 +70152,32 @@ fn nestedMethodScope(s: *Sema, outer: *const Program.Factory, alias: []const u8,
     return method;
 }
 
+// A generic method can ask for the same field type in its signature
+// and body. Only reuse straight-line, effect-free enum projections.
+fn fieldTypeKey(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, named: *const NamedParams) !?[]const u8 {
+    if (decl.instance.len != 1 or decl.instance[0] != .inline_local) return null;
+    const arg = named.inline_locals[0].*;
+    if (arg != .enum_value) return null;
+    const tag = s.knownEnumTag(arg) orelse return null;
+    var projection = false;
+    const p = &decl.file.program;
+    for (info.body) |inst| switch (p.tag(inst)) {
+        .dbg_stmt, .restore_err_ret_index_unconditional, .ret_node, .decl_val, .tag_name => {},
+        .block_comptime => for (p.comptimeBody(inst.toRef()).?) |step| switch (p.tag(step)) {
+            .decl_val, .tag_name, .break_inline, .@"break", .dbg_stmt => {},
+            else => return null,
+        },
+        .field_type_ref => projection = true,
+        else => return null,
+    };
+    if (!projection) return null;
+    return try s.arena.print("{x}:{d}:{s}", .{ @intFromPtr(arg.enum_value.ty), tag, decl.symbol });
+}
+
 // Only these operands and bindings survive argument lowering. Pop its large
 // Debug frame before expanding the body, without allocating per call.
 const PendingExpansion = struct {
+    field_type_key: ?[]const u8,
     decl: Files.Decl,
     info: frontend.Zir.FnInfo,
     sig: Program.Signature,
@@ -70225,6 +70256,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const indirect_start = s.retention.calls_indirect.items.len;
     s.retention.stores_descriptor = false;
     defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
+    // An ordinary runtime specialization owns its body quota even when
+    // bs2 expands it here. Explicit inline and comptime calls share it.
+    const budget = if (pending.runtime_call) s.evaluation.beginDeclaration(if (pending.instance.len == 0) Comptime.default_quota else s.evaluation.quota) else null;
+    const left = s.evaluation.branches_left;
     var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
         if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and err == error.TypeMismatch)) and s.diagnostic != null) {
             const p = &s.file.program;
@@ -70237,6 +70272,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");
         }
         return err;
+    };
+    if (budget) |saved| s.evaluation.restore(saved);
+    if (pending.field_type_key) |key| if (expanded == .type_value and left == s.evaluation.branches_left) {
+        try s.field_types.put(s.arena, key, expanded.type_value);
     };
     if (pending.kind == .type_value and expanded == .layout_factory) {
         const factory = try s.arena.create(Program.Factory);
@@ -73351,6 +73390,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
+        const field_type_key = if (kind == .type_value and s.query_depth == 0 and s.next_order == order + 1 and reached.items.len == 0)
+            try s.fieldTypeKey(decl, expansion.?, &named)
+        else
+            null;
+        if (field_type_key) |key| if (s.field_types.get(key)) |ty| {
+            try s.chargeBranch(i);
+            s.next_order = order;
+            return .{ .type_value = ty };
+        };
         try s.recordExpansion(order, reached.items);
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
@@ -73416,6 +73464,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         const layout_only = call_context.layout_factory and kind == .type_value and decl.file == s.file and
             decl.enclosing == null and slots == 0 and borrowsEnum(instance);
         storage.pending = .{
+            .field_type_key = field_type_key,
             .decl = decl,
             .info = expansion.?,
             .sig = sig,
@@ -73718,6 +73767,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.pointer_layouts = from.pointer_layouts;
     s.enum_factories = from.enum_factories;
     s.factory_enums = from.factory_enums;
+    s.field_types = from.field_types;
     s.values = from.values;
     s.arguments = from.arguments;
     s.blocks = from.blocks;

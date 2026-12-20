@@ -2183,6 +2183,14 @@ pub const Machine = struct {
         try m.push(id, body, data);
     }
 
+    /// Complete a suspended call with a previously computed scalar result.
+    pub fn returnWord(m: *Machine, bits: u64) !void {
+        if (m.state != .suspended) return error.CallMismatch;
+        const caller = m.frames[m.depth - 1];
+        m.scratch[m.used - caller.body.values.len + (caller.next.? - 1)] = bits;
+        m.state = .running;
+    }
+
     /// Run through nested returns until the next call or the entry's return.
     pub fn step(m: *Machine) !Event {
         if (m.state != .running) return error.CallMismatch;
