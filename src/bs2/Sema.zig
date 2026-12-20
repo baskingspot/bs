@@ -72,6 +72,7 @@ const Files = @import("Files.zig");
 const LayoutLoop = @import("LayoutLoop.zig");
 const linux_calls = @import("linux_calls.zig");
 const LoopWrites = @import("LoopWrites.zig");
+const MemoryOp = @import("MemoryOp.zig");
 const pointer = @import("pointer.zig");
 const PointerMethod = @import("PointerMethod.zig");
 const Program = @import("Program.zig");
@@ -8422,7 +8423,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
                         continue;
                     }
-                    const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
+                    const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| {
+                        if (err == error.UnsupportedSignature) try s.checkMemoryUse(ref, body[index + 1 ..]);
+                        return s.localTypeFailure(local, err);
+                    }) orelse continue;
                     if (s.evaluation.depth != 0 and try s.bindComptimeNumber(bound, init_store)) continue;
                     if (bound.wordPair()) |int| {
                         try s.bindWide(ref, int, init_store.rhs);
@@ -8685,6 +8689,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         };
         defer s.discarded_binding = .none;
         s.bindLocal(ref) catch |err| {
+            if (err == error.UnsupportedExpression) try s.checkMemoryUse(ref, body[index + 1 ..]);
             if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
                 const ty = s.localScalar(p.typeValue(cast.dest_type)) catch return err;
@@ -41825,6 +41830,89 @@ fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !
     return true;
 }
 
+// A cast or C pointer can lack a runtime representation. Its declared
+// type still suffices to diagnose a direct use in this block.
+fn checkMemoryUse(s: *Sema, ref: Inst.Ref, rest: []const Inst.Index) !void {
+    if (s.diagnostic != null) return;
+    const p = &s.file.program;
+    for (rest) |i| switch (p.tag(i)) {
+        .memset, .memcpy, .memmove => {
+            const bin = p.storeOperands(i);
+            for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |arg| {
+                const j = arg.toIndex() orelse continue;
+                if (arg != ref and !(p.tag(j) == .load and p.data(j).un_node.operand == ref)) continue;
+                return s.checkMemory(i, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
+            }
+            return;
+        },
+        else => {},
+    };
+}
+
+fn memoryElementName(s: *Sema, op: MemoryOp) ![]const u8 {
+    if (op.elem == .type_value) return "type";
+    return s.typeSpelling(try scalarTypeValue(op.elem.scalar));
+}
+
+fn memoryTypeName(s: *Sema, op: MemoryOp) ![]const u8 {
+    const elem = try s.memoryElementName(op);
+    const arena = s.evaluation.scratch;
+    if (op.kind == .array_value) return arena.print("[{d}]{s}", .{ op.len orelse return error.TypeMismatch, elem });
+    const prefix: []const u8 = switch (op.kind) {
+        .single => "*",
+        .many => "[*]",
+        .c => "[*c]",
+        else => unreachable,
+    };
+    return arena.print("{s}{s}{s}", .{ prefix, if (op.writable) "" else "const ", elem });
+}
+
+fn checkMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const bin = p.storeOperands(inst);
+    const fill = p.tag(inst) == .memset;
+    const dest = MemoryOp.read(p, bin.lhs, s.baseline, s.evaluation.depth != 0, 0) orelse return;
+    const src = if (fill) null else MemoryOp.read(p, bin.rhs, s.baseline, s.evaluation.depth != 0, 0);
+    const issue = dest.check(p.tag(inst), src) orelse return;
+    const arena = s.evaluation.scratch;
+    var buf: [2]Ast.Node.Index = undefined;
+    const args = p.tree.builtinCallParams(&buf, stmt) orelse return;
+    const call = p.tree.nodeToSpan(stmt);
+    switch (issue) {
+        .invalid_dest, .invalid_src => {
+            const bad = if (issue == .invalid_dest) dest else src.?;
+            return s.typeDiagnostic(args[@intFromBool(issue == .invalid_src)], "type '{s}' is not an indexable pointer", .{try s.memoryTypeName(bad)}, &.{"operand must be a slice, a many pointer or a pointer to an array"});
+        },
+        .immutable => {
+            s.report(s.file, p.tree.nodeToSpan(args[0]), .{ .lowering = if (fill) "cannot memset constant pointer" else "cannot copy to constant pointer" });
+            return error.UnsupportedBody;
+        },
+        .no_length => {
+            s.report(s.file, call, .{ .lowering = if (fill) "unknown @memset length" else "unknown copy length" });
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(args[0]), try arena.print("destination type '{s}' provides no length", .{try s.memoryTypeName(dest)}));
+            if (!fill) try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(args[1]), try arena.print("source type '{s}' provides no length", .{try s.memoryTypeName(src.?)}));
+        },
+        .element => {
+            const msg = try arena.print("pointer element type '{s}' cannot coerce into element type '{s}'", .{ try s.memoryElementName(src.?), try s.memoryElementName(dest) });
+            s.report(s.file, call, .{ .lowering = msg });
+            if (dest.elem == .scalar and dest.elem.scalar == .integer and src.?.elem == .scalar and src.?.elem.scalar == .integer) {
+                const from = src.?.elem.scalar.integer;
+                const to = dest.elem.scalar.integer;
+                if (!from.canCoerceTo(to)) try s.addNote(&s.diagnostic.?, s.file, call, try narrowing(from, to).narrowing.note(arena));
+            }
+        },
+        .length => {
+            s.report(s.file, call, .{ .lowering = "non-matching copy lengths" });
+            for (args, [_]u64{ dest.len.?, src.?.len.? }) |arg, len| try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(arg), try arena.print("length {d} here", .{len}));
+        },
+        .alias => {
+            s.report(s.file, call, .{ .lowering = "'@memcpy' arguments alias" });
+            return error.ReachedUnreachable;
+        },
+    }
+    return error.TypeMismatch;
+}
+
 fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const p = &s.file.program;
     if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
@@ -41834,6 +41922,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         return;
     }
     const bin = p.storeOperands(inst);
+    try s.checkMemory(inst, stmt);
     if (p.tag(inst) == .memset) if (try s.optionalArrayFieldWriter(bin.lhs)) |array| {
         // Snapshot the optional, including its presence byte, before the first store.
         const value = try s.optionalRecordValue(array.payload, bin.rhs, null);

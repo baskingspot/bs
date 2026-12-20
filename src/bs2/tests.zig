@@ -2759,8 +2759,8 @@ test "object diagnostics follow export order across a failed edit and revert" {
     var source: Io.Writer.Allocating = .init(gpa);
     defer source.deinit();
     try source.writer.writeAll(good);
-    for (0..17) |i| try source.writer.print("export fn bad{d}() void {{ @compileError(\"bad{d}\"); }}\n", .{ i, i });
-    for ([_]usize{ 1, 16 }, [_]bool{ false, true }) |count, collect| {
+    for (0..33) |i| try source.writer.print("export fn bad{d}() void {{ @compileError(\"bad{d}\"); }}\n", .{ i, i });
+    for ([_]usize{ 1, 32 }, [_]bool{ false, true }) |count, collect| {
         s.collect_object_errors = collect;
         _ = try s.request("obj.zig", null);
         try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);

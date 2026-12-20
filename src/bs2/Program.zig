@@ -82,7 +82,7 @@ const LocalRecords = struct {
 /// The caller owns each cloned diagnostic, including any completed before
 /// an allocation failure. Without extra storage only the first is reported.
 pub const Diagnostics = struct {
-    pub const limit = 16;
+    pub const limit = 32;
 
     first: *?Diagnostic,
     extra: ?*std.ArrayList(Diagnostic) = null,

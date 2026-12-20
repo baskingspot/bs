@@ -69,7 +69,7 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
-/// Object drivers may request up to 16 distinct errors in analysis order.
+/// Object drivers may request up to Program.Diagnostics.limit distinct errors in analysis order.
 collect_object_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Optional caller storage for the declaration under analysis when no
