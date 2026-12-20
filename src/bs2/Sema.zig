@@ -11344,22 +11344,29 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
             const local = walk.local != null and walk.local == bound.owner and bound.file == s.file;
             const scan_operands = switch (p.tag(root)) {
-                .add, .sub, .mul, .bit_and, .bit_or, .xor, .shl, .shr, .clz, .ctz, .pop_count, .optional_payload_safe => true,
+                .add, .sub, .mul, .bit_and, .bit_or, .xor, .clz, .ctz, .pop_count, .optional_payload_safe => true,
+                .shl, .shr, .shl_sat, .shl_exact, .shr_exact => true,
                 else => Extrema.read(p, root) != null,
             };
             const operands = if (scan_operands) bound.decl.value_body.? else if (p.tag(root) == .switch_block)
                 p.targetArm(s.files.platform(), root) catch &.{}
             else
                 &.{};
-            const calls = if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
+            const needs_evaluation = if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
                 if (error_flow.isCall(p.tag(inst))) break true;
+                // A shifted intermediate can spill before the final result
+                // fits back into ScalarValue. Keep it in the evaluator.
+                if (inst != root) switch (p.tag(inst)) {
+                    .int_big, .shl, .shl_sat, .shl_exact => break true,
+                    else => {},
+                };
             } else false;
             const call_query = p.tag(root) == .typeof_builtin and
                 if ((try p.result(p.blockBody(root))).toIndex()) |operand| error_flow.isCall(p.tag(operand)) else false;
             if (((local or p.tag(root) == .reify_int) and p.lengthCall(init_value.operand, root, &bound.decl) != null) or
                 call_query or
                 (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
-                calls or
+                needs_evaluation or
                 p.tag(root) == .backing_int or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
                 (p.tag(root) == .switch_block and p.zir.getSwitchBlock(root).prong_infos.len == 0))
@@ -11871,18 +11878,20 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             value.integer.number ^= mask;
             return value;
         },
-        .shr, .shl => |tag| {
+        .shr, .shl, .shl_sat, .shl_exact, .shr_exact => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             var lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
             const rhs = try s.scalarExpr(file, shiftOperand(p, bin.rhs), walk, depth + 1, baseline);
             if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
+            errdefer s.shiftFailure(file, p.data(i).pl_node.src_node.toAbsolute(baseline));
             const n = rhs.integer.number;
-            if (lhs.integer.ty) |ty| if (n >= @max(1, ty.bits())) return error.OutOfRange;
-            const x: Number = .{ .small = lhs.integer.number };
-            const result = if (tag == .shr) try x.shiftRight(s.arena, n) else if (lhs.integer.ty) |ty|
-                try x.shiftLeftFixed(s.arena, ty, std.math.cast(u16, n) orelse return error.OutOfRange, false)
-            else
-                try x.shiftLeft(s.arena, n);
+            const amount = if (lhs.integer.ty != null and tag != .shl_sat) count: {
+                const ty = lhs.integer.ty.?;
+                try s.checkRange(n, ty.shiftCount());
+                try s.checkShiftWidth(ty, n);
+                break :count n;
+            } else try s.comptimeShiftAmount(.{ .small = n }, if (lhs.integer.ty) |ty| ty.bits() else null);
+            const result = try s.foldShift(tag, .{ .small = lhs.integer.number }, lhs.integer.ty, amount);
             if (result != .small) return error.UnsupportedExpression;
             lhs.integer.number = result.small;
             return lhs;
@@ -12019,7 +12028,13 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         else => {},
     };
-    return .{ .integer = .{ .number = try p.integer(ref), .ty = null } };
+    const ty: ?Int = switch (ref) {
+        .zero_u1, .one_u1 => p.countType(.u1_type).?,
+        .zero_u8, .one_u8 => byte,
+        .zero_usize, .one_usize => usize_type,
+        else => null,
+    };
+    return .{ .integer = .{ .number = try p.integer(ref), .ty = ty } };
 }
 
 fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
@@ -21071,12 +21086,18 @@ fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
     return s.checkedShiftCount(ty, try s.expression(ref, depth, ty.shiftCount()));
 }
 
+fn checkShiftWidth(s: *Sema, ty: Int, n: Literal) !void {
+    if (n < @max(1, ty.bits())) return;
+    s.reason = .{ .excessive_shift = .{ .amount = @intCast(n), .ty = diagnosticInt(ty) } };
+    return error.OutOfRange;
+}
+
 fn checkedShiftCount(s: *Sema, ty: Int, operand: Operand) !ir.Ref {
     const t = ty.shiftCount();
     const count = try s.coerce(operand, t);
     if (ty != Program.zero_bit and !std.math.isPowerOfTwo(ty.bits())) {
         if (s.knownInt(.typed(t, count))) |n| {
-            if (n >= ty.bits()) return error.OutOfRange;
+            try s.checkShiftWidth(ty, n);
         } else {
             const amount = try s.coerce(.typed(t, count), usize_type);
             try s.checkBound(amount, .lt, try s.add(try s.constant(ty.bits(), usize_type)));
@@ -22071,15 +22092,30 @@ fn wideShiftLeft(s: *Sema, lhs: Wide, count: ir.Ref) !Wide {
     return .{ .ty = lhs.ty, .lo = try s.wordOp(.bit_and, shifted, keep.value.ref), .hi = hi };
 }
 
+fn comptimeShiftAmount(s: *Sema, n: Number, saturate_at: ?u64) !u64 {
+    return n.shiftAmount(saturate_at) catch |err| {
+        const scratch = s.evaluation.scratch;
+        s.reason = switch (err) {
+            error.UnsupportedShift => .unsupported_shift,
+            error.NegativeShift => .{ .negative_shift = switch (n) {
+                .small => |v| try scratch.print("{d}", .{v}),
+                .spill => |v| try v.value.toStringAlloc(scratch, 10, .lower),
+            } },
+        };
+        return error.OutOfRange;
+    };
+}
+
 // Any nonzero upper word puts the count past every supported width.
 fn saturatingCount(s: *Sema, rhs: Local, bits: u64) !ir.Ref {
     const ty = s.runtimeInteger(rhs) orelse {
-        const n = try s.comptimeInteger(rhs);
-        if (n.order(.{ .small = 0 }) == .lt) return error.OutOfRange;
-        const count = if (n == .small) @min(n.small, bits) else bits;
+        const count = try s.comptimeShiftAmount(try s.comptimeInteger(rhs), bits);
         return s.add(try s.constant(count, usize_type));
     };
-    if (ty.signedness() == .signed) return error.TypeMismatch;
+    if (ty.signedness() == .signed) {
+        s.reason = .{ .signed_shift = .{ .ty = diagnosticInt(ty) } };
+        return error.TypeMismatch;
+    }
     return switch (rhs) {
         .integer => |n| s.coerce(n, usize_type),
         .wide => |v| s.wordOp(.bit_or, v.lo, try s.nonzeroMask(v.hi)),
@@ -22288,6 +22324,7 @@ fn arithmeticOperands(tree: Ast, node: Ast.Node.Index) ?[2]Ast.Node.Index {
     if (tree.builtinCallParams(&buf, node)) |args| return if (args.len == 2) args[0..2].* else null;
     return switch (tree.nodeTag(node)) {
         .add, .sub, .mul, .div, .mod, .assign_div, .assign_mod => tree.nodeData(node).node_and_node,
+        .shl, .shr, .shl_sat, .assign_shl, .assign_shr, .assign_shl_sat => tree.nodeData(node).node_and_node,
         else => null,
     };
 }
@@ -30214,7 +30251,12 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
         const i = ref.toIndex() orelse return null;
         if (p.tag(i) != .ref) return null;
         const initial = pointerInitializer(p, p.data(i).un_tok.operand);
-        if (p.tag(initial.toIndex() orelse return null) != .as_node) return null;
+        // AstGen can fold @as of an integer into a typed static ref.
+        if (initial.toIndex()) |inst| {
+            if (p.tag(inst) != .as_node) return null;
+        } else {
+            _ = p.integer(initial) catch return null;
+        }
         const value = try s.infer(initial, depth + 1, null);
         if (value != .integer or value.integer != .value) return null;
         const address = try s.stackInteger(value.integer.value, false);
@@ -38783,6 +38825,7 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     }
     var flag: ir.Ref = undefined;
     if (tag == .shl) {
+        errdefer s.shiftFailure(s.file, bin.node.toAbsolute(s.baseline));
         if (multiwordType(left)) |ty| {
             const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
             const wrapped = try s.checkedShiftWords(ty, try s.wordPointer(.{ .integer = ty }, left), count, true, &flag);
@@ -56399,12 +56442,14 @@ pub const OverflowSite = struct {
     pub fn report(site: OverflowSite, s: *Sema, left: u64, right: u64) !void {
         const span = site.file.program.tree.nodeToSpan(site.node);
         s.report(site.file, span, reason(site.operation, site.ty, left, right));
-        if (site.lane) |index| {
-            const message = try s.evaluation.scratch.print("when computing vector element at index '{d}'", .{index});
-            try s.addNote(&s.diagnostic.?, site.file, span, message);
-        }
+        if (site.lane) |index| try s.vectorElementNote(site.file, span, index);
     }
 };
+
+fn vectorElementNote(s: *Sema, file: *const Files.File, span: Ast.Span, index: usize) !void {
+    const message = try s.evaluation.scratch.print("when computing vector element at index '{d}'", .{index});
+    try s.addNote(&s.diagnostic.?, file, span, message);
+}
 
 fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, source: ?OverflowSite.Source) !Operand {
     if (ty == Program.zero_bit) switch (operation) {
@@ -72377,7 +72422,10 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             // the operand's site, not the enclosing return or declaration.
             errdefer if (p.tag(i) == .as_node) s.scalarDiagnostic(d.pl_node.src_node.toAbsolute(s.baseline));
             const value = s.expression(cast.operand, depth + 1, to) catch |err| {
-                if (p.tag(i) != .as_node) return err;
+                if (p.tag(i) == .as_shift_operand and err == error.UnsupportedExpression) {
+                    const site = d.pl_node.src_node.toAbsolute(s.baseline);
+                    if (p.tree.nodeTag(site) == .address_of) return s.typeDiagnostic(site, "expected type '{f}', found pointer", .{diagnosticInt(to)}, &.{"address-of operator always returns a pointer"});
+                }
                 return s.scalarFailure(err, .{ .integer = to }, cast.operand);
             };
             return Operand.typed(to, try s.coerce(value, to));
@@ -72520,14 +72568,59 @@ fn shiftPair(s: *Sema, tag: Inst.Tag, lhs: Wide, count: ir.Ref) !Wide {
     return s.maskPair(result.ty, result.lo, result.hi);
 }
 
-fn foldShift(s: *Sema, tag: Inst.Tag, x: Number, ty: Int, n: Literal) !Number {
-    const left = tag != .shr and tag != .shr_exact;
-    const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n), tag == .shl_sat) else try x.shiftRight(s.arena, n);
-    if (tag == .shl_exact or tag == .shr_exact) {
-        const restored = if (left) try result.shiftRight(s.arena, n) else try result.shiftLeft(s.arena, n);
-        if (restored.order(x) != .eq) return error.Overflow;
+fn foldShift(s: *Sema, tag: Inst.Tag, x: Number, ty: ?Int, n: Literal) !Number {
+    if (n == 0) return x;
+    if (tag == .shr or tag == .shr_exact) {
+        if (tag == .shr_exact and x.losesBits(@intCast(n))) return s.inexactRightShift();
+        return x.shiftRight(s.arena, n);
     }
-    return result;
+    const fixed = ty orelse return x.shiftLeft(s.arena, n);
+    if (tag == .shl_exact) {
+        const result = try x.shiftLeft(s.arena, n);
+        if (result.fits(fixed)) return result;
+        s.reason = integerOverflow(fixed, if (result == .small) result.small else null);
+        return error.Overflow;
+    }
+    return x.shiftLeftFixed(s.arena, fixed, @intCast(n), tag == .shl_sat);
+}
+
+fn inexactRightShift(s: *Sema) error{Overflow} {
+    s.reason = .inexact_shift;
+    return error.Overflow;
+}
+
+fn shiftFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) void {
+    if (s.diagnostic != null) return;
+    const tree = file.program.tree;
+    const reason = s.reason orelse return;
+    const args = arithmeticOperands(tree, node) orelse return;
+    switch (reason) {
+        .out_of_range => s.report(file, tree.nodeToSpan(ungroup(tree, args[1])), reason),
+        .negative_shift, .unsupported_shift, .excessive_shift, .signed_shift => s.report(file, tree.nodeToSpan(args[1]), reason),
+        .inexact_shift, .overflow => if (s.failed_expr == null) s.report(file, tree.nodeToSpan(node), reason),
+        else => if (file == s.file) s.scalarDiagnostic(args[1]),
+    }
+}
+
+fn shiftLaneFailure(s: *Sema, node: Ast.Node.Index, index: usize, len: usize) void {
+    if (s.diagnostic != null) return;
+    const reason = if (s.reason) |*r| r else return;
+    if (reason.* == .signed_shift) {
+        reason.signed_shift.len = len;
+        return;
+    }
+    if (reason.* != .negative_shift and reason.* != .excessive_shift) return;
+    const tree = s.file.program.tree;
+    const operands = arithmeticOperands(tree, node) orelse return;
+    const span = tree.nodeToSpan(operands[1]);
+    s.report(s.file, span, reason.*);
+    s.vectorElementNote(s.file, span, index) catch return;
+}
+
+fn shiftOperandType(s: *Sema, ref: Inst.Ref, value: Local) !Program.TypeValue {
+    if (value.hasLanes()) return scalarTypeValue(s.vectorElement(value).scalar);
+    if (value.exactVector()) |v| return v.lane.child();
+    return try s.projectionOperand(ref, value) orelse error.TypeMismatch;
 }
 
 fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
@@ -72535,6 +72628,8 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const tag = p.tag(i);
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
     const lhs = try s.unaryInput(bin.lhs, depth + 1);
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    errdefer s.shiftFailure(s.file, node);
     const left = tag != .shr and tag != .shr_exact;
     const exact = tag == .shl_exact or tag == .shr_exact;
     if (lhs == .vector_arg or lhs == .indirect_vector or lhs == .wide_vector) {
@@ -72547,7 +72642,7 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
         const ty = v.lane.layout_int;
         const count_ty = if (tag == .shl_sat) usize_type else ty.shiftCount();
         const counts = try s.arena.alloc(ir.Ref, v.len);
-        try s.vectorShiftCounts(tag, ty, bin.rhs, counts, depth + 1);
+        try s.vectorShiftCounts(i, ty, bin.rhs, counts, depth + 1);
         if (lhs == .vector_arg) fold: {
             for (counts) |count| if (s.knownInt(.typed(count_ty, count)) == null) break :fold;
             const lanes = try s.arena.alloc(Number, v.len);
@@ -72570,7 +72665,7 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if (lhs.integerVector()) {
         const lane = vectorInt(lhs);
         const refs = try s.arena.alloc(ir.Ref, vectorLen(lhs));
-        try s.vectorShiftCounts(tag, lane, bin.rhs, refs, depth + 1);
+        try s.vectorShiftCounts(i, lane, bin.rhs, refs, depth + 1);
         for (refs, 0..) |*out, n| {
             const value = try s.vectorLane(lhs, @intCast(n));
             out.* = (try s.shiftRefs(tag, .{ .ty = lane, .ref = value }, out.*)).value.ref;
@@ -72578,8 +72673,22 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
         return .{ .int_vector = .{ .lane = lane, .refs = refs } };
     }
     if (tag == .shl_sat) {
-        const large = if (lhs == .wide) lhs.wide.ty else multiwordType(lhs);
-        if (large) |ty| return s.saturatingWideShift(ty, lhs, try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), ty.bits()));
+        const fixed = switch (lhs) {
+            .integer => |v| if (v == .value) v.value.ty else null,
+            .wide => |v| v.ty,
+            else => multiwordType(lhs),
+        };
+        if (fixed) |ty| {
+            const rhs = try s.infer(bin.rhs, depth + 1, null);
+            const count = s.saturatingCount(rhs, ty.bits()) catch |err| {
+                if (err != error.TypeMismatch or s.reason != null) return err;
+                const args = arithmeticOperands(p.tree, node) orelse return err;
+                const found = try s.shiftOperandType(bin.rhs, rhs);
+                return s.typeDiagnostic(args[1], "expected integer type, found '{s}'", .{try s.typeSpelling(found)}, &.{});
+            };
+            if (lhs == .integer) return .{ .integer = try s.shiftRefs(tag, lhs.integer.value, count) };
+            return s.saturatingWideShift(ty, lhs, count);
+        }
     }
     if (multiwordType(lhs)) |ty| {
         const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
@@ -72598,27 +72707,40 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     if (literalNumber(lhs)) |x| {
         const count = shiftOperand(p, bin.rhs);
-        const n = s.knownInt(try s.expression(count, depth + 1, null)) orelse return error.UnsupportedExpression;
-        if (left) return numberLocal(try x.shiftLeft(s.arena, n));
-        const result = try x.shiftRight(s.arena, n);
-        if (exact and (try result.shiftLeft(s.arena, n)).order(x) != .eq) return error.Overflow;
-        return numberLocal(result);
-    }
-    if (lhs != .integer) return error.UnsupportedExpression;
-    errdefer {
-        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-        var buf: [2]Ast.Node.Index = undefined;
-        if (p.tree.builtinCallParams(&buf, node)) |args| {
-            if (args.len == 2) s.conversionFailure(s.file, args[1]);
-        } else if (p.tree.nodeTag(node) == .shl or p.tree.nodeTag(node) == .shr) {
-            s.conversionFailure(s.file, p.tree.nodeData(node).node_and_node[1]);
+        const rhs = try s.infer(count, depth + 1, null);
+        if (s.runtimeInteger(rhs)) |ty| {
+            if (tag == .shl_sat and ty.signedness() == .signed) {
+                s.reason = .{ .signed_shift = .{ .ty = diagnosticInt(ty) } };
+                return error.TypeMismatch;
+            }
+            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "LHS of shift must be a fixed-width integer type, or RHS must be comptime-known" });
+            return error.UnsupportedExpression;
         }
+        const amount = (if (tag == .shl_sat) s.comptimeInteger(rhs) else s.coercedInteger(rhs, null)) catch |err| {
+            if (err != error.TypeMismatch) return err;
+            const args = arithmeticOperands(p.tree, node) orelse return err;
+            const found = try s.shiftOperandType(count, rhs);
+            if (tag == .shl_sat) return s.typeDiagnostic(args[1], "expected integer type, found '{s}'", .{try s.typeSpelling(found)}, &.{});
+            if (p.tree.nodeTag(args[1]) == .address_of) return s.typeDiagnostic(args[1], "expected type 'comptime_int', found pointer", .{}, &.{"address-of operator always returns a pointer"});
+            if (s.knownFloat(rhs)) |f| return s.typeDiagnostic(args[1], "fractional component prevents float value '{d}' from coercion to type 'comptime_int'", .{f}, &.{});
+            return s.typeDiagnostic(args[1], "expected type 'comptime_int', found '{s}'", .{try s.typeSpelling(found)}, &.{});
+        };
+        const n = try s.comptimeShiftAmount(amount, null);
+        return numberLocal(try s.foldShift(tag, x, null, n));
     }
-    return .{ .integer = try s.typedShift(tag, lhs.integer.value, bin.rhs, depth) };
+    if (lhs != .integer) {
+        const args = arithmeticOperands(p.tree, node) orelse return error.UnsupportedExpression;
+        const found = try s.shiftOperandType(bin.lhs, lhs);
+        return s.typeDiagnostic(args[0], "bit shifting operation expected integer type, found '{s}'", .{try s.typeSpelling(found)}, &.{});
+    }
+    const count = try s.shiftCount(lhs.integer.value.ty, bin.rhs, depth + 1);
+    return .{ .integer = try s.shiftRefs(tag, lhs.integer.value, count) };
 }
 
-fn vectorShiftCounts(s: *Sema, tag: Inst.Tag, ty: Int, ref: Inst.Ref, counts: []ir.Ref, depth: u32) !void {
+fn vectorShiftCounts(s: *Sema, inst: Inst.Index, ty: Int, ref: Inst.Ref, counts: []ir.Ref, depth: u32) !void {
     const p = &s.file.program;
+    const tag = p.tag(inst);
+    const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
     const operand = shiftOperand(p, ref);
     if (operand.toIndex()) |i| if (p.tag(i) == .splat) {
         const args = p.storeOperands(i);
@@ -72632,6 +72754,7 @@ fn vectorShiftCounts(s: *Sema, tag: Inst.Tag, ty: Int, ref: Inst.Ref, counts: []
         if (vectorLen(rhs) != counts.len) return error.TypeMismatch;
         for (counts, 0..) |*count, j| {
             const n: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j)));
+            errdefer s.shiftLaneFailure(node, j, counts.len);
             count.* = if (tag == .shl_sat) try s.saturatingCount(.{ .integer = n }, ty.bits()) else try s.checkedShiftCount(ty, n);
         }
         return;
@@ -72640,12 +72763,18 @@ fn vectorShiftCounts(s: *Sema, tag: Inst.Tag, ty: Int, ref: Inst.Ref, counts: []
     if (rhs == .vector_arg) {
         const v = rhs.vector_arg;
         if (v.ty.len != counts.len or v.ty.lane != .layout_int) return error.TypeMismatch;
-        for (counts, v.lanes) |*count, n| count.* = try s.saturatingCount(numberLocal(n), ty.bits());
+        for (counts, v.lanes, 0..) |*count, n, j| {
+            errdefer s.shiftLaneFailure(node, j, counts.len);
+            count.* = try s.saturatingCount(numberLocal(n), ty.bits());
+        }
         return;
     }
     const v = try s.runtimeVector(rhs);
     if (v.ty.len != counts.len or v.ty.lane != .layout_int) return error.TypeMismatch;
-    for (counts, 0..) |*count, j| count.* = try s.saturatingCount(try v.read(s, j), ty.bits());
+    for (counts, 0..) |*count, j| {
+        errdefer s.shiftLaneFailure(node, j, counts.len);
+        count.* = try s.saturatingCount(try v.read(s, j), ty.bits());
+    }
 }
 
 fn saturatingWideShift(s: *Sema, ty: Int, lhs: Local, raw: ir.Ref) !Local {
@@ -72670,15 +72799,6 @@ fn saturatingWideShift(s: *Sema, ty: Int, lhs: Local, raw: ir.Ref) !Local {
     return result;
 }
 
-fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u32) !Operand {
-    const ty = lhs.ty;
-    const count = if (tag == .shl_sat)
-        try s.saturatingCount(try s.infer(count_ref, depth + 1, null), ty.bits())
-    else
-        try s.shiftCount(ty, count_ref, depth + 1);
-    return s.shiftRefs(tag, lhs, count);
-}
-
 fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const ty = lhs.ty;
     if (ty == Program.zero_bit) return .{ .value = lhs };
@@ -72701,6 +72821,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const left = s.values.items[operand].kind;
     const shifted = if (left == .constant and right == .constant) folded: {
         const n = op.eval(width, left.constant, right.constant) catch |err| {
+            if (tag == .shr_exact and err == error.Overflow) return s.inexactRightShift();
             s.reason = integerOverflow(ty, if (tag == .shl_exact) @as(Literal, decode(ty, s.values.items[lhs.ref].kind.constant)) << @intCast(right.constant) else null);
             return err;
         };

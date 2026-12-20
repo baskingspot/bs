@@ -232,6 +232,24 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = n } };
     }
 
+    /// Only a saturating shift of a fixed-width value can clamp the count
+    /// before it fits in usize. A comptime_int has no saturation point.
+    pub fn shiftAmount(n: Number, saturate_at: ?u64) error{ NegativeShift, UnsupportedShift }!u64 {
+        if (n.order(.{ .small = 0 }) == .lt) return error.NegativeShift;
+        if (saturate_at) |bits| if (n.order(.{ .small = bits }) != .lt) return bits;
+        if (n == .spill or n.small > std.math.maxInt(u64)) return error.UnsupportedShift;
+        return @intCast(n.small);
+    }
+
+    /// Checking the low bits directly avoids reconstructing -1 << count
+    /// when a very large right shift sign-extends a negative integer.
+    pub fn losesBits(n: Number, count: u64) bool {
+        return switch (n) {
+            .small => |v| v != 0 and @ctz(v) < count,
+            .spill => |v| v.value.ctz(count) < count,
+        };
+    }
+
     pub fn shiftRight(n: Number, arena: Allocator, count: Small) !Number {
         if (count < 0) return error.OutOfRange;
         if (count == 0) return n;
@@ -469,6 +487,24 @@ test "unaligned magnitude and shift have the same key after their source is gone
     var key: Io.Writer.Allocating = .init(a);
     try saved.writeKey(&key.writer);
     try testing.expectEqualStrings("+000000000000000300000000000000000000000000000000;", key.written());
+}
+
+test "shift amounts respect the host limit only after fixed-width saturation" {
+    const max = std.math.maxInt(u64);
+    const spill: Number = .{ .spill = .{ .value = .{ .positive = true, .limbs = &.{ 0, 0, 4 } } } };
+    try testing.expect(!spill.losesBits(130));
+    try testing.expect(spill.losesBits(131));
+    try testing.expect(!(Number{ .small = 0 }).losesBits(max));
+    try testing.expect((Number{ .small = -2 }).losesBits(max));
+    try testing.expectEqual(max, try (Number{ .small = max }).shiftAmount(null));
+    for ([_]Number{ .{ .small = max + 1 }, spill }) |n| {
+        try testing.expectError(error.UnsupportedShift, n.shiftAmount(null));
+        try testing.expectEqual(129, try n.shiftAmount(129));
+    }
+    for ([_]?u64{ null, 13 }) |limit| {
+        try testing.expectError(error.NegativeShift, (Number{ .small = -1 }).shiftAmount(limit));
+        try testing.expectEqual(12, try (Number{ .small = 12 }).shiftAmount(limit));
+    }
 }
 
 test "bound shift allocation before converting the count" {

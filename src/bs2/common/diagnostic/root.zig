@@ -18,6 +18,11 @@ pub const Reason = union(enum) {
     division_by_zero,
     ambiguous_division: struct { float_first: bool, remainder: f128 },
     unexpected_remainder,
+    inexact_shift,
+    negative_shift: []const u8,
+    unsupported_shift,
+    excessive_shift: struct { amount: u16, ty: Integer },
+    signed_shift: struct { ty: Integer, len: ?usize = null },
     empty_index,
     bounds: struct { left: u64, right: u64, strict: bool },
     loop_limit: u8,
@@ -132,6 +137,7 @@ pub const Diagnostic = struct {
             .lookup => |r| owned.reason.lookup.name = try gpa.dupe(u8, r.name),
             .syntax => |msg| owned.reason.syntax = try gpa.dupe(u8, msg),
             .lowering => |msg| owned.reason.lowering = try gpa.dupe(u8, msg),
+            .negative_shift => |msg| owned.reason.negative_shift = try gpa.dupe(u8, msg),
             else => {},
         }
         return owned;
@@ -144,7 +150,7 @@ pub const Diagnostic = struct {
         gpa.free(d.notes);
         switch (d.reason) {
             .lookup => |r| gpa.free(r.name),
-            .syntax, .lowering => |message| gpa.free(message),
+            .syntax, .lowering, .negative_shift => |message| gpa.free(message),
             else => {},
         }
     }
@@ -233,6 +239,14 @@ pub const Diagnostic = struct {
                 r.remainder,
             }),
             .unexpected_remainder => try w.writeAll("exact division produced remainder\n"),
+            .inexact_shift => try w.writeAll("exact shift shifted out 1 bits\n"),
+            .negative_shift => |n| try w.print("shift by negative amount '{s}'\n", .{n}),
+            .unsupported_shift => try w.writeAll("this implementation only supports comptime shift amounts of up to 2^64 - 1 bits\n"),
+            .excessive_shift => |r| try w.print("shift amount '{d}' is too large for operand type '{f}'\n", .{ r.amount, r.ty }),
+            .signed_shift => |r| if (r.len) |len|
+                try w.print("shift by signed type '@Vector({d}, {f})'\n", .{ len, r.ty })
+            else
+                try w.print("shift by signed type '{f}'\n", .{r.ty}),
             .empty_index => try w.writeAll("cannot index into empty array\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),

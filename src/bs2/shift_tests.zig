@@ -10,6 +10,51 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "invalid shift amounts point at the count before folding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const limit = "this implementation only supports comptime shift amounts of up to 2^64 - 1 bits";
+    for ([_]struct { [:0]const u8, []const u8, []const u8 }{
+        .{ "1 >> -3", "-3", "shift by negative amount '-3'" },
+        .{ "@as(u8, 1) <<| -2", "-2", "shift by negative amount '-2'" },
+        .{ "comptime 0 <<| (1 << @bitSizeOf(usize))", "(1", limit },
+        .{ "1 >> (1 << 150)", "(1", limit },
+        .{ "@shlExact(@as(i13, 1), 13)", "13)", "shift amount '13' is too large for operand type 'i13'" },
+        .{ "@as(u24, 1) >> 31", "31", "shift amount '31' is too large for operand type 'u24'" },
+        .{ "@as(u24, 1) >> 32", "32", "type 'u5' cannot represent integer value '32'" },
+    }) |case| {
+        const source = try testing.allocator.printSentinel("export fn start() u8 {{ _ = {s}; return 0; }}", .{case[0]}, 0);
+        defer testing.allocator.free(source);
+        try testing.expectError(error.OutOfRange, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        var text: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer text.deinit();
+        try d.writeMessage(&text.writer);
+        try testing.expectEqualStrings(case[2], std.mem.trimEnd(u8, text.written(), "\n"));
+        try testing.expectEqual(std.mem.find(u8, source, case[1]).?, d.span.main);
+    }
+    try checkSource(&s, "export fn start() u8 { return (comptime 21 <<| 1) + (1 >> 18446744073709551615); }", "start", 42);
+}
+
+test "shift validation survives file constants, vector lanes and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail = "; export fn start() u8 { return answer; }";
+    try testing.expectError(error.OutOfRange, s.begin("const answer = @as(u8, 1) << 8" ++ tail, "start"));
+    try testing.expectEqual(3, s.diagnostic.?.reason.out_of_range.bits);
+    try testing.expectError(error.OutOfRange, s.begin("const answer = 0 <<| (1 << 150)" ++ tail, "start"));
+    try testing.expect(s.diagnostic.?.reason == .unsupported_shift);
+    try testing.expectError(error.OutOfRange, s.begin(
+        \\export fn start() u8 {
+        \\    _ = @Vector(2, i16){ 1, 2 } <<| @Vector(2, i8){ 0, -4 };
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("-4", s.diagnostic.?.reason.negative_shift);
+    try testing.expectEqualStrings("when computing vector element at index '1'", s.diagnostic.?.notes[0].message);
+    try checkSource(&s, "const answer = (@as(u8, 1) <<| (1 << 150)) - 213" ++ tail, "start", 42);
+}
+
 test "conditional vector shift counts reduce each lane before checking the count" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
