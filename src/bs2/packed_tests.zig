@@ -1240,6 +1240,28 @@ test "optional many pointers index packed fields without erasing the declaration
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
 }
 
+test "a labeled break returns the packed value before lowering its carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, n: u5) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => if (@typeInfo(T).@"struct".layout == .@"packed") v: {
+        \\            var v: T = undefined;
+        \\            v.x = n;
+        \\            v.y = .b;
+        \\            break :v v;
+        \\        } else unreachable,
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const P = packed struct(u8) { x: u5, y: enum(u3) { a, b } };
+        \\    return @bitCast(make(P, 10));
+        \\}
+    , "start", 42);
+}
+
 test "generic packed union arguments retain their layout and bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
