@@ -1865,7 +1865,7 @@ const Local = union(enum) {
             .function_pointer_type => |ptr| ptr.attrs(),
             .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
             .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false },
-            .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = true, .is_volatile = false, .allow_zero = false },
+            .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = !ty.writable, .is_volatile = false, .allow_zero = false },
             else => return error.TypeMismatch,
         } };
     }
@@ -62832,6 +62832,7 @@ fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
 const IndirectType = struct {
     elem: Program.Element,
     layer: enum { slot, optional, payload },
+    writable: bool = false,
 
     fn of(s: *Sema, value: Local) ?IndirectType {
         if (value == .record) {
@@ -62845,8 +62846,9 @@ const IndirectType = struct {
         }
         if (value == .descriptor) {
             const d = value.descriptor;
-            if (d.writable or d.alignment != null or d.child.child != .integer) return null;
-            return .{ .elem = .{ .slice = d.child }, .layer = .payload };
+            if (d.alignment != null or d.child.child != .integer) return null;
+            if (d.writable and (d.ownership == .owned or d.child.optional)) return null;
+            return .{ .elem = .{ .slice = d.child }, .layer = .payload, .writable = d.writable };
         }
         const child = if (value == .constant_pointer) value.constant_pointer.* else value;
         if (child != .optional_single) return null;
@@ -62868,7 +62870,7 @@ const IndirectType = struct {
 
     fn matches(ty: IndirectType, s: *Sema, value: Local) bool {
         const other = of(s, value) orelse return false;
-        if (ty.layer != other.layer) return false;
+        if (ty.layer != other.layer or ty.writable != other.writable) return false;
         if (ty.elem == .record) return other.elem == .record and ty.elem.record.sameType(other.elem.record);
         return ty.elem.same(other.elem);
     }

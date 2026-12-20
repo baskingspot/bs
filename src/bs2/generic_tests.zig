@@ -11714,6 +11714,23 @@ test "inferred tuple arguments preserve integer slice width and signedness" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "anytype preserves writable access to a slice descriptor with const bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn replace(p: anytype) void {
+        \\    if (@typeInfo(@TypeOf(p)).pointer.attrs.@"const") return;
+        \\    p.* = "world!";
+        \\}
+        \\fn pick(xs: [][]const u8) void { replace(&xs[0]); }
+        \\export fn start() usize {
+        \\    var xs = [1][]const u8{"hello"};
+        \\    pick(&xs);
+        \\    return xs[0].len;
+        \\}
+    , "start", 6);
+}
+
 test "a tuple forwards factory members outside their declaring specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
