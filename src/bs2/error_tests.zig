@@ -31,6 +31,60 @@ test "a union argument initializes a nested record with a qualified enum and err
     , "start", 42);
 }
 
+test "nested catch selects a narrow payload for compound addition" {
+    const source =
+        \\fn get(n: u8) error{Missing}!u3 {
+        \\    if (n == 0) return error.Missing;
+        \\    return @intCast(n);
+        \\}
+        \\fn add(n: u8) usize {
+        \\    var sum: usize = 10;
+        \\    sum += get(n) catch get(2) catch unreachable;
+        \\    return sum;
+        \\}
+        \\export fn start() usize { return add(5) * 2 + add(0); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "comptime catch in assertion writes through a slice to a local array" {
+    const source =
+        \\fn fill(out: []u8) error{Empty}!u3 {
+        \\    if (out.len == 0) return error.Empty;
+        \\    out[0] = 42;
+        \\    return 1;
+        \\}
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\inline fn make() [1]u8 {
+        \\    comptime var result: [1]u8 = undefined;
+        \\    comptime check((fill(&result) catch |err| @compileError(@errorName(err))) == result.len);
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return make()[0]; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "comptime catch in assertion preserves a partial array between calls" {
+    const source =
+        \\fn fill(out: []u8, i: usize, n: u8) !u8 { out[i] = n; return 1; }
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u8 {
+        \\    comptime var result: [2]u8 = undefined;
+        \\    comptime check((fill(&result, 1, 12) catch unreachable) == 1);
+        \\    comptime check((fill(&result, 0, 3) catch unreachable) == 1);
+        \\    return result[0] * 10 + result[1];
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "a tagged union retains a caught error from a qualified error set" {
     var s = Session.init(gpa);
     defer s.deinit();

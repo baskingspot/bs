@@ -609,6 +609,7 @@ pub const Outputs = struct {
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
+    arrays: std.ArrayList(struct { ptr: ir.Ref, cell: *Sema.ComptimeArray, bytes: []?u8 }) = .empty,
 
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
         switch (elem) {
@@ -1142,6 +1143,8 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         },
     };
     if (graph.pending) |pending| try Memo.save(ctx, pending, bits, result);
+    // Snapshot holes without reading them and publish only after every copy succeeds.
+    for (graph.outputs.arrays.items) |array| try graph.mem.snapshot(slots[array.ptr], array.bytes);
     if (graph.outputs.receiver) |r| {
         // Stage writeback in scratch. Keep only changed bytes in the caller:
         // an iterator often retains its entire input across every poll.
@@ -1154,6 +1157,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         // Existing field aliases point into this array.
         @memcpy(r.state.words.items, next.words.items);
     }
+    for (graph.outputs.arrays.items) |array| array.cell.contents = .{ .evaluated = array.bytes };
     return .{
         .result = result,
         .bits = if (graph.outputs.result == .direct and global == null) bits else 0,

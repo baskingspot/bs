@@ -2676,6 +2676,7 @@ expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
 memo_scope: usize = 0,
 outer: ?*Sema,
+comptime_outputs: ?*Comptime.Outputs = null,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
 error_file: ?*const Files.File,
 next_order: u32,
@@ -3226,6 +3227,7 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
 /// Lower an expression or statement block without emitting its calls, storage or
 /// relocations into the caller's runtime body.
 pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime.Expression, outputs: *Comptime.Outputs) !ir.Function {
+    s.comptime_outputs = outputs;
     const dimensions = request.dimensions;
     const result = &outputs.result;
     const p = &s.file.program;
@@ -4678,6 +4680,21 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         factory.* = source;
         scope.factory = factory;
         return .{ .factory = scope };
+    };
+    if (local == .array_snapshot and !local.array_snapshot.slice) if (s.comptime_outputs) |outputs| {
+        const cell = local.array_snapshot.cell;
+        if ((cell.contents == .uninitialized or cell.contents == .evaluated) and cell.spec.elem.same(.byte) and cell.spec.sentinel == null and cell.record == null) {
+            if (outer.runtime_depth != cell.runtime_depth or outer.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
+            if (cell.spec.len > Comptime.max_values) return error.NoSpaceLeft;
+            // Every use in this graph must alias one writable allocation.
+            const seq = try s.arrayStorage(.byte, cell.spec.len, null);
+            if (cell.contents == .evaluated) for (cell.contents.evaluated, 0..) |b, index| {
+                if (b) |n| try s.initArrayScalar(seq.ptr, @intCast(index), .{ .integer = byte }, .{ .integer = .{ .literal = n } });
+            };
+            try s.bindMutableAggregate(ref, .{ .sequence = seq });
+            try outputs.arrays.append(s.arena, .{ .ptr = seq.ptr, .cell = cell, .bytes = try outer.arena.alloc(?u8, cell.spec.len) });
+            return s.locals.get(ref).?;
+        }
     };
     if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
     if (local == .union_slice) {
@@ -49747,6 +49764,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         } else return error.Uninitialized;
         const value = if (index == cell.spec.len) cell.spec.sentinel.? else switch (cell.contents) {
             .uninitialized => return error.Uninitialized,
+            .evaluated => |bytes| bytes[index] orelse return error.Uninitialized,
             .types => |values| return (values orelse return error.Uninitialized)[index],
             .bytes => |bytes| bytes[index],
             .fill => |b| b,
@@ -51097,11 +51115,11 @@ const InlineArray = struct {
 
 // Whole-array copies can share immutable snapshots. Only the binding changes,
 // so an existing slice sees the new elements and retains its own endpoint.
-const ComptimeArray = struct {
+pub const ComptimeArray = struct {
     runtime_depth: u32,
     spec: LayoutQuery.ArraySpec,
     record: ?*const Program.Record = null,
-    contents: union(enum) { uninitialized, types: ?[]const Local, fill: u8, bytes: []const u8 },
+    contents: union(enum) { uninitialized, types: ?[]const Local, fill: u8, bytes: []const u8, evaluated: []const ?u8 },
 
     fn splat(cell: *ComptimeArray, s: *Sema, value: Inst.Index) !void {
         const p = &s.file.program;
@@ -61159,7 +61177,7 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         try s.bindConst(code.toRef(), .{ .captured_error = .{ .names = codes, .ref = try s.errorStatus(call) } });
         return s.catchBranch(unwrap.payload, null, call);
     }
-    if (unwrap.source == .chain) return s.catchSliceFallback(unwrap, depth);
+    if (unwrap.source == .chain) return s.catchFallback(unwrap, depth);
     if (unwrap.source == .stored) {
         if (s.knownSuccess(unwrap.operand)) |payload| {
             try s.bindConst(unwrap.payload, payload);
@@ -61187,16 +61205,37 @@ fn bindCatchOperand(s: *Sema, i: Inst.Index, depth: u32) !void {
     }
 }
 
-// In `(opt orelse lookup()) catch fallback`, only the lookup can fail.
-// Join its status and descriptor address, never reading a failed payload.
-fn catchSliceFallback(s: *Sema, unwrap: error_flow.Catch, depth: u32) !ValueBranch {
+fn catchFallback(s: *Sema, unwrap: error_flow.Catch, depth: u32) !ValueBranch {
     const p = &s.file.program;
     const block = unwrap.operand;
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
-    if (p.tree.nodeTag(node) != .@"orelse" or s.folded_return != null) return error.UnsupportedExpression;
+    if (s.folded_return != null) return error.UnsupportedExpression;
     const cond = try p.conditional(block);
     const rhs = (try p.result(cond.no)).toIndex() orelse return error.UnsupportedExpression;
     if (!error_flow.isCall(p.tag(rhs)) or !error_flow.callSyntax(p.tree, ungroup(p.tree, p.tree.nodeData(node).node_and_node[1]))) return error.UnsupportedExpression;
+    if (p.tree.nodeTag(node) == .@"catch") {
+        const inner = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedExpression;
+        if (inner.source != .call or inner.capture or try p.result(cond.yes) != inner.payload) return error.UnsupportedExpression;
+        const first = try s.emitCall(inner.operand, depth + 1);
+        if (first.ty != .error_scalar or first.result_ptr != null) return error.UnsupportedExpression;
+        const failed = try s.failureEdge(first.ty, try s.errorStatus(first));
+        if (failed == .known and !failed.known) return s.catchBranch(unwrap.payload, unwrap.trap, first);
+        s.runtime_depth += @intFromBool(failed == .runtime);
+        defer s.runtime_depth -= @intFromBool(failed == .runtime);
+        var next = try s.emitCall(rhs, depth + 1);
+        try checkStoredPayload(first.ty, first.payload_enum, next);
+        // A success has zero status in either error set. Only the fallback's
+        // error codes can reach the outer catch.
+        if (failed == .runtime) {
+            const yes = try s.endArm(next.value);
+            try s.beginElse(failed.runtime);
+            next.value = try s.merge(failed.runtime, yes, try s.endArm(first.value), next.ty.storage());
+        }
+        return s.catchBranch(unwrap.payload, unwrap.trap, next);
+    }
+    // In `(opt orelse lookup()) catch fallback`, only the lookup can fail.
+    // Join its status and descriptor address, never reading a failed payload.
+    if (p.tree.nodeTag(node) != .@"orelse") return error.UnsupportedExpression;
     const present = try s.conditionBranch(block, cond.condition, depth);
     if (present != .runtime) return error.UnsupportedExpression;
     s.runtime_depth += 1;
@@ -85634,6 +85673,13 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         try s.copyToFreshArray(array.ptr, value.record.ptr, (try elem.layout().array(len)).size);
         return array;
     }
+    if (value == .array_snapshot and !value.array_snapshot.slice) {
+        const cell = value.array_snapshot.cell;
+        if (cell.contents == .evaluated and elem.same(.byte) and sentinel == null) {
+            const array = try s.materializeArray(.{ .elem = elem, .len = @intCast(cell.spec.len), .bytes = cell.contents.evaluated });
+            return .{ .elem = elem, .ptr = array.value, .len = try s.coerce(.{ .literal = cell.spec.len }, usize_type), .array = true };
+        }
+    }
     if (value != .sequence or !value.sequence.array or !value.sequence.elem.same(elem)) return error.TypeMismatch;
     if (sentinel != null and sentinel != value.sequence.exactSentinel(s)) return error.TypeMismatch;
     if (call != null and value.sequence.writer != .none) return (try s.arrayCopy(value.sequence)).sequence;
@@ -88883,7 +88929,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             .uninitialized => return error.Uninitialized,
             .fill => |b| width.mask() / 255 * b,
             .bytes => |bytes| std.mem.readVarInt(u64, bytes[f.offset..][0..f.ty.scalar.layout().size], .little),
-            .types => unreachable,
+            .types, .evaluated => unreachable,
         };
         return .typed(f.ty.scalar, try s.add(.{ .width = width, .kind = .{ .constant = bits } }));
     }
