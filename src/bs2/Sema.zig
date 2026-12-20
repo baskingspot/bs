@@ -17735,8 +17735,7 @@ const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, ref, null, &fields);
         const outer = switch (p.data(scope.owner).extended.opcode) {
-            .enum_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
-            .struct_decl => if (try namespace.siblingDecl(&p.zir, scope.container(), path) != null) scope.container() else return null,
+            .enum_decl, .struct_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
             else => return null,
         };
         const s = params.sema;
@@ -17748,6 +17747,12 @@ const NamedParams = struct {
             return .{ .integer = int };
         } else |_| {}
         const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return null;
+        if (outer.owner != scope.owner and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
+            const record = try member.file.program.recordType(index) orelse
+                try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return null;
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .record = record };
+        }
         if (member.file.program.data(index).extended.opcode == .union_decl) {
             try s.visit(reached.items);
             return .{ .union_type = try s.namedUnion(member.file, index) };

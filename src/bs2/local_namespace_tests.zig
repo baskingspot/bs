@@ -29,6 +29,20 @@ test "a projected constant capture preserves the local layout through a reflecte
     , "start", 50);
 }
 
+test "a nested method parameter resolves the outer record and its edited default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Outer = struct { const Options = struct { n: u8 = ";
+    const tail =
+        \\ };
+        \\    const Inner = struct { fn read(arg: Options) u8 { return arg.n; } };
+        \\};
+        \\export fn start() u8 { return Outer.Inner.read(.{}); }
+    ;
+    try tests.checkSource(&s, head ++ "42" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "71" ++ tail, "start", 71);
+}
+
 test "local field type queries a mutable capture without evaluating arithmetic" {
     var s = Session.init(gpa);
     defer s.deinit();
