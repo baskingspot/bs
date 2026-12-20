@@ -61729,17 +61729,18 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, try s.infer(ref, depth + 1, null)));
     if (result == .error_void or result == .plain_void) {
         if (try s.findLocal(ref)) |local| {
-            if (local != .void_value) return error.TypeMismatch;
+            if (local != .void_value) return s.invalidVoidReturn(node, ref, depth, local);
         } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .deref) {
-            if (try s.infer(ref, depth + 1, null) != .void_value) return error.TypeMismatch;
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .void_value) return s.invalidVoidReturn(node, ref, depth, value);
         } else if (ref != .void_value) {
-            const call = ref.toIndex() orelse return error.TypeMismatch;
+            const call = ref.toIndex() orelse return s.invalidVoidReturn(node, ref, depth, null);
             const value = if (p.tag(call) == .block_comptime)
                 try s.comptimeResult(call)
             else if (error_flow.isCall(p.tag(call)))
                 try s.callResult(call, depth, .{ .names = s.error_names, .dest = result.errors(), .forward_error = result == .error_void and result.errors() == null })
             else
-                return error.TypeMismatch;
+                return s.invalidVoidReturn(node, ref, depth, null);
             if (value != .emitted) return error.TypeMismatch;
             const returned = value.emitted;
             if (result == .error_void and (returned.ty == .bare_status or returned.ty == .bare_error)) return s.returnBareCall(returned, result, node);
@@ -61747,6 +61748,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 try s.checkPropagation(result, returned, node);
                 return s.returnFallibleCall(returned, result);
             }
+            if (returned.ty == .scalar) return s.invalidVoidReturn(node, ref, depth, try s.scalarResult(returned));
             if (returned.ty != .plain_void) return error.TypeMismatch;
         }
         return s.endReturn(try s.coerce(.{ .literal = 0 }, result.storage().integer()));
@@ -62159,6 +62161,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     };
     if (result == .scalar) return s.endReturn(value);
     try s.endReturn(try s.successWord(s.return_ptr, value, byte));
+}
+
+fn invalidVoidReturn(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, depth: u32, known: ?Local) anyerror {
+    if (s.file.program.tree.nodeTag(s.baseline) != .test_decl) return error.TypeMismatch;
+    const value = known orelse try s.infer(ref, depth + 1, null);
+    return s.typeDiagnostic(node, "expected type 'anyerror!void', found '{s}'", .{try s.argumentTypeName(value)}, &.{});
 }
 
 fn recordReturnMismatch(s: *Sema, node: Ast.Node.Index, ty: *const Program.Record, value: RecordValue) anyerror {

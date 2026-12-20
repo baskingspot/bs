@@ -557,13 +557,64 @@ const Snapshot = struct {
         return queue;
     }
 
+    // The specialized Linux startup bypasses analysis of std.start. Recover
+    // its lookup and inline sites from the pinned library at compiler build time.
+    fn startupSite(comptime prefix: []const u8, comptime expr: []const u8, comptime token: u8) Diagnostic.Note {
+        return comptime blk: {
+            @setEvalBranchQuota(500000);
+            const source = @embedFile("std_start");
+            const start = std.mem.find(u8, source, prefix ++ expr).? + prefix.len;
+            const main = start + std.mem.findScalar(u8, expr, token).?;
+            const loc = std.zig.findLineColumn(source, main);
+            break :blk .{
+                .file = null,
+                .location = .{ .line = loc.line + 1, .column = loc.column + 1 },
+                .span = .{ .start = start, .main = main, .end = start + expr.len },
+                .message = "called inline here",
+            };
+        };
+    }
+
+    fn unavailableMain(s: *Snapshot, queue: *Queue, main: ?Program.Decl) !bool {
+        if (s.output != .implicit) return false;
+        const root = s.files.by_path.values()[0];
+        const tree = root.program.tree;
+        const span = if (main) |decl| tree.nodeToSpan(switch (tree.nodeTag(decl.src_node)) {
+            .fn_decl => tree.nodeData(decl.src_node).node_and_node[0],
+            else => decl.src_node,
+        }) else tree.tokenToSpan(0);
+        const lookup = startupSite("const fn_info = @typeInfo(@TypeOf(", "root.main", '.');
+        const d: Diagnostic = .{
+            .file = import_path.std_prefix ++ "start.zig",
+            .location = lookup.location,
+            .span = lookup.span,
+            .file_only = false,
+            .reason = if (main != null) .{ .lookup = .{ .err = error.PrivateFunction, .name = "main" } } else .{
+                .lowering = try queue.scratch.print("root source file struct '{s}' has no member named 'main'", .{Io.Dir.path.stem(root.path)}),
+            },
+            .notes = &.{
+                .{
+                    .file = root.path,
+                    .location = root.program.lines.location(span.main).?,
+                    .span = .{ .start = span.start, .main = span.main, .end = span.end },
+                    .message = if (main != null) "declared here" else "struct declared here",
+                },
+                startupSite("return ", "callMain(argv[0..argc], env_block)", '('),
+                startupSite("std.process.exit(", "callMainWithArgs(argc, argv, envp)", '('),
+            },
+        };
+        queue.failure.first.* = try d.clone(queue.gpa);
+        return false;
+    }
+
     // Zig's startup also reaches a public root main in objects and static
     // libraries. Only a default executable requires it.
     fn demandMain(s: *Snapshot, queue: *Queue) !bool {
         const root = s.files.by_path.values()[0];
-        const main = root.declaration(root.program.decls.getIndex("main") orelse return false);
-        if (!main.decl.is_pub or main.decl.linkage != .normal) return false;
         if (root.program.decls.get("_start")) |start| if (start.is_pub) return false;
+        const main = root.declaration(root.program.decls.getIndex("main") orelse return s.unavailableMain(queue, null));
+        if (!main.decl.is_pub) return s.unavailableMain(queue, main.decl);
+        if (main.decl.linkage != .normal) return false;
         if (queue.work.contains("_start")) return error.DuplicateSymbol;
         try queue.checkDecl(root, main.decl);
         queue.main = try root.program.mainParameter(main.decl);

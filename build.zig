@@ -121,6 +121,7 @@ pub fn build(b: *std.Build) void {
     const bs2_step = b.step("test-bs2", "Check bs2 domains and compile edited programs");
     const bs2 = b.createModule(.{ .root_source_file = b.path("src/bs2/Session.zig"), .target = target, .optimize = .debug });
     bs2.addImport(frontend.name, frontend.module);
+    bs2.addAnonymousImport("std_start", .{ .root_source_file = std.Build.LazyPath.zig_lib.path(b, "std/start.zig") });
     const domains: Bs2Domains = .{ .b = b, .target = target, .suite = bs2_step };
     const source = domains.add("common/source");
     const diagnostic = domains.add("common/diagnostic");

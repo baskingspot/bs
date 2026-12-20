@@ -277,7 +277,7 @@ const Revision = struct {
     }
 
     fn path(r: *Revision, name: []const u8) ![]const u8 {
-        if (Session.library(name)) |lib| return Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, lib.directory, lib.relative });
+        if (Session.library(name)) |lib| return Dir.path.join(r.arena, &.{ r.zig_lib_dir orelse "", lib.directory, lib.relative });
         const root, const relative = r.graph.source(r.root, name);
         const parent = Dir.path.dirname(root) orelse return r.arena.dupe(u8, relative);
         return Dir.path.join(r.arena, &.{ parent, relative });
@@ -373,6 +373,10 @@ const Revision = struct {
         };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
+        // Startup diagnostics can refer to std even for a self-contained root.
+        errdefer if (session.diagnostic) |d| if (r.zig_lib_dir == null and Session.library(d.file) != null) {
+            r.zig_lib_dir = host.library(r, opts.zig_lib_dir) catch null;
+        };
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         while (requested) |name| {

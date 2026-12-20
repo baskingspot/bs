@@ -771,6 +771,42 @@ test "only a public root main with a supported signature is an implicit Zig entr
     try testing.expectError(error.MissingEntry, s.supply("pub fn main() u8 { return 42; }"));
 }
 
+test "implicit startup distinguishes missing and private main across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestMain("widget.zig");
+    try testing.expectError(error.MissingEntry, s.supply("// no declarations\n"));
+    const missing = s.diagnostic orelse return error.NoDiagnostic;
+    try testing.expectEqualStrings("root source file struct 'widget' has no member named 'main'", missing.reason.lowering);
+    try testing.expectEqualStrings("struct declared here", missing.notes[0].message);
+    try testing.expectEqual(2, missing.notes[0].location.line);
+    _ = try s.requestMain("widget.zig");
+    try testing.expectError(error.MissingEntry, s.supply("const n = 2;\n  inline fn main() void {}"));
+    const private = s.diagnostic orelse return error.NoDiagnostic;
+    try testing.expectEqual(error.PrivateFunction, private.reason.lookup.err);
+    try testing.expectEqualStrings("declared here", private.notes[0].message);
+    try testing.expectEqual(2, private.notes[0].location.line);
+    try testing.expectEqual(10, private.notes[0].location.column);
+    try testing.expectEqual(3, private.notes.len);
+    _ = try s.request("widget.zig", null);
+    try testing.expectEqual(null, try s.supply("fn main() void {}"));
+    try testing.expect(s.diagnostic == null);
+}
+
+test "test returns diagnose the operand against the test signature" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ .{ "42", "comptime_int" }, .{ "true", "bool" }, .{ "@as(u8, 3)", "u8" } }) |case| {
+        _ = try s.requestTests("widget.zig", &.{});
+        try testing.expectError(error.TypeMismatch, s.supply("test {\n  return " ++ case[0] ++ ";\n}"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("expected type 'anyerror!void', found '" ++ case[1] ++ "'", d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(10, d.location.column);
+    }
+}
+
 test "objects demand public main and relocate startup without exporting the Zig function" {
     var s = Session.init(gpa);
     defer s.deinit();
