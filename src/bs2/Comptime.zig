@@ -626,6 +626,7 @@ pub const Outputs = struct {
         optional_type: ir.Ref,
         optional_bytes: ir.Ref,
         string: ir.Ref,
+        byte_copy: ir.Ref,
         record: *const Program.Record,
         aggregate: Aggregate.Output,
         array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, size: u32 },
@@ -1107,6 +1108,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk .{ .enum_slice = .{ .ty = slice.ty, .len = len, .bytes = try readBytes(parent.symbols, &graph.mem, bits, len * stride) } };
         },
         .string => |slot| .{ .string = try graph.freezeString(parent.arena, bits, try graph.mem.load(slots[slot], 8)) },
+        .byte_copy => |slot| blk: {
+            const len = try graph.mem.load(slots[slot], 8);
+            if (len > max_values) return error.NoSpaceLeft;
+            break :blk .{ .string = .whole(try readBytes(parent.arena, &graph.mem, bits, len)) };
+        },
         .optional_bytes => |slot| blk: {
             if (bits == 0) break :blk .{ .optional_bytes = null };
             const len = try graph.mem.load(slots[slot], 8);

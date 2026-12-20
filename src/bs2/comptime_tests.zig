@@ -4368,6 +4368,31 @@ test "undefined integer returns get Debug poison only at runtime" {
     try testing.expectError(error.Uninitialized, s.begin(source ++ "comptime { if (unknown() == 0) unreachable; } return 0; }", "main"));
 }
 
+test "comptime byte concatenation copies a method's slice from a frozen receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Label = struct {
+        \\    len: usize,
+        \\    buf: [4]u8,
+        \\    fn slice(self: *const Label) []const u8 { return self.buf[1..self.len]; }
+        \\};
+        \\fn make() Label { return .{ .len = 3, .buf = .{ 99, 7, 10, 98 } }; }
+    ;
+    const body =
+        \\suffix: []const u8) u8 {
+        \\    const label = comptime make();
+        \\    const result = comptime label.slice() ++ suffix;
+        \\    return result[0] + 2 * result[1] + result[2] + result[3];
+        \\}
+        \\export fn start() u8 { return join(
+    ;
+    const prefix = source ++ "\nfn join(";
+    try tests.checkSource(&s, prefix ++ "comptime " ++ body ++ "\"\\x00\\x0f\"); }", "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ body ++ "\"\\x00\\x0f\"); }", "start"));
+    try tests.checkSource(&s, prefix ++ "comptime " ++ body ++ "\"\\x05\\x0f\"); }", "start", 47);
+}
+
 test "comptime byte concatenation checks every initializer and retains interior zeros" {
     var s = Session.init(gpa);
     defer s.deinit();

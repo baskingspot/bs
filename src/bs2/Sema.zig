@@ -3842,7 +3842,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
     } else if (emitted.ty == .array) {
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
-        result.* = .{ .string = emitted.result_ptr.? };
+        // A consumer that copies the elements needs no escaping pointer.
+        result.* = if (request.reify_element != null and request.reify_element.?.same(.byte)) .{ .byte_copy = emitted.result_ptr.? } else .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .record) {
@@ -19258,6 +19259,30 @@ fn byteArrayLength(p: *const Program, ref: Inst.Ref) !usize {
     return std.math.cast(usize, try p.integer(ty.len)) orelse error.OutOfRange;
 }
 
+// A call can borrow bytes from its receiver. Copy its view while the
+// receiver is live, then let arrayCat determine the result type and sentinel.
+fn comptimeSliceConcat(s: *Sema, body: []const Inst.Index, root: Inst.Index) !Local {
+    const p = &s.file.program;
+    const operands = p.storeOperands(root);
+    const saved = s.locals.count();
+    defer s.locals.shrinkRetainingCapacity(saved);
+    for (body) |i| switch (p.tag(i)) {
+        .dbg_stmt, .str, .decl_val, .decl_ref, .ref => {},
+        .array_cat => if (i != root) return error.UnsupportedBody,
+        .call, .field_call => {
+            if (i.toRef() != operands.lhs and i.toRef() != operands.rhs) return error.UnsupportedBody;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            const value = try s.evaluateExpression(s.caller, i, .{ .node = node, .reify_element = .byte });
+            if (value.result != .string) return error.UnsupportedBody;
+            try s.locals.putNoClobber(s.arena, i.toRef(), try s.comptimeBytes(value.result.string.view()));
+        },
+        else => return error.UnsupportedBody,
+    };
+    const joined = try s.arrayCat(root, 0);
+    _ = try s.knownBytes(joined.sequence);
+    return joined;
+}
+
 // Evaluate immutable byte arrays in source order. Only initializer stores
 // are allowed: walking just the final operands would skip side effects.
 fn comptimeConcat(s: *Sema, body: []const Inst.Index, result: Inst.Ref) !Local {
@@ -19532,10 +19557,13 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             }
             if (result.toIndex()) |root| if (p.tag(root) == .array_cat) concat: {
                 // Mutable locals need the interpreter to replay stores in order.
+                var has_call = false;
                 for (body) |step| switch (p.tag(step)) {
                     .alloc_comptime_mut, .alloc_inferred_comptime_mut => break :concat,
+                    .call, .field_call => has_call = true,
                     else => {},
                 };
+                if (has_call) return s.comptimeSliceConcat(body[0 .. body.len - 1], root);
                 return s.comptimeConcat(body[0 .. body.len - 1], result);
             };
         }
