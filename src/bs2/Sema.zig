@@ -69978,6 +69978,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                     .concat => r.ty.hasBorrow(.context),
                     .argument => r.context_owner == null and try s.tupleRecordAllowed(r.ty, true),
                 }) {
+                    if (use == .argument and try s.lendCallResult(r.ptr)) continue;
                     try s.lendStorage(.{ .descriptor = r.ptr });
                     continue;
                 }
@@ -70021,6 +70022,30 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
 fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
     if (s.retention.check_loans == null) s.retention.check_loans = .{ .line = s.debugLine().?, .column = s.location.column };
     try s.retention.loan_roots.append(s.symbols, root);
+}
+
+// A fresh result may point outside the frame even when its producer took
+// a local address. Check the slot and every possible local input together
+// instead of requiring a local pointer in the returned descriptor.
+fn lendCallResult(s: *Sema, ptr: ir.Ref) !bool {
+    const values = s.values.items;
+    if (values[ptr].kind != .alloc) return false;
+    var ref = ptr + 1;
+    if (ref < values.len and values[ref].kind == .trace_save) ref += 1;
+    if (ref >= values.len or values[ref].kind != .call) return false;
+    const call = values[ref].kind.call;
+    if (call.target != null or call.len < 2) return false;
+    const args = s.arguments.items[call.start..][0..call.len];
+    if (args[args.len - 1] != ptr) return false;
+    const index = call_borrow.bindingIndex(s.bindings.items, ref) orelse return false;
+    const dep = &s.bindings.items[index].dependency;
+    if (dep.kind != .call or dep.kind.call.result != .error_record or dep.recovered_inputs.count() != 0) return false;
+    for (args) |arg| switch (values[arg].kind) {
+        .alloc, .data, .constant => {},
+        else => return false,
+    };
+    for (args) |arg| if (values[arg].kind == .alloc) try s.lendStorage(.{ .storage = arg });
+    return true;
 }
 
 // A direct call checks the frame loan through the copied pointer words.

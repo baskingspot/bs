@@ -13495,6 +13495,37 @@ test "a tuple forwards factory members outside their declaring specialization" {
     , "start", 42);
 }
 
+test "a direct tuple call tracks the backing of a returned record across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\var global: u8 = 42;
+        \\const Owner = struct { x: u8 };
+        \\const Entry = struct { value: *u8 };
+        \\fn get(owner: *Owner) error{Missing}!Entry {
+        \\    if (owner.x == 0) return error.Missing;
+    ;
+    const tail =
+        \\}
+        \\fn read(args: anytype) u8 {
+        \\    saved = @intFromPtr(args[0].value);
+        \\    return args[0].value.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var unrelated: u8 = 10;
+        \\    saved = @intFromPtr(&unrelated);
+        \\    var owner: Owner = .{ .x = 9 };
+        \\    const e = get(&owner) catch return 0;
+        \\    return read(.{e});
+        \\}
+    ;
+    const safe = head ++ "return .{ .value = &global };" ++ tail;
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return .{ .value = &owner.x };" ++ tail, "start"));
+    try tests.checkSource(&s, safe, "start", 42);
+}
+
 test "a direct tuple call lends a record's pointer without letting it escape" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
