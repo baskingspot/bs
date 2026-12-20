@@ -21151,12 +21151,10 @@ const NamedParams = struct {
 
     pub fn enumPointer(params: *NamedParams, index: usize, child: @FieldType(@FieldType(Program.generic.Type, "pointer"), "child")) !?Program.Element {
         const p = &params.file.program;
-        if (child == .named and p.tag(child.named) == .field_ptr_load) {
+        if (child == .named and (p.tag(child.named) == .field_ptr_load or p.tag(child.named) == .decl_val)) {
             var fields: [names.max_fields][]const u8 = undefined;
             const target = names.read(&p.zir, child.named.toRef(), null, &fields) catch return null;
-            const ty = try params.sema.fileNamedEnum(params.file, target, true) orelse return null;
-            const element = try params.enumElement(index, ty);
-            return element;
+            if (try params.sema.fileNamedEnum(params.file, target, true)) |ty| return try params.enumElement(index, ty);
         }
         const scope = params.enclosing orelse return null;
         if (p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return null;

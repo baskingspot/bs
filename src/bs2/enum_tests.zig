@@ -1227,6 +1227,41 @@ test "qualified enum pointer parameters exchange tags without losing identity" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "imported enum pointer aliases track tag edits, identity and constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const io = @import("io.zig");
+        \\const ops = @import("ops.zig");
+        \\export fn start() usize {
+    ;
+    const tail =
+        \\ n: io.Limit = .low;
+        \\    ops.set(&n);
+        \\    return ops.read(&n);
+        \\}
+    ;
+    const ops =
+        \\pub fn set(n: *Limit) void { n.* = .high; }
+        \\pub fn read(n: *const Limit) usize { return @backingInt(n.*); }
+    ;
+    const alias = "const Limit = @import(\"io.zig\").Limit;";
+    const io = "pub const Other = enum(usize) { low, high = 17, _ }; pub const Limit = enum(usize) { low, high = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "var" ++ tail },
+        .{ .path = "ops.zig", .bytes = alias ++ ops },
+        .{ .path = "io.zig", .bytes = io ++ "11, _ };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[2].bytes = io ++ "17, _ };";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = "const Limit = @import(\"io.zig\").Other;" ++ ops;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = alias ++ ops;
+    files[0].bytes = head ++ "const" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "an enum field lends its own storage and keeps the receiver's constness" {
     var s = Session.init(gpa);
     defer s.deinit();
