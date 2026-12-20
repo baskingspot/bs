@@ -727,6 +727,12 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                         break :blk null;
                     },
                     .unexpected_error => |caught| blk: {
+                        if (caught.payload) |codes| {
+                            const status = slots[caught.status];
+                            const name = try statusName(caught.errors, status) orelse codes.names.keys()[status - 1];
+                            diagnostic.reason = .{ .lowering = try ctx.scratch.print("attempt to unwrap error: {s}", .{name}) };
+                            break :blk null;
+                        }
                         const actual = try statusName(caught.errors, slots[caught.status]) orelse
                             try graph.caughtName(&fold, &frame.body.values[caught.status]) orelse break :blk null;
                         diagnostic.reason = .{ .lowering = try ctx.scratch.print("caught unexpected error '{s}'", .{actual}) };

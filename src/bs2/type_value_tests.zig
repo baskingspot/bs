@@ -692,6 +692,71 @@ test "discarded union addresses check the active field without loading a slice" 
     , "root.zig:5:11: error: access of union field 'b' while field 'a' is active\n" ++ union_note);
 }
 
+test "comptime payload pointers check the owner at each dereference" {
+    try expectUnionDiagnostic(
+        \\comptime {
+        \\    var n: ?u16 = 11;
+        \\    const ptr = &n.?;
+        \\    const alias = ptr;
+        \\    n = null;
+        \\    const copy = alias.*;
+        \\    _ = copy;
+        \\}
+    , "root.zig:6:23: error: attempt to use null value\n");
+    inline for (.{ "anyerror", "error{Two,One}" }) |set| {
+        try expectUnionDiagnostic("comptime {\n    var n: " ++ set ++ "!u16 = 23;\n" ++
+            \\    const p = &(n catch unreachable);
+            \\    n = error.One;
+            \\    n = error.Two;
+            \\    _ = p.* + 1;
+            \\}
+        , "root.zig:6:10: error: attempt to unwrap error: Two\n");
+    }
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\comptime {
+        \\    var n: ?u16 = 11;
+        \\    const ptr = &n.?;
+        \\    n = null;
+        \\    n = 22;
+        \\    if (ptr.* != 22) @compileError("old optional payload");
+        \\}
+        \\comptime {
+        \\    var n: anyerror!u16 = 23;
+        \\    const p = &(n catch unreachable);
+        \\    n = error.One;
+        \\    n = 46;
+        \\    if (p.* != 46) @compileError("old error payload");
+        \\}
+        \\comptime {
+        \\    var x: u8 = 1;
+        \\    var addr: ?*const u8 = &x;
+        \\    const ptr = &addr.?;
+        \\    addr = null;
+        \\    _ = ptr.*.*;
+        \\}
+        \\export fn entry() u8 { return 1; }
+    , "entry", 1);
+}
+
+test "comptime payload writes distinguish undefined, inactive and initialized union fields" {
+    const head =
+        \\const Choice = union(enum) { first: type, second: type };
+        \\const Pair = struct { x: Choice, y: Choice };
+        \\export fn f() usize {
+        \\    comptime var pair: Pair = undefined;
+        \\    pair.x = .{ .first = u8 };
+        \\
+    ;
+    try expectUnionDiagnostic(head ++ "    pair.y.second = u16; return 0; }", "root.zig:6:11: error: use of undefined value here causes illegal behavior\n");
+    try expectUnionDiagnostic(head ++ "    pair.x.second = u16; return 0; }", "root.zig:6:11: error: access of union field 'second' while field 'first' is active\nroot.zig:1:16: note: union declared here\n");
+    try expectUnionDiagnostic(head ++ "    pair.x.first = Choice{ .second = u8 }; return 0; }", "root.zig:6:26: error: expected type 'type', found 'root.Choice'\nroot.zig:1:16: note: union declared here\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "    pair.x.first = u16; return @sizeOf(pair.x.first); }", "f", 2);
+}
+
 test "comptime union diagnostics use the tag at the failing read" {
     try expectUnionDiagnostic(
         \\const U = union { a: u8, b: u8 };
