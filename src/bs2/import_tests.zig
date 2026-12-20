@@ -264,6 +264,23 @@ test "ZON tuple fields retain both words and extended float precision" {
     try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "nums.zon", .bytes = ".{ 0x20000000000000000, 0, 0, 0 }" } }, "main"));
 }
 
+test "ZON lane mismatch points to the failing child and import" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const f: @Vector(2, bool) = @import("v.zon");
+        \\    _ = f;
+        \\    return 0;
+        \\}
+    };
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "v.zon", .bytes = ".{ true,\n   3 }" } }, "main"));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings("v.zon:2:4: error: expected type 'bool'\nroot.zig:2:41: note: imported here\n", text.written());
+}
+
 test "ZON scalar range error names the literal and the failing import" {
     var s = Session.init(gpa);
     defer s.deinit();
