@@ -106,6 +106,25 @@ test "switch on a reflected union tag returns immutable enum slices" {
     , "start", 42);
 }
 
+test "nested inline switch joins tagged union payloads and discriminants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum(u2)) { a: u64, b: u64, c: noreturn };
+        \\const E = enum(u2) { a, b };
+        \\fn make(comptime T: type, tag: E, n: u64) T {
+        \\    return if (T == U) switch (tag) {
+        \\        inline else => |t| @unionInit(T, @tagName(t), n),
+        \\    } else unreachable;
+        \\}
+        \\export fn start() u64 {
+        \\    const x = make(U, .b, 37);
+        \\    const y = make(U, .a, 5);
+        \\    return x.b + y.a;
+        \\}
+    , "start", 42);
+}
+
 test "switch captures an inferred optional record pointer from calls and null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
