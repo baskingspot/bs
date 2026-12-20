@@ -12476,6 +12476,12 @@ const LayoutQuery = struct {
     fn arraySpec(q: LayoutQuery, operand: Inst.Ref) !ArraySpec {
         const p = &q.file.program;
         if (q.scalar == null and q.file == q.sema.file) if (try q.sema.localArrayType(operand)) |a| return a;
+        if (q.scalar) |ctx| if (operand.toIndex()) |i| if (p.tag(i) == .decl_val) {
+            const alias = try q.sema.scalarExpr(q.file, operand, ctx.walk, 0, ctx.baseline);
+            if (alias != .type_value or alias.type_value != .array) return error.UnsupportedExpression;
+            const a = alias.type_value.array;
+            return .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel };
+        };
         const ty = try p.arrayType(operand);
         const len = try q.length(ty.len, 0);
         // The block's local array and its declared result share the same
@@ -54808,6 +54814,13 @@ fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?s
     const result = try p.result(body);
     const rhs = result.toIndex() orelse return false;
     const addr: ComptimeAddress = switch (p.tag(rhs)) {
+        .decl_val => {
+            if (s.evaluation.depth == 0 or alignment != null or body.len != 2) return false;
+            const value = try s.infer(result, 0, null);
+            if (!value.arrayValue()) return false;
+            try s.bindMutableAggregate(ref, try s.arrayCopy(value.sequence));
+            return true;
+        },
         .array_init_anon => {
             if (alignment != null) return false;
             const literal = try aggregate.arrayInit(&p.zir, rhs);
