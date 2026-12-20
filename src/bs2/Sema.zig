@@ -23552,8 +23552,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             }
             if (binding == .error_set) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                return s.convertError(value, binding.error_set, .implicit);
+                return s.convertError(value, binding.error_set, .implicit) catch |err| {
+                    if (err != error.TypeMismatch) return err;
+                    const src = try s.bareSet(value) orelse return err;
+                    if (src.subsetOf(binding.error_set)) return err;
+                    return s.errorSetMismatch(p.data(i).pl_node.src_node.toAbsolute(s.baseline), src, binding.error_set, null, false);
+                };
             }
+            if (binding == .optional_union_type) return s.optionalUnionCast(binding.optional_union_type, cast.operand, depth + 1);
             if (binding == .error_union_type) return AddressJoin.cast(s, binding.error_union_type, cast.operand, depth + 1);
             if (binding == .reflected_pointer) return .{ .sequence = try s.sequenceAs(cast.operand, try reflectedSliceType(binding.reflected_pointer), depth + 1) };
             if (binding == .struct_type and binding.struct_type == .tuple) {
@@ -50738,7 +50744,20 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     const tail_switch = statements.len != 0 and p.tree.fullSwitch(ungroup(p.tree, statements[statements.len - 1])) != null;
     const body = if (implicit and !tail_switch) all[0 .. all.len - 2] else all;
     if (!try s.lowerStatements(statements, body, result, 0)) {
-        if (!implicit or (result != .plain_void and result != .error_void)) return error.UnsupportedTest;
+        if (!implicit) return error.UnsupportedTest;
+        if (result != .plain_void and result != .error_void) {
+            var buf: [1]Ast.Node.Index = undefined;
+            const proto = p.tree.fullFnProto(&buf, s.baseline) orelse return error.UnsupportedTest;
+            const ty = proto.ast.return_type.unwrap() orelse return error.UnsupportedTest;
+            const message = switch (result) {
+                .never => "function declared 'noreturn' implicitly returns",
+                .scalar => try s.evaluation.scratch.print("function with non-void return type '{s}' implicitly returns", .{try s.typeSpelling(try scalarTypeValue(result.scalar))}),
+                else => return error.UnsupportedTest,
+            };
+            s.report(s.file, p.tree.nodeToSpan(ty), .{ .lowering = message });
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.tokenToSpan(p.tree.lastToken(s.caller.decl.src_node)), "control flow reaches end of body here");
+            return error.TypeMismatch;
+        }
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
 }
@@ -52293,6 +52312,45 @@ fn failureCode(s: *Sema, local: Local, dest: Program.ErrorSet, mode: error_sets.
     return s.convertCodes(value.captured_error, null, dest, null, mode);
 }
 
+fn errorSetMismatch(s: *Sema, node: Ast.Node.Index, src: error_sets.Set, dest: error_sets.Set, payload: ?Program.Scalar, optional: bool) anyerror {
+    const scratch = s.evaluation.scratch;
+    const suffix = if (payload) |ty| try scratch.print("!{s}", .{try s.typeSpelling(try scalarTypeValue(ty))}) else "";
+    const from = try scratch.print("{s}{s}", .{ try s.errorSetName(src), suffix });
+    const to = try scratch.print("{s}{s}", .{ try s.errorSetName(dest), suffix });
+    const notes = try src.mismatchNotes(dest, scratch);
+    if (!optional) return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ to, from }, notes);
+    const nested = try scratch.alloc([]const u8, notes.len + 1);
+    nested[0] = try scratch.print("optional type child '{s}' cannot cast into optional type child '{s}'", .{ from, to });
+    @memcpy(nested[1..], notes);
+    return s.typeDiagnostic(node, "expected type '?{s}', found '?{s}'", .{ to, from }, nested);
+}
+
+fn optionalUnionCast(s: *Sema, target: ErrorUnionType, ref: Inst.Ref, depth: u32) anyerror!Local {
+    if (target.set != .explicit or target.payload.* != .type_value) return error.TypeMismatch;
+    const value = try s.infer(ref, depth, null);
+    if (value != .optional_union or value.optional_union.ty != .optional_union) return error.TypeMismatch;
+    var call = value.optional_union;
+    const payload = call.ty.optional_union.payload;
+    if (!std.meta.eql(payload, try target.payload.type_value.scalar())) return error.TypeMismatch;
+    const src = if (call.ty.errors()) |set| set.explicit() else error_sets.Set.all;
+    const dest = closedSet(target.set.explicit) orelse return error.UnsupportedExpression;
+    if (!src.subsetOf(dest.explicit())) {
+        const node = expression_site.instruction(s.file.program.zir, s.baseline, ref) orelse return error.TypeMismatch;
+        return s.errorSetMismatch(node, src, dest.explicit(), payload, true);
+    }
+    // The optional tag is below the union's private error rank. Repack
+    // only when widening can change that rank, preserving the null path.
+    if (src.members.?.len != dest.members.len) {
+        const inner: Program.Result = .{ .error_scalar = call.ty.optional_union };
+        const raw = try s.unpackPayload(call.value, inner.storage());
+        const mapped = try s.translateErrors(inner, raw, inner.storage(), .{ .dest = dest });
+        const tag = try s.intCast(.typed(usize_type, call.value), byte, false);
+        call.value = try s.replaceStatus(tag, try s.packPayload(mapped), 1, 1);
+    }
+    call.ty.optional_union.errors = dest;
+    return .{ .optional_union = call };
+}
+
 fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mode: error_sets.Conversion) anyerror!Local {
     const target = dest_type.ty;
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -52333,7 +52391,12 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mod
             const set: Program.ErrorSet = .{ .members = try s.arena.dupe([]const u8, names_in.names.keys()), .owners = &.{} };
             if (ty == .error_scalar) ty.error_scalar.errors = set else ty.error_void = set;
         }
-        break :blk try s.convertCodes(.{ .names = &names_in, .ref = status }, raw, ty.errors().?, null, mode);
+        break :blk s.convertCodes(.{ .names = &names_in, .ref = status }, raw, ty.errors().?, null, mode) catch |err| {
+            if (err != error.TypeMismatch or mode != .implicit or dest_type.payload_enum != null) return err;
+            const src = if (call.ty.errors()) |set| set.explicit() else if (names_in.open) error_sets.Set.all else return err;
+            const node = expression_site.instruction(s.file.program.zir, s.baseline, ref) orelse return err;
+            return s.errorSetMismatch(node, src, ty.errors().?.explicit(), if (ty == .error_void) .void_value else ty.error_scalar.payload, false);
+        };
     } else if (local == .error_literal or local == .captured_error or local == .error_identity) blk: {
         const dest = ty.errors() orelse return if (mode == .explicit) local else error.UnsupportedExpression;
         const mapped = try s.failureCode(local, dest, mode);

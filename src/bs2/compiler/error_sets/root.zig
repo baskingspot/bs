@@ -32,6 +32,18 @@ pub const Set = struct {
         return dest.missing(src.members orelse return false) == null;
     }
 
+    /// On a failed subset check Zig lists every missing name in source
+    /// order, even though the type in the primary diagnostic is sorted.
+    pub fn mismatchNotes(src: Set, dest: Set, arena: Allocator) ![]const []const u8 {
+        const members = src.members orelse return &.{"global error set cannot cast into a smaller set"};
+        var notes: std.ArrayList([]const u8) = .empty;
+        for (members) |name| {
+            if (dest.contains(name)) continue;
+            try notes.append(arena, try arena.print("'error.{s}' not a member of destination error set", .{name}));
+        }
+        return notes.items;
+    }
+
     pub fn intersects(a: Set, b: Set) bool {
         const fields = b.members orelse return a.members == null or a.members.?.len != 0;
         for (fields) |name| if (a.contains(name)) return true;

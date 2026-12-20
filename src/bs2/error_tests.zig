@@ -9,6 +9,59 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "subset diagnostics keep declaration order and distinguish anyerror from inferred sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn check(e: error{Z,A,B}) u8 {
+        \\    const x: error{A} = e;
+        \\    return if (x == error.A) 42 else 0;
+        \\}
+        \\export fn start() u8 { return check(error.A); }
+    , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'error{A}', found 'error{A,B,Z}'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("'error.Z' not a member of destination error set", d.notes[0].message);
+    try testing.expectEqualStrings("'error.B' not a member of destination error set", d.notes[1].message);
+    const body = "!u8 { return 42; } export fn start() u8 { const x: error{A}!u8 = get(); return x catch 0; }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() anyerror" ++ body, "start"));
+    try testing.expectEqualStrings("expected type 'error{A}!u8', found 'anyerror!u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("global error set cannot cast into a smaller set", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, "fn get() " ++ body, "start", 42);
+}
+
+test "optional error union widening preserves null, error rank and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(n: u8) ?error{Z}!u32 {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Z;
+        \\    return 42;
+        \\}
+        \\fn read(n: u8) E!u32 {
+        \\    const x: ?E!u32 = get(n);
+        \\    if (x == null) return 31;
+        \\    const v = try x.?;
+        \\    return v;
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    const v = read(n) catch |e| return if (e == error.Z) 17 else 9;
+        \\    return @intCast(v);
+        \\}
+        \\export fn start() u8 { return check(
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{A};" ++ source ++ "0); }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '?error{A}!u32', found '?error{Z}!u32'", d.reason.lowering);
+    try testing.expectEqualStrings("optional type child 'error{Z}!u32' cannot cast into optional type child 'error{A}!u32'", d.notes[0].message);
+    try testing.expectEqualStrings("'error.Z' not a member of destination error set", d.notes[1].message);
+    inline for (.{ "0", "1", "2" }, .{ 31, 17, 42 }) |arg, expected| {
+        try tests.checkSource(&s, "const E = error{A,Z};" ++ source ++ arg ++ "); }", "start", expected);
+    }
+}
+
 test "error set diagnostics point to the offending operand or operator" {
     var s = Session.init(gpa);
     defer s.deinit();

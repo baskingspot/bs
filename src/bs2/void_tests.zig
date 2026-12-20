@@ -273,13 +273,22 @@ test "a noreturn call closes the remaining path of a scalar function" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller =
-        \\fn pick(b: bool) u8 { if (b) return 42; stop(); }
+        \\fn pick(b: bool) u8 { if (b) return 42; stop();
+        \\}
         \\export fn start() u8 { return pick(true); }
     ;
     const image = try s.compile(caller ++ "fn stop() noreturn { unreachable; }", "start");
     defer gpa.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "fn stop() void {}", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() void {}", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("function with non-void return type 'u8' implicitly returns", d.reason.lowering);
+    try testing.expectEqual(18, d.location.column);
+    try testing.expectEqualStrings("control flow reaches end of body here", d.notes[0].message);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqual(1, d.notes[0].location.column);
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() noreturn {}", "start"));
+    try testing.expectEqualStrings("function declared 'noreturn' implicitly returns", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() noreturn { return 1; }", "start"));
 }
 
