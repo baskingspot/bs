@@ -72,6 +72,34 @@ test "an expanded try in a nested slice break skips both tails on failure" {
     , "start", 322435);
 }
 
+test "catch switch initializes a record inside an optional union through a pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const U = union(enum) { val: R, other: void };
+        \\const Q = struct { item: ?U = null };
+        \\fn set(q: *Q, ok: bool) !void {
+        \\    q.item = .{ .val = parse(ok) catch |err| switch (err) { error.Bad => return error.Invalid } };
+        \\}
+        \\fn run(ok: bool) !u8 {
+        \\    var q: Q = .{};
+        \\    try set(&q, ok);
+        \\    return q.item.?.val.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = run(false) catch 5;
+        \\    const b = run(true) catch 7;
+        \\    return a + b;
+        \\}
+        \\fn parse(ok: bool) error{Bad}!
+    ;
+    const tail = " { if (!ok) return error.Bad; return .{ .n = 42 }; }";
+    try tests.checkSource(&s, source ++ "R" ++ tail, "start", 47);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other" ++ tail, "start"));
+}
+
 test "stored wide error unions forward both words and remap failures" {
     var s = Session.init(gpa);
     defer s.deinit();

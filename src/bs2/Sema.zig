@@ -41067,7 +41067,7 @@ fn typeView(s: *Sema, operand: Inst.Ref, passing: pointer.Passing, depth: u32) !
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !struct { local: bool, literal: ?[]const aggregate.InitField } {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .optional_payload_unsafe) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_unsafe) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return .{ .local = value.borrows_local, .literal = null };
