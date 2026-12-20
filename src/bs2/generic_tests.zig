@@ -120,6 +120,11 @@ test "computed array result rebuilds fixed tuple fields in the dimension graph" 
         \\inline fn build(args: anytype) [length(args)]u8 { return @splat(3); }
         \\export fn start() usize { return build(.{@as(usize, 2),5}).len; }
     , "start", 7);
+    try tests.checkSource(&s,
+        \\fn length(args: anytype) usize { return if (args[0] == -1.25) 4 else 5; }
+        \\inline fn build(args: anytype) [length(args)]u8 { return @splat(3); }
+        \\export fn start() usize { return build(.{-1.25}).len * 10 + build(.{1.25}).len; }
+    , "start", 45);
 }
 
 test "factory switch exposes the selected struct schema to a generic call" {
@@ -2862,6 +2867,16 @@ test "recursive calls through an expanded tuple retain the caller-local speciali
     try tests.checkFiles(&s, &files, "main", 1);
     files[2].bytes = ".{ .next = null }";
     try tests.checkFiles(&s, &files, "main", 0);
+}
+
+test "tuple expansion preserves packed and separate optional status" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(args: anytype) u64 { return (args[0] orelse 5) + (args[1] orelse 7); }
+        \\fn call(a: ?u8, b: ?u64) u64 { return get(.{ a, b }); }
+        \\export fn start() u64 { return call(10, null) + call(null, 20); }
+    , "start", 42);
 }
 
 test "tuple expansion keeps a generic record's optional self link" {

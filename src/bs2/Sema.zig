@@ -65439,6 +65439,7 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
     if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
     if (value == .wide_int) return .{ .bits = value.wide_int.number };
+    if (value == .float_literal) return .{ .bits = @as(u128, @bitCast(value.float_literal)) };
     if (value == .extended_float) return .{ .bits = value.extended_float.bits() };
     if (value == .wide or value == .extended_pair) {
         const pair = if (value == .wide) value.wide else value.extended_pair.bits;
@@ -65576,6 +65577,7 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
     if (field.ty.is(.void_type)) return .void_value;
     if (field.ty.is(.null_type)) return .null_value;
     if (field.ty.is(.comptime_int_type)) return .{ .integer = .{ .literal = fixed.bits } };
+    if (field.ty.is(.comptime_float_type)) return .{ .float_literal = @bitCast(@as(u128, @intCast(fixed.bits))) };
     if (field.ty.extendedFloat()) return .{ .extended_float = .fromBits(field.ty.ref, fixed.bits) };
     if (field.ty.wordPair()) |int| return .{ .wide_int = .{ .ty = int, .number = fixed.bits } };
     const scalar = try field.ty.scalar();
@@ -65786,6 +65788,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 continue;
             },
             .integer => |n| if (n == .literal) .{ .ref = .comptime_int_type } else try scalarTypeValue(.{ .integer = n.value.ty }),
+            .float_literal => .{ .ref = .comptime_float_type },
             .boolean => .{ .ref = .bool_type },
             .float => |ref| try scalarTypeValue(.{ .float = s.values.items[ref].width }),
             else => tuplePairType(element) orelse return null,
@@ -65854,7 +65857,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
-            .scalar_ptr, .slice_ptr, .optional_single => {},
+            .scalar_ptr, .slice_ptr, .optional_single, .optional => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| {
                 if (r.borrow == .none and !r.ty.hasBorrow(.any)) continue;
@@ -65963,6 +65966,13 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
             needs_expansion = true;
         },
+        .optional => |opt| {
+            if (is_comptime) {
+                if (s.values.items[opt.ref].kind != .constant) return error.RuntimeArgument;
+                if (opt.status) |status| if (s.values.items[status].kind != .constant) return error.RuntimeArgument;
+            }
+            needs_expansion = true;
+        },
         .error_identity => {
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
@@ -65999,11 +66009,11 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (dep.kind != .string) return error.RuntimeArgument;
             dep.observed = .string_bytes;
         },
-        .type_value, .source_location, .null_value, .error_literal, .enum_literal => needs_expansion = true,
+        .type_value, .source_location, .null_value, .error_literal, .enum_literal, .float_literal => needs_expansion = true,
         .wide, .extended_pair, .wide_int, .extended_float => {
             if (try s.tupleConstant(element) != null) needs_expansion = true else if (is_comptime) return error.RuntimeArgument;
         },
-        .void_value, .float_literal, .spill => {},
+        .void_value, .spill => {},
         else => {
             if (!is_comptime or literalNumber(element) != null) continue;
             _, const ref = try s.localWord(element);
