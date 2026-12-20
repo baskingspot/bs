@@ -69948,6 +69948,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 } else if (result == .error_slice) {
                     if (call.ty != .slice and !(result.error_slice.optional and call.ty == .optional_slice)) return error.TypeMismatch;
                     try s.bindConst(ref, try s.sliceResult(ref, call));
+                } else if (result == .error_array and call.ty == .array) {
+                    try s.bindConst(ref, try call.arrayValue(s));
                 } else if (result == .error_wide and (call.ty == .wide or call.ty == .extended)) {
                     try s.bindConst(ref, try s.wideResult(call));
                 } else {

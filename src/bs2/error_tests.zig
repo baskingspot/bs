@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "plain array call fills an error union success payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(v: u8) [3]u8 { return .{ v, 3, 9 }; }
+        \\fn read(v: u8) ![3]u8 {
+        \\    if (v == 0) return error.Empty;
+        \\    return make(v);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(4) catch return 1;
+        \\    _ = read(0) catch return a[0] + a[2];
+        \\    return 2;
+        \\}
+    , "start", 13);
+}
+
 test "mutable catch binding can leave an outer label across a value block" {
     var s = Session.init(gpa);
     defer s.deinit();
