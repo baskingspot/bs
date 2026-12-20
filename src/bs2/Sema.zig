@@ -38453,25 +38453,29 @@ const PointerCast = struct {
             const ptr = try s.defaultAddress(field);
             return .{ .pointer = .{ .ptr = ptr, .ty = child.integer, .writable = false, .local_storage = false } };
         }
-        // A fixed byte array proves the runtime load fits without relying on
-        // the layout of an enclosing record. Comptime checks the allocation.
-        const bytes = target == .single_pointer and source == .sequence and !source.sequence.array and source.sequence.elem.same(.byte);
+        // A fixed array of padding-free integers proves how many bytes a
+        // runtime load can read. Comptime checks the backing allocation.
+        const single_view = target == .single_pointer and source == .sequence and !source.sequence.array and blk: {
+            const seq = source.sequence;
+            if (!seq.array_ptr) break :blk seq.elem.same(.byte);
+            break :blk seq.elem == .scalar and seq.elem.scalar == .integer and seq.elem.scalar.integer.bits() == seq.elem.layout().size * 8;
+        };
         const extern_view = target == .single_pointer and source == .record and source.record.ty.kind == .@"extern";
         const scalar_view = target == .array_pointer and source == .pointer;
         const array_view = target == .array_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.{ .scalar = child });
         const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or (!source.pointer.is_volatile and source.pointer.undefined_bytes == 0));
-        if (bytes or byte_ptr or extern_view or scalar_view or array_view or interpreted) {
+        if (single_view or byte_ptr or extern_view or scalar_view or array_view or interpreted) {
             // A byte slice can report a size without reading an auto-layout
             // record. Reinterpreting the record itself needs a defined layout.
             if (source == .record and source.record.ty.kind == .auto) return error.TypeMismatch;
-            if (bytes and !source.sequence.array_ptr) {
+            if (single_view and !source.sequence.array_ptr) {
                 // A single load needs a prefix, not a whole number of elements.
                 try s.checkBound(try s.coerce(.{ .literal = child.layout().size }, usize_type), .lte, source.sequence.len);
             } else if (!interpreted and extern_view) {
                 if (child.layout().size > source.record.ty.layout.size) return error.TypeMismatch;
             } else if (!interpreted and scalar_view) {
                 if (target.array_pointer.ty.len * @as(u64, child.layout().size) > source.pointer.element().layout().size) return error.TypeMismatch;
-            } else if (!interpreted and (bytes or array_view)) {
+            } else if (!interpreted and (single_view or array_view)) {
                 const seq = source.sequence;
                 const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
                 const len = if (array_view) target.array_pointer.ty.len else 1;

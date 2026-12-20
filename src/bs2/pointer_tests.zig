@@ -3672,6 +3672,29 @@ test "a many pointer field gives ptrCast its sentinel and const access" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "fixed integer subarrays retain alignment and write access across pointer casts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn update(buf: ";
+    const middle = ", i: usize) void { const p: ";
+    const tail =
+        \\ = @ptrCast(buf[i..][0..2]);
+        \\    p.* ^= 0x00110022;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u16{ 7, 0x1234, 0x5678, 9 };
+        \\    update(&buf, 1);
+        \\    if (buf[1] != 0x1216 or buf[2] != 0x5669) return 1;
+        \\    return @intCast(buf[0] + buf[3]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]u16" ++ middle ++ "*align(2) u32" ++ tail, "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]u16" ++ middle ++ "*u32" ++ tail, "start"));
+    try testing.expectEqualStrings("@ptrCast increases pointer alignment", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]const u16" ++ middle ++ "*align(2) u32" ++ tail, "start"));
+    try testing.expectEqualStrings("@ptrCast discards const qualifier", s.diagnostic.?.reason.lowering);
+}
+
 test "explicit many pointer casts can promise a zero sentinel without gaining write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
