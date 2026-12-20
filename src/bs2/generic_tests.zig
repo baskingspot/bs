@@ -981,6 +981,30 @@ test "forwarded anytype record field addresses keep their pointees" {
     , "start", 42);
 }
 
+test "inline switch passes the selected scalar field to a fallible anytype writer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(out: anytype, value: u32) error{Zero}!void {
+        \\    if (value == 0) return error.Zero;
+        \\    out.* = value;
+        \\}
+        \\fn fill(out: anytype, index: usize, value: u32) !void {
+        \\    const names = @typeInfo(@TypeOf(out.*)).@"struct".field_names;
+        \\    switch (index) {
+        \\        inline 0...(names.len - 1) => |i| try write(&@field(out, names[i]), value),
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var pair = struct { a: u32, b: u32 }{ .a = 7, .b = 9 };
+        \\    fill(&pair, 1, 35) catch return 1;
+        \\    fill(&pair, 0, 0) catch return @intCast(pair.a + pair.b);
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "reflected enum defaults preserve absence and the declared tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
