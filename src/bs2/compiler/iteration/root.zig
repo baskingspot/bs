@@ -731,16 +731,18 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .validate_destructure => {
-                if (scope != .runtime_body or n == statements.len or tree.nodeTag(statements[n]) != .assign_destructure) return error.UnsupportedBody;
+                if (scope == .step or n == statements.len or tree.nodeTag(statements[n]) != .assign_destructure) return error.UnsupportedBody;
+                const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
                 const check = zir.extraData(Inst.ValidateDestructure, z.data(inst).pl_node.payload_index).data;
                 const ds = tree.assignDestructure(statements[n]);
-                if (check.destructure_node.toAbsolute(scope.runtime_body) != statements[n] or check.expect_len != ds.ast.variables.len or ds.comptime_token != null) return error.UnsupportedBody;
-                // Each inferred declaration has a projection/store pair and a
-                // resolve/debug pair. Sema checks their operands together.
+                if (check.destructure_node.toAbsolute(baseline) != statements[n] or check.expect_len != ds.ast.variables.len or ds.comptime_token != null) return error.UnsupportedBody;
+                // The projection/store pair is followed by resolution (or
+                // make_ptr_const) and debug info. Sema checks their operands.
                 for (ds.ast.variables) |node| {
                     if (tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "_")) continue;
                     const decl = tree.fullVarDecl(node) orelse return error.UnsupportedBody;
-                    if (decl.ast.type_node != .none or decl.comptime_token != null or body.len - pos <= 4) return error.UnsupportedBody;
+                    if (decl.ast.type_node != .none and (scope == .runtime_body or tree.tokenTag(decl.ast.mut_token) != .keyword_const)) return error.UnsupportedBody;
+                    if (decl.comptime_token != null or body.len - pos <= 4) return error.UnsupportedBody;
                     pos += 4;
                 }
                 n += 1;

@@ -11,6 +11,22 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline destructuring coerces float rows before generic peer resolution" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const rows = .{ .{ -1.25, 3.5, -4.75 }, .{ 0.0, -7.75, 7.75 } };
+        \\fn diff(x: anytype, y: anytype) @TypeOf(x, y) { return x - y; }
+        \\export fn start() u8 {
+        \\    inline for (rows) |row| {
+        \\        const a: f128, const b: f128, const c: f128 = row;
+        \\        if (diff(a, b) != c or diff(0.0, c) != -c) return 1;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "static float arrays evaluate generic calls in element order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

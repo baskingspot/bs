@@ -32140,7 +32140,7 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const concat = p.tag(root) == .array_cat and dest == null;
     if (tuple) {
         for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
-            .str, .int, .array_init_anon, .decl_ref, .field_ptr => {},
+            .str, .int, .float, .float128, .negate, .array_init_anon, .decl_ref, .field_ptr => {},
             else => return null,
         };
     } else if (concat) {
@@ -49010,7 +49010,8 @@ fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
 }
 
 fn destructurable(value: Local) bool {
-    return value == .integer or value == .wide or value == .boolean or value == .float or value == .void_value or value == .enum_value or value == .optional_error or
+    return value == .integer or value == .wide or value == .boolean or value == .float or value == .float_literal or value.extendedType() != null or
+        value == .void_value or value == .enum_value or value == .optional_error or
         (value == .sequence and !value.sequence.array and !value.sequence.array_ptr);
 }
 
@@ -49216,7 +49217,12 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
         .alloc_inferred_mut => try s.inferVariable(ref, field.rhs) orelse return,
         .alloc, .alloc_mut, .alloc_comptime_mut => blk: {
             if (p.tag(alloc) == .alloc_comptime_mut and scope == .function) break :blk try s.inlineVariable(alloc, field.rhs) orelse return;
-            const ty = try s.localScalar(try s.boundType(p.data(alloc).un_node.operand));
+            const target = try s.boundType(p.data(alloc).un_node.operand);
+            if (target.extendedFloat() and ref != field.lhs) {
+                const value = try s.infer(field.rhs, depth + 1, null);
+                return s.bindConst(ref, try s.coerceExtended(target.ref, value));
+            }
+            const ty = try s.localScalar(target);
             break :blk .{ .ty = ty, .ref = try s.initialScalar(ty, field.rhs) };
         },
         else => return error.UnsupportedBody,

@@ -8054,12 +8054,18 @@ pub const Signature = struct {
     pub fn constantFloatType(sig: *const Signature, p: *const Program, spec: generic.Type) ?Inst.Ref {
         if (spec == .peers) {
             var it = spec.peers;
-            var float_literal = false;
+            var widest: ?Inst.Ref = null;
             while (it.next()) |i| {
                 const arg = sig.instance[i];
-                if (arg == .float_literal) float_literal = true else if (!arg.isLiteral()) return null;
+                const ref = switch (arg) {
+                    .extended_float => |v| v.ref(),
+                    .inferred_extended => |ref| ref,
+                    .float_literal => Inst.Ref.comptime_float_type,
+                    else => if (arg.isLiteral()) continue else return null,
+                };
+                if (widest == null or widest == .comptime_float_type or ref == .f128_type) widest = ref;
             }
-            return if (float_literal) .comptime_float_type else null;
+            return widest;
         }
         if (spec == .type_of) return switch (sig.instance[spec.type_of]) {
             .extended_float => |v| v.ref(),
