@@ -9777,3 +9777,22 @@ test "runtime while preserves alignment of a local row buffer" {
         \\export fn start() u8 { return total(3); }
     , "start", 42);
 }
+
+test "inferred mutable array copy snapshots a loaded local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(row: *[4]u8) void { row[1] = 33; }
+        \\fn read(flag: bool) u8 {
+        \\    var row = [4]u8{1,2,3,4};
+        \\    change(&row);
+        \\    if (flag) {
+        \\        var copy = row;
+        \\        copy[1] = 9;
+        \\        return row[1] + copy[1];
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read(true); }
+    , "start", 42);
+}

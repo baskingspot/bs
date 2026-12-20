@@ -37273,7 +37273,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         const tag = s.file.program.tag(rhs.toIndex().?);
         // Fields and block results can alias existing storage even on the stack.
         const snapshot = tag == .block or tag == .field_ptr_load or tag == .field_ptr_named_load;
-        if (!snapshot and !error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
+        if (!snapshot and !error_flow.isCall(tag) and tag != .array_cat and tag != .load and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
         if (snapshot or !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
         try s.bindMutableAggregate(dest, value);
         return null;
