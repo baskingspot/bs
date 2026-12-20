@@ -2725,6 +2725,39 @@ test "reflected nested record and union addresses write through to their parent"
     , "start", 0x3412);
 }
 
+test "captured type supplies a constant record receiver across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Meter = @import("meter.zig").Meter;
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        const Device = T;
+        \\        pub const Port = struct {
+        \\            fn read(n: u8) u8 { return Device.initial.add(n); }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 { return Reader(Meter).Port.read(5); }
+    ;
+    const meter =
+        \\pub const Meter = struct {
+        \\    value: u8,
+        \\    pub fn add(self: Receiver, n: u8) u8 { return self.value + n; }
+        \\    pub const initial = Meter{ .value =
+    ;
+    const valid = "const Receiver = Meter;" ++ meter;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "meter.zig", .bytes = valid ++ " 37 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = valid ++ " 9 }; };";
+    try tests.checkFiles(&s, &files, "start", 14);
+    files[1].bytes = "const Receiver = struct { value: u8 };" ++ meter ++ " 9 }; };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "captured namespace result lays out a field specialized with type options" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
