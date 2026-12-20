@@ -5653,6 +5653,35 @@ fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, 
     return value;
 }
 
+// A computed scalar alias needs its declaring scope for the call arguments.
+fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.TypeValue {
+    var origin: Files.Origin = .empty;
+    const target: Files.ScalarDecl = if (path.fields.len == 0) blk: {
+        const index = try namespace.siblingDecl(&file.program.zir, scope, path) orelse return null;
+        const decl = file.program.zir.getDeclaration(index);
+        try file.program.checkDecl(decl);
+        break :blk .{ .file = file, .decl = decl, .owner = scope.?.owner, .index = null };
+    } else try s.files.bindScoped(.scalar, s.arena, file, scope, path, reached, &origin);
+    if (target.field != null or target.receiver != null) return null;
+    const owner = target.owner orelse return null;
+    const program = &target.file.program;
+    const decl = target.decl;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const call = (try program.scalarBody(decl.value_body orelse return null)).toIndex() orelse return null;
+    if (program.tag(call) != .call and program.tag(call) != .field_call) return null;
+    var parts: [64][]const u8 = undefined;
+    const container = try namespace.containerPath(&program.zir, owner, &parts);
+    const alias_scope: Program.Enclosing = .{
+        .owner = owner,
+        .parent = container.parent,
+        .source = null,
+        .factory = null,
+        .prefix = try std.mem.join(s.arena, ":", container.names),
+    };
+    const value = try s.scopedTypeCall(target.file, alias_scope, decl, call, depth) orelse return null;
+    return if (value == .type_value) value.type_value else null;
+}
+
 fn localVector(s: *Sema, lane: ?Program.TypeValue, value: Local) !Local {
     const child = lane orelse return value;
     if (value != .integer) return error.TypeMismatch;
@@ -18790,7 +18819,12 @@ const NamedParams = struct {
         const s = params.sema;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const member = try s.files.memberType(s.arena, params.file, outer, path, &reached, &origin);
+        const member = s.files.memberType(s.arena, params.file, outer, path, &reached, &origin) catch |err| {
+            if (err != error.ExpectedNamespace) return err;
+            const ty = try s.computedMemberType(params.file, outer, path, &reached, 0) orelse return err;
+            try s.visit(reached.items);
+            return .{ .integer = try ty.integer() };
+        };
         if (Program.intType(member.ref)) |int| {
             try s.visit(reached.items);
             return .{ .integer = int };
@@ -48528,27 +48562,8 @@ const PointerLayout = struct {
             };
             const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
                 if (err != error.ExpectedNamespace or path.fields.len == 0) return err;
-                // A computed scalar alias needs its declaring scope for the call arguments.
-                const target = try s.files.bindScoped(.scalar, s.arena, file, scope, path, reached, &origin);
-                if (target.field != null or target.receiver != null) return err;
-                const owner = target.owner orelse return err;
-                const program = &target.file.program;
-                const decl = target.decl;
-                if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
-                const call = (try program.scalarBody(decl.value_body orelse return err)).toIndex() orelse return err;
-                if (program.tag(call) != .call and program.tag(call) != .field_call) return err;
-                var parts: [64][]const u8 = undefined;
-                const container = try namespace.containerPath(&program.zir, owner, &parts);
-                const alias_scope: Program.Enclosing = .{
-                    .owner = owner,
-                    .parent = container.parent,
-                    .source = null,
-                    .factory = null,
-                    .prefix = try std.mem.join(s.arena, ":", container.names),
-                };
-                const value = try s.scopedTypeCall(target.file, alias_scope, decl, call, depth) orelse return err;
-                if (value != .type_value) return err;
-                const scalar = try value.type_value.scalar();
+                const computed = try s.computedMemberType(file, scope, path, reached, depth) orelse return err;
+                const scalar = try computed.scalar();
                 if (field) |f| f.value = .{ .scalar = scalar };
                 return scalar.layout();
             };

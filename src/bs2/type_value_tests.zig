@@ -7334,7 +7334,8 @@ test "a qualified field type call uses the declaring namespace across width edit
         \\const math = @import("math.zig");
         \\pub const Entry = struct {
         \\    index: Set.Index,
-        \\    const Set = struct {
+        \\    pub const Set = struct {
+        \\        pub fn number(i: Index) u8 { return @truncate(i); }
         \\        const Index = math.Count(@Int(.unsigned, count * @bitSizeOf(usize)));
         \\        const count =
     ;
@@ -7351,6 +7352,15 @@ test "a qualified field type call uses the declaring namespace across width edit
     }
     const bad: Session.Source = .{ .path = "entry.zig", .bytes = head ++ "4; comptime { @compileError(\"bad set\"); } }; };" };
     try testing.expectError(error.ComptimeError, s.compileFiles(&.{ root, bad, math }, "start"));
+    const caller: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Entry = @import("entry.zig").Entry;
+        \\export fn start() u8 { return Entry.Set.number(298); }
+    };
+    const wide: Session.Source = .{ .path = "entry.zig", .bytes = head ++ "5; }; };" };
+    const narrow: Session.Source = .{ .path = "entry.zig", .bytes = head ++ "4; }; };" };
+    try tests.checkFiles(&s, &.{ caller, wide, math }, "start", 42);
+    try testing.expectError(error.ArgumentOutOfRange, s.compileFiles(&.{ caller, narrow, math }, "start"));
+    try tests.checkFiles(&s, &.{ caller, wide, math }, "start", 42);
 }
 
 test "a computed shift type wraps the complementary count at its own width" {
