@@ -10760,19 +10760,23 @@ test "a slice return panics only on the failing catch arm" {
     try tests.checkSource(&s, "const enabled = false;" ++ body, "start", error.ReachedUnreachable);
 }
 
-test "a noreturn expansion ends an optional slice return without a payload" {
+test "a noreturn call ends an optional slice return without a payload" {
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
-        \\inline fn stop() noreturn { @panic("bad"); }
         \\fn text(ok: bool) ?[]const u8 {
         \\    if (ok) return "*";
         \\    return stop();
         \\}
         \\export fn start() u8 { return text(enabled).?[0]; }
     ;
-    try tests.checkSource(&s, "const enabled = true;" ++ body, "start", 42);
-    try tests.checkSource(&s, "const enabled = false;" ++ body, "start", error.ReachedUnreachable);
+    const source = "fn stop() noreturn { @panic(\"bad\"); }" ++ body;
+    inline for (.{ "inline ", "" }) |prefix| {
+        try tests.checkSource(&s, "const enabled = true;" ++ prefix ++ source, "start", 42);
+        try tests.checkSource(&s, "const enabled = false;" ++ prefix ++ source, "start", error.ReachedUnreachable);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin("const enabled = true; fn stop() void {}" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const enabled = true; fn stop() u8 { return 1; }" ++ body, "start"));
 }
 
 test "fallible slice replay checks both the payload and the declared errors" {

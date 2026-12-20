@@ -68552,10 +68552,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 if (try s.lowerTry(node, i, result, .payload)) return;
             } else if ((result == .slice or result == .optional_slice) and error_flow.isCall(p.tag(i)) and !s.comptime_argument) {
-                // An expanded noreturn call has closed this block. There is
-                // no descriptor to coerce or copy into the result slot.
+                // A noreturn call has no slice descriptor. Expansion closes
+                // the block itself; an emitted call still needs a terminator.
                 const returned = try s.callResult(i, depth, .{});
                 if (returned == .terminated) return;
+                if (returned == .emitted and returned.emitted.ty == .never) return s.endTrap();
                 try s.bindConst(ref, try s.callLocal(i, .{}, returned));
             } else if (result.hasErrorPayload() and (error_flow.isCall(p.tag(i)) or p.tag(i) == .block_comptime)) {
                 const returned = if (p.tag(i) == .block_comptime) try s.comptimeResult(i) else try s.callResult(i, depth, .{
