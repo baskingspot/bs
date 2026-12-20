@@ -3758,6 +3758,30 @@ test "enum method @This() follows the declaring enum across same-width tag edits
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "root constant queries the bit size of an imported enum with methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Alignment = @import("mem.zig").Alignment;
+        \\const remaining = 48 - @bitSizeOf(Alignment);
+        \\export fn start() u8 { return remaining; }
+    ;
+    const mem =
+        \\pub const Alignment = enum(Tag) {
+        \\    small, _,
+        \\    pub fn bits(a: Alignment) Tag { return @backingInt(a); }
+        \\};
+        \\const Tag =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "mem.zig", .bytes = mem ++ "u6;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = mem ++ "u5;";
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
 test "computed enum backing types follow imported aliases through runtime methods" {
     var s = Session.init(gpa);
     defer s.deinit();

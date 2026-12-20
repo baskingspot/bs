@@ -13656,6 +13656,25 @@ const LayoutQuery = struct {
         if (q.scalar == null) {
             if (try q.sema.enumTarget(operand)) |e| return q.integerShape(e.tag.bits());
             if (try q.importedUnion(ref, depth)) |info| return info;
+        } else named: {
+            const walk = q.scalar.?.walk;
+            // Follow aliases in the initializer's scope. An enum with methods
+            // is a namespace, not a scalar initializer to fold.
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.read(&p.zir, ref, null, &fields) catch break :named;
+            var origin: Files.Origin = .empty;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const def = q.sema.files.memberType(q.sema.arena, q.file, walk.container, path, &reached, &origin) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => break :named,
+            };
+            const index = namespace.containerIndex(&def.file.program.zir, def.ref) orelse break :named;
+            if (def.file.program.data(index).extended.opcode == .enum_decl) {
+                try walk.reached.appendSlice(q.sema.arena, reached.items);
+                const name = try PointerLayout.siblingEnumName(q.sema, q.file, walk.container, def, index);
+                const e = try q.sema.fileEnum(def.file, index, name);
+                return q.integerShape(e.tag.bits());
+            }
         }
         if (q.scalar == null) if (ref.toIndex()) |i| {
             if (error_flow.isCall(p.tag(i)) or p.tag(i) == .decl_val) try q.sema.bindLocal(ref);
