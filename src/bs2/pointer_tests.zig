@@ -821,6 +821,7 @@ test "imported record array pointer uses the declaring field scope" {
         \\}
         },
         .{ .path = "api.zig", .bytes =
+        \\pub const Stream = struct { n: u8 };
         \\pub const View = struct {
         \\    const size = 3;
         \\    label: union(enum) { none, pair: struct { x: u32, y: u32 } },
@@ -832,9 +833,18 @@ test "imported record array pointer uses the declaring field scope" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes =
         \\const api = @import("api.zig");
+        \\const Box = struct {
+        \\    n: u8,
+        \\    fn create(out: *Box, stream: api.Stream) !*Box {
+        \\        var buf: [3]u8 = .{ 11, 12, stream.n };
+        \\        out.n = api.read(.{ .label = .none, .bytes = &buf });
+        \\        return out;
+        \\    }
+        \\};
         \\export fn start() u8 {
-        \\    var buf: [3]u8 = .{ 1, 2, 41 };
-        \\    return api.read(.{ .label = .none, .bytes = &buf });
+        \\    var out: Box = undefined;
+        \\    const box = Box.create(&out, .{ .n = 41 }) catch return 0;
+        \\    return box.n;
         \\}
     ;
     try tests.checkFiles(&s, &files, "start", 41);
