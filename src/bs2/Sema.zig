@@ -43477,6 +43477,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     }
     const copies_views = switch (elem) {
         .scalar, .row, .vector => false,
+        .enumeration => if (p.tag(inst) == .memset and bin.rhs == .undef) false else return error.UnsupportedBody,
         .record => |ty| blk: {
             if (!ty.hasBorrow(.any)) break :blk false;
             if (p.tag(inst) != .memcpy or !ty.byteView(.relocate)) return error.UnsupportedBody;

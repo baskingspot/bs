@@ -242,6 +242,21 @@ test "undefined element stores reject comptime reads and allow reinitialization"
     , "main"));
 }
 
+test "undefined memset on an enum slice preserves adjacent elements" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Node = struct { const Id = enum(u32) { zero = 0, one = 1, _ }; };
+        \\export fn start() u32 {
+        \\    var a: [4]Node.Id = undefined;
+        \\    a[0] = .one;
+        \\    a[3] = .zero;
+        \\    @memset(a[1..3], undefined);
+        \\    return if (a[0] == .one and a[3] == .zero) 13 else 0;
+        \\}
+    , "start", 13);
+}
+
 test "undefined memset poisons only the selected Debug bytes and leaves replay storage undefined" {
     var s = Session.init(gpa);
     defer s.deinit();
