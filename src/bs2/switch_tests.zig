@@ -212,6 +212,59 @@ test "loop switch peers exclude the break and keep source order" {
     try tests.checkSource(&s, prefix ++ "n = 42" ++ suffix, "start", 42);
 }
 
+test "branch result checks precede deferred export ABI failures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "export fn f(b: bool) u0 { const n: u16 = 257; const x: u8 = if (b) 0 else n; return x; }",
+        "const E = enum(u8) { a, _ }; export fn f(e: E) u8 { const x: u8 = switch (e) { .a => 0, _ => 257 }; return x; }",
+    }) |source| {
+        _ = try s.request("obj.zig", null);
+        try testing.expectError(error.OutOfRange, s.supply(source));
+    }
+    try tests.checkSource(&s,
+        \\fn dead() u8 { const n: u8 = if (true) 999 else 0; return n; }
+        \\export fn f() u8 {
+        \\    const a: u8 = if (false) 257 else 20;
+        \\    const b: u8 = switch (true) { true => 22, false => 300 };
+        \\    return a + b;
+        \\}
+    , "f", 42);
+}
+
+test "branch result checks distinguish void exits and peer sources" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "const x: u16 = for (0..2) |_| { break; }; _ = x;", "expected type 'u16', found 'void'", 33 },
+        .{ "const x: u16 = b: { if (false) break :b 1; }; _ = x;", "expected type 'u16', found 'void'", 19 },
+        .{ "g() catch 2;", "incompatible types: 'void' and 'comptime_int'", 5 },
+        .{ "var x: ?@Vector(3, i32) = undefined; var y: @Vector(4, i32) = undefined; _ = .{ &x, &y };\n_ = @TypeOf(x, y);", "incompatible types: '?@Vector(3, i32)' and '@Vector(4, i32)'", 5 },
+        .{ "var x = .{ @as(u16, 1), @as(u32, 2) }; var y = .{ @as(u16, 3), \"hi\" }; _ = .{ &x, &y };\n_ = @TypeOf(x, y);", "struct field '1' has conflicting types", 5 },
+        .{ "const a: []const u8 = \"x\"; const b: [*]const u8 = \"y\";\n_ = @TypeOf(a,b);", "incompatible types: '[]const u8' and '[*]const u8'", 5 },
+    }) |case| {
+        _ = try s.request("obj.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply("fn g() !void { return error.E; } export fn f() void {\n" ++ case[0] ++ "\n}"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings(case[1], d.reason.lowering);
+        try testing.expectEqual(case[2], d.location.column);
+    }
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn f() void {
+        \\    const a: *const [2]u8 = "hi";
+        \\    const b: *const [3:0]u8 = "abc";
+        \\    const c: []const u8 = "x";
+        \\    const d: [*]const u8 = "y";
+        \\    _ = @TypeOf(a, b, c, d);
+        \\}
+    ));
+    const notes = s.diagnostic.?.notes;
+    try testing.expectEqual(2, notes.len);
+    try testing.expectEqual(23, notes[0].location.column);
+    try testing.expectEqual(26, notes[1].location.column);
+}
+
 test "enum switch returns null, empty and nonempty string literals as optional slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

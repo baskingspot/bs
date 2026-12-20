@@ -7728,6 +7728,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (depth != 0 and !scopedAction(p.tree, stmt, s.loop_continue == null and s.switch_loop == null)) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
+        if (count < statements.len and (p.tag(inst) == .block or p.tag(inst) == .loop)) {
+            try s.checkVoidResult(inst, statements[count]);
+        }
         if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign_destructure) {
             const stmt = statements[count];
             const starts = switch (p.tag(inst)) {
@@ -17162,8 +17165,8 @@ const NamedParams = struct {
         reached: std.ArrayList(Files.Namespace),
     } = null,
 
-    // Only body analysis may use private storage to find semantic errors.
-    // Neither a call nor a successfully checked export can use it as a C ABI.
+    // Only body analysis may use private representations to find semantic errors.
+    // Neither a call nor a successfully checked export can use them as a C ABI.
     pub fn deferAbi(params: *const NamedParams, site: Program.generic.Site) bool {
         const first = params.deferred_abi orelse return false;
         if (first.* == null) first.* = site;
@@ -24130,10 +24133,16 @@ fn floatPeerFailure(s: *Sema, i: Inst.Index, lhs: Local, err: anyerror) anyerror
 }
 
 fn incompatiblePeers(s: *Sema, node: Ast.Node.Index, operands: [2]Ast.Node.Index, peers: [2][]const u8) !void {
+    try s.peerDiagnostic(node, operands, peers, null);
+}
+
+fn peerDiagnostic(s: *Sema, node: Ast.Node.Index, operands: [2]Ast.Node.Index, peers: [2][]const u8, field: ?usize) !void {
     const scratch = s.evaluation.scratch;
     const p = &s.file.program;
     const message = try scratch.print("incompatible types: '{s}' and '{s}'", .{ peers[0], peers[1] });
-    var d = sourceDiagnostic(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
+    const span = p.tree.nodeToSpan(node);
+    var d = sourceDiagnostic(s.file, span, .{ .lowering = if (field) |n| try scratch.print("struct field '{d}' has conflicting types", .{n}) else message });
+    if (field != null) try s.addNote(&d, s.file, span, message);
     for (peers, operands) |name, operand| try s.addNote(&d, s.file, p.tree.nodeToSpan(operand), try scratch.print("type '{s}' here", .{name}));
     s.diagnostic = d;
 }
@@ -24228,8 +24237,12 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     if (try types.pointerOrOptionalType(ref, depth)) |ty| return .{ .type_value = ty };
     if (try s.pointerType(ref)) |info| return .{ .type_value = .{ .pointer = info } };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) {
-        const value = try s.typeQuery(i, &.{}, &.{});
-        return value;
+        return s.typeQuery(i, &.{}, &.{}) catch |err| {
+            if (err == error.TypeMismatch and s.diagnostic == null and p.tag(i) == .extended) {
+                s.peerFailure(i) catch |failure| if (failure == error.OutOfMemory) return failure;
+            }
+            return err;
+        };
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .block_inline) {
         const body = p.blockBody(i);
@@ -52946,6 +52959,24 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const failed = try s.failureEdge(status.ty, status.ref);
     if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
+    if (use == .statement and status.ty == .error_void) check: {
+        const last = cond.no[cond.no.len - 1];
+        if (p.tag(last) != .@"break" or try p.breakTarget(last) != block) break :check;
+        const operand = p.data(last).@"break".operand;
+        const name: []const u8 = switch (operand) {
+            .zero, .one, .negative_one => "comptime_int",
+            .bool_true, .bool_false => "bool",
+            else => switch (p.tag(operand.toIndex() orelse break :check)) {
+                .int => "comptime_int",
+                .float, .float128 => "comptime_float",
+                else => break :check,
+            },
+        };
+        const node = use.statement;
+        const rhs = ungroup(p.tree, p.tree.nodeData(node).node_and_node[1]);
+        try s.incompatiblePeers(node, .{ node, rhs }, .{ "void", name });
+        return error.TypeMismatch;
+    }
     if (s.catch_label) |label| {
         const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
         if (fallbackTag(p.tree, node) == .@"break" and try p.voidTarget(cond.no[cond.no.len - 1]) == label.target) {
@@ -53461,6 +53492,20 @@ const LoopValue = struct {
         return ty;
     }
 };
+
+fn checkVoidResult(s: *Sema, target: Inst.Index, stmt: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const decl = p.tree.fullVarDecl(stmt) orelse return;
+    if (decl.ast.type_node == .none or ungroup(p.tree, decl.ast.init_node.unwrap() orelse return) != p.data(target).pl_node.src_node.toAbsolute(s.baseline)) return;
+    const cast = iteration.voidResult(p.zir, target) orelse return;
+    const data = p.data(cast).pl_node;
+    const dest = p.zir.extraData(Inst.As, data.payload_index).data.dest_type;
+    const ty = p.typeValue(dest);
+    _ = ty.integer() catch return;
+    const name = try s.typeSpelling(ty);
+    s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found 'void'", .{name}) });
+    return error.TypeMismatch;
+}
 
 fn loopValue(s: *Sema, block: Inst.Index, initial: LoopValue) !Local {
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
@@ -61399,6 +61444,72 @@ fn functionOperandType(s: *Sema, arg: Inst.Ref, value: Local) !?Local {
             .{ .function_type = try s.functionType(f) },
         else => null,
     };
+}
+
+// Recover witnesses from the original bindings, never by evaluating a
+// failed query twice. Array pointers can decay to either slice or many.
+fn peerFailure(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    const ext = p.data(i).extended;
+    const extra = p.zir.extraData(Inst.TypeOfPeer, ext.operand);
+    const node = extra.data.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    const nodes = p.tree.builtinCallParams(&buf, node) orelse return;
+    if (nodes.len != ext.small) return;
+    var first: ?struct { index: usize, info: pointer.Info } = null;
+    var fields: ?[]const TupleField = null;
+    var vector: ?Program.TypeValue = null;
+    for (p.zir.refSlice(extra.end, ext.small), 0..) |arg, n| {
+        const index = arg.toIndex() orelse return;
+        const base = if (p.tag(index) == .load) p.data(index).un_node.operand else arg;
+        const value = s.locals.get(base) orelse return;
+        if (nodes.len == 2 and value == .tuple_storage) {
+            const next = value.tuple_storage.fields;
+            if (fields) |prev| {
+                if (prev.len != next.len) return;
+                for (prev, next, 0..) |a, b, field| {
+                    if (a.ty == .array_pointer and b.ty != .array_pointer) {
+                        _ = b.ty.integer() catch continue;
+                    } else if (b.ty == .array_pointer and a.ty != .array_pointer) {
+                        _ = a.ty.integer() catch continue;
+                    } else continue;
+                    return s.peerDiagnostic(node, nodes[0..2].*, .{ try s.peerSpelling(a.ty), try s.peerSpelling(b.ty) }, field);
+                }
+            }
+            fields = next;
+            continue;
+        }
+        if (nodes.len == 2 and (value == .vector_storage or value == .optional_vector_slot)) {
+            const next = (try s.aggregateLoadType(value)).?;
+            if (vector) |prev| {
+                const a = if (prev == .vector) prev.vector else prev.optional_wide.vector;
+                const b = if (next == .vector) next.vector else next.optional_wide.vector;
+                if (a.len != b.len) try s.incompatiblePeers(node, nodes[0..2].*, .{ try s.peerSpelling(prev), try s.peerSpelling(next) });
+            }
+            vector = next;
+            continue;
+        }
+        const info = switch (value) {
+            .sequence => |seq| if (seq.array_ptr) continue else try seq.sliceInfo(s),
+            .slice_ptr => |ptr| try ptr.info(),
+            else => return,
+        };
+        if (info.size == .c) return;
+        if (first) |prev| {
+            if (prev.info.size != info.size) return s.incompatiblePeers(node, .{ nodes[prev.index], nodes[n] }, .{ try s.typeSpelling(.{ .pointer = prev.info }), try s.typeSpelling(.{ .pointer = info }) });
+        } else first = .{ .index = n, .info = info };
+    }
+}
+
+fn peerSpelling(s: *Sema, ty: Program.TypeValue) ![]const u8 {
+    const scratch = s.evaluation.scratch;
+    if (ty == .optional_wide and ty.optional_wide == .vector) return scratch.print("?{s}", .{try s.typeSpelling(.{ .vector = ty.optional_wide.vector })});
+    if (ty == .array_pointer) {
+        const a = ty.array_pointer;
+        const sentinel = if (a.sentinel) |bits| try scratch.print(":{d}", .{bits}) else "";
+        return scratch.print("*{s}[{d}{s}]{s}", .{ if (a.mode == .read_only) "const " else "", a.ty.len, sentinel, try s.typeSpelling(try scalarTypeValue(a.ty.elem)) });
+    }
+    return s.typeSpelling(ty);
 }
 
 fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {

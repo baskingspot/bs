@@ -278,6 +278,26 @@ pub fn voidPeer(tree: Ast, zir: Zir, baseline: Node, action: Inst.Index) ?struct
     return .{ .loop = node, .operand = (br.operand_src_node.unwrap() orelse return null).toAbsolute(baseline) };
 }
 
+/// AstGen emits an explicit coercion even when a bare break carries no
+/// operand. Check the body before exhaustion, as a break has its own site.
+pub fn voidResult(zir: Zir, target: Inst.Index) ?Inst.Index {
+    const z: Reader = .{ .zir = zir };
+    const body = z.block(target);
+    if (z.tag(target) == .block) return z.voidCast(body, target);
+    for (body) |step| {
+        if (z.tag(step) != .block) continue;
+        const branch = Branch.read(zir, step) catch return null;
+        const counted = z.tag(body[0]) == .load;
+        if (!counted and branch.condition != .bool_true and branch.condition != .bool_false and !runtimeTest(zir, branch.condition)) return null;
+        if (branch.condition != .bool_false) {
+            const yes = if (z.tag(branch.yes[0]) == .block) z.block(branch.yes[0]) else branch.yes;
+            if (z.voidCast(yes, target)) |cast| return cast;
+        }
+        return if (branch.condition == .bool_true) null else z.voidCast(branch.no, target);
+    }
+    return null;
+}
+
 /// Only a return at the end of the enclosing value block is bypassed
 /// by a break to that block. Named errors carry a token, not a node.
 pub fn exhaustionReturn(tree: Ast, zir: Zir, baseline: Node, target: Inst.Index, last: Inst.Index) ?Node {
@@ -900,6 +920,30 @@ const Reader = struct {
         const n = z.afterRef(body, start, ref);
         if (n >= body.len or z.tag(body[n]) != .dbg_var_val or z.data(body[n]).str_op.operand != ref) return error.UnsupportedBody;
         return n + 1;
+    }
+
+    fn voidCast(z: Reader, body: []const Inst.Index, target: Inst.Index) ?Inst.Index {
+        var cast: ?Inst.Index = null;
+        for (body) |i| switch (z.tag(i)) {
+            .dbg_stmt, .restore_err_ret_index_unconditional, .ensure_result_used => {},
+            .block => {
+                const guard = Branch.read(z.zir, i) catch return null;
+                const live = switch (guard.condition) {
+                    .bool_false => guard.no,
+                    .bool_true => guard.yes,
+                    else => return null,
+                };
+                if (live.len != 1 or !z.voidBreak(live[0], i)) return null;
+            },
+            .as_node => {
+                const as = z.zir.extraData(Inst.As, z.data(i).pl_node.payload_index).data;
+                if (as.operand != .void_value) return null;
+                cast = i;
+            },
+            .@"break" => return if (z.breakTarget(i) == target) cast else null,
+            else => return null,
+        };
+        return null;
     }
 
     fn voidBreak(z: Reader, i: Inst.Index, target: Inst.Index) bool {
