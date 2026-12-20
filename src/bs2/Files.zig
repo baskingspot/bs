@@ -730,6 +730,10 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
                 // not a selector. Leave the whole block for evaluation.
                 const inner = p.blockBody(i);
                 if (inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break") return body;
+                // An undefined condition cannot select a namespace. Leave
+                // the expression intact for Sema to diagnose at its use.
+                const cond = try p.conditional(i);
+                if (cond.condition == .undef or cond.condition == .undef_bool) return body;
             },
             .block_inline, .switch_block => {},
             else => return body,

@@ -204,6 +204,48 @@ test "nested tuple fields survive capture by a comptime block" {
     , "start", 42);
 }
 
+test "scalar operations blame the undefined use even for shared references" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { ";
+    const tail = " return 7; }";
+    inline for (.{
+        "const x = if (undefined) true else false; export fn start() usize { return @sizeOf(@TypeOf(x)); }",
+        head ++ "const a: bool = undefined; if (a) {}" ++ tail,
+        head ++ "if (2 == undefined) {}" ++ tail,
+        head ++ "_ = undefined or true;" ++ tail,
+        head ++ "_ = 1 + undefined;" ++ tail,
+        head ++ "const a: u8 = undefined; _ = a + 1;" ++ tail,
+        head ++ "const a: u8 = undefined; _ = 1 + a;" ++ tail,
+        "comptime { const a: ?bool = undefined; _ = a orelse false; } " ++ head ++ tail,
+    }, .{ 15, 55, 30, 28, 32, 53, 57, 46 }) |source, column| {
+        try testing.expectError(error.Uninitialized, s.begin(source, "start"));
+        try testing.expectEqual(column, s.diagnostic.?.location.column);
+        try testing.expectEqualStrings("use of undefined value here causes illegal behavior", s.diagnostic.?.reason.lowering);
+    }
+    try tests.checkSource(&s,
+        \\fn ignore(n: u8) void { _ = n == undefined; }
+        \\comptime {
+        \\    const present: ?bool = true;
+        \\    _ = present orelse @compileError("dead");
+        \\    const absent: ?bool = null;
+        \\    _ = absent orelse false;
+        \\}
+        \\export fn start() u8 {
+        \\    _ = false and undefined;
+        \\    if (false) { _ = 1 + undefined; }
+        \\    const a: u8 = undefined;
+        \\    _ = a == a;
+        \\    _ = a != 2;
+        \\    _ = undefined == a;
+        \\    _ = @as(u8, 1) +% undefined;
+        \\    _ = undefined + @as(f32, 1);
+        \\    ignore(2);
+        \\    return if (a < 256) 7 else 0;
+        \\}
+    , "start", 7);
+}
+
 test "comptime reports the undefined operand at its use, not its storage" {
     var s = Session.init(gpa);
     defer s.deinit();

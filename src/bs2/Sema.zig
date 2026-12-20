@@ -3069,6 +3069,17 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         // AstGen suppresses dbg_var_* in a comptime scope. Match each
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
+            .block => {
+                // A discarded orelse checks the result inside each arm.
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (tree.nodeTag(node) != .@"orelse" or count >= statements.len or discardRhs(tree, statements[count]) != node) continue;
+                const cond = try p.conditional(i);
+                const edge = try s.conditionBranch(i, cond.condition, depth);
+                if (edge == .runtime) return error.RuntimeArgument;
+                if (!edge.known and try s.selectedStatements(i, tree.nodeData(node).node_and_node[1], cond.no, null, depth)) return true;
+                count += 1;
+                continue;
+            },
             .ret_node => {
                 const dest = s.folded_return orelse return error.UnsupportedBody;
                 if (count >= statements.len or tree.nodeTag(statements[count]) != .@"return") return error.UnsupportedBody;
@@ -10380,6 +10391,11 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
         } else i;
         const cond = try p.conditional(guard);
         const condition = try p.scalarResult(p.blockBody(guard), cond.condition);
+        if (condition == .undef or condition == .undef_bool) {
+            const node = p.data(guard).pl_node.src_node.toAbsolute(baseline);
+            if (p.tree.fullIf(node)) |stmt| s.failed_expr = .{ .file = file, .node = stmt.ast.cond_expr };
+            return error.Uninitialized;
+        }
         const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
         if ((try s.coerceScalar(value, .boolean)).boolean) {
             body = cond.yes;
@@ -12931,6 +12947,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
         if (err == error.UnsupportedExpression and s.diagnostic == null) try s.checkErrorBitwise(bound, &walk);
         if (s.reason == null) s.reason = switch (err) {
+            error.Uninitialized => null,
             error.TypeMismatch => .constant_type_mismatch,
             error.ExpressionTooDeep => .constant_depth,
             else => .unsupported_constant,
@@ -13454,7 +13471,15 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         if (bin.lhs == .undef or bin.rhs == .undef) {
             const peer = if (bin.lhs == .undef) bin.rhs else bin.lhs;
-            if (literalNumber(try s.infer(peer, depth + 1, null)) == null) return error.Uninitialized;
+            const value = try s.bindingValue(peer, depth + 1);
+            switch (value) {
+                .integer, .wide, .wide_int, .spill, .float, .float_literal, .extended_float => {},
+                .boolean => if (p.tag(i) != .cmp_eq and p.tag(i) != .cmp_neq) return error.TypeMismatch,
+                .undef => |ty| {
+                    if (ty != .layout_int) _ = try ty.integer();
+                },
+                else => return error.TypeMismatch,
+            }
             return .{ .undef = .{ .ref = .bool_type } };
         }
     }
@@ -19274,7 +19299,7 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
 // its declaring scope, then keep only the type and the reads that made it.
 fn computedContainer(s: *Sema, owner: Files.Decl, block: Inst.Index) anyerror!?Local {
     const p = &owner.file.program;
-    const result = (try p.result(p.blockBody(block))).toIndex() orelse return null;
+    const result = (p.result(p.blockBody(block)) catch return null).toIndex() orelse return null;
     if (p.tag(result) != .extended) return null;
     switch (p.data(result).extended.opcode) {
         .reify_union, .reify_struct, .reify_enum => {},
@@ -20886,13 +20911,60 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else try s.infer(bin.lhs, depth + 1, null);
-            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else try s.infer(bin.rhs, depth + 1, null);
+            if (bin.lhs == .undef or bin.rhs == .undef) return s.undefinedArithmetic(i, bin, depth);
+            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 0, err);
+            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
             return s.binaryValue(i, tag, lhs, rhs);
         },
         else => {},
     };
     return s.inferOther(ref, depth, expected);
+}
+
+fn undefinedArithmetic(s: *Sema, i: Inst.Index, bin: Inst.Bin, depth: u32) anyerror!Local {
+    const tag = s.file.program.tag(i);
+    const peer = try s.bindingValue(if (bin.lhs == .undef) bin.rhs else bin.lhs, depth + 1);
+    if (peer == .integer and peer.integer == .value and peer.integer.value.ty.bits() == 0) return switch (tag) {
+        .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => error.DivisionByZero,
+        else => peer,
+    };
+    switch (peer) {
+        .integer, .wide_int, .spill, .wide => switch (tag) {
+            .bit_and, .bit_or, .xor => return error.UnsupportedExpression,
+            .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {
+                if (literalNumber(peer) != null) return .{ .undef = .{ .ref = .comptime_int_type } };
+                const ty = switch (peer) {
+                    .integer => peer.integer.value.ty,
+                    .wide => peer.wide.ty,
+                    .wide_int => peer.wide_int.ty,
+                    .spill => peer.spill.ty.?,
+                    else => unreachable,
+                };
+                return .{ .undef = (try integerTypeValue(ty)).type_value };
+            },
+            else => {},
+        },
+        .float, .float_literal => switch (tag) {
+            .add, .sub, .mul, .div, .div_floor, .div_ceil, .div_trunc, .mod, .rem => return .{ .undef = .{ .ref = if (peer == .float) floatRef(s.values.items[peer.float].width) else .comptime_float_type } },
+            .div_exact => {},
+            else => return error.TypeMismatch,
+        },
+        else => return error.UnsupportedExpression,
+    }
+    return if (bin.lhs == .undef) s.arithmeticFailure(i, 0, error.Uninitialized) else s.arithmeticFailure(i, 1, error.Uninitialized);
+}
+
+fn arithmeticFailure(s: *Sema, i: Inst.Index, comptime side: u1, err: anyerror) anyerror {
+    const p = &s.file.program;
+    if (err != error.Uninitialized or s.failed_expr != null or s.diagnostic != null) return err;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    const operand = if (p.tree.builtinCallParams(&buf, node)) |args| args[side] else switch (p.tree.nodeTag(node)) {
+        .add, .sub, .mul, .div, .mod => p.tree.nodeData(node).node_and_node[side],
+        else => return err,
+    };
+    s.failed_expr = .{ .file = s.file, .node = operand };
+    return error.Uninitialized;
 }
 
 fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!?Local {
@@ -22133,6 +22205,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             .mask => |mask| .{ .bool_vector = mask },
             .lanes => |lanes| .{ .bool_lanes = lanes },
             .scalar => |edge| .{ .boolean = try s.edgeValue(edge) },
+            .undefined_bool => .{ .undef = .{ .ref = .bool_type } },
         },
         .reduce => return s.reduceVector(i, depth),
         .shuffle => return s.shuffleVector(i, depth),
@@ -52104,8 +52177,12 @@ fn conditionValue(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) !ir.Re
 // A parameter or alias can share a ZIR ref with many uses. Locate the
 // operand through the expression that required a bool, not its definition.
 fn conditionFailure(s: *Sema, owner: Inst.Index, ref: Inst.Ref, part: enum { first, last }, err: anyerror) anyerror {
-    if (s.diagnostic != null or (err != error.UnsupportedCondition and err != error.TypeMismatch)) return err;
-    const reason = s.scalarMismatch(.boolean, ref) orelse return err;
+    if (s.diagnostic != null) return err;
+    const reason: Reason = switch (err) {
+        error.Uninitialized => if (s.failed_expr == null) .{ .lowering = "use of undefined value here causes illegal behavior" } else return err,
+        error.UnsupportedCondition, error.TypeMismatch => s.scalarMismatch(.boolean, ref) orelse return err,
+        else => return err,
+    };
     const p = &s.file.program;
     const offset = switch (p.tag(owner)) {
         .ensure_result_used, .bool_not, .set_runtime_safety => p.data(owner).un_node.src_node,
@@ -52128,6 +52205,7 @@ fn conditionFailure(s: *Sema, owner: Inst.Index, ref: Inst.Ref, part: enum { fir
 // Seal the current block. The false edge follows the entire true subtree.
 fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     if (depth >= 64) return error.ExpressionTooDeep;
+    if (condition == .undef) return error.Uninitialized;
     if (condition == .bool_true or condition == .bool_false) return .{ .known = condition == .bool_true };
     if (try s.findLocal(condition)) |local| {
         if (local != .boolean) return error.UnsupportedCondition;
@@ -52272,11 +52350,12 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     };
     return switch (try s.lowerComparison(cmp, op, depth)) {
         .scalar => |edge| edge,
+        .undefined_bool => error.Uninitialized,
         .mask, .lanes => error.UnsupportedCondition,
     };
 }
 
-const Comparison = union(enum) { scalar: Edge, mask: ir.Ref, lanes: []const ir.Ref };
+const Comparison = union(enum) { scalar: Edge, undefined_bool, mask: ir.Ref, lanes: []const ir.Ref };
 
 fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local {
     // Delay only direct undefined reads. An expression using an undefined
@@ -52380,6 +52459,10 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     const p = &s.file.program;
     if (try s.platformCondition(cmp)) |yes| return .{ .scalar = .{ .known = yes } };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
+    if (bin.lhs == .undef or bin.rhs == .undef) {
+        _ = try s.undefinedValue(cmp.toRef(), depth);
+        return .undefined_bool;
+    }
     if ((op == .eq or op == .neq) and (bin.lhs == .null_value or bin.rhs == .null_value)) {
         const ref = if (bin.lhs == .null_value) bin.rhs else bin.lhs;
         if (try s.stringTable(ref, .decl_val)) |table| return .{ .scalar = .{ .known = (table.elements == null) == (op == .eq) } };
@@ -52414,8 +52497,16 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     if (left == .undef or right == .undef) {
         const target = if (left == .undef) left.undef else right.undef;
         const ty = if (target == .layout_int) target.layout_int else target.integer() catch return error.Uninitialized;
-        const n = s.comptimeInteger(if (left == .undef) right else left) catch return error.Uninitialized;
-        const result = n.compareDomain(if (left == .undef) op.reverse() else op, ty) orelse return error.Uninitialized;
+        if (left == .undef and right == .undef) {
+            const other = if (right.undef == .layout_int) right.undef.layout_int else try right.undef.integer();
+            _ = try ty.peer(other);
+            return .undefined_bool;
+        }
+        const n = s.comptimeInteger(if (left == .undef) right else left) catch |err| switch (err) {
+            error.RuntimeArgument => return .undefined_bool,
+            else => return error.Uninitialized,
+        };
+        const result = n.compareDomain(if (left == .undef) op.reverse() else op, ty) orelse return .undefined_bool;
         return .{ .scalar = .{ .known = result } };
     }
     if (left == .function and (op == .eq or op == .neq)) {
