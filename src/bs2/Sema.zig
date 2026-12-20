@@ -18015,7 +18015,10 @@ const NamedParams = struct {
         const scope = params.enclosing orelse return null;
         const f = scope.factory orelse return null;
         const slot = Program.generic.captureSlot(params.file.program.zir, i) orelse return null;
-        if (f.pointee != null) return try params.factoryOptionalPointer(f);
+        if (f.pointee != null) {
+            const result = try params.factoryOptionalPointer(f);
+            return result;
+        }
         const arg = f.capture(&params.file.program, slot) catch return null;
         return opaqueOptionalPointer(arg);
     }
@@ -20432,7 +20435,8 @@ pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scal
 fn pointerAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
     if (!ty.passing.isSlice() and !ty.passing.isMany()) return null;
-    return try pointer.Info.fromPassing(try Program.intType(ty.elem), ty.passing, null);
+    const info = try pointer.Info.fromPassing(try Program.intType(ty.elem), ty.passing, null);
+    return info;
 }
 
 fn namedType(s: *Sema, owner: *const Files.File, target: Inst.Ref, call: ?*std.ArrayList(Files.Namespace)) !NamedType {
@@ -28683,7 +28687,10 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         try s.reads.append(s.arena, .declSource(p, found.file));
         s.caller.enclosing = null;
     } else try s.visit(&.{});
-    if (tuple) return try s.infer(ref, depth + 1, null);
+    if (tuple) {
+        const result = try s.infer(ref, depth + 1, null);
+        return result;
+    }
     if (concat) {
         const result = try s.arrayCat(root, depth + 1);
         return result;
@@ -33158,7 +33165,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
         const ptr = try s.indexPtr(seq.ptr, index, elem.layout().size);
         if (use == .borrow) {
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-            const ns = Files.Namespace.init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, try fileContainerName(file, tagged.inst));
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, try fileContainerName(file, tagged.inst));
             return .{ .field = .{ .ptr = ptr, .elem = try params.incompleteType(ns), .writable = writableElement(seq, target.lhs), .local = seq.local_storage } };
         }
         var slot = try s.taggedSlot(try s.namedUnion(file, elem.union_storage.inst), .{ .ptr = ptr, .ty = tagged, .borrows_local = seq.local_storage });
@@ -63727,7 +63734,8 @@ fn unionShapeOf(s: *Sema, local: Local) !?*const UnionType {
     if (local != .tagged_field) return UnionType.of(local);
     const ty = local.tagged_field.ty;
     if (ty.captured or ty.factory != null) return null;
-    return try s.namedUnion(s.files.by_path.get(ty.file).?, ty.inst);
+    const result = try s.namedUnion(s.files.by_path.get(ty.file).?, ty.inst);
+    return result;
 }
 
 fn localShape(s: *Sema, local: Local) !?Local {
@@ -69798,7 +69806,8 @@ fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.
     };
     if (value != .factory) return error.ExpectedNamespace;
     var origin: Files.Origin = .empty;
-    return try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
+    const member = try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
+    return member;
 }
 
 fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {
