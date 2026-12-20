@@ -299,12 +299,13 @@ test "a factory method returns a generated iterator projected from a specialized
         \\fn Storage(comptime K: type, comptime V: type) type {
         \\    return struct {
         \\        n: u8,
+        \\        const Meta = packed struct { tag: u7, used: bool };
         \\        const Keys = Iterator(K);
         \\        const Values = Iterator(V);
         \\        fn Iterator(comptime T: type) type {
-        \\            return struct { width: u8, first: T };
+        \\            return struct { metadata: [*]const Meta, width: u8, first: T };
         \\        }
-        \\        fn keys(self: @This()) Keys { return .{ .width = @sizeOf(K), .first = self.n }; }
+        \\        fn keys(self: @This()) Keys { return .{ .metadata = undefined, .width = @sizeOf(K), .first = self.n }; }
         \\    };
         \\}
         \\fn Table(comptime T: type) type {

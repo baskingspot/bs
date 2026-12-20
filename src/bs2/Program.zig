@@ -2370,6 +2370,8 @@ pub const Record = struct {
                 a.record_slice.alignment == b.record_slice.alignment and a.record_slice.optional_element == b.record_slice.optional_element and
                 sameTarget(a.record_slice.target, b.record_slice.target);
             if (a == .record_many) return b == .record_many and a.record_many.passing == b.record_many.passing and sameTarget(a.record_many.target, b.record_many.target);
+            if (a == .many) return b == .many and a.many.passing == b.many.passing and a.many.is_volatile == b.many.is_volatile and
+                a.many.alignment == b.many.alignment and a.many.sentinel() == b.many.sentinel() and a.many.elem.same(b.many.elem);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.alignment == b.slice.alignment and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
                 if (b != .error_union) return false;
