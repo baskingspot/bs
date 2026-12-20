@@ -60248,6 +60248,19 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) == .ref_deref) {
         const value = try s.derefBase(i, 0) orelse return null;
+        if (use == .init_record and value == .cast_record) {
+            const view = value.cast_record;
+            if (!view.writable) return error.TypeMismatch;
+            // Byte storage cannot track the lifetime of a pointer stored through the view.
+            if (view.child != .record or !view.child.record.scalarFields()) return error.UnsupportedBody;
+            return .{ .record = .{
+                .ty = view.child.record,
+                .ptr = view.ptr,
+                .borrow = .writable,
+                .field_alignment = view.alignment,
+                .local_projection = view.local,
+            } };
+        }
         if (use == .init_record and value == .record_reader) {
             const capture = value.record_reader;
             if (!capture.writable) return error.TypeMismatch;

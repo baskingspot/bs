@@ -16735,6 +16735,41 @@ test "an aligned pointer and its numeric offset must come from the same borrowed
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const origin = page; const index = (&tmp).n;" ++ tail, "start"));
 }
 
+test "whole record assignment through a cast writes the original bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Header = extern struct { len: u32, code: u32 };
+        \\const Other = extern struct { code: u32, len: u32 };
+        \\export fn start() u32 {
+        \\    var bytes: [12]u8 align(4) = @splat(3);
+        \\    const h: *align(4)
+    ;
+    const tail =
+        \\ = @ptrCast(&bytes);
+        \\    h.* = .{ .code = 19, .len = 513 };
+        \\    return bytes[1] + h.code + bytes[8];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Header" ++ tail, "start", 24);
+    try tests.checkSource(&s, head ++ " Other" ++ tail, "start", 22);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " const Header" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Item = extern struct { n: u32 };
+        \\const Link = extern struct { p: ?*const Item };
+        \\fn escape(bytes: *align(8) [8]u8) void {
+        \\    var item = Item{ .n = 7 };
+        \\    const link: *Link = @ptrCast(bytes);
+        \\    link.* = .{ .p = &item };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [8]u8 align(8) = undefined;
+        \\    escape(&bytes);
+        \\    return bytes[0];
+        \\}
+    , "start"));
+}
+
 test "aligned byte addresses borrow records without changing mutability or lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
