@@ -366,8 +366,11 @@ const Address = struct {
     via: Offset = .direct,
     offset: Offset = .zero,
     first: Offset = .direct,
+    // A callback receiver may be the argument, its field, or a field of
+    // that field. Keep the required room on the corresponding object.
     prefix: u16 = 0,
     child_prefix: u16 = 0,
+    grandchild_prefix: u16 = 0,
     // On a local, the projected field. On an input, the field required
     // by recovery at prefix. Zero loses the distinction conservatively.
     field_key: u8 = 0,
@@ -387,19 +390,19 @@ const Address = struct {
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
-        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.field_key == q.field_key and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and p.field_key == q.field_key and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
     // requirement through forwarded arguments until the owner is known.
     fn requirePrefix(p: Address, bytes: u16, field_key: u8) ?Address {
-        if (bytes == 0 or p.first != .direct or @backingInt(p.offset) >= 0x10000) return p;
+        if (bytes == 0 or @backingInt(p.offset) >= 0x10000 or p.via == .deep or p.via == .deeper) return p;
         if (p.base >= local and p.offset.residue() < bytes) return null;
         if (p.base >= local and p.offset.residue() == bytes and field_key != 0 and p.field_key != 0 and p.field_key != field_key) return null;
         var value = p;
         if (p.base < outside and p.offset == .zero) {
             if (p.via == .direct and bytes >= p.prefix) value.field_key = field_key;
-            const prefix = if (p.via == .direct) &value.prefix else &value.child_prefix;
+            const prefix = if (p.via == .direct) &value.prefix else if (p.first == .direct) &value.child_prefix else &value.grandchild_prefix;
             prefix.* = @max(prefix.*, bytes);
         }
         return value;
@@ -724,6 +727,7 @@ const Scan = struct {
                 .prefix = p.prefix,
                 .field_key = p.field_key,
                 .child_prefix = p.child_prefix,
+                .grandchild_prefix = p.grandchild_prefix,
                 .numeric_field = numeric_field,
             });
             return;
@@ -842,6 +846,11 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.from.grandchild_prefix > from.grandchild_prefix or old.to.grandchild_prefix > to.grandchild_prefix) {
+                old.from.grandchild_prefix = @min(old.from.grandchild_prefix, from.grandchild_prefix);
+                old.to.grandchild_prefix = @min(old.to.grandchild_prefix, to.grandchild_prefix);
+                s.changed = true;
+            }
             if (old.from.field_key != 0 and old.from.field_key != from.field_key) {
                 old.from.field_key = 0;
                 s.changed = true;
@@ -920,18 +929,19 @@ const Scan = struct {
             if (p.first != .direct) {
                 s.intermediate.clearRetainingCapacity();
                 try s.read(&s.intermediate, actual.shift(p.first), false);
-                switch (p.via) {
-                    .deep => for (s.intermediate.items) |child| try s.descendants(into, child, p.numeric_field),
-                    .deeper => {
-                        s.children.clearRetainingCapacity();
-                        for (s.intermediate.items) |child| try s.read(&s.children, child.shift(.any), false);
-                        for (s.children.items) |child| try s.descendants(into, child, p.numeric_field);
-                    },
-                    else => for (s.intermediate.items) |child| {
-                        const receiver = child.requirePrefix(p.child_prefix, 0) orelse continue;
-                        try s.read(into, receiver.shift(p.via), p.numeric_field);
-                    },
+                if (p.via == .deeper) s.children.clearRetainingCapacity();
+                for (s.intermediate.items) |child| {
+                    const receiver = child.requirePrefix(p.child_prefix, 0) orelse continue;
+                    switch (p.via) {
+                        .deep => try s.descendants(into, receiver, p.numeric_field),
+                        .deeper => try s.read(&s.children, receiver.shift(.any), false),
+                        else => try s.read(into, receiver.shift(p.via), p.numeric_field),
+                    }
                 }
+                if (p.via == .deeper) for (s.children.items) |child| {
+                    const receiver = child.requirePrefix(p.grandchild_prefix, 0) orelse continue;
+                    try s.descendants(into, receiver, p.numeric_field);
+                };
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
             } else try s.read(into, actual.shift(p.via), p.numeric_field);

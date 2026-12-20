@@ -106,6 +106,11 @@ test "only parent recovery requires a matching field and room before a callback 
         };
         const root = try analyze(a, &values, &.{4}, 7);
         const wrapper = try analyze(a, &values, &.{5}, 7);
+        const outer = try analyze(a, &(values[0..7].* ++ [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 5 } } },
+            values[7],
+        }), &.{7}, 9);
         for ([_]bool{ false, true }) |parent| {
             const leaf = try analyze(a, &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
@@ -123,6 +128,8 @@ test "only parent recovery requires a matching field and room before a callback 
             }, &.{1}, 2);
             const nested = try Frame.solve(a, testing.allocator, &.{ .init(wrapper, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(leaf, &.{}) });
             try testing.expectEqual(parent and prefix < 16, nested[0].closed());
+            const twice = try Frame.solve(a, testing.allocator, &.{ .init(outer, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(forward, &.{&.{3}}), .init(leaf, &.{}) });
+            try testing.expectEqual(parent and prefix < 16, twice[0].closed());
         }
     }
 }
