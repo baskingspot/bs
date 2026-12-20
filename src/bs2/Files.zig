@@ -913,13 +913,19 @@ pub fn factoryAliasTarget(files: *Files, scratch: Allocator, caller: *const File
     checkAlias(p, body[0 .. body.len - 1], ref) catch return null;
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, ref, null, &fields) catch return null;
+    return files.factoryAtPath(scratch, caller, path, reached);
+}
+
+pub fn factoryAtPath(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, reached: *std.ArrayList(Namespace)) !?FactoryAliasTarget {
     var origin: Origin = .empty;
     const target = files.bind(.scalar, scratch, caller, path, reached, &origin) catch |err| switch (err) {
         error.MissingFile, error.OutOfMemory => return err,
         error.ExpectedNamespace => return .{ .bound = try files.factoryMember(scratch, caller, path, reached) orelse return null },
         else => return null,
     };
-    if (target.index == null or target.field != null or target.receiver != null) return null;
+    // Ordinary namespace members have no file index. Only a specialized
+    // owner needs captures that a file-level call cannot supply.
+    if (target.factory != null or target.field != null or target.receiver != null) return null;
     const decl = target.decl;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const selected = try files.selectedBody(scratch, &target.file.program, decl.value_body orelse return null, reached);

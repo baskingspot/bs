@@ -13048,6 +13048,7 @@ const LayoutQuery = struct {
                     return q.integerShape(e.tag.bits());
                 };
                 if (imported) |r| return q.recordLayout(r);
+                if (try q.sema.fileFactoryRecord(ref)) |record| return q.recordLayout(record);
                 if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
@@ -41262,9 +41263,16 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
 }
 
 fn fileFactoryRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
-    if (try s.caller.lookup(try s.file.program.declName(ref)) != .file) return null;
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const bound = try s.factoryAlias(s.file, ref, &reached) orelse return null;
+    const bound = if (s.file.program.tag(ref.toIndex().?) == .field_ptr_load) blk: {
+        const path = try s.importPath(ref) orelse return null;
+        const alias = try s.files.factoryAtPath(s.arena, s.file, path, &reached) orelse return null;
+        if (alias != .bound) return null;
+        break :blk alias.bound;
+    } else blk: {
+        if (try s.caller.lookup(try s.file.program.declName(ref)) != .file) return null;
+        break :blk try s.factoryAlias(s.file, ref, &reached) orelse return null;
+    };
     const scope = try s.boundFactoryScope(bound);
     const p = &bound.file.program;
     if (namespace.structIndex(&p.zir, scope.owner.toRef()) == null or p.zir.getStructDecl(scope.owner).layout != .auto) return null;

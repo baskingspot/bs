@@ -1722,6 +1722,24 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "type factory member layout follows namespace and argument edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { name: []const u8, width: u8 };
+        \\fn Label(comptime opts: Options) type {
+        \\    return struct { bytes: [opts.width]u8 };
+        \\}
+        \\const Small = struct { pub const A = Label(.{ .name = "a", .width = 3 }); };
+        \\const Large = struct { pub const A = Label(.{ .name = "b", .width =
+        \\
+    ;
+    const tail = ".A; export fn start() u8 { return @sizeOf(T) * 10 + @sizeOf(Large.A); }";
+    try tests.checkSource(&s, source ++ "5 }); }; const T = Small" ++ tail, "start", 35);
+    try tests.checkSource(&s, source ++ "5 }); }; const T = Large" ++ tail, "start", 55);
+    try tests.checkSource(&s, source ++ "7 }); }; const T = Large" ++ tail, "start", 77);
+}
+
 test "type factory captures a comptime record with a string slice across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
