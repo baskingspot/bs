@@ -149,6 +149,27 @@ test "a nested parameter copy preserves defaulted factory fields" {
     }, "start", 39);
 }
 
+test "anytype receives reflected optional record fields with their presence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Stamp = struct { ns: u8 };
+        \\const Pair = struct { a: ?Stamp, b: Stamp };
+        \\fn read(x: anytype) u8 {
+        \\    if (@typeInfo(@TypeOf(x)) == .optional) return if (x) |v| v.ns else 7;
+        \\    return x.ns;
+        \\}
+        \\fn inspect(x: Pair) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |name| n += read(@field(x, name));
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return inspect(.{ .a = .{ .ns = 19 }, .b = .{ .ns = 11 } }) + inspect(.{ .a = null, .b = .{ .ns = 5 } });
+        \\}
+    , "start", 42);
+}
+
 test "for break preserves both words of a wide element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
