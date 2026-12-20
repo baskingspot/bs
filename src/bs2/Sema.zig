@@ -8271,6 +8271,11 @@ const NominalType = struct {
     fn isOpaque(t: NominalType) bool {
         return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
     }
+
+    fn structDeclaration(t: NominalType) ?Program.StructFields.Declaration {
+        if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .struct_decl) return null;
+        return .{ .file = t.file, .inst = t.index };
+    }
 };
 
 fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
@@ -59400,11 +59405,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!std.mem.eql(u8, member, "defaultValue")) return error.MissingMember;
                 if (call.data.flags.args_len != 1) return error.ArgumentCount;
                 const arg = (try p.arguments(call.end, 1, buf))[0];
-                const ty = try s.boundType(arg);
                 if (obj == .record_attrs) {
-                    const result = try obj.record_attrs.defaultValue(s, ty);
+                    const result = try obj.record_attrs.defaultValue(s, try s.typeBinding(arg));
                     return result;
                 }
+                const ty = try s.boundType(arg);
                 if (obj == .reified_attrs and obj.reified_attrs.ty != .scalar) return error.TypeMismatch;
                 const field = if (obj == .reified_attrs) reifiedDefault(obj.reified_attrs) else obj.tuple_attrs;
                 if (!std.meta.eql(ty, field.ty)) return error.TypeMismatch;
@@ -59859,6 +59864,15 @@ const ArgumentBinding = struct {
                 }
             }
             const ty = try s.typeArgument(i, arg, returns_names, &named.inline_locals[index], depth);
+            // A reflected declaration has no symbol of its own. Reuse the
+            // destination's specialization only for that exact declaration.
+            if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and ty == .inline_struct and ty.inline_struct == .declared) {
+                const record = call_context.record orelse break :blk ty;
+                const t = ty.inline_struct.declared;
+                const ns = Files.Namespace.init(s.files.by_path.getIndex(t.file.path).?, t.inst, null);
+                if (!ns.identifies(s.files, record)) break :blk ty;
+                break :blk .{ .record_type = try s.recordTypeArgument(record) orelse break :blk ty };
+            }
             if (g.result == .slice and g.result.slice.parameter == index and ty == .inline_struct) {
                 // The slice ABI and its alignment expression need the same element layout.
                 const t = anonymousRecordDecl(ty.inline_struct) orelse break :blk ty;
@@ -64479,6 +64493,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
         const ty = binding.nominal_type;
         if (ty.pointer_mutable == null and ty.file.program.data(ty.index).extended.opcode == .enum_decl)
             return .{ .enum_type = try s.fileEnum(ty.file, ty.index, null) };
+        if (ty.structDeclaration()) |d| return .{ .struct_type = .{ .declared = d } };
         if (ty.file != s.file) return binding;
         if (ty.pointer_mutable != null and (isPacked(p, ty.index.toRef()) or p.data(ty.index).extended.opcode == .union_decl)) return binding;
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
@@ -64486,7 +64501,6 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
             .size = .one,
             .attrs = .{ .is_const = !mutable, .is_volatile = false, .allow_zero = false, .alignment = ty.alignment },
         } };
-        if (p.data(ty.index).extended.opcode == .struct_decl) return .{ .struct_type = .{ .declared = .{ .file = ty.file, .inst = ty.index } } };
     }
     if (binding == .info_type) return .{ .union_type = try s.infoUnion() };
     return binding;
@@ -64860,11 +64874,20 @@ const RecordAttributes = struct {
         };
     }
 
-    fn defaultValue(a: RecordAttributes, s: *Sema, ty: Program.TypeValue) !CallResult {
+    fn defaultValue(a: RecordAttributes, s: *Sema, binding: Local) !CallResult {
         const expected = try a.fieldType(s);
-        if (expected != .type_value or !std.meta.eql(expected.type_value, ty)) return error.TypeMismatch;
         const p = &a.owner.file.program;
         const body = a.field().default_body;
+        if (expected == .nominal_type and body == null) {
+            const t = expected.nominal_type;
+            if (!std.meta.eql(t, s.nominalIdentity(binding) orelse return error.TypeMismatch)) return error.TypeMismatch;
+            const d = t.structDeclaration() orelse return error.UnsupportedSignature;
+            var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
+            const record = try params.declaredRecord(d);
+            return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
+        }
+        if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
+        const ty = binding.type_value;
         if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
             .elem = .{ .scalar = ty.array.ty.elem },
             .len = ty.array.ty.len,

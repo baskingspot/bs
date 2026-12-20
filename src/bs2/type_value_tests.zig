@@ -1624,6 +1624,41 @@ test "record reflection preserves declared alignment independently of field poin
     try tests.checkSource(&s, "const R = struct { a: u8, b: u16 align(2) };\n" ++ probe, "start", 2);
 }
 
+test "reflected child records keep their declaring file and distinct defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Left = extern struct { n: u32 = 11 };
+        \\const Outer = extern struct { a: Left, b: Right };
+        \\export fn start() u8 {
+        \\    const s = @import("seed.zig").init(Outer);
+        \\    return @intCast(s.a.n * 2 + s.b.n);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "\nconst Right = extern struct { n: u32 = 19 };" },
+        .{ .path = "seed.zig", .bytes =
+        \\fn seed(comptime T: type) T { return .{}; }
+        \\pub fn init(comptime T: type) T {
+        \\    var value: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        \\        if (attr.defaultValue(F)) |v| {
+        \\            @field(value, name) = v;
+        \\        } else switch (@typeInfo(F)) {
+        \\            .@"struct" => { @field(value, name) = seed(F); },
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\    return value;
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[0].bytes = root ++ "\nconst Right = extern struct { n: u32 = 31 };";
+    try tests.checkFiles(&s, &files, "start", 53);
+}
+
 test "reflected defaults skip explicit fields and distinguish absent arrays from scalar defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
