@@ -5248,6 +5248,7 @@ pub const Argument = union(enum) {
         float: struct { width: ir.Width, refs: []const ir.Ref },
     },
     enum_arg: []const u8,
+    unnamed_enum: Int.Literal,
     null_enum,
     tuple: []const Field,
     literal: Int.Literal,
@@ -6362,7 +6363,7 @@ pub const Factory = struct {
             const arg = try f.capture(p, generic.captureSlot(p.zir, seq[0]) orelse return null);
             expr = switch (arg) {
                 .null_enum => branch.no,
-                .enum_arg => branch.yes,
+                .enum_arg, .unnamed_enum => branch.yes,
                 else => return null,
             };
             if (expr.len == 0 or try p.breakTarget(expr[expr.len - 1]) != block) return null;
@@ -6886,7 +6887,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         },
         .type_of => |i| switch (args[i]) {
             .record_pointer_type, .inferred_error_void, .explicit_error_void, .factory_type, .partial_vector => error.UnsupportedSignature,
-            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
@@ -7771,6 +7772,10 @@ pub const Signature = struct {
         if (arg == .union_arg) {
             if (param.optional or !param.is_comptime or param.ty != .ref) return error.UnsupportedSignature;
             if (!namedComptime(p, param) and !names.isThis(&p.zir, param.ty.ref)) return error.UnsupportedSignature;
+            return;
+        }
+        if (arg == .unnamed_enum) {
+            if (!namedComptime(p, param)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .enum_arg) {
@@ -8720,7 +8725,7 @@ pub const Signature = struct {
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 

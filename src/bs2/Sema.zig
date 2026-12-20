@@ -4227,10 +4227,9 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 break :blk .{ .union_type = try s.namedUnion(u.file, u.index) };
             },
             .literal => |n| .{ .integer = .{ .literal = n } },
-            .enum_arg => |name| try s.parameterEnum(binding.param, name),
+            .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(binding.param, binding.arg),
             .captured_enum => |t| try s.enumValue(s.caller.decl.src_node, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
             .union_arg => |u| try s.parameterUnion(binding.param, u, null),
-            .null_enum => try s.parameterEnum(binding.param, null),
             .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
@@ -7888,8 +7887,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
                 .wide => |lanes| .{ .wide_vector = lanes },
                 .array => |a| .{ .pair_array = a },
             },
-            .enum_arg => |name| try s.parameterEnum(params[index], name),
-            .null_enum => try s.parameterEnum(params[index], null),
+            .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(params[index], arg),
             .many_payload => |ptr| try s.manyPayload(params[index], ptr),
             .singleton => |kind| singletonValue(kind),
             .type_arg => |ty| .{ .type_value = ty },
@@ -18599,7 +18597,7 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
 
 fn checkFactoryCaptures(s: *Sema, file: *const Files.File, factory: Program.Factory) anyerror!void {
     for (factory.args, factory.params, 0..) |arg, param, pos| {
-        if (arg != .enum_arg and arg != .null_enum and arg != .function) continue;
+        if (arg != .enum_arg and arg != .unnamed_enum and arg != .null_enum and arg != .function) continue;
         const p = &file.program;
         if (arg == .function and p.tag(param) == .param_anytype_comptime) continue;
         const ref = try p.parameterType(param);
@@ -18615,6 +18613,7 @@ fn checkFactoryCaptures(s: *Sema, file: *const Files.File, factory: Program.Fact
         const ty = try s.namedType(file, if (p.tag(i) == .optional_type) p.data(i).un_node.operand else ref, null);
         if (ty != .enum_type) return error.TypeMismatch;
         if (arg == .enum_arg and !ty.enum_type.fields.contains(arg.enum_arg)) return error.MissingMember;
+        if (arg == .unnamed_enum and (!ty.enum_type.nonexhaustive or !ty.enum_type.tag.fits(arg.unnamed_enum))) return error.InvalidEnumTag;
     }
 }
 
@@ -18641,23 +18640,29 @@ pub fn aliasAlignment(s: *Sema, file: *const Files.File, f: *const Program.Facto
     return scope.resultAlignment(decl, index, &.{});
 }
 
-fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local {
+fn parameterEnum(s: *Sema, param: Inst.Index, arg: Program.Argument) anyerror!Local {
     const p = &s.file.program;
     const ref = try p.parameterType(param);
-    if (ref == .enum_literal_type) return .{ .enum_literal = name.? };
-    if (p.tag(ref.toIndex().?) == .optional_type) {
+    if (ref == .enum_literal_type) return .{ .enum_literal = arg.enum_arg };
+    if (p.pointerSizeType(ref)) return .{ .pointer_size = std.meta.stringToEnum(pointer.Size, arg.enum_arg) orelse return error.MissingMember };
+    const optional = p.tag(ref.toIndex().?) == .optional_type;
+    const e = if (optional) blk: {
         const named = try s.namedType(s.file, p.data(ref.toIndex().?).un_node.operand, null);
         if (named != .enum_type) return error.TypeMismatch;
-        return s.optionalEnum(param, named.enum_type, if (name) |member| .{ .enum_literal = member } else null);
-    }
-    if (p.pointerSizeType(ref)) return .{ .pointer_size = std.meta.stringToEnum(pointer.Size, name.?) orelse return error.MissingMember };
-    const e = if (p.tag(ref.toIndex().?) == .decl_val or p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
+        break :blk named.enum_type;
+    } else if (p.tag(ref.toIndex().?) == .decl_val or p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
         const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
         const named = try params.namedComptimeType(ref);
         if (named != .value or named.value != .enum_type) return error.TypeMismatch;
         break :blk named.value.enum_type;
     } else try s.fileEnum(s.file, ref.toIndex().?, null);
-    return s.enumValue(s.caller.decl.src_node, e, .{ .enum_literal = name.? });
+    if (arg == .null_enum) return s.optionalEnum(param, e, null);
+    const value: Local = if (arg == .unnamed_enum) blk: {
+        if (!e.nonexhaustive or !e.tag.fits(arg.unnamed_enum)) return error.InvalidEnumTag;
+        break :blk try s.enumConstantValue(e, arg.unnamed_enum);
+    } else .{ .enum_literal = arg.enum_arg };
+    if (optional) return s.optionalEnum(param, e, value);
+    return s.enumValue(s.caller.decl.src_node, e, value);
 }
 
 fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
@@ -20977,8 +20982,7 @@ const NamedParams = struct {
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             .many_payload => |ptr| try child.locals.put(s.arena, call.params[i].toRef(), try child.manyPayload(call.params[i], ptr)),
             .singleton => |kind| try child.locals.put(s.arena, call.params[i].toRef(), singletonValue(kind)),
-            .null_enum => try child.locals.put(s.arena, call.params[i].toRef(), try child.parameterEnum(call.params[i], null)),
-            .enum_arg => |name| try child.locals.put(s.arena, call.params[i].toRef(), try child.parameterEnum(call.params[i], name)),
+            .enum_arg, .unnamed_enum, .null_enum => try child.locals.put(s.arena, call.params[i].toRef(), try child.parameterEnum(call.params[i], arg)),
             else => {},
         };
         const previous = child.evaluation.depth;
@@ -47186,6 +47190,7 @@ fn langEnum(s: *Sema, comptime T: type, comptime name: []const u8, ref: Inst.Ref
     } else if (enumOfValue(value)) |ty| {
         if (!std.mem.eql(u8, ty.key.file.path, "std:lang.zig") or !std.mem.eql(u8, ty.name orelse "", name)) return error.TypeMismatch;
         const tag = try s.comptimeEnum(ref.toIndex().?, ty, value);
+        if (tag != .enum_arg) return error.MissingMember;
         return std.meta.stringToEnum(T, tag.enum_arg) orelse error.MissingMember;
     } else blk: {
         const found = switch (value) {
@@ -69198,10 +69203,14 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
     return .{ .union_arg = result };
 }
 
-// Forward by member name, like a literal, never by revision-local tag bits.
+// Named tags follow their member across edits. Only unnamed tags have
+// a backing integer as their identity.
 fn comptimeEnum(s: *Sema, call: Inst.Index, ty: *const Enum, value: Local) !Program.Argument {
     const n = s.knownEnumTag(try s.enumValue(call, ty, value)) orelse return error.RuntimeArgument;
-    const field = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return error.UnsupportedEnum;
+    const field = std.mem.findScalar(Literal, ty.fields.values(), n) orelse {
+        if (!ty.nonexhaustive or ty.large_values != null) return error.UnsupportedEnum;
+        return .{ .unnamed_enum = n };
+    };
     return .{ .enum_arg = ty.fields.keys()[field] };
 }
 
@@ -77504,7 +77513,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .factory_type, .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .vector => {},
@@ -85133,6 +85142,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             const c = s.caller.context(s.symbols) orelse return null;
             const arg = try c.factory.capture(p, slot);
             const key = local.enum_value.ty.key;
+            if (arg == .unnamed_enum) return null;
             const name = if (arg == .captured_enum) arg.captured_enum.member else arg.enum_arg;
             return p.selectCapturedEnum(s.arena, block, &key.file.program, key.index, name);
         };

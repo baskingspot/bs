@@ -2299,6 +2299,25 @@ test "@tagName selects a terminated slice by signed tag across edits and replay"
     }
 }
 
+test "unnamed enum tags specialize separately through optional comptime parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) {
+        \\    named = 2, _,
+        \\    fn make(n: u8) Kind { return @fromBackingInt(n); }
+        \\};
+        \\fn read(comptime k: Kind) u8 { return @backingInt(k); }
+        \\fn forward(comptime k: ?Kind) u8 {
+        \\    const tag = k orelse return 3;
+        \\    return read(tag);
+        \\}
+        \\export fn start() u8 {
+        \\    return forward(.make(11)) + forward(.make(26)) + forward(.named) + forward(null);
+        \\}
+    , "start", 42);
+}
+
 test "pointer alignment passes through an optional enum constructor to a comptime parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
