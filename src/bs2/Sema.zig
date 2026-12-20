@@ -54286,7 +54286,8 @@ fn recordLink(s: *Sema, dest: Local, field: @FieldType(Program.Record.FieldType,
         else => return null,
     }
     if (dest == .record) if (try s.factoryRecordLink(dest.record.ty, field)) |ty| {
-        return try s.optionalSingleValue(ty, rhs, 0);
+        const value = try s.optionalSingleValue(ty, rhs, 0);
+        return value;
     };
     const ns = if (dest == .incomplete_pointer)
         s.incomplete_types.get(dest.incomplete_pointer.identity.?).?
