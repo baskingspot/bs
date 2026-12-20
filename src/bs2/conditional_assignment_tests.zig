@@ -1604,6 +1604,29 @@ test "a labeled call argument reads its accumulator after the loop" {
     , "start", 7);
 }
 
+test "slice loop exits an enclosing labeled branch without running its tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(data: []const u8, enabled: bool) u8 {
+        \\    var n: u8 = 1;
+        \\    if (enabled) done: {
+        \\        n += 2;
+        \\        if (data.len > 1) {
+        \\            for (data[0 .. data.len - 1]) |v| {
+        \\                if (v != 0) { break :done; }
+        \\            }
+        \\            n += 5;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return 10 * count(&.{0, 1, 0}, true) + count(&.{0, 0, 1}, true) + count(&.{1, 0}, false);
+        \\}
+    , "start", 39);
+}
+
 test "a labeled block break rejoins the loop body before its step" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

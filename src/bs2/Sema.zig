@@ -52823,7 +52823,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const field = if (destination != null and destination.? == .field) destination.?.field else null;
     const outer_block = if (candidate) |v| v.outer else null;
     const slice_exit = if (destination != null and destination.? == .slice_exit) destination.?.slice_exit else null;
-    const outer_label = if (slice_exit) |dest| dest.owner else if (destination != null and destination.? == .void_label) destination.?.void_label else null;
+    const branch_label = if (destination == null and s.loop_continue == null) s.catch_label else null;
+    const outer_label = if (slice_exit) |dest| dest.owner else if (destination != null and destination.? == .void_label) destination.?.void_label else if (branch_label) |label| label.target else null;
     var value = if (outer_block == null) candidate else null;
     var buf: [2]Ast.Node.Index = undefined;
     const syntax = p.tree.fullFor(stmt);
@@ -52981,6 +52982,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             flow.form = .value;
             updates.fallback = if (always or candidate.?.allow_descriptor) null else try p.result(p.blockBody(target));
             if (updates.fallback == .null_value) value.?.allow_descriptor = true;
+        } else if (branch_label) |label| {
+            // Exhaustion runs the remaining statements, a labeled break skips
+            // them. Keep that distinction even for a bounded counter loop.
+            if (label.base != s.deferred.items.len or label.slice_exit != null) return error.UnsupportedBody;
+            flow.form = .statements;
         }
     }
     if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
@@ -53564,6 +53570,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         try s.repeatFromArm(parent, if (target == parent.targets.exit) .exit else .advance, result);
         try s.afterGuard(taken.runtime);
     }
+    if (writes.outer_break) if (branch_label) |label| {
+        const taken = try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = 0 }, byte), byte);
+        try label.exit(s, taken.runtime, null, label.trace);
+    };
     if (handler) |node| {
         s.loop_continue = enclosing;
         s.in_loop = outer_loop;
