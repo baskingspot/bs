@@ -53810,8 +53810,20 @@ pub fn loopReceiver(s: *Sema, inst: Inst.Index) void {
     }
 }
 
-pub fn loopOptionalLocal(s: *const Sema, ref: Inst.Ref) bool {
+pub fn loopMemoryLocal(s: *Sema, ref: Inst.Ref) !bool {
     const local = s.locals.get(ref) orelse return false;
+    if (local == .union_slot) return local.union_slot.writable and !local.union_slot.ty.pointer_payload;
+    if (local == .union_value) {
+        // A replacement on a back edge invalidates the known active field.
+        // Initialize storage before the header so it also covers zero trips.
+        var v = local.union_value;
+        if (s.in_loop or s.runtime_depth != 0 or v.comptime_depth != null or v.ty.pointer_payload) return false;
+        if (v.address == null) try v.borrow(s, true);
+        const slot = v.address orelse return false;
+        if (!slot.writable) return false;
+        s.locals.getPtr(ref).?.* = .{ .union_slot = slot };
+        return true;
+    }
     return local == .optional_record_storage and local.optional_record_storage.local_projection;
 }
 

@@ -4406,6 +4406,21 @@ test "switch on a dereferenced union uses the pointee's nominal tag" {
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "a tagged union can leave its empty state on a loop back edge" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const State = union(enum) { none, end: u32 };
+        \\fn read(n: u32) u32 {
+        \\    var state: State = .none;
+        \\    var i: u32 = 0;
+        \\    while (i < n) : (i += 1) { state = .{ .end = i }; }
+        \\    return switch (state) { .none => 99, .end => |v| v };
+        \\}
+        \\export fn start() u32 { return read(0) + read(4); }
+    , "start", 102);
+}
+
 test "tagged union replacement agrees through the pointer and caller but not a snapshot" {
     const head =
         \\const State = struct { n: u32 };

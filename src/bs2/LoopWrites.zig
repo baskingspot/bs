@@ -117,12 +117,12 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
 
 // Nested literals validate inside out. A return slot carries no state to
 // the next iteration; a borrowed field carries its state in memory.
-fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) bool {
+fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) !bool {
     const p = input.program;
     var ref = dest;
     while (ref.toIndex()) |i| {
         if (p.tag(i) == .ret_ptr) return true;
-        if (p.tag(i) == .alloc_mut) return input.snapshot == .none and bindings.loopOptionalLocal(ref);
+        if (p.tag(i) == .alloc_mut) return input.snapshot == .none and try bindings.loopMemoryLocal(ref);
         if (p.tag(i) == .field_ptr) return input.snapshot == .none and bindings.loopBorrowedField(ref);
         if (p.tag(i) != .struct_init_field_ptr) return false;
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -134,7 +134,7 @@ fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) bool {
 }
 
 // A nested loop contributes writes and returns, but consumes its own breaks.
-fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
+fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, depth: u32) anyerror!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = input.program;
     var has_break = updates.ends_break;
@@ -170,7 +170,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
-            if (memorySlot(input, dest, bindings)) continue;
+            if (try memorySlot(input, dest, bindings)) continue;
             const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
             // A debug binding distinguishes a fresh var from replacement of
             // an outer slot. Field expressions still contribute their writes.
