@@ -7815,7 +7815,7 @@ test "fallible forwarding cannot restore an erased slice sentinel" {
 }
 
 test "an expanded copy may read a temporary slice table but cannot publish its descriptors" {
-    const head =
+    const prefix =
         \\const Handle = struct { ptr: ?*anyopaque };
         \\var storage: [8]u8 = undefined;
         \\var saved: []const u8 = undefined;
@@ -7824,7 +7824,8 @@ test "an expanded copy may read a temporary slice table but cannot publish its d
         \\    return storage[0..n];
         \\}
         \\fn get(h: Handle, x: []const u8, y: []const u8) ![]const u8 {
-        \\    const result = try join(h, &.{ x, y });
+    ;
+    const body =
         \\    return result;
         \\}
         \\export fn start() u8 {
@@ -7836,12 +7837,19 @@ test "an expanded copy may read a temporary slice table but cannot publish its d
         \\    const dst = try alloc(h, src.len);
         \\    @memcpy(dst, src);
     ;
+    const head = prefix ++ "const result = try join(h, &.{ x, y });" ++ body;
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, head ++ "return dst; }", "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return @as([*]const u8, @ptrCast(paths.ptr))[0..16]; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @as([*]const u8, @ptrCast(paths[1..].ptr))[0..16]; return dst; }", "start"));
     try tests.checkSource(&s, head ++ "return src; }", "start", 42);
+
+    const local = prefix ++ "var buf = [_]u8{ 1, 43 }; const result = try join(h, &.{ x, buf[0..y.len] });" ++ body;
+    try tests.checkSource(&s, local ++ "return dst; }", "start", 43);
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return src; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "saved = src; return dst; }", "start"));
+    try tests.checkSource(&s, local ++ "return dst; }", "start", 43);
 }
 
 test "a fallible copy can return its allocation but not the local source on replay" {

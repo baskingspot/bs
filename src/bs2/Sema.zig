@@ -64786,12 +64786,17 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             .required = result_borrow.require_unused,
             .result = if (expanded == .emitted) expanded.emitted.value else null,
         };
-        // Only the fresh descriptor table is local, not its children. If its
-        // address never reaches a call or store, no callee can retain it.
+        // Reading a fresh table cannot publish its address. When a child
+        // also borrows storage, check the entire frame on every revision.
         if (sig.result == .error_slice and sig.count == 2 and sig.nested_slices.isSet(1) and sig.passing[1] == .slice and
-            frame.local.table and !frame.local.data and !frame.local.writable_table and
+            (frame.local.table or frame.local.data) and !frame.local.writable_table and
             frame.inputRecord(s) and s.values.items[frame.inputs[1]].kind == .alloc and proof.readsAddress(1))
-        {
+        table: {
+            if (frame.local.data) {
+                const arg = args.operand(i, 1, pending.skip).ref.toIndex() orelse break :table;
+                if (args.tuple != null or s.file.program.tag(arg) != .array_init_ref) break :table;
+                if (s.retention.check_frame == null) s.retention.check_frame = check.?;
+            }
             checked_storage = true;
             check = null;
             break :guarded;
