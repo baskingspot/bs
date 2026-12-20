@@ -82308,7 +82308,25 @@ const CallArguments = struct {
     fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion, tuple: bool) enum { none, bytes, frame, records } {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
-        if (proof.required.count() != 1) return .none;
+        if (proof.required.count() != 1) {
+            // A spread tuple can pair a copied context with pointers whose
+            // pointee layouts are unresolved. Each is a possible destination,
+            // so check the entire expanded frame, including incoming addresses.
+            if (!tuple or (result != .plain_void and result != .error_void)) return .none;
+            if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
+            if (a.records.items.len != a.layout.count) return .none;
+            var context = false;
+            for (a.records.items) |arg| {
+                const slot = arg.value_slot orelse return .none;
+                if (!arg.local or !proof.required.isSet(slot)) return .none;
+                const kind = s.values.items[a.inputs[slot]].kind;
+                if (arg.ty) |ty| {
+                    if (arg.writable or !ty.hasBorrow(.context) or kind != .alloc) return .none;
+                    context = true;
+                } else if (arg.address_slot != slot or kind != .load) return .none;
+            }
+            return if (context) .frame else .none;
+        }
         // A copied handle can receive local bytes even on a loop back edge.
         // Check the resolved frame when the result cannot carry a borrow out.
         if (a.lendsBytes(s, result)) return .frame;

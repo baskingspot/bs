@@ -360,6 +360,51 @@ test "an erased callback captures slice and enum parameter types across equal la
     try tests.checkSource(&s, bytes, "start", 99);
 }
 
+test "an erased tuple lends both a record pointer and a copied context to an inline callback" {
+    const head =
+        \\fn ArgsTuple(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\const Item = struct { n: usize, detail: @import("detail.zig").Detail = .{ .x = 1 } };
+        \\const Handle = struct { ctx: ?*anyopaque, step: u8 };
+        \\var saved: usize = 0;
+        \\inline fn add(item: *Item, h: Handle) !void {
+        \\    if (h.ctx != null) return error.Bad;
+        \\    item.n += h.step;
+    ;
+    const tail =
+        \\}
+        \\fn run(comptime f: anytype, args: ArgsTuple(@TypeOf(f))) error{Bad}!void {
+        \\    const Args = @TypeOf(args);
+        \\    const Handler = struct {
+        \\        fn invoke(src: *const anyopaque) error{Bad}!void {
+        \\            const in: *const Args = @ptrCast(@alignCast(src));
+        \\            return @call(.auto, f, in.*);
+        \\        }
+        \\    };
+        \\    return Handler.invoke(&args);
+        \\}
+        \\export fn start() usize {
+        \\    var item = Item{ .n = 39 };
+        \\    const h = Handle{ .ctx = null, .step = 3 };
+        \\    run(add, .{ &item, h }) catch return 1;
+        \\    return item.n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "detail.zig", .bytes = "pub const Detail = struct { x: u8 };" },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "saved = @intFromPtr(item);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+}
+
 test "a projected constant capture preserves the local layout through a reflected argument tuple" {
     var s = Session.init(gpa);
     defer s.deinit();
