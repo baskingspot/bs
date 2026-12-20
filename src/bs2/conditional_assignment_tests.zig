@@ -646,6 +646,29 @@ test "conditional union initializer resolves a namespace-qualified type" {
     , "start", 42);
 }
 
+test "conditional union initializer selects a declared constant or a tag in a switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { fast, slow };
+        \\const State = union(enum) {
+        \\    none, size: u64, count: usize,
+        \\    pub const initial: State = .{ .count = 7 };
+        \\};
+        \\fn run(mode: ?Mode, size: ?u64) u8 {
+        \\    const state: State = if (mode) |m| switch (m) {
+        \\        .fast => .initial,
+        \\        .slow => .none,
+        \\    } else if (size) |n| .{ .size = n } else .initial;
+        \\    return switch (state) { .none => 1, .size => |n| @intCast(n), .count => |n| @intCast(n) };
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.fast, 3) != 7 or run(.slow, null) != 1) return 0;
+        \\    return run(null, 5) * 10 + run(null, null);
+        \\}
+    , "start", 57);
+}
+
 test "nested conditional union initializer captures pointers or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

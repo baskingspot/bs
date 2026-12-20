@@ -6086,6 +6086,8 @@ test "optional error fields preserve null and names through anytype" {
         \\const Failure = error{ Busy, Closed };
         \\const Item = struct { problem: ?Failure };
         \\fn classify(value: anytype) u8 {
+        \\    const T = @TypeOf(value);
+        \\    switch (@typeInfo(T)) { .optional => {}, else => return 19, }
         \\    if (value) |err| return if (err == error.Busy) 3 else 8;
         \\    return 1;
         \\}

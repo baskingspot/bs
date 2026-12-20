@@ -1425,10 +1425,23 @@ const Reader = struct {
             break :blk r.zir.extraData(Inst.UnionInit, inst.data.pl_node.payload_index).data;
         } else null;
         var coercion: Inst.Ref = .none;
+        var record_type: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
             // `&.{}` carries the expected pointer type on the initializer itself.
             if (inst.tag == .struct_init_empty_ref_result) destination = inst.data.un_node.operand;
+            // For &.{ .field = ... } AstGen puts the child type on each field.
+            if (inst.tag == .struct_init_ref) {
+                const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
+                if (init.data.fields_len == 0) return error.UnsupportedExpression;
+                const field_type = r.zir.extraData(Inst.StructInit.Item, init.end).data.field_type;
+                const field = r.zir.instructions.get(@backingInt(field_type));
+                if (field.tag != .struct_init_field_type) return error.UnsupportedExpression;
+                record_type = r.zir.extraData(Inst.FieldType, field.data.pl_node.payload_index).data.container_type;
+                const child = r.zir.instructions.get(@backingInt(record_type.toIndex() orelse return error.UnsupportedExpression));
+                if (child.tag != .elem_type) return error.UnsupportedExpression;
+                destination = child.data.un_node.operand;
+            }
             if (inst.tag == .array_init_ref) {
                 const init = r.zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
                 array_type = @fromBackingInt(r.zir.extra[init.end]);
@@ -1603,13 +1616,21 @@ const Reader = struct {
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
             .validate_array_init_ref_ty => if (i.toRef() != array_type) return error.UnsupportedExpression,
-            .struct_init_empty_ref_result => if (source != i.toRef()) return error.UnsupportedExpression,
+            .elem_type => if (i.toRef() != record_type) return error.UnsupportedExpression,
+            .struct_init_ref, .struct_init_empty_ref_result => if (source != i.toRef()) return error.UnsupportedExpression,
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
             .slice_start, .slice_end, .slice_length => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
-            .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (r.mode != .return_expression) {
+            .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (record_type != .none) {
+                const inst = r.zir.instructions.get(@backingInt(i));
+                const ty = if (inst.tag == .struct_init_field_type)
+                    r.zir.extraData(Inst.FieldType, inst.data.pl_node.payload_index).data.container_type
+                else
+                    inst.data.un_node.operand;
+                if (ty != record_type) return error.UnsupportedExpression;
+            } else if (r.mode != .return_expression) {
                 const init = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
             },

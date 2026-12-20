@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union switch selects a static record pointer for a returned field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = union(enum) { idle, count: u8, done };
+        \\const Table = struct { n: u8 };
+        \\const Item = struct { table: *const Table };
+        \\fn make(flag: bool) Item {
+        \\    const state: State = if (flag) .{ .count = 12 } else .idle;
+        \\    return .{ .table = switch (state) {
+        \\        .idle => &.{ .n = 9 },
+        \\        .count => &.{ .n = 4 },
+        \\        .done => unreachable,
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(false);
+        \\    const b = make(true);
+        \\    return a.table.n * 10 + b.table.n;
+        \\}
+    , "start", 94);
+}
+
 test "a discarded catch switch can break from a guarded value block" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
