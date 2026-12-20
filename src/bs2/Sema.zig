@@ -70734,12 +70734,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 if (try s.lowerTry(node, i, result, .payload)) return;
             } else if ((result == .slice or result == .optional_slice) and error_flow.isCall(p.tag(i)) and !s.comptime_argument) {
-                // A noreturn call has no slice descriptor. Expansion closes
-                // the block itself; an emitted call still needs a terminator.
-                const returned = try s.callResult(i, depth, .{});
-                if (returned == .terminated) return;
-                if (returned == .emitted and returned.emitted.ty == .never) return s.endTrap();
-                try s.bindConst(ref, try s.callLocal(i, .{}, returned));
+                if (try s.bindCallOrExit(i, try s.callResult(i, depth, .{}))) return;
             } else if (result.hasErrorPayload() and (error_flow.isCall(p.tag(i)) or p.tag(i) == .block_comptime)) {
                 const returned = if (p.tag(i) == .block_comptime) try s.comptimeResult(i) else try s.callResult(i, depth, .{
                     .payload = s.return_ptr,
@@ -76421,6 +76416,17 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     var local = context;
     local.local_result = true;
     return s.callLocal(i, context, try s.callResult(i, depth, local));
+}
+
+// Expansion closes a noreturn block itself; an emitted call still needs a terminator.
+fn bindCallOrExit(s: *Sema, i: Inst.Index, result: CallResult) !bool {
+    if (result == .terminated) return true;
+    if (result == .emitted and result.emitted.ty == .never) {
+        try s.endTrap();
+        return true;
+    }
+    try s.bindConst(i.toRef(), try s.callLocal(i, .{}, result));
+    return false;
 }
 
 fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) !Local {
@@ -100055,6 +100061,13 @@ const ValueArm = struct {
         try s.beginElse(split);
         try arm.bind(s);
     }
+
+    fn fallbackCall(arm: ValueArm, p: *const Program, peer: ValueArm) ?Inst.Index {
+        const payload = peer.ref.toIndex() orelse return null;
+        if (p.tag(payload) != .optional_payload_unsafe) return null;
+        const call = arm.ref.toIndex() orelse return null;
+        return if (error_flow.isCall(p.tag(call))) call else null;
+    }
 };
 
 fn nullPeer(s: *Sema, value: Local) !Local {
@@ -100501,9 +100514,7 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         } else false);
     // A fallback call can itself return an optional. Let its result drive
     // peer coercion without moving the call off the null edge.
-    const fallback_call = first_arm.ref.toIndex() != null and p.tag(first_arm.ref.toIndex().?) == .optional_payload_unsafe and
-        second.ref.toIndex() != null and error_flow.isCall(p.tag(second.ref.toIndex().?));
-    if (fallback_call or first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
+    if (second.fallbackCall(p, first_arm) != null or first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
         (s.optionalPeer(second.ref) and !s.optionalPeer(first_arm.ref)) or (s.bareErrorPeer(second.ref) and !s.bareErrorPeer(first_arm.ref)))
     {
         s.invertBranch(split);
@@ -100519,6 +100530,15 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
     const taken = if (attempt) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (attempt) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
     try first_arm.bind(s);
+    // Numeric peer ordering may already have put the null edge first.
+    if (first_arm.fallbackCall(p, second)) |call| if (!s.comptime_argument and try s.findLocal(first_arm.ref) == null) {
+        const result = try s.callResult(call, depth + 1, .{ .local_result = true });
+        if (try s.bindCallOrExit(call, result)) {
+            if (scoped) s.variables = incoming;
+            try second.beginElse(s, split);
+            return s.conditionalOperand(second.ref, depth + 1, arg_type, slice);
+        }
+    };
     var first = try s.conditionalOperand(first_arm.ref, depth + 1, arg_type, slice);
     if (first_arm.success != null and p.tag(i) == .block) {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);

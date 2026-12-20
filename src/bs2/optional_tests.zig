@@ -7755,6 +7755,23 @@ test "optional integer parameters preserve the payload at runtime and comptime" 
     return error.MissingFunction;
 }
 
+test "orelse only continues with the payload when the fallback call never returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "", "inline " }) |modifier| {
+        const source = modifier ++
+            \\fn stop() noreturn { unreachable; }
+            \\fn read(value: ?usize) usize {
+            \\    const n = value orelse stop();
+            \\    return n + 1;
+            \\}
+            \\export fn start() usize { return read(
+        ;
+        try tests.checkSource(&s, source ++ "41); }", "start", 42);
+        try tests.checkSource(&s, source ++ "null); }", "start", error.ReachedUnreachable);
+    }
+}
+
 test "orelse evaluates its input once and calls the fallback only for null" {
     var s = Session.init(gpa);
     defer s.deinit();
