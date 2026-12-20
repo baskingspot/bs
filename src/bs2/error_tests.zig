@@ -1005,6 +1005,53 @@ test "an immediate tuple lends a fallible record pointer to its consumer" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
 }
 
+test "an immediate tuple lends a captured record with many and optional pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { n: u8 };
+        \\const View = struct { data: [*]u8, next: ?*Node };
+        \\fn get(p: [*]u8, ok: bool) error{Empty}!View {
+        \\    if (!ok) return error.Empty;
+        \\    return .{ .data = p, .next = null };
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| return read(.{v}) else |err| return if (err == error.Empty) 2 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [2]u8{ 1, 40 };
+        \\    return check(get(&bytes, true)) + check(get(&bytes, false));
+        \\}
+        \\fn read(args: anytype) u8 {
+    ;
+    try tests.checkSource(&s, head ++ "return args[0].data[1]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].data); return 40; } var saved: usize = 0;", "start"));
+}
+
+test "forwarding a fallible record distinguishes a local descriptor from its backing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct { data: [*]u8 };
+        \\const Result = struct { data: [*]u8, link: ?*Reader };
+        \\fn read(r: anytype) error{Empty}!Result {
+        \\    return .{ .data = r.data, .link = null };
+        \\}
+        \\fn parse(p: [*]u8) error{Empty}!Result {
+    ;
+    const tail =
+        \\    return read(&r);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [2]u8{ 1, 42 };
+        \\    const v = parse(&bytes) catch return 0;
+        \\    return v.data[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "var r: Reader = .{ .data = p };" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var bytes = [2]u8{ p[0], 42 }; var r: Reader = .{ .data = &bytes };" ++ tail, "start"));
+}
+
 test "an immediate tuple accepts a record of read-only byte variants" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -5670,6 +5670,25 @@ test "forward a reflected pointer child to a generic namespace query" {
     try tests.checkSource(&session, prefix ++ "return if (child([]S)) 42 else 7; }", "start", 42);
 }
 
+test "factory record arguments retain fields and callable declarations" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { value: T, pub fn get() T { return 42; } };
+        \\}
+        \\inline fn check(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @hasField(T, "value") and @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\fn read(comptime T: type) u8 {
+        \\    if (!check(T, "get") or check(T, "value")) return 0;
+        \\    return T.get();
+        \\}
+        \\export fn start() u8 { return read(Box(u8)); }
+    , "start", 42);
+}
+
 test "generic union arguments retain declarations and fields" {
     var session = Session.init(gpa);
     defer session.deinit();

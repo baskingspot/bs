@@ -10742,7 +10742,12 @@ const LayoutQuery = struct {
             }
             // A specialized record can come from another factory. Resolve the
             // field's capture there, before its storage erases the source type.
-            if (query.kind == .field_type) if (s.generatedType(local)) |owner| {
+            if (s.generatedType(local)) |owner| {
+                if (query.kind != .field_type) {
+                    const result = try s.declaredMember(.direct(owner.file, owner.factory.owner.toRef()), query, walk, params, depth);
+                    try s.visit(walk.reached.items);
+                    return result;
+                }
                 const program = &owner.file.program;
                 if (program.data(owner.factory.owner).extended.opcode != .struct_decl) return error.TypeMismatch;
                 const decl: Program.StructFields.Declaration = .{ .file = owner.file, .inst = owner.factory.owner };
@@ -10754,7 +10759,7 @@ const LayoutQuery = struct {
                     return .{ .nominal = s.nominalIdentity(field_type) orelse return error.UnsupportedCapture };
                 }
                 return error.MissingMember;
-            };
+            }
             if (local == .union_type and local.union_type.bare) {
                 const u = local.union_type;
                 if (query.kind == .declaration) return .{ .present = false };
@@ -70071,8 +70076,12 @@ fn lendCallResult(s: *Sema, ptr: ir.Ref) !bool {
 fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
-        .single, .descriptor_ptr => if (!direct) return false,
-        .record_pointer => |ptr| if (!direct or ptr.array_scalar == null or ptr.writable) return false,
+        .single, .many, .descriptor_ptr => if (!direct) return false,
+        .record_pointer => |ptr| {
+            if (!direct) return false;
+            if (ptr.optional and ptr.array_len == null) continue;
+            if (ptr.array_scalar == null or ptr.writable) return false;
+        },
         .slice => |view| if (view.elem != .scalar) return false,
         .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
         .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,
@@ -75008,10 +75017,9 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (obj == .record_type or obj == .type_address) {
                 const ty = if (obj == .record_type) obj.record_type else obj.type_address;
                 const record = ty.record;
-                if (record.fileOwned()) {
-                    scope = .{ .file_record = try s.observeRecord(record) };
+                if (record.fileOwned() or record.factory != null) {
+                    scope = try s.constantMethodScope(record);
                 } else {
-                    if (record.factory != null) return error.UnsupportedSignature;
                     const file = s.files.by_path.get(record.file).?;
                     const e = try s.symbols.create(Program.Enclosing);
                     e.* = .{
@@ -83014,6 +83022,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const decl = owner.zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         try owner.checkDecl(decl);
+        if (namespace.method(&owner.zir, index) != null) {
+            const method = try s.bindMethod(file, scope, index);
+            return .{ .function = .{ .returned = try s.fileCallback(method) } };
+        }
         if (f.members.get(name)) |record| if (record.factory) |child| {
             if (child.parent == null) return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
         };
