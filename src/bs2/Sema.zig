@@ -28368,6 +28368,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     if (ptr.captured) |c| return c.address(s, ptr, name);
                     if (try s.pointedUnion(ptr)) |slot| return slot.field(s, name, ref);
                     const f = try s.pointerField(ptr.identity, name);
+                    if (try f.arrayAddress(s, ptr, ref)) |array| return arrayAddress(array.sequence);
                     if (f.value == .packed_record) return f.packedAddress(s, ptr);
                     if (f.enumeration) |e| {
                         if (f.field.underaligned or ptr.alignment != null) return error.TypeMismatch;

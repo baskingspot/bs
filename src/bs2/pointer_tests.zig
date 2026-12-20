@@ -254,6 +254,29 @@ test "recursive record literals relocate each immutable link" {
     try tests.checkSource(&s, head ++ "7" ++ tail, "start", 47);
 }
 
+test "a recursive pointer lends its enum array address to ptrCast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Token = struct { pub const Tag = enum(u8) { first, last = 42 }; };
+        \\const Node = struct { next: ?*Node, tags: [2]Token.Tag };
+        \\fn read(p: *
+    ;
+    const tail =
+        \\Node) u8 {
+        \\    const bytes: [*]u8 = @ptrCast(&p.tags);
+        \\    return bytes[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var n: Node = undefined;
+        \\    n.tags[1] = .last;
+        \\    return read(&n);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "a computed array field on a recursive pointer lends its records to a writable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
