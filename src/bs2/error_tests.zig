@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "break from a labeled error union success arm falls through to the loop tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(b: u8) error{Bad}!u3 { return if (b == 0) error.Bad else 2; }
+        \\fn count(val: []const u8) usize {
+        \\    var i: usize = 0;
+        \\    var n: usize = 0;
+        \\    while (i < val.len) {
+        \\        if (width(val[i])) |len| good: {
+        \\            if (val[i..].len < len) break :good;
+        \\            i += len;
+        \\            continue;
+        \\        } else |_| {}
+        \\        n += 1;
+        \\        i += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize { return count(&.{ 1, 1, 0, 1 }); }
+    , "start", 2);
+}
+
 test "conditional return with an empty success block preserves deferred cleanup" {
     var s = Session.init(gpa);
     defer s.deinit();

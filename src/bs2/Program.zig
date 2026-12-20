@@ -8376,8 +8376,16 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .pointer and !ptr.many)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
-                if (arg_type.type_arg == .array and !ptr.many and !param.optional and arg_type.type_arg.array.sentinel == null)
-                    return sig.setElement(index, arg_type.type_arg.array.asRow());
+                if (arg_type.type_arg == .array and !ptr.many and !param.optional) {
+                    const array = arg_type.type_arg.array;
+                    sig.arrayParameter(index, array.ty, if (ptr.writable) .writable else .read_only);
+                    if (array.sentinel) |sentinel| {
+                        const shape: NestedArray = .{ .len = array.ty.len, .elem = .{ .scalar = array.ty.elem }, .sentinel = sentinel };
+                        sig.nested_arrays.set(index);
+                        sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                    }
+                    return;
+                }
                 if (!ptr.many and !param.optional and arg_type.type_arg.extendedFloat()) {
                     sig.extended[index] = arg_type.type_arg.ref;
                     return;

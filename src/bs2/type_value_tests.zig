@@ -4391,6 +4391,18 @@ test "metadata methods load the selected scalar sentinel and track the receiver 
     try tests.checkFiles(&s, &files, "start", 30);
 }
 
+test "pointer metadata method returns null for a pointer to a sentinel array" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = reflectionFiles(
+        \\export fn start() u8 {
+        \\    const ptr = @typeInfo(*const [3:9]u8).pointer;
+        \\    return @intFromBool(ptr.sentinel() == null);
+        \\}
+    );
+    try tests.checkFiles(&session, &files, "start", 1);
+}
+
 test "pointer metadata methods follow edits to the selected return" {
     var session = Session.init(gpa);
     defer session.deinit();

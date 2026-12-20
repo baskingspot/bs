@@ -8,6 +8,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic array helper forwards a sentinel array without iterating its sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(comptime A: type, array: *const A) usize {
+        \\    var total: usize = array.len;
+        \\    for (array) |elem| total += elem;
+        \\    return total + array[array.len];
+        \\}
+        \\fn pass(val: anytype) usize { return sum(@TypeOf(val), &val); }
+        \\export fn start() usize { return pass([3:9]u8{ 2, 5, 8 }); }
+    , "start", 27);
+}
+
 test "generic pointer parameters preserve nonbuiltin integer widths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

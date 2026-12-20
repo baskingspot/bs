@@ -8379,6 +8379,7 @@ const BreakScope = struct {
     continue_block: ?Inst.Index = null,
     statements: []const Ast.Node.Index = &.{},
     ends_break: bool = false,
+    ends_continue: bool = false,
     assignment: bool = false,
 };
 
@@ -9583,7 +9584,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         if (unroll) return error.UnsupportedCondition;
                         // A guard inside a void label leaves the surrounding
                         // value block live, just like an `orelse break`.
-                        if (s.value_block != null) if (s.catch_label) |inner| {
+                        if (s.value_block != null or scope.ends_continue) if (s.catch_label) |inner| {
                             if (target != inner.target or s.runtime_depth != inner.depth + inner.pending.items.len) return unsupported;
                             try inner.exit(s, edge.runtime, guard.yes, null);
                             continue;
@@ -64848,7 +64849,9 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
     // Fallthrough and an explicit final break to this label share a void
     // terminator. A break to an enclosing value block still needs its operand.
     const local_break = p.tag(last) == .@"break" and try p.breakTarget(last) == block;
-    if (local_break or exitsFunction(p.tag(last))) {
+    scope.ends_continue = s.loop_continue != null and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"continue" and
+        p.tag(last) == .@"break" and try p.voidTarget(last) == s.loop_continue.?.targets.step;
+    if (local_break or scope.ends_continue or exitsFunction(p.tag(last))) {
         if (local_break and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
         const explicit = local_break and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
         const previous = s.catch_label;
@@ -64860,7 +64863,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             s.runtime_depth = label.depth;
         }
         const pending = s.early_returns.items.len;
-        const terminated = try s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth + 1, &scope);
+        const terminated = try s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit or scope.ends_continue)], body, result, depth + 1, &scope);
         if (label.pending.items.len == 0) return terminated;
         if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         s.variables.shrinkRetainingCapacity(outer);
@@ -64947,6 +64950,12 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
     if (label != null and label.?.ends_break) {
         try s.leaveScope(base);
         return s.resumeTrace(s.trace_scope.saved, false);
+    }
+    if (label != null and label.?.ends_continue) {
+        const loop = s.loop_continue.?;
+        try s.leaveScope(loop.base);
+        try s.repeatFromArm(loop, .advance, result);
+        return true;
     }
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
@@ -77972,7 +77981,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (call.data.flags.args_len != 0) return error.ArgumentCount;
                 const metadata: PointerMethod.Receiver = switch (info) {
                     .function_pointer_type => .{ .kind = .Pointer, .child = null, .sentinel = null },
-                    .pointer_info => |ptr| .{ .kind = .Pointer, .child = try ptr.child.scalar(), .sentinel = ptr.sentinel },
+                    .pointer_info => |ptr| .{
+                        .kind = .Pointer,
+                        .child = if (ptr.child == .array and ptr.sentinel == null) null else try ptr.child.scalar(),
+                        .sentinel = ptr.sentinel,
+                    },
                     .array_info => |a| .{ .kind = .Array, .child = a.ty.elem, .sentinel = a.sentinel },
                     else => unreachable,
                 };
