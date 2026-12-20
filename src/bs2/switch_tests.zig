@@ -39,6 +39,34 @@ test "a switch expression lends the surviving enum payload after an early return
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
 }
 
+test "labeled switch arm evaluates its void break operand after continue guards" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(n: *u8, x: u8) error{Zero}!void {
+        \\    if (x == 0) return error.Zero;
+        \\    n.* += x;
+        \\}
+        \\fn run(limit: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        switch (i) {
+        \\            1 => n += 10,
+        \\            else => arm: {
+        \\                if (i == 0) continue;
+        \\                const x = i * 2;
+        \\                break :arm add(&n, x) catch unreachable;
+        \\            },
+        \\        }
+        \\        n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(4); }
+    , "start", 23);
+}
+
 test "switch on a reflected error union payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

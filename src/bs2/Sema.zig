@@ -8502,6 +8502,7 @@ const BreakScope = struct {
     statements: []const Ast.Node.Index = &.{},
     ends_break: bool = false,
     ends_continue: bool = false,
+    void_operand: ?Ast.Node.Index = null,
     assignment: bool = false,
 };
 
@@ -66195,8 +66196,11 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
     scope.ends_continue = s.loop_continue != null and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"continue" and
         p.tag(last) == .@"break" and try p.voidTarget(last) == s.loop_continue.?.targets.step;
     if (local_break or scope.ends_continue or exitsFunction(p.tag(last))) {
-        if (local_break and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
         const explicit = local_break and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
+        if (local_break and p.data(last).@"break".operand != .void_value) {
+            if (!explicit) return error.UnsupportedBody;
+            scope.void_operand = p.tree.nodeData(statements[statements.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
+        }
         const previous = s.catch_label;
         var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth, .record_exit = record_exit };
         if (previous) |parent| label.slice_exit = parent.slice_exit;
@@ -66300,6 +66304,11 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
         try s.repeatFromArm(loop, .advance, result);
         return true;
     }
+    // Like an unbraced switch arm, a final `break :label expr` carries
+    // its effect on the break itself. Evaluate it before leaving the scope.
+    if (label) |exit| if (exit.void_operand) |node| {
+        if (try s.selectedStatements(exit.target, node, body, result, depth + 1)) return true;
+    };
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(tail.?))).?;
