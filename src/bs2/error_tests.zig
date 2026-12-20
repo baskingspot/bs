@@ -4072,6 +4072,26 @@ test "typed error locals compare names across private calls and union status cha
     , "start", 42);
 }
 
+test "optional error parameters follow imported aliases across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const E = @import("errs.zig").Error;
+        \\fn match(e: ?E) u8 {
+        \\    if (e) |err| return if (err == error.Other) 41 else 0;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return match(null) + match(error.Other); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "errs.zig", .bytes = "pub const Error = error{Bad, Other};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Error = error{Bad};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "a bare imported error result rechecks both sides of a call across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

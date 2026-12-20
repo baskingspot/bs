@@ -10165,21 +10165,25 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
     const cache = p.local_records;
     if (cache.error_params.get(i)) |saved| return saved;
     const ty: Result = switch (p.tag(i)) {
-        .optional_type => try p.optionalError(i, resolver) orelse return null,
         .error_set_decl => .{ .bare_error = try ErrorSet.literal(p, i) },
-        .decl_val => blk: {
-            const set = (p.errorSet(i.toRef(), resolver) catch |err| switch (err) {
+        .decl_val, .optional_type => blk: {
+            const optional = p.tag(i) == .optional_type;
+            const ref = if (optional) p.data(i).un_node.operand else i.toRef();
+            if (optional and (ref.toIndex() == null or p.tag(ref.toIndex().?) != .decl_val))
+                break :blk try p.optionalError(i, resolver) orelse return null;
+            const set = (p.errorSet(ref, resolver) catch |err| switch (err) {
                 error.UnsupportedSignature => return null,
                 else => return err,
             }) orelse return null;
+            const parameter: Result = if (optional) .{ .optional_error = set } else .{ .bare_error = set };
             // A qualified set depends on other files. Keep its members and
             // import reads with this resolution, outside the file cache.
             if (@TypeOf(resolver) != @TypeOf(null) and set.owners.len == 0) {
                 const saved = try resolver.sema.symbols.create(Result);
-                saved.* = .{ .bare_error = set };
+                saved.* = parameter;
                 return saved;
             }
-            break :blk .{ .bare_error = set };
+            break :blk parameter;
         },
         .error_union_type => blk: {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
