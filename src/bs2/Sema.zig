@@ -77814,7 +77814,7 @@ const RecordAttributes = struct {
     fn fieldType(a: RecordAttributes, s: *Sema) !Local {
         if (try a.capturedType(s)) |ty| return ty;
         const name = a.owner.fieldName(a.index);
-        var walk: ScalarWalk = .{};
+        var walk: ScalarWalk = if (a.factory) |f| .specialization(a.owner.file, f) else .{};
         const result = try s.declaredMember(.direct(a.owner.file, a.owner.inst.toRef()), .{ .kind = .field_type, .name = name }, &walk, null, 0);
         if (walk.named_type) try s.visit(walk.reached.items);
         return switch (result) {

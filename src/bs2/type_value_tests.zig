@@ -2816,6 +2816,31 @@ test "tuple field queries follow logical indices in declarations and values" {
     try tests.checkSource(&s, "const Pair = struct { u64 };" ++ body, "start", 2);
 }
 
+test "nested entry pointer fields follow the parent specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const map =
+        \\fn Map(comptime V: type) type {
+        \\    return struct { const Entry = struct { value_ptr: *V }; };
+        \\}
+    ;
+    try tests.checkSource(&s, map ++
+        \\export fn start() u8 {
+        \\    const A = Map(u32);
+        \\    const B = Map(i32);
+        \\    if (@FieldType(A.Entry, "value_ptr") != *u32) return 1;
+        \\    if (@FieldType(B.Entry, "value_ptr") == *u32) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(map ++
+        \\export fn start() u8 {
+        \\    const A = Map(u32);
+        \\    return @sizeOf(@FieldType(A.Entry, "missing"));
+        \\}
+    , "start"));
+}
+
 test "field identity belongs to its declaring file, not to the layout or instruction index" {
     var s = Session.init(gpa);
     defer s.deinit();
