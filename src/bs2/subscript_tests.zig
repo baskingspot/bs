@@ -472,6 +472,40 @@ test "a method lends an array of sibling records to a slice parameter" {
     , "start", 42);
 }
 
+test "fixed array pointers load and update both words of wide elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(a: *[5]u128, i: usize) void { a[i] += @as(u64, @truncate(a[i - 1])); }
+        \\fn check(a: *const [5]u128) bool {
+        \\    return a[1] == 0x30000000000000005 and a[2] == 0x20000000000000003 and a[3] == 17;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [5]u128 = .{ 1, 0x30000000000000005, 0x1fffffffffffffffe, 17, 9 };
+        \\    change(&a, 2);
+        \\    return if (check(&a)) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "wide array pointers respect alignment and writable access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    a[1] = 0x2000000000000002a;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [2]u128 align(1) = undefined;
+        \\    put(&a);
+        \\    return if (a[1] == 0x2000000000000002a) 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, "fn put(a: *align(1) [2]u128) void {" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn put(a: *[2]u128) void {" ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn put(a: *align(1) const [2]u128) void {" ++ body, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}
+
 test "fixed array pointers preserve narrow element widths and stride" {
     var s = Session.init(gpa);
     defer s.deinit();

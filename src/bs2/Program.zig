@@ -4486,7 +4486,11 @@ pub const FixedArray = struct {
     len: u32,
 
     pub fn init(elem: Int, len: u64) !FixedArray {
-        if (elem.bits() == 0 or elem.bits() > 64) return error.UnsupportedSignature;
+        return initMode(elem, len, .value);
+    }
+
+    fn initMode(elem: Int, len: u64, mode: generic.Array.Mode) !FixedArray {
+        if (elem.bits() == 0 or (elem.bits() > 64 and (mode == .value or !elem.isWordPair()))) return error.UnsupportedSignature;
         const scalar: Scalar = .{ .integer = elem };
         _ = try scalar.layout().array(len);
         return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
@@ -8315,14 +8319,17 @@ pub const Signature = struct {
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
             const elem = try resolver.capturedSliceElement(slot);
             if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedSignature;
-            return .init(elem.scalar.integer, len);
+            return .initMode(elem.scalar.integer, len, array.mode);
         };
         const elem = if (@TypeOf(resolver) != @TypeOf(null) and array.elem.toIndex() != null and p.namedSignatureType(array.elem.toIndex().?)) blk: {
             const ty = try resolver.signatureType(array.elem);
             if (ty != .integer) return error.UnsupportedSignature;
             break :blk ty.integer;
-        } else try (try arrayTypeValue(instance, p, array.params, array.elem)).integer();
-        return .init(elem, len);
+        } else blk: {
+            const ty = try arrayTypeValue(instance, p, array.params, array.elem);
+            break :blk ty.wordPair() orelse try ty.integer();
+        };
+        return .initMode(elem, len, array.mode);
     }
 
     fn arrayDimension(instance: []const Argument, p: *const Program, array: generic.Array, resolver: anytype) !u64 {
@@ -8340,7 +8347,7 @@ pub const Signature = struct {
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
-            if (ty == .integer) return sig.arrayParameter(index, try .init(ty.integer, len), array.mode);
+            if (ty == .integer) return sig.arrayParameter(index, try .initMode(ty.integer, len, array.mode), array.mode);
             if (ty == .array) {
                 const shape: NestedArray = .{ .len = len, .elem = .{ .row = .{ .leaf = ty.array, .rows = null } } };
                 sig.arrayParameter(index, .{ .elem = ty.array.elem, .len = len }, array.mode);
@@ -10811,7 +10818,8 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
         alignment = try pointer.byteAlignment(try p.integer(aligned.alignment));
         break :blk aligned.passing();
     } else (try pointer.decode(&p.zir, ref)).?.passing;
-    const array = try generic.fixedArray(p.zir, steps, child, &.{}) orelse return null;
+    var array = try generic.fixedArray(p.zir, steps, child, &.{}) orelse return null;
+    if (ty.size == .one) array.mode = if (ty.flags.is_mutable) .writable else .read_only;
     if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
         const row = try p.arrayType(array.elem);
         const width = try Signature.dimension(&.{}, p, array.params, row.len, 0);
