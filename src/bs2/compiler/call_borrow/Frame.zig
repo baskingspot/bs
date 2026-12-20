@@ -395,7 +395,7 @@ pub const Future = struct {
             if (local_io and l.method == .concurrent) {
                 if (!constantIo(f, bindings, method.handle, l.slot)) return null;
             } else if (local_io) {
-                if (!group or method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
+                if (method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
                 const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
                 if (!std.mem.eql(u8, bindings[binding].decl.symbol, "std:Io/Threaded.zig:io")) return null;
                 // The aggregate return aliases its hidden result slot. Only
@@ -444,14 +444,20 @@ pub const Future = struct {
             const start = if (l.method == .concurrent) scope.after.? + 1 else after;
             if (!privateSlot(f, slot, start, false)) return null;
             var completions: u32 = 0;
-            for (f.values[start..]) |v| if (v.kind == .call) {
+            for (f.values[start..], start..) |v, i| if (v.kind == .call) {
                 const c = v.kind.call;
                 if (c.len == 0 or f.arguments[c.start] != slot) continue;
-                if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
+                if (c.target != null or !completionArity(l.method == .async, c.len) or f.arguments[c.start + 1] != method.handle) return null;
+                // A returned array adds a fresh destination after the Io.
+                // Session checks the resolved signature on every revision.
+                if (c.len == 3) {
+                    const dst = f.arguments[c.start + 2];
+                    if (dst + 1 != i or f.values[dst].kind != .alloc) return null;
+                }
                 completions += 1;
             };
             if (completions == 0 or std.mem.countScalar(Ref, f.arguments, slot) != completions + submissions) return null;
-            if (local_io and group and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
+            if (local_io and l.method != .concurrent and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
             for (f.blocks) |b| switch (b.exit) {
                 // Repeating a group submission is fine, reinitializing its
                 // token before completing the previous tasks is not.
@@ -465,6 +471,10 @@ pub const Future = struct {
         }
     };
 };
+
+fn completionArity(array_allowed: bool, len: u8) bool {
+    return len == 2 or (array_allowed and len == 3);
+}
 
 pub const Scope = struct {
     receiver: ?Ref,
@@ -504,7 +514,7 @@ pub const Scope = struct {
                 if (v.kind != .call or v.kind.call.target != null) continue;
                 if (scope.kind != .stderr) {
                     const c = v.kind.call;
-                    if (c.len == 2 and f.arguments[c.start] == scope.receiver) continue :next;
+                    if (completionArity(scope.kind == .future, c.len) and f.arguments[c.start] == scope.receiver) continue :next;
                     continue;
                 }
                 const b = &bindings[borrow.bindingIndex(bindings, @intCast(ref)) orelse return false];

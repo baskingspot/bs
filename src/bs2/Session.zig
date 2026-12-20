@@ -1919,15 +1919,25 @@ const Snapshot = struct {
         const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
         var count: usize = 0;
         for (body.calls, node.targets) |call, choices| {
-            if (call.len != 2 or body.args[call.start] != future.slot) continue;
+            if (call.len == 0 or body.args[call.start] != future.slot) continue;
             if (choices.len != 1) return;
             const dep = u.bindings()[call.binding orelse return];
-            if (dep.kind != .call or (dep.kind.call.result != .error_void and dep.kind.call.result != .plain_void)) return;
+            if (dep.kind != .call) return;
             const name = names[choices[0]];
+            const prefix = ":generic:17:std:Io.zig:Future";
+            switch (dep.kind.call.result) {
+                .error_void, .plain_void => {
+                    if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
+                },
+                .array => {
+                    if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
+                    if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
+                },
+                else => return,
+            }
             if (group) {
                 if (!std.mem.eql(u8, name, "std:Io.zig:Group:await") and !std.mem.eql(u8, name, "std:Io.zig:Group:cancel")) return;
-            } else if (!std.mem.startsWith(u8, name, ":generic:17:std:Io.zig:Future!") or
-                !(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
+            } else if (!(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
             const wrapper = nodes[choices[0]];
             if (wrapper.targets.len == 0 or wrapper.targets[0].len == 0) return;
             // Await and cancel have the same ABI. Both complete the task;

@@ -14225,6 +14225,38 @@ test "a scoped future rechecks completion and task publication on replay" {
         files[2].bytes = "const Pool = " ++ other ++ "const Join = " ++ threaded ++ io ++ methods;
         try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     }
+
+    files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ threaded ++ io ++ methods;
+    const submit_array = launch ++ "async(add, .{&item});";
+    const array_head = prefix ++ "var" ++ submit_array;
+    const array =
+        \\    const result = job.await(io);
+        \\    return result[0] + result[23];
+        \\}
+        \\fn add(item: *Item) [24]u8 {
+        \\    var bytes: [24]u8 = @splat(2);
+        \\    bytes[23] = @intCast(item.n);
+        \\    return bytes;
+        \\}
+    ;
+    files[0].bytes = array_head ++ "_ = other; if (early) return 1;" ++ array;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = array_head ++ "_ = other; _ = early;" ++ array;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Io = @import(\"Io.zig\"); pub const Pool = @import(\"Io/Threaded.zig\");";
+    files[3].bytes = pool ++ "pub fn io(_: *u8) Io { return Io.instance(); }";
+    const local =
+        \\const Item = struct { n: u32 };
+        \\var saved: usize = 0;
+        \\export fn start() u32 {
+        \\    var token: u8 = 0;
+        \\    const io = @import("std").Pool.io(&token);
+        \\    var
+    ++ submit_array;
+    files[0].bytes = local ++ array;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = local ++ "saved = @intFromPtr(&job);" ++ array;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
 test "expanded stderr loan ends on every success path with the same receiver" {
