@@ -126,6 +126,22 @@ test "undefined comptime buffer initializes its sentinel beyond the logical leng
     , "start", 35);
 }
 
+test "reflection dependencies do not spend the inline expansion budget" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    gpa.free(try s.compile(
+        \\const Box = struct { a: u8, b: u8 };
+        \\inline fn size() u32 {
+        \\    return @typeInfo(Box).@"struct".field_names.len + @typeInfo(Box).@"struct".field_names.len;
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    inline for (0..350) |_| n += size();
+        \\    return n;
+        \\}
+    , "start"));
+}
+
 test "constant record table constructors charge one branch per call" {
     var s = Session.init(gpa);
     defer s.deinit();

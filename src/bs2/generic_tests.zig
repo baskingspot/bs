@@ -1564,6 +1564,30 @@ test "a generic record initializer coerces only the selected arm to the local ty
     , "start", 42);
 }
 
+test "a comptime callback takes a record pointer and returns a fallible enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { ok = 42 };
+        \\const Error = error{Bad} || error{OutOfMemory};
+        \\const P = struct {
+        \\    n: u32,
+        \\    fn get(p: *P) Error!Index {
+        \\        if (p.n == 0) return error.Bad;
+        \\        return .ok;
+        \\    }
+        \\    fn read(p: *P, comptime f: fn (*P) Error!Index) !Index {
+        \\        return try f(p);
+        \\    }
+        \\    fn run(p: *P) !Index { return try p.read(get); }
+        \\};
+        \\export fn start() u32 {
+        \\    var p = P{ .n = 1 };
+        \\    return @backingInt(p.run() catch return 1);
+        \\}
+    , "start", 42);
+}
+
 test "a comptime callback checks a qualified error set" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

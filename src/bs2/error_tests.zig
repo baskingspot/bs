@@ -95,6 +95,29 @@ test "anytype preserves the status and payload of fallible extended floats" {
     , "run", 42);
 }
 
+test "conditional tuple fields call enum methods with optional enum arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { x = 42 };
+        \\const Opt = enum(u32) {
+        \\    none = 0, _,
+        \\    pub fn fromOptional(i: ?Index) Opt {
+        \\        return if (i) |v| @fromBackingInt(@backingInt(v)) else .none;
+        \\    }
+        \\};
+        \\const Data = union { pair: struct { Opt, Opt }, other: u32 };
+        \\fn read(items: []const Index) u32 {
+        \\    const data = Data{ .pair = .{
+        \\        if (items.len >= 1) .fromOptional(items[0]) else .none,
+        \\        if (items.len >= 2) .fromOptional(items[1]) else .none,
+        \\    } };
+        \\    return @backingInt(data.pair[0]) + @backingInt(data.pair[1]);
+        \\}
+        \\export fn start() u32 { return read(&.{.x}); }
+    , "start", 42);
+}
+
 test "inline orelse joins a failed try before resuming the caller" {
     var s = Session.init(gpa);
     defer s.deinit();

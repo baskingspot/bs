@@ -2409,6 +2409,7 @@ arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Progr
 anonymous_blocks: std.AutoHashMapUnmanaged(Inst.Index, Program.Anonymous),
 comptime_argument: bool,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
+expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
 outer: ?*Sema,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
@@ -2625,6 +2626,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .anonymous_blocks = .empty,
         .comptime_argument = false,
         .evaluations = .empty,
+        .expansions = 0,
         .closed_calls = .empty,
         .outer = null,
         .captured_literals = .empty,
@@ -2663,6 +2665,13 @@ pub const Target = []const Files.Namespace;
 pub fn visit(s: *Sema, target: Target) !void {
     try s.evaluations.append(s.arena, .{ .order = s.next_order, .reached = target });
     s.next_order += 1;
+}
+
+// Namespace reads share the dependency log, but only calls expand a body.
+fn recordExpansion(s: *Sema, order: u32, reached: Target) !void {
+    if (s.expansions >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
+    try s.evaluations.append(s.arena, .{ .order = order, .reached = reached });
+    s.expansions += 1;
 }
 
 pub fn orderedTargets(s: *const Sema, targets: *std.ArrayList(Target)) !void {
@@ -10734,9 +10743,16 @@ const LayoutQuery = struct {
             }
             const value: Program.Record.FieldType = if (tag) |e|
                 .{ .tag = .{ .file = q.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } }
+            else if (try ty.packedPayload(q.sema, ref)) |r|
+                .{ .packed_record = .{ .file = q.file.path, .inst = ref.toIndex().?, .int = r.carrier } }
             else
                 .{ .scalar = try unionScalar(p, ref) };
-            layout.* = if (tag) |e| q.integerShape(e.tag.bits()).layout else value.scalar.layout();
+            layout.* = switch (value) {
+                .tag => |e| q.integerShape(e.ty.bits()).layout,
+                .packed_record => |r| q.integerShape(r.int.bits()).layout,
+                .scalar => |scalar| scalar.layout(),
+                else => unreachable,
+            };
             fields[index] = .{
                 .name = try q.sema.symbols.print("{d}", .{index}),
                 .ty = value,
@@ -37028,7 +37044,7 @@ fn nestedContainer(s: *Sema, ref: Inst.Ref, depth: u32) !?Inst.Index {
 }
 
 fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
-    if (ty.name != null or ty.key.file != s.file) return .{ .file_namespace = try ty.namespace(s.files) };
+    if (ty.name != null) return .{ .file_namespace = try ty.namespace(s.files) };
     return s.containerMethodScope(ty.key.file.path, ty.key.index);
 }
 
@@ -38971,7 +38987,7 @@ fn packedArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: PackedParam, de
 fn checkPackedLiteral(s: *Sema, ty: PackedType, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !void {
     if (ref == .none) return;
     const i = ref.toIndex() orelse return error.TypeMismatch;
-    if (file.program.tag(i) == .struct_init_field_type or file.program.tag(i) == .struct_init_field_ptr) return;
+    if (file.program.tag(i) == .struct_init_field_type or file.program.tag(i) == .struct_init_field_ptr or file.program.tag(i) == .array_init_elem_type) return;
     if (!std.meta.eql(ty.def, try s.packedDefinition(file, ref, walk))) return error.TypeMismatch;
 }
 
@@ -41126,6 +41142,20 @@ fn tupleFields(s: *Sema, p: *const Program, record: *const Program.Record, i: In
     } else {
         const literal = try aggregate.arrayInit(&p.zir, i);
         try record.positionalFields(fields, literal.operands);
+        // AstGen pushes a tuple element's result type into the conditional arms.
+        for (fields, record.fields, 0..) |*field, member, index| {
+            if (member.ty != .tag) continue;
+            const block = field.operand.toIndex() orelse continue;
+            if (p.tag(block) != .block) continue;
+            const cond = p.conditional(block) catch continue;
+            for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
+                const cast = breakCast(p, p.result(arm) catch continue) orelse continue;
+                const target = cast.dest_type.toIndex() orelse continue;
+                if (p.tag(target) != .array_init_elem_type) continue;
+                const elem = p.data(target).bin;
+                if (elem.lhs == literal.ty and @backingInt(elem.rhs) == index) field.result_location = cast.dest_type;
+            }
+        }
     }
     return fields;
 }
@@ -70644,7 +70674,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else if (call_context.container_type) |def| {
                 scope = try s.containerMethodScope(def.file.path, def.ref.toIndex().?);
             } else if (call_context.enum_type orelse try s.enumTarget(field.lhs)) |ty| {
-                scope = .{ .file_namespace = try ty.namespace(s.files) };
+                scope = try s.enumScope(ty);
             } else if (record != null and record.?.factory == null) {
                 scope = try s.recordMethodScope(record.?);
             } else if (record != null and record.?.factory.?.origin == .file and borrowsScope(record.?.factory.?)) {
@@ -70999,8 +71029,17 @@ const ArgumentBinding = struct {
                 const resolved = try s.namedDeclSignature(source);
                 const actual = &resolved.signature;
                 if (resolved.result_enum) |ty| {
-                    if (actual.result != .scalar or actual.result.scalar != .integer) return error.TypeMismatch;
-                    const ref = try callee.typeOperand(callee.zir.getFnInfo(proto.func).ret_ty_ref);
+                    var ref = try callee.typeOperand(callee.zir.getFnInfo(proto.func).ret_ty_ref);
+                    const ret = ref.toIndex() orelse return error.TypeMismatch;
+                    if (callee.tag(ret) == .error_union_type) {
+                        if (actual.result != .error_scalar or actual.result.error_scalar.payload != .integer) return error.TypeMismatch;
+                        const pair = callee.storeOperands(ret);
+                        if (try callee.errorSet(pair.lhs, named)) |dest| {
+                            const set = actual.result.errors() orelse try named.callbackErrors(source);
+                            if (dest.missing(set) != null) return error.TypeMismatch;
+                        }
+                        ref = try callee.typeOperand(pair.rhs);
+                    } else if (actual.result != .scalar or actual.result.scalar != .integer) return error.TypeMismatch;
                     const result = ref.toIndex() orelse return error.TypeMismatch;
                     if (callee.tag(result) != .decl_val and callee.tag(result) != .field_ptr_load) return error.UnsupportedSignature;
                     const expected = try named.signatureType(ref);
@@ -72947,8 +72986,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
         // Like an inline call, the returned namespace depends on the whole
         // body. Rebuild it on each revision before replaying its methods.
-        if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
-        try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
+        try s.recordExpansion(order, reached.items);
         return .{ .factory = e };
     }
     // An inline body runs in the caller. Only its result must be known.
@@ -73060,8 +73098,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
-        if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
-        try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
+        try s.recordExpansion(order, reached.items);
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
             if (instance.len != 0) {
@@ -73418,6 +73455,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.imports = from.imports;
     s.scalars = from.scalars;
     s.evaluations = from.evaluations;
+    s.expansions = from.expansions;
     s.next_order = from.next_order;
 }
 

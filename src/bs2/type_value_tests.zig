@@ -40,6 +40,23 @@ test "integer constructor infers the width cast in an inline range" {
     , "start", 14);
 }
 
+test "union tuple fields retain packed record layout and type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { first = 5 };
+        \\const Flags = packed struct(u32) { count: u31, present: bool };
+        \\const Data = union { pair: struct { Index, Flags }, other: u32 };
+        \\fn read(n: u32, present: bool) u32 {
+        \\    const data = Data{ .pair = .{ .first, .{ .count = @intCast(n), .present = present } } };
+        \\    const flags = data.pair[1];
+        \\    if (!flags.present) return 0;
+        \\    return @backingInt(data.pair[0]) + flags.count;
+        \\}
+        \\export fn start() u32 { return read(37, true) + read(8, false); }
+    , "start", 42);
+}
+
 test "reflected fields resolve sibling types in the declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
