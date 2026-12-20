@@ -52585,14 +52585,18 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             const owner = &root.record;
             if (field.ty.slice.elem == .slice) owner.owns_table = false;
-            if (local and owner.borrow != .none) {
-                // A sibling field can borrow stack bytes without the selected
-                // descriptor doing so. Check the actual store on every edit.
-                if (s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0 or s.in_loop or
-                    field.pointer_only or !field.ty.slice.elem.same(.byte) or
-                    p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody) != .field_ptr_load) return error.UnsupportedBody;
+            if (local) owner.borrowLocal(s.in_loop) catch |err| {
+                // A sibling field or another call argument may carry the
+                // local borrow. Check the actual transfers across back edges
+                // and recheck the callee on every edit.
+                if (s.evaluation.depth != 0 or s.query_depth != 0 or
+                    field.pointer_only or !field.ty.slice.elem.same(.byte)) return err;
+                const rhs = p.tag(store.rhs.toIndex() orelse return err);
+                if (s.in_loop) {
+                    if (owner.borrow != .none or rhs != .@"try") return err;
+                } else if (s.inline_depth != 0 or rhs != .field_ptr_load) return err;
                 if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
-            } else if (local) try owner.borrowLocal(s.in_loop);
+            };
             if (owner.borrow != .none) s.retention.stores_descriptor = true;
             return;
         }

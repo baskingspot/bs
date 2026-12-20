@@ -28,6 +28,27 @@ test "record with a sibling length constant bounds an array pointer" {
     , "start", 42);
 }
 
+test "loop slice field assignment rechecks which argument backs a fallible result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\fn build(bytes: []const u8) !View {
+        \\    var view = View{ .bytes = bytes[0..0] };
+        \\    var scratch = [_]u8{ 9, 8 };
+        \\    for (bytes) |b| {
+        \\        view.bytes = try choose(&scratch, bytes, b);
+        \\    }
+        \\    return view;
+        \\}
+        \\export fn start() u8 { return (build("*!") catch return 0).bytes[0]; }
+        \\fn choose(tmp: []u8, bytes: []const u8, b: u8) ![]const u8 {
+        \\    if (tmp.len != bytes.len or b == 0) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "return bytes; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(source ++ "return tmp; }", "start"));
+}
+
 test "pointer field stores can link caller records but cannot publish a callee local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
