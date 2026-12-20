@@ -436,6 +436,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);
+    var strings: std.ArrayList(RecordString) = .empty;
     const fields = try scratch.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
@@ -459,11 +460,31 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
                 const init = try p.recordFields(elem, operand, fields, array.owner);
                 var context = writer;
                 if (context) |*w| w.offset = @intCast(i * stride.size);
-                try writeRecord(scratch, p, p, row, record, init, context);
+                const start = strings.items.len;
+                try writeRecordRow(scratch, p, p, row, record, init, context, if (kind == .rodata and writer == null) &strings else null);
+                for (strings.items[start..]) |*str| str.offset += @intCast(i * stride.size);
             },
         }
     }
     if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
+    if (strings.items.len != 0) {
+        // Keep the row stride fixed. Both the linker and the comptime graph
+        // relocate pointers to the terminated strings following the array.
+        var size = layout.size;
+        for (strings.items) |str| size = std.math.cast(u32, size + str.bytes.len + 1) orelse return error.OutOfRange;
+        const image = try arena.realloc(bytes, size);
+        const pointers = try arena.alloc(Pointer, strings.items.len);
+        var cursor = layout.size;
+        for (strings.items, pointers) |str, *ptr| {
+            ptr.* = .{ .offset = str.offset, .target = symbol, .target_offset = cursor, .encoding = .abs64 };
+            @memcpy(image[cursor..][0..str.bytes.len], str.bytes);
+            cursor += @intCast(str.bytes.len);
+            image[cursor] = 0;
+            cursor += 1;
+        }
+        std.mem.sort(Pointer, pointers, {}, Table.lessThan);
+        return .initialized(symbol, kind, image, layout.alignment, pointers);
+    }
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
@@ -1150,6 +1171,12 @@ fn writeVectorSplat(p: *const Program, bytes: []u8, v: Program.Vector, ref: Ref)
 // A literal can supply operands from the caller while omitted fields still
 // refer to instructions in the record's defining file.
 fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter) !void {
+    return writeRecordRow(scratch, p, defaults, row, record, init, global, null);
+}
+
+const RecordString = struct { offset: u32, bytes: []const u8 };
+
+fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter, strings: ?*std.ArrayList(RecordString)) !void {
     // Zig checks defaults even when the initializer overrides them.
     var missing: usize = 0;
     var tag_index: usize = 0;
@@ -1189,7 +1216,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             .wide, .vector => {},
             .record => if (global == null and field.default_body != null) return error.UnsupportedSignature,
             .array => |a| if (global == null and a.elem != .vector) return error.UnsupportedSignature,
-            .packed_record, .record_pointer, .context, .optional_context, .optional_storage, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .slice => if (global == null and strings == null) return error.UnsupportedSignature,
+            .packed_record, .record_pointer, .context, .optional_context, .optional_storage, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -1262,7 +1290,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const child = field.ty.record;
             const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
             const items = try p.recordFields(.{ .record = child }, item.operand, fields, null);
-            try writeRecord(scratch, p, defaults, row[field.offset..][0..child.layout.size], child, items, null);
+            try writeRecordRow(scratch, p, defaults, row[field.offset..][0..child.layout.size], child, items, null, null);
         } else if (field.ty == .packed_record) {
             const ty = field.ty.packed_record;
             const bytes = row[field.offset..][0..(Program.Scalar{ .integer = ty.int }).layout().size];
@@ -1286,8 +1314,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const n = try p.integerLiteral(scratch, operand);
             try n.writeField(bytes, 0, field.ty.wide);
         } else if (field.ty == .slice or field.ty == .sentinel_slice) {
-            const writer = global orelse return error.UnsupportedSignature;
             if (item.operand == .undef) {
+                if (global == null) return error.UnsupportedSignature;
                 @memset(row[field.offset..][0..16], 0xaa);
                 continue;
             }
@@ -1297,11 +1325,17 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
                 if (field.ty != .slice or field.ty.slice.writable or !field.ty.slice.elem.same(.byte) or field.ty.slice.alignment != null) return error.TypeMismatch;
                 const bytes = p.data(i).str.get(p.zir);
                 writeBits(row[field.offset + 8 ..][0..8], bytes.len);
+                if (strings) |list| {
+                    try list.append(scratch, .{ .offset = field.offset, .bytes = bytes });
+                    continue;
+                }
+                const writer = global.?;
                 var slot = field;
                 slot.offset += writer.offset;
                 try writer.addresses.append(scratch, .{ .named = .{ .field = slot, .name = "", .string = bytes } });
                 continue;
             }
+            const writer = global orelse return error.UnsupportedSignature;
             if (writer.empty_slice != item.operand and p.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedExpression;
             if (field.ty == .slice and field.ty.slice.elem == .incomplete) {
                 // A zero-length array needs no backing bytes. Use a non-null

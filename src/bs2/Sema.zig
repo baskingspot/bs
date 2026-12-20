@@ -47599,6 +47599,16 @@ fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: 
         }
         return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = ty });
     }
+    // Copying a field of the same type transports undefined bytes. Only a
+    // later use of the copied value needs them to be initialized.
+    if (s.evaluation.depth != 0 and !ty.zeroBit() and ty != .optional_context and ty != .optional) copy: {
+        const i = operand.toIndex() orelse break :copy;
+        if (s.file.program.tag(i) != .field_ptr_load or s.locals.contains(operand)) break :copy;
+        const src = try s.recordProjection(operand) orelse break :copy;
+        if (src.record.opaqueView() or src.record.frozen != null or src.field.fixed) break :copy;
+        if (src.field.ty != .scalar or !std.meta.eql(src.field.ty.scalar, ty)) break :copy;
+        return s.comptimeMove(try s.fieldPtr(ptr, offset), try s.fieldPtr(src.record.ptr, src.field.offset), ty.layout().size);
+    }
     const value = try s.aggregateScalar(ty, operand, depth);
     if (ty.zeroBit()) return;
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });

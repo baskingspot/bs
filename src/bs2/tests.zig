@@ -17,6 +17,43 @@ const x86 = @import("x86.zig");
 
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+test "constant rows with byte slices iterate at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Row = struct { weight: u64, text: []const u8 };
+        \\const rows = [_]Row{ .{ .weight = 3, .text = "" }, .{ .text = "ab", .weight = 7 } };
+        \\fn sum() u64 {
+        \\    var n: u64 = 0;
+        \\    for (rows) |row| {
+        \\        n += row.weight * row.text.len;
+        \\        for (row.text) |byte| n += byte;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u64 { return sum() + (comptime sum()); }
+    , "start", 418);
+}
+
+test "copying a partially initialized field before overwriting it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { x: u64, y: u64 };
+        \\fn copy(r: *R) R { return .{ .x = r.x, .y = r.y }; }
+        \\fn run() u64 {
+        \\    var a = R{ .x = undefined, .y = 7 };
+        \\    var b = copy(&a);
+    ;
+    const suffix =
+        \\    return b.x + b.y;
+        \\}
+        \\export fn start() u64 { return comptime run(); }
+    ;
+    try checkSource(&s, prefix ++ " b.x = 11;" ++ suffix, "start", 18);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ " b.y = 11;" ++ suffix, "start"));
+}
+
 test "compile logs distinguish undefined overflow lanes from the Debug fill byte" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
