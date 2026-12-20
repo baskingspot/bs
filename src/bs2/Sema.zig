@@ -41514,6 +41514,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                         };
                         break :blk try s.infer(init_field.operand, depth + 1, null);
                     };
+                    if (value == .union_slot) {
+                        if (info.underaligned) return error.UnsupportedUnionAlignment;
+                        try s.storeUnion(slot, value);
+                        continue;
+                    }
                     if (value != .union_value) return error.UnsupportedUnionType;
                     if (info.underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
                     if (value.union_value.payload.* == .field_address) {
@@ -84072,6 +84077,7 @@ fn callBreak(tree: Ast, arm: []const Ast.Node.Index) bool {
     if (arm.len == 0 or tree.nodeTag(arm[arm.len - 1]) != .@"break") return false;
     for (arm[0 .. arm.len - 1]) |stmt| {
         if (error_flow.callSyntax(tree, stmt)) continue;
+        if (discardRhs(tree, stmt)) |rhs| if (tree.nodeTag(rhs) == .@"try") continue;
         if (tree.nodeTag(stmt) != .simple_var_decl or tree.tokenTag(tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return false;
     }
     return true;
@@ -84080,11 +84086,17 @@ fn callBreak(tree: Ast, arm: []const Ast.Node.Index) bool {
 fn breakPair(tree: Ast, stmts: []const Ast.Node.Index) bool {
     if (stmts.len != 1) return false;
     const cond = tree.fullIf(stmts[0]) orelse return false;
-    if (cond.payload_token != null or cond.error_token != null) return false;
+    if (cond.error_token != null) return false;
     for ([_]Ast.Node.Index{ cond.ast.then_expr, cond.ast.else_expr.unwrap() orelse return false }) |node| {
         var buf: [2]Ast.Node.Index = undefined;
         const arm = tree.blockStatements(&buf, node) orelse &.{node};
-        if (!callBreak(tree, arm)) return false;
+        if (callBreak(tree, arm)) continue;
+        if (arm.len != 1) return false;
+        const nested = tree.fullIf(arm[0]) orelse return false;
+        if (nested.error_token != null) return false;
+        const other = nested.ast.else_expr.unwrap() orelse return false;
+        var inner_buf: [2]Ast.Node.Index = undefined;
+        if (!callBreak(tree, tree.blockStatements(&inner_buf, other) orelse &.{other})) return false;
     }
     return true;
 }
@@ -84093,6 +84105,7 @@ const ValueArm = struct {
     ref: Inst.Ref,
     success: ?*const ValueBranch = null,
     incoming: ?*const Variables = null,
+    guard: ?Inst.Index = null,
     body: []const Inst.Index = &.{},
     label: ?*const Label = null,
     unwrap: ?struct { binding: Inst.Ref, payload: Inst.Ref } = null,
@@ -84102,6 +84115,21 @@ const ValueArm = struct {
     fn read(p: *const Program, label: *const Label, body: []const Inst.Index) !ValueArm {
         if (body.len == 0 or try p.breakTarget(body[body.len - 1]) != label.target) return error.UnsupportedExpression;
         return .{ .ref = try p.result(body), .body = body, .label = label };
+    }
+
+    fn readBranch(p: *const Program, label: *const Label, block: Inst.Index, body: []const Inst.Index) !ValueArm {
+        if (body.len == 0) return error.UnsupportedExpression;
+        if (try p.breakTarget(body[body.len - 1]) != block) return read(p, label, body);
+        // A nested if with a terminating then arm has an implicit void
+        // break. Only its else operand reaches the enclosing label.
+        if (try p.result(body) != .void_value) return error.UnsupportedExpression;
+        for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
+            const inner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+            var arm = try read(p, label, (try p.conditional(inner)).no);
+            arm.guard = inner;
+            return arm;
+        };
+        return error.UnsupportedExpression;
     }
 
     fn hasStatements(arm: ValueArm, s: *const Sema) bool {
@@ -84117,9 +84145,26 @@ const ValueArm = struct {
     fn bind(arm: ValueArm, s: *Sema) !void {
         const p = &s.file.program;
         if (arm.success) |branch_info| try branch_info.bindSuccess(s);
+        if (arm.guard) |block| {
+            const depth = arm.label.?.depth;
+            const cond = try p.conditional(block);
+            const edge = try s.conditionBranch(block, cond.condition, depth);
+            if (edge == .runtime) {
+                const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+                const taken = (p.tree.fullIf(node) orelse return error.UnsupportedExpression).ast.then_expr;
+                if (try s.lowerArm(block, .{ .node = taken }, cond.yes, s.body_result orelse return error.UnsupportedBody, depth, null) != null) return error.UnsupportedBody;
+                try s.afterGuard(edge.runtime);
+            } else if (edge.known) return error.UnsupportedExpression;
+        }
         if (arm.unwrap) |u| try s.bindConst(u.binding, try s.infer(u.payload, 0, null));
         for (arm.body) |inst| switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
+            .ensure_result_non_error => {
+                const operand = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+                if (p.tag(operand) != .@"try") return error.UnsupportedBody;
+                const node = p.data(operand).pl_node.src_node.toAbsolute(s.baseline);
+                if (try s.lowerTry(node, operand, s.body_result, .discard)) return error.UnsupportedBody;
+            },
             .call, .field_call, .builtin_call => if (p.callStatement(inst)) {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                 const location = s.location;
@@ -84282,8 +84327,8 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
                 const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
                 const cond = try p.conditional(block);
-                const yes = try ValueArm.read(p, &label, cond.yes);
-                const no = try ValueArm.read(p, &label, cond.no);
+                const yes = try ValueArm.readBranch(p, &label, block, cond.yes);
+                const no = try ValueArm.readBranch(p, &label, block, cond.no);
                 const edge = try s.conditionBranch(block, cond.condition, depth);
                 if (edge == .runtime) return s.joinArms(i, edge.runtime, yes, no, depth, arg_type, slice);
                 const selected = if (edge.known) yes else no;

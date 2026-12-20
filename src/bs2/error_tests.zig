@@ -95,6 +95,49 @@ test "anytype preserves the status and payload of fallible extended floats" {
     , "run", 42);
 }
 
+test "inferred switch joins optional enum breaks and excludes returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { first = 0, last = 14 };
+        \\fn take(n: u8) ?u8 { return if (n == 0) null else n; }
+        \\fn get(n: u8) error{Bad}!Index {
+        \\    if (n == 3) return error.Bad;
+        \\    return .first;
+        \\}
+        \\fn read(key: u8, n: u8) error{Bad}!u32 {
+        \\    const item = switch (key) {
+        \\        0 => null,
+        \\        1, 2 => blk: {
+        \\            if (take(n)) |_| {
+        \\                if (take(n / 4)) |_| {
+        \\                    if (n == 4) { return 6; } else { return 1; }
+        \\                } else {
+        \\                    const value = try get(n);
+        \\                    _ = try get(n + 1);
+        \\                    break :blk value;
+        \\                }
+        \\            } else {
+        \\                break :blk null;
+        \\            }
+        \\        },
+        \\        else => return 7,
+        \\    };
+        \\    return @backingInt(item orelse Index.last);
+        \\}
+        \\export fn start() u32 {
+        \\    const a = read(0, 1) catch return 1;
+        \\    const b = read(1, 0) catch return 2;
+        \\    const c = read(2, 1) catch return 3;
+        \\    const d = read(3, 3) catch return 4;
+        \\    const e = read(1, 4) catch return 5;
+        \\    const f = read(2, 5) catch return 6;
+        \\    _ = read(2, 2) catch return a + b + c + d + e + f;
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "conditional tuple fields call enum methods with optional enum arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

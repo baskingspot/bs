@@ -1227,9 +1227,9 @@ const Reader = struct {
             // initializer or a statement call runs before the break operand.
             if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
                 const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
-                // A terminal switch can supply the value through labeled
+                // A terminal switch or if can supply the value through labeled
                 // breaks, bypassing the block's implicit void break.
-                const terminal = tag == .switch_block and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
+                const terminal = (tag == .switch_block or tag == .ensure_result_used) and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
                 if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
             };
             // A discarded call still runs before the break on this edge.

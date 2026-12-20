@@ -82,14 +82,16 @@ test "a fallible record return initializes an imported union tuple" {
         \\        .trailing = false,
         \\    };
         \\}
+        \\fn read(node: Node) u32 { return @backingInt(node.data.pair[1]); }
         \\export fn start() u32 {
         \\    const a = make(&.{.first}) catch return 1;
         \\    const b = make(&.{.first, .second}) catch return 2;
-        \\    return @backingInt(a.data.pair[1]) + @backingInt(b.data.pair[1]);
+        \\    return read(.{ .data = a.data }) + read(.{ .data = b.data });
         \\}
         },
         .{ .path = "api.zig", .bytes =
         \\pub const Node = struct {
+        \\    data: Data,
         \\    pub const Index = enum(u32) {
         \\        first = 2, second = 35,
         \\        pub fn convert(i: Index) Opt { return @fromBackingInt(@backingInt(i)); }
