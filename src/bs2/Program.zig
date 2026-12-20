@@ -1877,6 +1877,16 @@ pub fn isTypeQuery(p: *const Program, i: Inst.Index) bool {
     return p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer);
 }
 
+fn isTypeParameterMember(p: *const Program, i: Inst.Index, params: []const generic.Parameter) bool {
+    if (p.tag(i) != .field_ptr_load) return false;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const ptr = field.lhs.toIndex() orelse return false;
+    if (p.tag(ptr) != .ref) return false;
+    const owner = p.data(ptr).un_tok.operand;
+    for (params) |param| if (param.inst.toRef() == owner) return param.isTypeArgument();
+    return false;
+}
+
 pub fn data(p: *const Program, i: Inst.Index) Inst.Data {
     return p.payloads[@backingInt(i)];
 }
@@ -9261,7 +9271,7 @@ pub const Signature = struct {
                 sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
                 return;
             };
-            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe or p.tag(i) == .array_type) {
+            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe or p.tag(i) == .array_type or p.isTypeParameterMember(i, spec.params)) {
                 if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = if (p.tag(i) == .switch_block)
                     try resolver.switchResult(decl, i)

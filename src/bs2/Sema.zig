@@ -10878,17 +10878,12 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     if (try s.nominalType(def.file, ref, walk)) |ty| return .{ .nominal = ty };
     walk.reached.shrinkRetainingCapacity(mark);
     const types: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = walk, .baseline = field.payload.baseline } };
-    if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
-        const child = try p.typeOperand(p.data(i).un_node.operand);
-        if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .slice) {
-            const ty = try types.resolveType(child, depth + 1);
-            if (ty != .pointer) return error.UnsupportedExpression;
-            const ptr = ty.pointer;
-            const local = try s.arena.create(Local);
-            local.* = .{ .optional_pointer_type = try .init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel) };
-            return .{ .resolved = local };
-        };
-    } else if (p.tag(i) == .array_type) {
+    if (try types.optionalSliceType(ref, depth)) |slice| {
+        const local = try s.arena.create(Local);
+        local.* = .{ .optional_pointer_type = slice };
+        return .{ .resolved = local };
+    }
+    if (ref.toIndex()) |i| if (p.tag(i) == .array_type) {
         const array = try p.arrayType(ref);
         if (try s.nominalType(def.file, try p.typeOperand(array.elem_type), walk)) |t| {
             if (t.structDeclaration()) |d| if (d.schema().captures.len == 0) {
@@ -11698,6 +11693,20 @@ const LayoutQuery = struct {
             };
         }
         return s.sentinelValue(elem, ref, depth);
+    }
+
+    fn optionalSliceType(q: LayoutQuery, ref: Inst.Ref, depth: u32) !?pointer.Reflection {
+        const p = &q.file.program;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .optional_type) return null;
+        const child = try p.typeOperand(p.data(i).un_node.operand);
+        const idx = child.toIndex() orelse return null;
+        if (p.tag(idx) != .ptr_type or p.data(idx).ptr_type.size != .slice) return null;
+        const ty = try q.resolveType(child, depth + 1);
+        if (ty != .pointer) return error.UnsupportedExpression;
+        const ptr = ty.pointer;
+        const slice = try pointer.Reflection.init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel);
+        return slice;
     }
 
     fn pointerOrOptionalType(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?Program.TypeValue {
@@ -14579,6 +14588,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     const p = &file.program;
     if (walk.payload) |payload| if (payload.file == file and payload.capture == ref) return payload.value;
     if (ref == .void_value) return .void_value;
+    if (ref == .null_value) return .null_value;
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
     const types: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
@@ -22765,12 +22775,13 @@ pub const NamedParams = struct {
     pub fn queryResult(params: *NamedParams, decl: Program.Decl, query: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Program.Result {
         const ty = try params.queryBinding(decl, query, formals, instance);
         if (ty == .record_type) return .{ .record = ty.record_type.record };
+        if (ty == .optional_pointer_type) return params.runtimeResult(.{ .optional_pointer_type = ty.optional_pointer_type });
         if (ty != .type_value) return error.UnsupportedSignature;
         if (ty.type_value == .vector_array) {
             const a = ty.type_value.vector_array;
             return .{ .array = .{ .elem = a.element(), .len = a.len } };
         }
-        return valueResult(ty.type_value);
+        return params.runtimeResult(.{ .type_value = ty.type_value });
     }
 
     fn queryBinding(params: *NamedParams, decl: Program.Decl, query: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
@@ -22788,11 +22799,12 @@ pub const NamedParams = struct {
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
         const p = &params.file.program;
-        if (p.tag(query) == .array_type or p.tag(query) == .block) {
+        if (p.tag(query) == .array_type or p.tag(query) == .block or p.tag(query) == .field_ptr_load) {
             const mark = child.values.items.len;
             for (formals, instance) |param, arg| {
                 const local: Local = switch (arg) {
                     .type_arg => |ty| .{ .type_value = ty },
+                    .record_type => |ty| .{ .record_type = ty },
                     .inferred_vector => |v| .{ .undef = .{ .vector = v } },
                     .inline_vector => |v| inlineVectorLocal(v),
                     .value_arg => |v| try child.scalarBinding(v),
@@ -85534,7 +85546,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }
     if (target.passing.isArray() and (value == .field_address or value == .scalar_ptr)) return value;
-    if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single) and !address) return value;
+    if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single or value == .null_value) and !address) return value;
     if (value == .array_snapshot and address and s.evaluation.depth != 0 and !value.array_snapshot.slice) {
         const cell = value.array_snapshot.cell;
         if (cell.contents != .bytes or cell.spec.sentinel != null or cell.record != null) return error.UnsupportedExpression;
@@ -86182,6 +86194,14 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
     return value.sequence;
 }
 
+fn nullSlice(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref) !Sequence {
+    // Initialize the length on null too: callers load both words before testing presence.
+    const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+    var seq: Sequence = .sliceValue(slice, arg, zero, zero);
+    if (slice.passing.allowZero()) seq.present = zero;
+    return seq;
+}
+
 fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, depth: u32) !Sequence {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -86210,14 +86230,8 @@ fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, dept
         _ = try s.knownStorage(seq);
         return seq;
     };
-    // Initialize the length on null too: callers load both words before testing presence.
     const bound = s.locals.getPtr(arg);
-    if (arg == .null_value or (bound != null and bound.?.* == .null_value)) {
-        const zero = try s.coerce(.{ .literal = 0 }, usize_type);
-        var seq: Sequence = .sliceValue(slice, arg, zero, zero);
-        if (slice.passing.allowZero()) seq.present = zero;
-        return seq;
-    }
+    if (arg == .null_value or (bound != null and bound.?.* == .null_value)) return s.nullSlice(slice, arg);
     // Array addresses and pointer casts need the payload's destination type.
     if (arg.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(arg)) {
         const as = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
@@ -86231,6 +86245,7 @@ fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, dept
         return s.sequenceAs(arg, slice, depth);
     const value = try s.borrowSource(arg, slice, depth);
     var seq = try s.coerceSequence(arg, switch (value) {
+        .null_value => return s.nullSlice(slice, arg),
         .sequence, .optional_slice => |seq| seq,
         else => return error.TypeMismatch,
     }, slice);
@@ -88666,6 +88681,13 @@ fn nestedNamespace(s: *Sema, t: NominalType, name: []const u8) !Local {
 fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {
     var walk: ScalarWalk = .{};
     try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(t.file.path).?, t.index, null));
+    if (decl.kind == .@"const" and decl.type_body == null) if (decl.value_body) |body| {
+        const types: LayoutQuery = .{ .sema = s, .file = t.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
+        if (try types.optionalSliceType(try t.file.program.result(body), 0)) |slice| {
+            try s.visit(walk.reached.items);
+            return .{ .optional_pointer_type = slice };
+        }
+    };
     const value = try s.resolveScalar(.{ .file = t.file, .decl = decl, .index = null, .owner = t.index }, &walk, 0);
     try s.visit(walk.reached.items);
     return s.scalarLocal(value);

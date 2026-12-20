@@ -142,6 +142,21 @@ test "computed result types use comptime integers in helper arguments" {
     , "start", 7);
 }
 
+test "return type selects a declaration on each comptime type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flag = struct { const Output = bool; const empty = false; };
+        \\const Text = struct { const Output = ?[:0]const u8; const empty = null; };
+        \\fn read(comptime S: type) S.Output {
+        \\    return S.empty;
+        \\}
+        \\export fn start() u8 {
+        \\    return if (!read(Flag) and read(Text) == null) 37 else 0;
+        \\}
+    , "start", 37);
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
