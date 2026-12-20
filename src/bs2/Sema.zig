@@ -2870,7 +2870,7 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
 
 /// Lower an expression or statement block without emitting its calls, storage or
 /// relocations into the caller's runtime body.
-pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptime.Outputs) !ir.Function {
+pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?[]const TupleField, outputs: *Comptime.Outputs) !ir.Function {
     const result = &outputs.result;
     const p = &s.file.program;
     const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
@@ -2881,7 +2881,22 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         if (s.caller.instance.len != 0) {
             const info = p.zir.getFnInfo((try p.result(s.caller.decl.value_body.?)).toIndex().?);
             const sig: Program.Signature = try .init(s.arena, s.caller.instance.len, undefined, s.caller.instance);
-            for (s.caller.instance) |arg| if (arg == .tuple or arg == .inline_tuple or arg == .inline_error or arg == .inline_mask or arg == .inline_vector) return error.UnsupportedSignature;
+            // Rebuild fixed tuple elements here. The caller's IR references
+            // have no meaning in this dimension's evaluation graph.
+            for (s.caller.instance, 0..) |arg, index| switch (arg) {
+                .tuple, .inline_tuple => {
+                    if (index >= tuples.len) return error.UnsupportedSignature;
+                    const fields = tuples[index] orelse return error.UnsupportedSignature;
+                    const values = try s.arena.alloc(Local, fields.len);
+                    for (fields, values) |field, *value| {
+                        if (field.fixed == null) return error.RuntimeArgument;
+                        value.* = try s.tupleDefault(field);
+                    }
+                    try s.locals.put(s.arena, info.param_body[index].toRef(), .{ .tuple = .{ .values = values, .fields = fields, .inferred = true } });
+                },
+                .inline_error, .inline_mask, .inline_vector => return error.UnsupportedSignature,
+                else => {},
+            };
             try s.bindInstance(info.param_body[0..info.total_params_len], &sig);
         }
         var dimension = if (array_dimension) (try p.arrayType(root.toRef())).len else blk: {
@@ -15978,8 +15993,13 @@ pub fn comptimeReason(s: *Sema, owner: Files.Decl, node: Ast.Node.Index) !void {
 }
 
 fn evaluate(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
+    return s.evaluateExpression(owner, root, .{ .node = node });
+}
+
+fn evaluateExpression(s: *Sema, owner: Files.Decl, root: Inst.Index, request: Comptime.Expression) !Comptime.Value {
+    const node = request.node;
     const file = owner.file;
-    return s.evaluation.evaluate(s, owner, root, .{ .expression = node }) catch |err| {
+    return s.evaluation.evaluate(s, owner, root, .{ .expression = request }) catch |err| {
         // Lowering can identify the read inside the comptime graph. Keep
         // that site for failureDiagnostic instead of blaming the wrapper.
         if (err == error.Uninitialized and s.failed_expr != null) return err;
@@ -15994,7 +16014,10 @@ fn evaluate(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index)
 }
 
 fn evaluateDimension(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index) !u64 {
-    const value = try s.evaluate(owner, root, node);
+    return dimensionValue(try s.evaluate(owner, root, node));
+}
+
+fn dimensionValue(value: Comptime.Value) !u64 {
     const number = switch (value.result) {
         .literal => |n| if (n == .small) n.small else return error.Overflow,
         .word => |w| if (w == .scalar and w.scalar == .integer) decode(w.scalar.integer, value.bits) else return error.TypeMismatch,
@@ -17398,6 +17421,7 @@ const NamedParams = struct {
     global_fields: bool = false,
     optional_element: ?usize = null,
     call: ?*std.ArrayList(Files.Namespace) = null,
+    dimension_tuples: []?[]const TupleField = &.{},
     inline_namespace: ?usize = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -19658,7 +19682,7 @@ const NamedParams = struct {
         var owner: Files.Decl = .init(params.file, decl, params.file.program.zir.nullTerminatedString(decl.name));
         owner.enclosing = params.enclosing;
         owner.instance = instance;
-        return s.evaluateDimension(owner, index, decl.src_node);
+        return dimensionValue(try s.evaluateExpression(owner, index, .{ .node = decl.src_node, .tuples = params.dimension_tuples }));
     }
 
     pub fn computedParameter(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, param: Program.generic.Parameter) !void {
@@ -70960,6 +70984,13 @@ const ArgumentBinding = struct {
         if (value == .anonymous and value.anonymous.scope != null) return named.inlineLocal(index, value);
         if (value == .tuple) {
             tuples[index] = value.tuple;
+            if (value.tuple.inferred and ctx.generic.result == .array and ctx.generic.result.array.computed != null) {
+                if (named.dimension_tuples.len == 0) {
+                    named.dimension_tuples = try s.arena.alloc(?[]const TupleField, tuples.len);
+                    @memset(named.dimension_tuples, null);
+                }
+                named.dimension_tuples[index] = value.tuple.fields;
+            }
             var remaining: usize = 4096;
             const needs_expansion = try s.checkTuple(value.tuple.values, param.is_comptime, frame, &remaining, 0);
             if (expanding or param.is_comptime or needs_expansion) {

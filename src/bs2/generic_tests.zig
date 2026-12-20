@@ -29,6 +29,16 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "computed array result rebuilds fixed tuple fields in the dimension graph" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn length(args: anytype) usize { return args[0] + args[1]; }
+        \\inline fn build(args: anytype) [length(args)]u8 { return @splat(3); }
+        \\export fn start() usize { return build(.{@as(usize, 2),5}).len; }
+    , "start", 7);
+}
+
 test "factory switch exposes the selected struct schema to a generic call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -467,7 +467,8 @@ pub const Outputs = struct {
 };
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool, named_storage: bool = false };
-pub const Request = union(enum) { expression: Node, record: Initializer };
+pub const Expression = struct { node: Node, tuples: []const ?[]const Program.TupleField = &.{} };
+pub const Request = union(enum) { expression: Expression, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 
 // Large explicit branch quotas often mean more distinct calls to lower.
@@ -593,7 +594,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     var graph: Graph = .{ .arena = a, .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .request = request } });
-    const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression else owner.decl.src_node });
+    const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression.node else owner.decl.src_node });
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
 
@@ -991,7 +992,7 @@ const Graph = struct {
             .wrapper => |w| if (w.request == .record)
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
             else
-                sema.wrapComptime(parent, w.root, &g.outputs),
+                sema.wrapComptime(parent, w.root, w.request.expression.tuples, &g.outputs),
             .arguments => |words| sema.analyze(.{ .words = words, .strings = &g.strings }),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
