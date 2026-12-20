@@ -233,6 +233,25 @@ pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const
     return .{ .statements = prefix, .ends_break = false, .outer_target = z.breakTarget(action) };
 }
 
+/// Only a return at the end of the enclosing value block is bypassed
+/// by a break to that block. Named errors carry a token, not a node.
+pub fn exhaustionReturn(tree: Ast, zir: Zir, baseline: Node, target: Inst.Index, last: Inst.Index) ?Node {
+    const z: Reader = .{ .zir = zir };
+    if (z.tag(target) != .block) return null;
+    const body = z.block(target);
+    if (body.len == 0 or body[body.len - 1] != last) return null;
+    return switch (z.tag(last)) {
+        .ret_node, .ret_load => z.data(last).un_node.src_node.toAbsolute(baseline),
+        .ret_err_value => blk: {
+            var buf: [2]Node = undefined;
+            const statements = tree.blockStatements(&buf, z.data(target).pl_node.src_node.toAbsolute(baseline)) orelse return null;
+            if (statements.len == 0) return null;
+            break :blk ungroup(tree, statements[statements.len - 1]);
+        },
+        else => null,
+    };
+}
+
 /// Follow the value's dependencies only on exhaustion. A statement block
 /// with other effects must instead keep its entire body, including defers.
 pub fn valueFallback(tree: Ast, zir: Zir, other: Node, loop: Inst.Index, exit: Inst.Index) ?Inst.Ref {

@@ -7767,18 +7767,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     // A final loop can yield the label's value. Only exhaustion
                     // reaches the trailing fallback or function return.
                     const last = body[body.len - 1];
-                    const returns = (p.tag(last) == .ret_node or p.tag(last) == .ret_load) and p.tag(target) == .block and
-                        last == p.blockBody(target)[p.blockBody(target).len - 1];
+                    const returns = iteration.exhaustionReturn(p.tree, p.zir, s.baseline, target, last);
                     if (count == statements.len and p.tag(block) == .loop and
-                        (returns or (p.tag(last) == .@"break" and try p.breakTarget(last) == target)))
+                        (returns != null or (p.tag(last) == .@"break" and try p.breakTarget(last) == target)))
                     {
-                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .allow_descriptor = returns };
+                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .allow_descriptor = returns != null };
                         if (try s.lowerLoop(stmt, block, result, .{ .value = &value })) return true;
                         if (value.ty != null) {
-                            if (returns) {
+                            if (returns) |node| {
                                 if (value.slice != null) return error.UnsupportedBody;
                                 const split = (try s.runtimeCompare(.neq, value.exhausted, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
-                                const node = p.data(last).un_node.src_node.toAbsolute(s.baseline);
                                 if (p.tree.nodeTag(node) != .@"return") return error.UnsupportedBody;
                                 const pending = s.early_returns.items.len;
                                 if (!try s.lowerStatements(&.{node}, body[index + 1 ..], result, depth + 1)) return error.UnsupportedBody;

@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled loop returns a named error only on exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(want: usize) !usize {
+        \\    const index = found: {
+        \\        var i: usize = 0;
+        \\        while (i < 3) : (i += 1) {
+        \\            if (i == want) break :found i;
+        \\        }
+        \\        return error.Missing;
+        \\    };
+        \\    return index + 1;
+        \\}
+        \\export fn start() usize { return (find(2) catch 0) * 10 + (find(3) catch 7); }
+    , "start", 37);
+}
+
 test "a labeled break before a catch binding skips the rest of the branch" {
     var s = Session.init(gpa);
     defer s.deinit();
