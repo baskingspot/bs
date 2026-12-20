@@ -8737,7 +8737,13 @@ fn nestedGuard(tree: Ast, statements: []const Ast.Node.Index) bool {
         if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
         var buf: [2]Ast.Node.Index = undefined;
         const inner = tree.blockStatements(&buf, arm) orelse &.{arm};
-        for (inner) |node| if (iteration.guardedExit(tree, node)) return true;
+        for (inner) |node| {
+            if (iteration.guardedExit(tree, node)) return true;
+            if (tree.nodeTag(node) != .if_simple) continue;
+            var nested_buf: [2]Ast.Node.Index = undefined;
+            const body = tree.blockStatements(&nested_buf, tree.ifSimple(node).ast.then_expr) orelse continue;
+            if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
+        }
     }
     return false;
 }
@@ -8786,7 +8792,10 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             return s.valueBody(inst, statements[n..], body[pos..], result, depth + 1);
         }
     }
-    if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
+    // A two-arm join cannot represent an earlier break inside an arm.
+    const nested_exit = statements.len >= 2 and body.len != 0 and
+        valueTarget(p, body) == @backingInt(inst) and nestedGuard(p.tree, statements);
+    if (!nested_exit) if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
         const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != statements[0]) return error.UnsupportedBody;
@@ -9005,9 +9014,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
     }
     // A nested guard can leave the outer arm live. Carry the break through
     // that join and close it only after lowering the label's fallthrough.
-    if (statements.len >= 2 and body.len != 0 and valueTarget(p, body) == @backingInt(inst) and
-        nestedGuard(p.tree, statements))
-    {
+    if (nested_exit) {
         var value: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = true };
         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = inst, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
         s.inline_loop = &dest;
@@ -62404,18 +62411,19 @@ fn afterGuard(s: *Sema, split: ir.Ref) !void {
         // When the arm ends in a break, earlier breaks to the same loop
         // must join its final state before the guard's false edge starts.
         var vars = exit.vars;
-        while (exit.loop.pending.getLastOrNull()) |arm| {
-            if (arm.split < split) break;
-            if (exit.loop.value != null or arm.split == split or arm.returned != null) return error.UnsupportedBody;
-            _ = exit.loop.pending.pop();
+        var operand = exit.ref orelse s.blocks.items[split].exit.branch.lhs;
+        if (exit.loop.pending.getLastOrNull()) |last| if (last.split >= split) {
             const incoming = s.variables;
             defer s.variables = incoming;
             vars.shrinkRetainingCapacity(incoming.count());
             s.variables = vars;
-            const no = try s.endArm(s.blocks.items[arm.split].exit.branch.lhs);
-            try s.joinAssignments(arm.split, arm.yes, no, arm.vars, vars);
-        }
-        const operand = exit.ref orelse s.blocks.items[split].exit.branch.lhs;
+            if (exit.loop.value) |value| {
+                _ = try value.resolveLiterals(s);
+                value.ref = operand;
+            }
+            try exit.loop.finishPending(s, split);
+            if (exit.loop.value) |value| operand = value.ref;
+        };
         // Reserve the transfer's own marker. A surrounding join can
         // distinguish this exit from a break to another destination.
         const taken = try s.add(.{ .width = .byte, .kind = .{ .constant = 1 } });
@@ -62620,7 +62628,7 @@ const LoopValue = struct {
             if (try s.initVariant(ptr, 0, ty, operand, null, v.depth + 1, null)) return error.UnsupportedBody;
             return ptr;
         }
-        return v.join(s, try s.infer(s.armOperand(operand), v.depth + 1, v.arg_type));
+        return v.join(s, try s.inferBreak(operand, v.depth + 1, v.arg_type));
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
@@ -64795,7 +64803,7 @@ const InlineLoop = struct {
     // A dynamic break skips the entire remaining expansion. Close its
     // diamond only at the destination, after the exhaustion value exists.
     fn finish(loop: *InlineLoop, s: *Sema) !void {
-        const ty = if (loop.value) |v| try v.resolveLiterals(s) else null;
+        if (loop.value) |v| _ = try v.resolveLiterals(s);
         if (loop.pending.items.len == 0) return;
         const first = loop.pending.items[0].split;
         var dest = loop.parent;
@@ -64809,7 +64817,16 @@ const InlineLoop = struct {
             const width = s.values.items[pair[1]].width;
             return loop.finishReturns(s, .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) });
         }
-        while (loop.pending.pop()) |arm| {
+        try loop.finishPending(s, null);
+    }
+
+    fn finishPending(loop: *InlineLoop, s: *Sema, enclosing: ?ir.Ref) !void {
+        while (loop.pending.getLastOrNull()) |arm| {
+            if (enclosing) |split| {
+                if (arm.split < split) break;
+                if (arm.split == split) return error.UnsupportedBody;
+            }
+            _ = loop.pending.pop();
             if (arm.returned != null) return error.UnsupportedBody;
             const operand = s.blocks.items[arm.split].exit.branch.lhs;
             const no = try s.endArm(operand);
@@ -64821,7 +64838,7 @@ const InlineLoop = struct {
                     try s.mergeDefinitions(arm.split, arm.yes, no, &plan, &.{ .{ arm.taken, found }, refs });
                     loop.found = try s.merge(arm.split, arm.yes, no, .byte);
                 } else try s.mergeDefinitions(arm.split, arm.yes, no, &plan, &.{refs});
-                v.ref = try s.merge(arm.split, arm.yes, no, ty.?.storage());
+                v.ref = try s.merge(arm.split, arm.yes, no, v.ty.?.storage());
             } else try s.joinAssignments(arm.split, arm.yes, no, arm.vars, s.variables);
         }
     }
@@ -67193,9 +67210,9 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
         if (p.tree.nodeTag(tail.?) == .@"break") {
             const target = s.value_block.?;
             if (try p.breakTarget(last) != target) return error.UnsupportedBody;
-            const operand = s.armOperand(p.data(last).@"break".operand);
+            const operand = p.data(last).@"break".operand;
             const expected = if (result == .scalar and returnOperand(p, operand) != operand) result.scalar else null;
-            try s.bindConst(target.toRef(), try s.infer(operand, depth + 1, expected));
+            try s.bindConst(target.toRef(), try s.inferBreak(operand, depth + 1, expected));
             // A break leaves the label's outer cleanups pending for the return.
             try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
@@ -96423,6 +96440,28 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
 // success arm. The enclosing return wraps the record after the join.
 fn recordCatchOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
     return returnOperand(&s.file.program, s.armOperand(ref));
+}
+
+fn inferBreak(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) !Local {
+    const p = &s.file.program;
+    const source = s.armOperand(ref);
+    // A typed local gives each break its destination before the join.
+    // Dropping that coercion loses the width of undefined and narrower peers.
+    if (source != ref) local: {
+        const cast = breakCast(p, ref) orelse break :local;
+        const dest = cast.dest_type.toIndex() orelse break :local;
+        if (p.tag(dest) != .elem_type) break :local;
+        const ptr = s.resultLocationPtr(dest) catch break :local;
+        const alloc = ptr.toIndex() orelse break :local;
+        if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) break :local;
+        const target = try s.boundType(p.data(alloc).un_node.operand);
+        const ty = s.variableType(target) catch break :local;
+        if (ty == .integer and ty.integer.bits() <= 64) {
+            const word = if (source == .undef) try s.add(undefinedWord(ty)) else try s.scalarValue(ty, source, depth);
+            return .typed(ty, word);
+        }
+    }
+    return s.infer(source, depth, expected);
 }
 
 fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {

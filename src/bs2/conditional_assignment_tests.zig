@@ -477,6 +477,39 @@ test "a merged integer guards a partial float definition" {
     }
 }
 
+test "nested value breaks after writes skip the rest of each arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(a: bool, b: bool) u32 {
+        \\    var n: u32 = 1;
+        \\    var v: u32 = out: {
+        \\        if (a) {
+        \\            n += 2;
+        \\            if (b) {
+        \\                n += 4;
+        \\                break :out undefined;
+        \\            }
+        \\            n += 8;
+        \\            break :out n;
+        \\        }
+        \\        if (b) {
+        \\            n += 16;
+        \\            break :out undefined;
+        \\        }
+        \\        break :out @as(u16, 23);
+        \\    };
+        \\    if (b) v = 0;
+        \\    return n + v;
+        \\}
+        \\export fn start() u32 {
+        \\    if (pick(true, true) != 7 or pick(true, false) != 22) return 1;
+        \\    if (pick(false, true) != 17) return 2;
+        \\    return pick(false, false);
+        \\}
+    , "start", 24);
+}
+
 test "guarded block writes join with an inferred integer break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
