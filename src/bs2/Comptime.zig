@@ -64,6 +64,7 @@ pub const Result = union(enum) {
     array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
     records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
+    named_slice: struct { elem: Program.Element, table: constant_data.Table },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -469,6 +470,7 @@ pub const Outputs = struct {
         array: struct { elem: Program.Element, len: u32, size: u32 },
         records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
+        named_slice: struct { elem: Program.Element, len: ir.Ref },
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
@@ -820,6 +822,12 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk ty;
         },
         .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
+        .named_slice => |slice| blk: {
+            const len = try graph.mem.load(slots[slice.len], 8);
+            if (len > max_values / 8) return error.NoSpaceLeft;
+            const table = try graph.freezeNamedSlice(parent, bits, len, slice.elem);
+            break :blk .{ .named_slice = .{ .elem = slice.elem, .table = table } };
+        },
         .enum_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
             const stride = (Program.Element{ .enumeration = slice.ty }).layout().size;
@@ -986,6 +994,7 @@ const Graph = struct {
     inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
     constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
+    named_records: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
@@ -995,6 +1004,29 @@ const Graph = struct {
     // escape, never a projected address or a pointer into interpreter cells.
     const global_base = memory.Memory.runtime_start;
     const table_base = global_base + (1 << 62);
+
+    // Only complete immutable records with a stable symbol can escape.
+    // Both the slots and the records' interior string pointers relocate.
+    fn freezeNamedSlice(g: *const Graph, parent: *Sema, ptr: u64, len: usize, elem: Program.Element) !constant_data.Table {
+        const slots = try parent.arena.alloc(constant_data.Table.Slot, len);
+        const bytes = try parent.arena.alloc(u8, len * 8);
+        @memset(bytes, 0);
+        for (slots, 0..) |*slot, i| {
+            const address = try g.mem.load(try std.math.add(u64, ptr, i * 8), 8);
+            const binding = g.named_records.get(address) orelse return error.UnsupportedBody;
+            if (binding.named_record != elem.named_address.identity) return error.TypeMismatch;
+            const source = binding.dependency.kind.literal_aggregate;
+            const child = try parent.symbols.create(constant_data.Table);
+            child.* = .{
+                .symbol = try parent.symbols.dupe(u8, source.symbol.?),
+                .alignment = source.alignment,
+                .bytes = try parent.symbols.dupe(u8, source.bytes),
+                .slots = try parent.symbols.dupe(constant_data.Table.Slot, source.slots),
+            };
+            slot.* = .{ .offset = @intCast(i * 8), .target = .{ .named = child } };
+        }
+        return .{ .bytes = bytes, .alignment = 8, .slots = slots };
+    }
 
     fn freezeTable(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
         const index = (ptr - table_base) >> 32;
@@ -1020,7 +1052,7 @@ const Graph = struct {
         for (slots) |*slot| switch (slot.target) {
             .callback => |i| slot.target = .{ .evaluated = entry.queries[i].decl.symbol },
             .evaluated => {},
-            .interior => return error.UnsupportedBody,
+            .interior, .named => return error.UnsupportedBody,
         };
         table.slots = slots;
         return binding;
@@ -1191,7 +1223,14 @@ const Graph = struct {
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
                     .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior)) blk: {
+                        if (binding.named_record != null) {
+                            if (g.inputs.get(literal.symbol.?)) |ptr| break :blk ptr;
+                        }
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        if (binding.named_record != null) {
+                            try g.inputs.put(a, literal.symbol.?, ptr);
+                            try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
+                        }
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
                             if (slot.target != .interior) return error.UnsupportedBody;

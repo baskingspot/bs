@@ -2157,6 +2157,7 @@ pub const Binding = struct {
     local_table: ?ir.Ref = null,
     local_scalars: ?ir.Ref = null,
     sealed_array: ?u32 = null,
+    named_record: ?*const Inst.Data = null,
     frozen_record: ?*const Comptime.RecordOutput = null,
     string_descriptors: bool = false,
 };
@@ -3373,6 +3374,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
         result.* = .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
+    } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .named_address) {
+        const elem = emitted.ty.slice.elem;
+        const id = elem.named_address.identity;
+        var ns = s.incomplete_types.get(id) orelse return error.UnsupportedSignature;
+        if (elem.named_address.writable or ns.test_scope != null) return error.UnsupportedSignature;
+        if (ns.name) |name| ns.name = try parent.arena.dupe(u8, name);
+        try parent.incomplete_types.put(parent.arena, id, ns);
+        result.* = .{ .named_slice = .{ .elem = elem, .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .wide) {
         result.* = .{ .words = emitted.ty.wide };
         if (emitted.ty.wide.isWordPair()) {
@@ -12759,7 +12768,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .field_types, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .field_types, .aggregate, .array, .records, .enum_slice, .named_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -14881,7 +14890,12 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             const dest = tree.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8];
             if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
         }
-        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = tree.bytes.items, .alignment = tree.alignment, .slots = tree.slots.items, .symbol = key } }));
+        var binding = s.inlineData(.{ .literal_aggregate = .{ .bytes = tree.bytes.items, .alignment = tree.alignment, .slots = tree.slots.items, .symbol = key } });
+        if (record.factory == null) {
+            const file = s.files.by_path.get(record.file).?;
+            binding.named_record = &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];
+        }
+        const ptr = try s.dataAddress(binding);
         return .{ .record = .{ .ptr = ptr, .ty = record, .borrow = .immutable_data } };
     }
     const frozen = try s.frozenReceiver(owner, value, record);
@@ -16610,6 +16624,12 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     }
     if (value.result == .array) return .{ .emitted = try s.materializeArray(value.result.array) };
     if (value.result == .enum_slice) return .{ .frozen_slice = try s.enumTable(value.result.enum_slice) };
+    if (value.result == .named_slice) {
+        const a = value.result.named_slice;
+        const ptr = if (a.table.slots.len == 0) try s.frozenArrayAddress(a.elem, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = a.table }));
+        const len = try s.coerce(.{ .literal = a.table.slots.len }, usize_type);
+        return .{ .frozen_slice = .{ .elem = a.elem, .ptr = ptr, .len = len, .array = false } };
+    }
     if (value.result == .record) {
         const output = value.result.record;
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
@@ -61123,7 +61143,14 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         else
             s.sequenceAs(ref, slice, depth + 1) catch |err| return if (result == .slice) s.viewFailureAt(node, ref, slice, null, err) else err;
         if (s.discard_result) return s.endReturn(seq.ptr);
-        if (seq.local_storage) {
+        if (seq.local_storage and s.evaluation.depth != 0 and result == .slice and slice.passing == .slice and slice.elem == .named_address) {
+            // A const snapshot can outlive the call only after the graph
+            // has resolved every pointer to immutable named storage.
+            const addr = ref.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(addr) != .ref) return error.UnsupportedBody;
+            const base = s.locals.get(p.data(addr).un_tok.operand) orelse return error.UnsupportedBody;
+            if (!base.arrayValue() or base.sequence.writer != .none or base.sequence.ptr != seq.ptr) return error.UnsupportedBody;
+        } else if (seq.local_storage) {
             // A local argument need not back the result. Require the exact
             // success load and recheck its producer on every revision.
             if (slice.elem != .scalar or slice.elem.scalar == .optional_context) return error.UnsupportedBody;

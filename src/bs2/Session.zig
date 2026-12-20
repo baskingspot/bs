@@ -468,8 +468,13 @@ const Snapshot = struct {
 
         // Like an array binding, replay reuses the caller's displacement
         // but materializes this revision's bytes and targets exactly once.
-        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding) !void {
+        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding) anyerror!void {
             const a = s.arena.allocator();
+            // Insert children before taking a slot that growth could invalidate.
+            for (init_data.slots) |field| if (field.target == .named) {
+                const child = field.target.named;
+                try q.table(s, child.symbol.?, child.*, &.{});
+            };
             const slot = try s.data.getOrPut(a, symbol);
             if (slot.found_existing) return;
             const pointers = try a.alloc(Pointer, init_data.slots.len);
@@ -481,6 +486,7 @@ const Snapshot = struct {
                         break :blk .{ .offset = field.offset, .target = decl.symbol, .target_offset = 0, .encoding = .callback64 };
                     },
                     .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
+                    .named => |child| .{ .offset = field.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
                     .interior => |offset| .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
                 };
             }

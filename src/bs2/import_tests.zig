@@ -9,6 +9,36 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "reflected pointer slices freeze named records and their interior strings across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { n: u8, name: []const u8 };
+        \\fn run(comptime T: type) []const *const R {
+        \\    const names = @typeInfo(T).@"struct".decl_names;
+        \\    var ptrs: [names.len]*const R = undefined;
+        \\    for (names, 0..) |name, i| ptrs[i] = &@field(T, name);
+        \\    const final = ptrs;
+        \\    return &final;
+        \\}
+        \\export fn start() u8 {
+        \\    const list =
+    ;
+    const suffix =
+        \\ run(Items);
+        \\    if (list[0] != &Items.a) return 0;
+        \\    return list[0].n - list[1].n + list[1].name[2];
+        \\}
+        \\const Items = struct {
+        \\    pub const a: R = .{ .n = 42, .name = "xyz" };
+        \\    pub const b: R = .{ .n = 4, .name =
+    ;
+    const source = prefix ++ " comptime" ++ suffix;
+    try helpers.checkSource(&s, source ++ " \"abc\" }; };", "start", 137);
+    try helpers.checkSource(&s, source ++ " \"abd\" }; };", "start", 138);
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ suffix ++ " \"abc\" }; };", "start"));
+}
+
 test "empty imported arrays retain nominal record identity after alias edits" {
     var s = Session.init(gpa);
     defer s.deinit();
