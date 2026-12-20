@@ -108,6 +108,41 @@ test "a recursive walk follows link fields without publishing adjacent storage" 
     }
 }
 
+test "a three-load path selects the row before the column" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pair: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+    // Both rows carry one private pointer and one global pointer.
+    const matrix = [2][2]Place{ .{ .local, .global }, .{ .global, .local } };
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        pair,
+        pair,
+        pair,
+        pair,
+        pair,
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 8, .value = 4 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 5 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 8, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 8, .value = 5 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{1}, 13);
+    for (matrix, 0..) |row, i| for (row, 0..) |value, j| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = @intCast(i * 8) } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = @intCast(j * 8) } } },
+        }, &.{}, 3);
+        const solved = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(helper, &.{}) });
+        try testing.expectEqual(value == .global, solved[0].closed());
+    };
+}
+
 test "two indirect reads do not publish a third field's context" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

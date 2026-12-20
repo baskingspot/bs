@@ -632,8 +632,10 @@ const Address = struct {
     via: Offset = .direct,
     offset: Offset = .zero,
     first: Offset = .direct,
-    // Once a path exceeds two loads, repeat only fields seen after the
-    // first hop. Unaligned, indexed or distant fields admit every offset.
+    // A third read promotes the two-load path to .deeper. Keep the
+    // ordered prefix separate from the fields a recursive tail can visit.
+    second: Offset = .direct,
+    third: Offset = .direct,
     links: u8 = 0,
     // A callback receiver may be the argument, its field, or a field of
     // that field. Keep the required room on the corresponding object.
@@ -669,7 +671,8 @@ const Address = struct {
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
-        return p.base == q.base and p.links == q.links and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
+        return p.base == q.base and p.second == q.second and p.third == q.third and p.links == q.links and
+            p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
             p.owner == q.owner and p.arena_context == q.arena_context;
@@ -1115,11 +1118,16 @@ const Scan = struct {
 
     fn read(s: *Scan, into: *Set, p: Address, numeric_field: bool) !void {
         if (p.base < local) {
+            // A widened destination may already denote every depth from
+            // two onwards. Another load stays within those descendants.
+            const promote = p.first != .direct and p.via != .deep and p.via != .deeper;
             _ = try insert(s.scratch, into, if (p.base == outside) .{ .base = outside } else .{
                 .base = p.base,
                 .first = if (p.first == .direct) p.via else p.first,
-                .via = if (p.first == .direct) p.offset else .deeper,
-                .links = if (p.first == .direct) 0 else (if (p.via == .deeper) p.links else p.via.fieldBit()) | p.offset.fieldBit(),
+                .via = if (p.first == .direct) p.offset else if (promote) .deeper else p.via,
+                .second = if (promote) p.via else p.second,
+                .third = if (promote) p.offset else p.third,
+                .links = if (p.via == .deeper) p.links | p.offset.fieldBit() else 0,
                 .prefix = p.prefix,
                 .field_key = p.field_key,
                 .child_prefix = p.child_prefix,
@@ -1223,6 +1231,9 @@ const Scan = struct {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
                 old.interior == e.interior and
+                old.to.allocator == e.to.allocator and old.from.allocator == e.from.allocator and
+                old.from.second.fieldBit() == e.from.second.fieldBit() and old.from.third.fieldBit() == e.from.third.fieldBit() and
+                (old.to.links == 0) == (e.to.links == 0) and (old.from.links == 0) == (e.from.links == 0) and
                 old.to.owner == e.to.owner and old.from.owner == e.from.owner and
                 (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
@@ -1273,14 +1284,6 @@ const Scan = struct {
                 old.stderr_install = false;
                 s.changed = true;
             }
-            if (old.from.allocator != .none and old.from.allocator != from.allocator) {
-                old.from.allocator = .none;
-                s.changed = true;
-            }
-            if (old.to.allocator != .none and old.to.allocator != to.allocator) {
-                old.to.allocator = .none;
-                s.changed = true;
-            }
             if (old.from.grandchild_prefix > from.grandchild_prefix or old.to.grandchild_prefix > to.grandchild_prefix) {
                 old.from.grandchild_prefix = @min(old.from.grandchild_prefix, from.grandchild_prefix);
                 old.to.grandchild_prefix = @min(old.to.grandchild_prefix, to.grandchild_prefix);
@@ -1325,6 +1328,10 @@ const Scan = struct {
                 old.from.links |= from.links;
                 s.changed = true;
             }
+            s.widenOffset(&old.to.second, to.second);
+            s.widenOffset(&old.to.third, to.third);
+            s.widenOffset(&old.from.second, from.second);
+            s.widenOffset(&old.from.third, from.third);
             s.widenOffset(&old.to.first, to.first);
             s.widenOffset(&old.to.offset, to.offset);
             s.widenOffset(&old.from.offset, from.offset);
@@ -1424,7 +1431,7 @@ const Scan = struct {
                     const receiver = child.requirePrefix(p.child_prefix, 0) orelse continue;
                     switch (p.via) {
                         .deep => try s.descendants(into, receiver, p.numeric_field, 0xff),
-                        .deeper => try s.readLinks(&s.children, receiver, false, p.links),
+                        .deeper => try s.read(&s.children, receiver.shift(p.second), false),
                         else => try s.read(into, receiver.shift(p.via), p.numeric_field),
                     }
                 }
@@ -1441,7 +1448,13 @@ const Scan = struct {
                             continue;
                         };
                     }
-                    try s.descendants(into, receiver, p.numeric_field, p.links);
+                    if (p.links == 0) {
+                        try s.read(into, receiver.shift(p.third), p.numeric_field);
+                    } else {
+                        s.intermediate.clearRetainingCapacity();
+                        try s.read(&s.intermediate, receiver.shift(p.third), false);
+                        for (s.intermediate.items) |v| try s.descendants(into, v, p.numeric_field, p.links);
+                    }
                 };
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
