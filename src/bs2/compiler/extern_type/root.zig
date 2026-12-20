@@ -3,7 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-pub const Position = enum { field, parameter, result };
+pub const Position = enum { field, data, parameter, result };
 pub const Type = union(enum) {
     void,
     noreturn,
@@ -46,18 +46,18 @@ pub const Issue = enum {
 /// Check one resolved layer. A field array's elements are fields for these rules.
 pub fn check(position: Position, ty: Type) ?Issue {
     return switch (ty) {
-        .void => if (position == .parameter) .zero_bit else null,
+        .void => if (position == .parameter or position == .data) .zero_bit else null,
         .noreturn => if (position == .result) null else .return_only,
         .integer => |bits| switch (bits) {
             0, 8, 16, 32, 64, 128 => null,
             else => if (std.math.isPowerOfTwo(bits)) .width else .non_power_of_two,
         },
         .array => switch (position) {
-            .field => null,
+            .field, .data => null,
             .parameter => .array_parameter,
             .result => .array_result,
         },
-        .vector => if (position == .field) .vector else null,
+        .vector => if (position == .field or position == .data) .vector else null,
         .slice => .slice,
         .optional => |child| if (child == .pointer) null else .optional,
         .function => .function,
@@ -68,6 +68,13 @@ pub fn check(position: Position, ty: Type) ?Issue {
         .enumeration => |bits| check(position, .{ .integer = bits orelse return .inferred_tag }),
         .comptime_only, .error_type => .incompatible,
     };
+}
+
+test "extern variables and exports need storage but arrays are legal" {
+    try testing.expectEqual(Issue.zero_bit, check(.data, .void));
+    try testing.expectEqual(null, check(.data, .array));
+    try testing.expectEqual(Issue.vector, check(.data, .vector));
+    try testing.expectEqual(Issue.incompatible, check(.data, .comptime_only));
 }
 
 test "field, parameter and result have different representation requirements" {

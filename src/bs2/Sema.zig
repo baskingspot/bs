@@ -4433,6 +4433,9 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
             if (block.statements.len == 1 and block.body.len != 0) {
                 const last = block.body[block.body.len - 1];
                 if (file.program.tag(last) == .@"export") {
+                    const saved = s.baseline;
+                    defer s.baseline = saved;
+                    s.baseline = decl.src_node;
                     try s.exportMember(scope, last);
                     continue;
                 }
@@ -17036,19 +17039,8 @@ const NamedParams = struct {
         const s = params.sema;
         const file = params.file;
         const p = &file.program;
-        var ref = operand;
         var node = source;
-        var remaining = p.decls.count();
-        while (ref.toIndex()) |i| {
-            if (p.tag(i) != .decl_val) break;
-            if (remaining == 0 or params.enclosing != null) return;
-            remaining -= 1;
-            const alias = p.decls.get(try p.declName(ref)) orelse return;
-            if (alias.kind != .@"const" or alias.type_body != null) return;
-            const variable = p.tree.fullVarDecl(alias.src_node) orelse return;
-            node = variable.ast.init_node.unwrap() orelse return;
-            ref = p.result(alias.value_body orelse return) catch return;
-        }
+        const ref = externAlias(p, operand, &node, params.enclosing == null) orelse return;
         if (position == .parameter and ref == .noreturn_type)
             return s.rejectSlotType(file, span, .{ .type_value = .{ .ref = ref } }, .parameter);
         const issue = externIssue(p, null, ref, position) orelse return;
@@ -20534,9 +20526,26 @@ fn validateExternFields(s: *Sema, file: *const Files.File, owner: Inst.Index) !v
 const ExternIssue = struct {
     reason: extern_type.Issue,
     decl: ?Declaration = null,
+    note_declaration: bool = true,
 
     const Declaration = struct { index: Inst.Index, node: Ast.Node.Index, kind: []const u8, is_enum: bool };
 };
+
+fn externAlias(p: *const Program, operand: Inst.Ref, node: *Ast.Node.Index, file_scope: bool) ?Inst.Ref {
+    var ref = operand;
+    var remaining = if (file_scope) p.decls.count() else 0;
+    while (ref.toIndex()) |i| {
+        if (p.tag(i) != .decl_val) break;
+        if (remaining == 0) return null;
+        remaining -= 1;
+        const alias = p.decls.get(p.declName(ref) catch return null) orelse return null;
+        if (alias.kind != .@"const" or alias.type_body != null) return null;
+        const variable = p.tree.fullVarDecl(alias.src_node) orelse return null;
+        node.* = variable.ast.init_node.unwrap() orelse return null;
+        ref = p.result(alias.value_body orelse return null) catch return null;
+    }
+    return ref;
+}
 
 fn declaredContainer(p: *const Program, scope: ?names.Container, ref: Inst.Ref) !?Inst.Index {
     const decl = switch (try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref))) {
@@ -20575,7 +20584,11 @@ fn externContainer(p: *const Program, target: Inst.Index, decl: *?ExternIssue.De
                 .union_decl => t.arg_type_body,
                 else => unreachable,
             };
-            const bits = if (backing) |body| externIntBits(p, p.result(body) catch return null) orelse return null else null;
+            const bits = if (backing) |body| blk: {
+                const ref = p.result(body) catch return null;
+                if (op == .enum_decl and ref == .noreturn_type) return .noreturn;
+                break :blk externIntBits(p, ref) orelse return null;
+            } else null;
             return if (op == .enum_decl) .{ .enumeration = bits } else .{ .packed_record = bits };
         },
         else => return null,
@@ -20651,10 +20664,10 @@ fn externSourceType(p: *const Program, owner: ?Inst.Index, ref: Inst.Ref, decl: 
 
 fn externIssue(p: *const Program, owner: ?Inst.Index, ref: Inst.Ref, position: extern_type.Position) ?ExternIssue {
     var current = ref;
-    for (0..64) |_| {
+    for (0..64) |depth| {
         var decl: ?ExternIssue.Declaration = null;
         const ty = externSourceType(p, owner, current, &decl) orelse return null;
-        if (extern_type.check(position, ty)) |reason| return .{ .reason = reason, .decl = decl };
+        if (extern_type.check(if (depth == 0) position else .field, ty)) |reason| return .{ .reason = reason, .decl = decl };
         if (ty != .array) return null;
         current = (p.arrayType(current) catch return null).elem_type;
     }
@@ -20725,7 +20738,7 @@ fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message:
         .inferred_tag => "consider explicitly specifying the integer tag type",
         else => null,
     };
-    if (issue.decl) |decl| if (issue.reason == .width or issue.reason == .non_power_of_two) {
+    if (issue.decl) |decl| if (issue.reason == .width or issue.reason == .non_power_of_two or issue.reason == .return_only) {
         var buf: [2]Ast.Node.Index = undefined;
         const arg = tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
         const label = if (decl.is_enum) "enum tag" else try arena.print("packed {s} backing integer", .{decl.kind});
@@ -20737,7 +20750,7 @@ fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message:
     for ([_]?[]const u8{ why, hint }) |text| if (text) |msg| {
         try notes.append(arena, .{ .file = null, .location = reason.location, .span = reason.span, .message = msg });
     };
-    if (issue.decl) |decl| try notes.append(arena, .{ .file = null, .location = site.location, .span = site.span, .message = try arena.print("{s} declared here", .{decl.kind}) });
+    if (issue.note_declaration) if (issue.decl) |decl| try notes.append(arena, .{ .file = null, .location = site.location, .span = site.span, .message = try arena.print("{s} declared here", .{decl.kind}) });
     d.notes = notes.items;
     s.diagnostic = d;
 }
@@ -24874,6 +24887,14 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (base == .field_address and base.field_address.elem == .scalar and base.field_address.elem.scalar.zeroBit())
                 return s.loadScalar(base.field_address.ptr, base.field_address.elem.scalar);
             if (base == .record and (base.record.borrow != .none or isAddress(p, operand.toIndex().?))) return s.recordCopy(base.record);
+            if (base == .incomplete_pointer and !base.incomplete_pointer.optional) {
+                const ptr = base.incomplete_pointer;
+                const elem: Program.Element = .{ .incomplete = ptr.identity };
+                if (elem.isExternStruct()) if (s.incomplete_types.get(ptr.identity.?)) |ns| {
+                    try s.validateExternFields(s.files.by_path.values()[ns.file], ns.container);
+                    return s.recordCopy(.{ .ty = try s.resolveValueRecord(ns), .ptr = ptr.ptr, .field_alignment = ptr.alignment });
+                };
+            }
             if (base == .incomplete_pointer) if (try s.pointedUnion(base.incomplete_pointer)) |source| {
                 var slot = source;
                 slot.borrows_local = slot.borrows_local or base.incomplete_pointer.local;
@@ -28491,19 +28512,48 @@ fn checkExternEnum(e: *const Enum) !void {
     try checkExternInt(e.tag);
 }
 
+pub fn checkDataType(s: *Sema, decl: Program.Decl, export_site: ?Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const variable = p.tree.fullVarDecl(decl.src_node) orelse return;
+    var node = variable.ast.type_node.unwrap() orelse decl.src_node;
+    const site = export_site orelse node;
+    const ref = if (decl.type_body) |body| externAlias(p, try p.result(body), &node, true) orelse return else blk: {
+        if (namespace.container(&p.zir, decl) != null) break :blk Inst.Ref.type_type;
+        const ty = try s.projectionOperand(try p.result(decl.value_body orelse return), null) orelse return;
+        if (ty != .ref) return;
+        break :blk ty.ref;
+    };
+    if (namespace.containerIndex(&p.zir, ref)) |owner| try s.validateExternFields(s.file, owner);
+    var issue = externIssue(p, null, ref, .data) orelse return;
+    issue.note_declaration = export_site != null;
+    const name = if (issue.decl) |d| try s.containerName(s.file, d.index) else if (decl.type_body != null) p.tree.getNodeSource(node) else try s.typeSpelling(.{ .ref = ref });
+    const arena = s.evaluation.symbols;
+    const message = if (export_site != null) try arena.print("unable to export type '{s}'", .{name}) else try arena.print("extern variable cannot have type '{s}'", .{name});
+    const span = if (site == decl.src_node) p.tree.tokenToSpan(variable.extern_export_token.?) else p.tree.nodeToSpan(site);
+    try s.reportExternIssue(s.file, span, message, issue, null);
+    return error.TypeMismatch;
+}
+
 fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     const p = &s.file.program;
     const decl = p.decls.values()[index];
     if (decl.linkage != .@"extern" or p.isFunctionDecl(decl)) return null;
     try s.checkDeclAttributes(s.file, decl);
+    if (decl.kind == .@"var") try s.checkDataType(decl, null);
     if (decl.lib_name != .empty or decl.is_threadlocal or decl.align_body != null or decl.linksection_body != null or decl.addrspace_body != null) return error.UnsupportedDeclaration;
     if (s.evaluation.depth != 0) return error.ComptimeExtern;
     const body = decl.type_body orelse return error.UnsupportedDeclaration;
     const ty = try p.result(body);
-    if (body.len != 2 or body[0].toRef() != ty) return error.UnsupportedDeclaration;
     const writable = decl.kind == .@"var";
     try s.reads.append(s.arena, .declSource(p, index));
     const ptr = try s.dataAddress(s.inlineData(.{ .extern_address = .{ .name = p.decls.keys()[index] } }));
+    if (body.len == 1) {
+        const scalar = try Program.Scalar.fromElementRef(ty);
+        if (!address) return try s.loadScalar(ptr, scalar);
+        if (scalar == .integer) return .{ .pointer = .{ .ptr = ptr, .ty = scalar.integer, .writable = writable, .local_storage = false } };
+        return .{ .scalar_ptr = .{ .ptr = ptr, .ty = scalar, .writable = writable } };
+    }
+    if (body.len != 2 or body[0].toRef() != ty) return error.UnsupportedDeclaration;
     if (address) if (ty.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .opaque_decl) {
         return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = &p.zir.instructions.items(.data)[@backingInt(i)], .writable = writable } };
     };
@@ -28591,7 +28641,8 @@ fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
         if (options.weak) return error.UnsupportedLinkage;
         const target = s.file.declaration(found.file);
         if (target.decl.is_threadlocal) return error.UnsupportedDeclaration;
-        if (target.decl.linkage != .@"export" and (target.decl.linkage != .normal or target.decl.kind != .@"var")) return error.UnsupportedDeclaration;
+        if (!p.isFunctionDecl(target.decl)) try s.checkDataType(target.decl, p.data(inst).pl_node.src_node.toAbsolute(s.baseline));
+        if (target.decl.linkage != .@"export" and (target.decl.linkage != .normal or (target.decl.kind != .@"var" and target.decl.type_body == null))) return error.UnsupportedDeclaration;
         if (s.export_aliases.contains(options.name)) return error.DuplicateSymbol;
         try s.export_aliases.put(s.arena, options.name, target);
         try s.visit(&.{});
@@ -28610,17 +28661,27 @@ fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
     s.export_count += 1;
 }
 
+fn optionSpan(s: *Sema, options: Inst.Index, index: usize) Ast.Span {
+    const p = &s.file.program;
+    const node = p.data(options).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    const literal = p.tree.fullStructInit(&buf, node) orelse return p.tree.nodeToSpan(node);
+    return p.tree.tokenToSpan(p.tree.firstToken(literal.ast.fields[index]) - 2);
+}
+
 fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, reference, many_reference }, initializer: ?Ast.Node.Index) !SymbolOptions {
     const p = &s.file.program;
     const options = (try p.typeOperand(ref)).toIndex() orelse return error.UnsupportedExpression;
     var fields: [@typeInfo(std.lang.ExternOptions).@"struct".field_names.len]aggregate.InitField = undefined;
     const literal = try aggregate.structInit(&p.zir, options, &fields);
     var name: ?[]const u8 = null;
+    var name_index: usize = undefined;
     var weak = false;
     for (literal.fields, 0..) |field, index| {
         for (literal.fields[0..index]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateField;
         if (std.mem.eql(u8, field.name, "name")) {
             name = try s.externString(field.operand, depth + 1) orelse return error.TypeMismatch;
+            name_index = index;
         } else if (use != .definition and std.mem.eql(u8, field.name, "library_name")) {
             if (try s.externString(field.operand, depth + 1) != null) return error.UnsupportedLibrary;
         } else if (use != .definition and (std.mem.eql(u8, field.name, "is_thread_local") or std.mem.eql(u8, field.name, "is_dll_import"))) {
@@ -28634,13 +28695,21 @@ fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, re
         } else if (use == .many_reference and std.mem.eql(u8, field.name, "visibility")) {
             if (!std.mem.eql(u8, try literalName(p, field.operand), "hidden")) return error.UnsupportedLinkage;
         } else if (std.mem.eql(u8, field.name, "linkage")) {
+            if (use == .definition) {
+                weak = try s.langEnum(std.lang.GlobalLinkage, "GlobalLinkage", field.operand, s.optionSpan(options, index), depth) == .weak;
+                continue;
+            }
             const linkage = try literalName(p, field.operand);
             weak = use != .reference and std.mem.eql(u8, linkage, "weak");
             if (!weak and !std.mem.eql(u8, linkage, "strong")) return error.UnsupportedLinkage;
         } else return error.UnsupportedExpression;
     }
     const symbol = name orelse return error.MissingMember;
-    if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
+    if (symbol.len == 0) {
+        if (use == .definition) s.report(s.file, s.optionSpan(options, name_index), .{ .lowering = "exported symbol name cannot be empty" });
+        return error.InvalidSymbol;
+    }
+    if (std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
     // The linker reserves colon-qualified names for file-local definitions.
     if (std.mem.findScalar(u8, symbol, ':') != null) return error.UnsupportedLinkage;
     // Equal-strength definitions compete in export order, not storage order.
@@ -43299,6 +43368,10 @@ fn invalidAtomic(s: *Sema, node: Ast.Node.Offset, index: usize, message: []const
 
 fn atomicEnum(s: *Sema, comptime T: type, ref: Inst.Ref, node: Ast.Node.Offset, index: usize, depth: u32) !T {
     const name = if (T == std.lang.AtomicOrder) "AtomicOrder" else "AtomicRmwOp";
+    return s.langEnum(T, name, ref, s.file.program.tree.nodeToSpan(s.builtinArg(node, index)), depth);
+}
+
+fn langEnum(s: *Sema, comptime T: type, comptime name: []const u8, ref: Inst.Ref, span: Ast.Span, depth: u32) !T {
     const p = &s.file.program;
     const alloc = s.evaluation.scratch;
     const literal = if (ref.toIndex()) |i| p.tag(i) == .decl_literal or p.tag(i) == .enum_literal else false;
@@ -43319,13 +43392,13 @@ fn atomicEnum(s: *Sema, comptime T: type, ref: Inst.Ref, node: Ast.Node.Offset, 
         break :blk try alloc.print("expected type 'lang.{s}', found '{s}'", .{ name, found });
     };
     const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", name }), null);
-    const err = s.invalidAtomic(node, index, message);
+    s.report(s.file, span, .{ .lowering = message });
     if (ty == .enum_type) {
         const key = ty.enum_type.key;
         const decl = key.file.program.zir.getEnumDecl(key.index).src_node;
         try s.addNote(&s.diagnostic.?, key.file, key.file.program.tree.nodeToSpan(decl), "enum declared here");
     }
-    return err;
+    return error.TypeMismatch;
 }
 
 fn atomicIntName(alloc: Allocator, ty: Int) ![]const u8 {

@@ -239,23 +239,34 @@ const Snapshot = struct {
             return true;
         }
 
+        // A declaration and its @export aliases share one defining cell.
+        fn exportData(q: *Queue, s: *Snapshot, root: Files.Decl) !void {
+            const p = &root.file.program;
+            const a = s.arena.allocator();
+            var evaluation = Comptime.init(s.arena.child_allocator, q.scratch, a);
+            var sema = Sema.init(q.scratch, a, &s.files, root, &evaluation);
+            // Aliases already checked the type at the builtin call site.
+            if (root.decl.linkage == .@"export") {
+                sema.checkDataType(root.decl, root.decl.src_node) catch |err| {
+                    if (sema.diagnostic) |d| q.failure.* = try d.clone(q.gpa);
+                    return err;
+                };
+            }
+            if (root.decl.type_body) |body| if (body.len == 2 and p.tag(body[0]) == .decl_val) {
+                return s.data.put(a, root.symbol, try sema.enumExport());
+            };
+            return constant_data.globals(a, q.scratch, &s.files, &s.data, &q.tables, .{
+                .decl = root,
+                .global = try p.global(root.decl, null, null),
+            });
+        }
+
         fn addExport(q: *Queue, s: *Snapshot, root: Files.Decl) !void {
             if (s.data.contains(root.symbol)) return error.DuplicateSymbol;
-            const p = &root.file.program;
-            if (p.exportedData(root.decl)) {
+            if (root.file.program.exportedData(root.decl)) {
                 if (root.enclosing != null) return error.UnsupportedDeclaration;
                 if (q.work.contains(root.symbol)) return error.DuplicateSymbol;
-                if (root.decl.type_body) |body| if (body.len == 2 and p.tag(body[0]) == .decl_val) {
-                    const a = s.arena.allocator();
-                    var evaluation = Comptime.init(s.arena.child_allocator, q.scratch, a);
-                    var sema = Sema.init(q.scratch, a, &s.files, root, &evaluation);
-                    return s.data.put(a, root.symbol, try sema.enumExport());
-                };
-                // References and unreferenced exports share the defining cell.
-                return constant_data.globals(s.arena.allocator(), q.scratch, &s.files, &s.data, &q.tables, .{
-                    .decl = root,
-                    .global = try p.global(root.decl, null, null),
-                });
+                return q.exportData(s, root);
             }
             const slot = try q.work.getOrPut(q.gpa, root.symbol);
             if (slot.found_existing) return error.DuplicateSymbol;
@@ -380,10 +391,7 @@ const Snapshot = struct {
             for (sema.export_aliases.keys(), sema.export_aliases.values()) |name, target| {
                 if (!target.file.program.isFunctionDecl(target.decl)) {
                     const a = s.arena.allocator();
-                    if (!s.data.contains(target.symbol)) try constant_data.globals(a, q.scratch, &s.files, &s.data, &q.tables, .{
-                        .decl = target,
-                        .global = try target.file.program.global(target.decl, null, null),
-                    });
+                    if (!s.data.contains(target.symbol)) try q.exportData(s, target);
                     const aliases = try q.data_aliases.getOrPut(q.scratch, target.symbol);
                     if (!aliases.found_existing) aliases.value_ptr.* = .empty;
                     try aliases.value_ptr.append(a, try a.dupe(u8, name));

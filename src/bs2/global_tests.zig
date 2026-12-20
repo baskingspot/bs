@@ -153,6 +153,75 @@ test "global pointer assignment takes the optional payload or the fallback" {
     try tests.checkSource(&s, slot ++ "fn get() ?*i32 { return null; }" ++ body, "start", 42);
 }
 
+fn beginObject(s: *Session, source: [:0]const u8) !void {
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+}
+
+test "export options diagnose the offending field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn f() callconv(.c) void {}\ncomptime { @export(&f, .{\n    .";
+    const tail = " }); }";
+    try testing.expectError(error.InvalidSymbol, beginObject(&s, head ++ "name = \"\"" ++ tail));
+    try testing.expectEqualStrings("exported symbol name cannot be empty", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(6, s.diagnostic.?.location.column);
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{
+        .{ .path = "root.zig", .bytes = head ++ "name = \"\", .linkage = @as(u16, 1)" ++ tail ++ " export fn start() u8 { return 0; }" },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const GlobalLinkage = enum(u1) { strong, weak };" },
+    }, "start"));
+    try testing.expectEqualStrings("expected type 'lang.GlobalLinkage', found 'u16'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("std:lang.zig", s.diagnostic.?.notes[0].file.?);
+    try beginObject(&s, head ++ "linkage = .strong, .name = \"g\"" ++ tail);
+}
+
+test "exported data checks the value type at the export site" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const inferred = "const E = enum { a, b };\n";
+    const publish = "const x: E = .b;\ncomptime { @export(&x, .{ .name = \"g\" }); }";
+    try testing.expectError(error.TypeMismatch, beginObject(&s, inferred ++ "comptime { @export(&E, .{ .name = \"g\" }); }"));
+    try testing.expectEqualStrings("unable to export type 'type'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, beginObject(&s, inferred ++ publish));
+    try testing.expectEqualStrings("unable to export type 'root.E'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(3, s.diagnostic.?.location.line);
+    try testing.expectEqualStrings("integer tag type of enum is inferred", s.diagnostic.?.notes[0].message);
+    try testing.expectEqual(1, s.diagnostic.?.notes[2].location.line);
+    try testing.expectError(error.TypeMismatch, beginObject(&s, "pub export var x: u3 = 2;"));
+    try testing.expectEqualStrings("unable to export type 'u3'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(5, s.diagnostic.?.location.column);
+    try beginObject(&s, "const E = enum(u8) { a, b };\n" ++ publish);
+}
+
+test "extern data checks only demanded declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const use = "\nexport fn f() void { _ = x; }";
+    try testing.expectError(error.TypeMismatch, beginObject(&s, "extern var x: i7;" ++ use));
+    try testing.expectEqualStrings("extern variable cannot have type 'i7'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(15, s.diagnostic.?.location.column);
+    try testing.expectError(error.TypeMismatch, beginObject(&s, "const E = enum { a, b }; extern var x: E;" ++ use));
+    try testing.expectEqual(2, s.diagnostic.?.notes.len);
+    try testing.expectError(error.TypeMismatch, beginObject(&s, "const T = void; extern var x: T;" ++ use));
+    try testing.expectEqualStrings("extern variable cannot have type 'void'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedUnionType, beginObject(&s, "const S = extern struct { bad: u7 }; extern var x: S;" ++ use));
+    try testing.expectEqualStrings("extern structs cannot contain fields of type 'u7'", s.diagnostic.?.reason.lowering);
+    try beginObject(&s, "extern var bad: i7; extern var x: i8;" ++ use);
+}
+
+test "extern fields need a layout only when the pointee is loaded" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const S = extern struct { field: ?[*c]u8 };\nexport fn f(p: *S) void { _ = p";
+    try testing.expectError(error.UnsupportedUnionType, beginObject(&s, head ++ ".*; }"));
+    try testing.expectEqualStrings("extern structs cannot contain fields of type '?[*c]u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedUnionType, beginObject(&s, "const E = enum(noreturn) {}; const S = extern struct { x: E }; export fn f() usize { return @sizeOf(S); }"));
+    try testing.expectEqualStrings("enum tag type 'noreturn' is not extern compatible", s.diagnostic.?.notes[0].message);
+    try beginObject(&s, head ++ "; }");
+}
+
 test "file exports give aliases the same enum storage and C entry" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

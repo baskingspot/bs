@@ -2577,6 +2577,12 @@ pub const Element = union(enum) {
         return e == .incomplete and (e.incomplete == null or e.incomplete.?.extended.opcode == .opaque_decl);
     }
 
+    pub fn isExternStruct(e: Element) bool {
+        if (e != .incomplete or e.incomplete == null or e.incomplete.?.extended.opcode != .struct_decl) return false;
+        const small: Inst.StructDecl.Small = @bitCast(e.incomplete.?.extended.small);
+        return small.layout == .@"extern";
+    }
+
     // A record assignment can publish descriptors into the backing array
     // even when the slice descriptor itself belongs to a local receiver.
     fn carriesBorrow(e: Element) bool {
@@ -10333,7 +10339,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (try resolver.packedPointee(ref, false)) break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (p.tag(ref.toIndex().?) != .decl_val) return error.UnsupportedSignature;
             const child = try resolver.pointerIdentity(ref);
-            if (!child.isOpaque()) return error.UnsupportedSignature;
+            if (!child.isOpaque() and !child.isExternStruct()) return error.UnsupportedSignature;
             break :blk child;
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
             if (context) |c| if (try c.factory.capturedArray(p, ref)) |row| break :blk row;

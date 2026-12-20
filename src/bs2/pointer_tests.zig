@@ -16257,7 +16257,7 @@ test "C signatures reject single pointer results, non-ABI borrows and aggregate 
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
     const record = "const R = extern struct { x: u8, y: u8 };";
-    try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: *R) u8 { return 0; }" ++ start, "start"));
+    try tests.checkSource(&s, record ++ "export fn f(_: *R) u8 { return 0; }" ++ start, "start", 0);
     inline for (.{ "*R", "[*c]R" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
