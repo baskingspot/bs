@@ -68550,8 +68550,17 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
     return .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
 }
 
-fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond: iteration.Branch, split: ValueBranch, result: ?Program.Result, depth: u32) !bool {
+fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond: iteration.Branch, split: ValueBranch, arm_result: ?Program.Result, depth: u32) !bool {
     const p = &s.file.program;
+    const then_last = cond.yes[cond.yes.len - 1];
+    // An initializer has no function result, but a guard leaving a loop
+    // needs the loop's normal void transfer, including its carried writes.
+    var result = arm_result;
+    if (result == null and s.evaluation.depth != 0 and branch_ast.ast.else_expr.unwrap() == null and p.tag(then_last) == .@"break") {
+        if (s.loop_continue) |loop| if (loop.find(try p.breakTarget(then_last)) != null) {
+            result = .plain_void;
+        };
+    }
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const edge = split.edge;
     if (edge == .runtime and s.folded_return != null) {
@@ -68573,7 +68582,6 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     defer s.runtime_condition = previous;
     s.runtime_condition = branch_ast.ast.cond_expr;
     const fallback_node = branch_ast.ast.else_expr.unwrap();
-    const then_last = cond.yes[cond.yes.len - 1];
     const last = cond.no[cond.no.len - 1];
     if (s.catch_label) |label| if (label.slice_exit) |dest| {
         if (fallback_node == null and p.tree.nodeTag(branch_ast.ast.then_expr) == .@"break" and

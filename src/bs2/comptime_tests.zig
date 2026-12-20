@@ -11,6 +11,33 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime initializer breaks past both loop tails only on a match" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const table = blk: {
+        \\    var out: [2]u8 = undefined;
+        \\    for (0..2) |k| {
+        \\        out[k] = 0;
+        \\        search: for (0..2) |i| {
+        \\            for (0..2) |j| {
+        \\                if (i * 2 + j == 2 + k * 2) {
+        \\                    out[k] += 20;
+        \\                    break :search;
+        \\                }
+        \\                out[k] += 1;
+        \\            }
+        \\            out[k] += 5;
+        \\        }
+        \\        out[k] += 3;
+        \\    }
+        \\    break :blk out;
+        \\};
+        \\export fn start() u8 { return if (table[0] == 30) table[1] else 0; }
+    ;
+    try tests.checkSource(&s, source, "start", 17);
+}
+
 test "a comptime loop resets a splatted scratch array on each trip" {
     var s = Session.init(gpa);
     defer s.deinit();
