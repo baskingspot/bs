@@ -7605,6 +7605,35 @@ test "file container method resolves a sibling merged error set" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body, "start"));
 }
 
+test "a nested result alias merges error sets from its parent's namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Store = struct {
+        \\    const Reader = struct {
+        \\        const Open = error{Missing};
+        \\        const Read = error{Empty};
+        \\    };
+        \\    const Item = struct {
+        \\        const Failure = Reader.Open || Reader.Read;
+        \\        fn read() Failure!void { return error.
+    ;
+    const tail =
+        \\; }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    Store.Item.read() catch |err| switch (err) {
+        \\        error.Missing => return 11,
+        \\        error.Empty => return 42,
+        \\    };
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Empty" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "Missing" ++ tail, "start", 11);
+}
+
 test "merged error result selects a nested field type with a negated condition" {
     var s = Session.init(gpa);
     defer s.deinit();

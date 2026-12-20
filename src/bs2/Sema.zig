@@ -24947,7 +24947,8 @@ const SetWalk = struct {
         const s = w.sema;
         const file = s.files.by_path.get(p.file_path).?;
         var origin: Files.Origin = .empty;
-        const bound = try s.files.bindScoped(.scalar, s.arena, file, scope, target, &w.reached, &origin);
+        const walk: ScalarWalk = .{ .container = scope };
+        const bound = try s.files.bindScoped(.scalar, s.arena, file, try walk.projectionScope(p, target), target, &w.reached, &origin);
         try w.visitBound(builder, bound);
     }
 
