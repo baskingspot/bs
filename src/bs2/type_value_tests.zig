@@ -11,6 +11,26 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory field uses a sibling factory call with captured arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime width: usize) type { return struct { ns: [width]u8 }; }
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        const Entry = Cell(opts.size);
+        \\        pub const Reader = struct {
+        \\            cell: Entry,
+        \\            pub fn init() !Reader { return .{ .cell = .{ .ns = @splat(7) } }; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(.{ .size = 3 });
+        \\export fn start() u8 { const a = A.Reader.init() catch unreachable; return a.cell.ns[2]; }
+    , "start", 7);
+}
+
 test "anonymous factory result selects a nested record through a type option" {
     var s = Session.init(gpa);
     defer s.deinit();

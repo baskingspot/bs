@@ -21301,9 +21301,17 @@ pub const NamedParams = struct {
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;
         const decl = p.zir.getDeclaration(member);
-        const child = try Program.Factory.structDecl(p, decl, .layout_only) orelse return null;
         var scope = params.enclosing orelse return null;
         while (scope.factory != outer) scope = (scope.factory_parent orelse return null).*;
+        const child = try Program.Factory.structDecl(p, decl, .layout_only) orelse {
+            if (!try Program.Factory.canAliasType(p, decl)) return null;
+            const body = decl.value_body orelse return null;
+            const call = Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], try p.result(body)) catch return null;
+            const value = try params.sema.scopedTypeCall(params.file, scope, decl, call.inst, 0) orelse return null;
+            if (value != .factory) return null;
+            const record = try params.sema.factoryLayout(value.factory);
+            return record;
+        };
         const parent = try params.sema.arena.create(Program.Enclosing);
         parent.* = scope;
         const record = try params.sema.factoryLayout(try params.sema.armScope(parent, decl, child));
