@@ -1,5 +1,5 @@
-//! Lower logical integers carried by one IR word. Signed inputs and
-//! outputs fill unused bits of the carrier with copies of the sign bit.
+//! Lower scalar integers and arithmetic on limbs of wider integers.
+//! Signed scalars extend the sign; indirect integers store zero padding.
 
 const std = @import("std");
 const testing = std.testing;
@@ -228,6 +228,57 @@ pub fn binary(e: ir.Emitter, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref
     return if (scale) restorePadding(e, ty, result, .high) else result;
 }
 
+pub fn topBits(ty: Int) u8 {
+    return @intCast((ty.bits() - 1) % 64 + 1);
+}
+
+fn wordOp(e: ir.Emitter, op: ir.Op, a: ir.Ref, b: ir.Ref) !ir.Ref {
+    return binary(e, op, .usize, a, b, null, 0);
+}
+
+pub fn wordWithFlag(e: ir.Emitter, op: ir.Op, sign: std.lang.Signedness, a: ir.Ref, b: ir.Ref) !struct { ir.Ref, ir.Ref } {
+    var flag: ir.Ref = undefined;
+    const result = try binary(e, op, if (sign == .signed) .isize else .usize, a, b, &flag, 0);
+    return .{ result, try convert(e, .typed(ir.Width.byte.integer(), flag), .usize, .coerce) };
+}
+
+/// The top limb of ty, or .usize for an interior limb. The caller masks
+/// padding on store. Any nonzero second result signals overflow.
+pub fn addSubWord(e: ir.Emitter, op: ir.Op, ty: Int, left: ir.Ref, right: ir.Ref, carry: ir.Ref) !struct { ir.Ref, ir.Ref } {
+    const bits = topBits(ty);
+    const signed = ty.signedness() == .signed;
+    if (bits == 64) {
+        // A carry can undo signed overflow (min + -1 + 1). Unsigned
+        // carry or borrow can only go one way.
+        const upper, const first = try wordWithFlag(e, op, ty.signedness(), left, right);
+        const result, const second = try wordWithFlag(e, op, ty.signedness(), upper, carry);
+        return .{ result, try wordOp(e, if (signed) .xor else .bit_or, first, second) };
+    }
+    const result = try wordOp(e, op, try wordOp(e, op, left, right), carry);
+    // Zero padding leaves the carry or borrow just above the logical width.
+    const bit = try e.add(try constant(@as(u64, 1) << @intCast(if (signed) bits - 1 else bits), .usize));
+    if (!signed) return .{ result, try wordOp(e, .bit_and, result, bit) };
+    // Addition needs both signs to differ from the result. Subtraction
+    // needs opposite inputs and a change from the left sign.
+    const changed = try wordOp(e, .xor, left, result);
+    const other = try wordOp(e, .xor, right, if (op == .sub_wrap) left else result);
+    return .{ result, try wordOp(e, .bit_and, bit, try wordOp(e, .bit_and, changed, other)) };
+}
+
+/// Repeated lower limb and top limb, before masking padding on store.
+pub fn saturationLimits(e: ir.Emitter, ty: Int, left: ir.Ref, subtract: bool) !struct { ir.Ref, ir.Ref } {
+    const signed = ty.signedness() == .signed;
+    const limit = try e.add(try constant(if (!signed and subtract) 0 else std.math.maxInt(u64), .usize));
+    if (!signed) return .{ limit, limit };
+    const position = topBits(ty) - 1;
+    const count = try e.add(try constant(position, ir.Width.byte.integer()));
+    const sign = try shift(e, .right, .{ .ty = .usize, .ref = left }, count);
+    const negative = try wordOp(e, .sub_wrap, try e.add(try constant(0, .usize)), sign.value.ref);
+    const low = try wordOp(e, .xor, negative, limit);
+    const high = try wordOp(e, .xor, negative, try e.add(try constant(ir.lowMask(position), .usize)));
+    return .{ low, high };
+}
+
 pub fn bitNot(e: ir.Emitter, ty: Int, ref: ir.Ref) !ir.Ref {
     if (ty.bits() == 0) return ref;
     // Signed padding tracks the sign bit, so invert it too.
@@ -415,6 +466,61 @@ test "folded and runtime arithmetic use the logical range for overflow, wrapping
                     }
                 };
             }
+        }
+    };
+}
+
+test "wide carry, borrow and saturation agree with widened arithmetic" {
+    var buf: [48]ir.Value = undefined;
+    var slots: [buf.len]u64 = undefined;
+    var values: std.ArrayList(ir.Value) = .initBuffer(&buf);
+    const e: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &values, .line = null };
+    for ([_]std.lang.Signedness{ .signed, .unsigned }) |sign| for (129..193) |bits| {
+        const ty = try Int.init(sign, @intCast(bits));
+        const size = @as(i194, 1) << @intCast(bits);
+        const first = if (sign == .signed) -@divExact(size, 2) else 0;
+        const last = first + size - 1;
+        const mask: u64 = @intCast((size - 1) >> 128);
+        const unit = @as(i194, 1) << 128;
+        // (min + unit - 1) + -1 makes the top limb add min + -1,
+        // then a carry through both lower limbs cancels that overflow.
+        const samples = [_]i194{ first, first + unit - 1, -1, 0, 1, unit - 1, last - unit + 1, last - 1, last };
+        for ([_]ir.Op{ .add_wrap, .sub_wrap }) |op| {
+            values.clearRetainingCapacity();
+            var args: [6]ir.Ref = undefined;
+            for (&args, 0..) |*arg, i| arg.* = try e.add(.{ .width = .qword, .kind = .{ .parameter = @intCast(i) } });
+            const lo, const carry = try wordWithFlag(e, op, .unsigned, args[0], args[3]);
+            const mid, const next = try addSubWord(e, op, .usize, args[1], args[4], carry);
+            const hi, const lost = try addSubWord(e, op, ty, args[2], args[5], next);
+            const low, const high = try saturationLimits(e, ty, args[2], op == .sub_wrap);
+            const f: ir.Function = .{
+                .values = values.items,
+                .arguments = &.{},
+                .blocks = &.{.{ .end = @intCast(values.items.len), .exit = .{ .ret = hi } }},
+                .result = .qword,
+            };
+            const replay = try f.prepareReplay();
+            for (samples) |a| for (samples) |b| {
+                if (a < first or a > last or b < first or b > last) continue;
+                errdefer std.debug.print("{s} {s} {d} a={d} b={d}\n", .{ @tagName(op), @tagName(sign), bits, a, b });
+                var input: [6]u64 = undefined;
+                for ([_]i194{ a, b }, 0..) |n, i| {
+                    const raw: u192 = @intCast(n & (size - 1));
+                    input[i * 3] = @truncate(raw);
+                    input[i * 3 + 1] = @truncate(raw >> 64);
+                    input[i * 3 + 2] = @intCast(raw >> 128);
+                }
+                const top = try replay.execute(&input, &.{}, &slots, 1);
+                const exact = if (op == .add_wrap) a + b else a - b;
+                const wrapped = (@as(i194, top & mask) << 128) | (@as(i194, slots[mid]) << 64) | slots[lo];
+                try testing.expectEqual(@mod(exact, size), wrapped);
+                const clamped = std.math.clamp(exact, first, last);
+                try testing.expectEqual(exact != clamped, slots[lost] != 0);
+                if (exact != clamped) {
+                    const limit = (@as(i194, slots[high] & mask) << 128) | (@as(i194, slots[low]) << 64) | slots[low];
+                    try testing.expectEqual(@mod(clamped, size), limit);
+                }
+            };
         }
     };
 }

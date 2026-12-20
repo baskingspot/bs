@@ -18698,7 +18698,7 @@ fn roundedSignificand(s: *Sema, n: NormalizedInteger, fraction: u8) !Wide {
     const candidate = try s.shiftWord(word, .right, .{ .literal = guard % 64 });
     const up = try s.wordOp(.bit_and, candidate, try s.wordOp(.bit_or, sticky, kept.lo));
     const bit = try s.wordOp(.bit_and, up, try s.add(try s.constant(1, usize_type)));
-    const lo, const carry = try s.wordWithFlag(.add_wrap, .unsigned, kept.lo, bit);
+    const lo, const carry = try integer_ir.wordWithFlag(s.emitter(), .add_wrap, .unsigned, kept.lo, bit);
     return .{ .ty = kept.ty, .lo = lo, .hi = try s.wordOp(.add_wrap, kept.hi, carry) };
 }
 
@@ -25368,12 +25368,6 @@ fn wordOp(s: *Sema, op: ir.Op, a: ir.Ref, b: ir.Ref) !ir.Ref {
     return (try s.binaryRefs(op, usize_type, a, b, null, null)).value.ref;
 }
 
-fn wordWithFlag(s: *Sema, op: ir.Op, sign: std.lang.Signedness, a: ir.Ref, b: ir.Ref) !struct { ir.Ref, ir.Ref } {
-    var flag: ir.Ref = undefined;
-    const result = try s.binaryRefs(op, if (sign == .signed) .isize else usize_type, a, b, &flag, null);
-    return .{ result.value.ref, try s.coerce(.typed(byte, flag), usize_type) };
-}
-
 fn argumentLanes(s: *Sema, v: Program.Argument.VectorArg) !Local {
     const lane = try vectorScalar(v.ty);
     const refs = try s.arena.alloc(ir.Ref, v.ty.len);
@@ -25675,14 +25669,6 @@ fn multiwordCount(s: *Sema, tag: Inst.Tag, ty: Int, value: Local) !Operand {
     return total;
 }
 
-fn addSubWord(s: *Sema, op: ir.Op, sign: std.lang.Signedness, a: ir.Ref, b: ir.Ref, carry: ir.Ref) !struct { ir.Ref, ir.Ref } {
-    // A carry can undo a signed overflow of the high word (e.g. min - 1
-    // followed by +1). Unsigned carry or borrow can only go one way.
-    const upper, const first = try s.wordWithFlag(op, sign, a, b);
-    const hi, const second = try s.wordWithFlag(op, sign, upper, carry);
-    return .{ hi, try s.wordOp(if (sign == .signed) .xor else .bit_or, first, second) };
-}
-
 fn multiwordType(value: Local) ?Int {
     const ty = switch (value) {
         .packed_words => |x| if (x.ty == .integer) x.ty.integer else return null,
@@ -25704,9 +25690,7 @@ fn wordAt(s: *Sema, ptr: ir.Ref, index: usize) !ir.Ref {
     return s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(index * 8) } } });
 }
 
-fn topBits(ty: Int) u8 {
-    return @intCast((ty.bits() - 1) % 64 + 1);
-}
+const topBits = integer_ir.topBits;
 
 // Unlike register pairs, indirect integers always store zero padding.
 // Arithmetic right shifts and widening casts need a temporary signed limb.
@@ -25723,14 +25707,6 @@ fn storeWord(s: *Sema, ptr: ir.Ref, ty: Int, index: usize, word: ir.Ref) !void {
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = @intCast(index * 8), .value = value } } });
 }
 
-fn signedAddSubOverflow(s: *Sema, subtract: bool, sign: ir.Ref, left: ir.Ref, right: ir.Ref, result: ir.Ref) !ir.Ref {
-    // Addition overflows when both inputs differ in sign from the
-    // result. Subtraction needs opposite inputs and a change from lhs.
-    const changed = try s.wordOp(.xor, left, result);
-    const other = try s.wordOp(.xor, right, if (subtract) left else result);
-    return s.wordOp(.bit_and, sign, try s.wordOp(.bit_and, changed, other));
-}
-
 const AddSubMode = union(enum) { checked, wrap, saturate, overflow: *ir.Ref };
 
 fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, mode: AddSubMode) !IntegerSlot {
@@ -25741,9 +25717,9 @@ fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, mo
     const op: ir.Op = if (subtract) .sub_wrap else .add_wrap;
     const last = words.len - 1;
     var carry: ir.Ref = undefined;
-    words[0], carry = try s.wordWithFlag(op, .unsigned, try s.wordAt(a, 0), try s.wordAt(b, 0));
+    words[0], carry = try integer_ir.wordWithFlag(s.emitter(), op, .unsigned, try s.wordAt(a, 0), try s.wordAt(b, 0));
     for (1..last) |i| {
-        words[i], carry = try s.addSubWord(op, .unsigned, try s.wordAt(a, i), try s.wordAt(b, i), carry);
+        words[i], carry = try integer_ir.addSubWord(s.emitter(), op, .usize, try s.wordAt(a, i), try s.wordAt(b, i), carry);
     }
 
     const left = try s.wordAt(a, last);
@@ -25763,20 +25739,7 @@ fn multiwordAddSub(s: *Sema, ty: Int, lhs: Local, rhs: Local, subtract: bool, mo
 fn finishAddSub(s: *Sema, ty: Int, words: []ir.Ref, op: ir.Op, left: ir.Ref, right: ir.Ref, carry: ir.Ref, mode: AddSubMode) !void {
     const last = words.len - 1;
     const subtract = op == .sub_wrap;
-    const sign_bit = @as(u64, 1) << @intCast(topBits(ty) - 1);
-    const mask = ir.lowMask(topBits(ty));
-    const signed = ty.signedness() == .signed;
-    const lost: ir.Ref = if (mask == std.math.maxInt(u64)) blk: {
-        const result, const overflow = try s.addSubWord(op, ty.signedness(), left, right, carry);
-        words[last] = result;
-        break :blk overflow;
-    } else blk: {
-        const result = try s.wordOp(op, try s.wordOp(op, left, right), carry);
-        words[last] = result;
-        if (signed) break :blk try s.signedAddSubOverflow(subtract, try s.add(try s.constant(sign_bit, usize_type)), left, right, result);
-        // With zero-padded inputs the next bit holds the carry or borrow.
-        break :blk try s.wordOp(.bit_and, result, try s.add(try s.constant(mask + 1, usize_type)));
-    };
+    words[last], const lost = try integer_ir.addSubWord(s.emitter(), op, ty, left, right, carry);
     if (mode == .checked) {
         _ = try s.add(.{ .width = .qword, .kind = .{ .check_overflow = lost } });
         return;
@@ -25790,20 +25753,8 @@ fn finishAddSub(s: *Sema, ty: Int, words: []ir.Ref, op: ir.Op, left: ir.Ref, rig
 }
 
 fn saturateWords(s: *Sema, ty: Int, words: []ir.Ref, overflow: ir.Ref, sign_source: ir.Ref, subtract: bool) !void {
-    const low, const high = try s.saturationLimits(ty, sign_source, subtract);
+    const low, const high = try integer_ir.saturationLimits(s.emitter(), ty, sign_source, subtract);
     for (words, 0..) |*word, i| word.* = try s.selectWord(overflow, if (i == words.len - 1) high else low, word.*);
-}
-
-fn saturationLimits(s: *Sema, ty: Int, left: ir.Ref, subtract: bool) !struct { ir.Ref, ir.Ref } {
-    const signed = ty.signedness() == .signed;
-    const limit = try s.add(try s.constant(if (!signed and subtract) 0 else std.math.maxInt(u64), usize_type));
-    if (!signed) return .{ limit, limit };
-    const sign_bit = @as(u64, 1) << @intCast(topBits(ty) - 1);
-    const sign = try s.add(try s.constant(sign_bit, usize_type));
-    const negative = try s.nonzeroMask(try s.wordOp(.bit_and, left, sign));
-    const low = try s.wordOp(.xor, negative, limit);
-    const high = try s.wordOp(.xor, negative, try s.add(try s.constant(sign_bit - 1, usize_type)));
-    return .{ low, high };
 }
 
 fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wide {
@@ -25823,18 +25774,18 @@ fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wi
         },
         else => unreachable,
     };
-    const lo, const carry = try s.wordWithFlag(op, .unsigned, a.lo, b.lo);
+    const lo, const carry = try integer_ir.wordWithFlag(s.emitter(), op, .unsigned, a.lo, b.lo);
     if (tag == .addwrap or tag == .subwrap) return s.maskPair(a.ty, lo, try s.wordOp(op, try s.wordOp(op, a.hi, b.hi), carry));
 
     const sign = a.ty.signedness();
-    const hi, const overflow = try s.addSubWord(op, sign, a.hi, b.hi, carry);
+    const hi, const overflow = try integer_ir.addSubWord(s.emitter(), op, if (sign == .signed) .isize else .usize, a.hi, b.hi, carry);
     const negative = if (sign == .signed and (tag == .add_sat or tag == .sub_sat)) try s.shiftWord(a.hi, .right_signed, .{ .literal = 63 }) else null;
     return s.finishPair(.{ .ty = a.ty, .lo = lo, .hi = hi }, overflow, negative, tag, flag);
 }
 
 // Conditional two's complement: (x ^ mask) - mask, where mask is 0 or -1.
 fn applySign(s: *Sema, x: Wide, mask: ir.Ref) !Wide {
-    const lo, const borrow = try s.wordWithFlag(.sub_wrap, .unsigned, try s.wordOp(.xor, x.lo, mask), mask);
+    const lo, const borrow = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, try s.wordOp(.xor, x.lo, mask), mask);
     const top = try s.wordOp(.sub_wrap, try s.wordOp(.xor, x.hi, mask), mask);
     return .{ .ty = x.ty, .lo = lo, .hi = try s.wordOp(.sub_wrap, top, borrow) };
 }
@@ -25867,7 +25818,7 @@ fn multiwordMagnitudeInto(s: *Sema, ty: Int, ptr: ir.Ref, dest: ir.Ref) !ir.Ref 
     var carry = try s.shiftWord(last, .right, .{ .literal = 63 });
     for (0..len) |i| {
         const limb = if (i == len - 1) last else try s.wordAt(ptr, i);
-        const word, const next = try s.wordWithFlag(.add_wrap, .unsigned, try s.wordOp(.xor, limb, sign), carry);
+        const word, const next = try integer_ir.wordWithFlag(s.emitter(), .add_wrap, .unsigned, try s.wordOp(.xor, limb, sign), carry);
         try s.storeWord(dest, ty, i, word);
         carry = next;
     }
@@ -26013,8 +25964,8 @@ fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag, flag: ?*ir.Ref) !W
     var lost = try s.wordOp(.mul_sat, a.hi, b.hi);
     var hi = top;
     for ([_]ir.Ref{ a.lo, a.hi }, [_]ir.Ref{ b.hi, b.lo }) |x, y| {
-        const cross, const high = try s.wordWithFlag(.mul_wrap, .unsigned, x, y);
-        const sum, const carry = try s.wordWithFlag(.add_wrap, .unsigned, hi, cross);
+        const cross, const high = try integer_ir.wordWithFlag(s.emitter(), .mul_wrap, .unsigned, x, y);
+        const sum, const carry = try integer_ir.wordWithFlag(s.emitter(), .add_wrap, .unsigned, hi, cross);
         hi = sum;
         lost = try s.wordOp(.bit_or, lost, try s.wordOp(.bit_or, high, carry));
     }
@@ -65357,7 +65308,10 @@ fn compareWords(s: *Sema, op: std.math.CompareOperator, a: ir.Ref, b: ir.Ref, ty
             y = try s.wordOp(.xor, y, sign);
         }
         // The borrow out of x - y - borrow_in orders the entire prefix.
-        _, flag = if (i == 0) try s.wordWithFlag(.sub_wrap, .unsigned, x, y) else try s.addSubWord(.sub_wrap, .unsigned, x, y, flag);
+        _, flag = if (i == 0)
+            try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, x, y)
+        else
+            try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x, y, flag);
     }
     return s.compare(switch (op) {
         .eq, .gte, .lte => .eq,
@@ -65390,8 +65344,8 @@ fn extendedOrder(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
     }
     const inf = try s.add(try s.constant(0x7fff000000000000, usize_type));
     const zero = try s.add(try s.constant(0, usize_type));
-    _, const low = try s.wordWithFlag(.sub_wrap, .unsigned, zero, mag.lo);
-    _, const nan = try s.addSubWord(.sub_wrap, .unsigned, inf, mag.hi, low);
+    _, const low = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, zero, mag.lo);
+    _, const nan = try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, inf, mag.hi, low);
     var key = try s.applySign(mag, sign);
     key.hi = try s.wordOp(.xor, key.hi, sign_bit);
     return .{ key, nan };
@@ -65427,8 +65381,8 @@ fn wideLess(s: *Sema, op: std.math.CompareOperator, a: Wide, b: Wide) !ir.Ref {
         x.hi = try s.wordOp(.xor, x.hi, sign);
         y.hi = try s.wordOp(.xor, y.hi, sign);
     }
-    _, const low = try s.wordWithFlag(.sub_wrap, .unsigned, x.lo, y.lo);
-    _, const lt = try s.addSubWord(.sub_wrap, .unsigned, x.hi, y.hi, low);
+    _, const low = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, x.lo, y.lo);
+    _, const lt = try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x.hi, y.hi, low);
     return lt;
 }
 
@@ -84186,8 +84140,8 @@ fn pairExtremum(s: *Sema, a: Wide, b: Wide, minimum: bool) !Wide {
         x = try s.wordOp(.xor, x, bias);
         y = try s.wordOp(.xor, y, bias);
     }
-    _, const borrow = try s.wordWithFlag(.sub_wrap, .unsigned, a.lo, b.lo);
-    _, const less = try s.addSubWord(.sub_wrap, .unsigned, x, y, borrow);
+    _, const borrow = try integer_ir.wordWithFlag(s.emitter(), .sub_wrap, .unsigned, a.lo, b.lo);
+    _, const less = try integer_ir.addSubWord(s.emitter(), .sub_wrap, .usize, x, y, borrow);
     const mask = try s.nonzeroMask(less);
     const yes = if (minimum) a else b;
     const no = if (minimum) b else a;
@@ -84886,7 +84840,7 @@ fn wideFromFloat(s: *Sema, to: Int, value: Local) !Local {
     for (0..count) |i| {
         const limb = try s.wordAt(shifted.packed_words.ptr, i);
         const flipped = try s.wordOp(.xor, limb, sign);
-        const word, const next = try s.wordWithFlag(.add_wrap, .unsigned, flipped, carry);
+        const word, const next = try integer_ir.wordWithFlag(s.emitter(), .add_wrap, .unsigned, flipped, carry);
         try s.storeWord(src, signed, i, word);
         carry = next;
     }
@@ -85712,7 +85666,7 @@ fn saturatingWideShift(s: *Sema, ty: Int, lhs: Local, raw: ir.Ref) !Local {
     const dst = result.packed_words.ptr;
     const mask = try s.nonzeroMask(try s.coerce(.typed(byte, flag), usize_type));
     const last = (ty.bits() - 1) / 64;
-    const low, const high = try s.saturationLimits(ty, try s.wordAt(src, last), false);
+    const low, const high = try integer_ir.saturationLimits(s.emitter(), ty, try s.wordAt(src, last), false);
     for (0..last + 1) |index| {
         const word = try s.selectWord(mask, if (index == last) high else low, try s.wordAt(dst, index));
         try s.storeWord(dst, ty, index, word);
