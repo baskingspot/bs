@@ -4981,6 +4981,21 @@ test "a resuming catch carries its writes to the next iteration" {
     , "main", 3);
 }
 
+test "discarded catch evaluates a coerced void call once and handles only failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var count: u32 = 0;
+        \\fn tick() void { count += 1; }
+        \\fn fail() error{End}!void { count += 10; return error.End; }
+        \\export fn start() u32 {
+        \\    _ = @as(error{End}!void, tick()) catch { count += 100; };
+        \\    _ = @as(error{Other,End}!void, fail()) catch { count += 1000; };
+        \\    return count;
+        \\}
+    , "start", 1011);
+}
+
 test "discarded catch evaluates the operand once and demands labels only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();

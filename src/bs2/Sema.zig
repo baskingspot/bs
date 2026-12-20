@@ -53928,6 +53928,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     const cond = try p.conditional(block);
     try s.checkPayloadTest(cond.condition);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    if (unwrap.source == .expression) return error.UnsupportedExpression;
     var body = cond.no;
     if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
     if (!unwrap.capture or body.len < 2) return error.UnsupportedBody;
@@ -54107,6 +54108,7 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     };
     if (p.tree.nodeTag(p.data(block).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch") try s.checkPayloadTest(condition);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
+    if (unwrap.source == .expression) return error.UnsupportedExpression;
     if (unwrap.capture) {
         var body = branch_data.no;
         if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
@@ -54236,7 +54238,15 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultU
     if (depth >= 64) return error.ExpressionTooDeep;
     if (unwrap.source != .chain) {
         if (unwrap.source == .stored and s.knownSuccess(unwrap.operand) != null) return if (use == .discard) null else error.TypeMismatch;
-        const call = if (unwrap.source == .stored) try s.savedUnion(unwrap.operand) else try s.emitCall(unwrap.operand, depth + 1);
+        const call = switch (unwrap.source) {
+            .stored => try s.savedUnion(unwrap.operand),
+            .call => try s.emitCall(unwrap.operand, depth + 1),
+            .expression => switch (try s.infer(unwrap.operand.toRef(), depth + 1, null)) {
+                .fallible => |value| value,
+                else => return error.TypeMismatch,
+            },
+            .chain => unreachable,
+        };
         try s.checkCatchResult(call, use);
         if (call.ty != .error_never and s.emptyCatch(call)) return null;
         return .{ .ty = call.ty, .payload_enum = call.payload_enum, .ref = try s.errorStatus(call) };
@@ -59099,6 +59109,7 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, cas
     const local = saved orelse if (direct) blk: {
         const call = try s.callResult(ref.toIndex().?, depth, .{ .names = &names_in });
         if (call == .enum_value) break :blk Local{ .enum_value = call.enum_value };
+        if (target == .error_void and call == .emitted and call.emitted.ty == .plain_void) break :blk Local.void_value;
         if (call != .emitted or !call.emitted.ty.fallible()) return error.TypeMismatch;
         break :blk Local{ .fallible = call.emitted };
     } else if (target == .error_void and ref.toIndex() != null and s.file.program.tag(ref.toIndex().?) == .block and s.file.program.blockBody(ref.toIndex().?).len == 1) blk: {

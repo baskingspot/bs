@@ -535,7 +535,7 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
 
 pub const Catch = struct {
     operand: Inst.Index,
-    source: enum { call, stored, chain },
+    source: enum { call, stored, chain, expression },
     payload: Inst.Ref,
     traps: bool,
     capture: bool,
@@ -562,13 +562,14 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
         else => false,
     };
     const chain = tag == .block and (tree.nodeTag(lhs) == .@"catch" or tree.nodeTag(lhs) == .@"orelse");
-    if (!stored and !chain and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
+    const expression = tag == .as_node and !stored;
+    if (!stored and !chain and !expression and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;
     if (payload.tag != payload_tag or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{
         .operand = operand,
-        .source = if (stored) .stored else if (chain) .chain else .call,
+        .source = if (stored) .stored else if (chain) .chain else if (expression) .expression else .call,
         .payload = yes[0].toRef(),
         .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal,
         .capture = tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe,
