@@ -213,7 +213,7 @@ pub fn build(b: *std.Build) void {
     scalar_peers.addImport("ir", ir);
     scalar_peers.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
     bs2.addImport("scalar_peers", scalar_peers);
-    inline for (.{ "assignment_join", "call_borrow", "float_coercion" }) |name| {
+    inline for (.{ "assignment_join", "atomic_rules", "call_borrow", "float_coercion" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("ir", ir);
         bs2.addImport(name, module);

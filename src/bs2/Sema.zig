@@ -11,6 +11,7 @@ const aggregate = @import("aggregate");
 const assignment_join = @import("assignment_join");
 const AtomData = @import("atom").Data;
 const SymbolOptions = AtomData.Export;
+const atomic_rules = @import("atomic_rules");
 const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
@@ -37614,22 +37615,57 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
     return .{ .ptr = try s.pointerValue(ref, depth, false) };
 }
 
-fn atomicOrder(s: *Sema, ref: Inst.Ref) !std.lang.AtomicOrder {
-    const name = if (s.locals.get(ref)) |value| blk: {
-        if (value != .enum_value) return error.TypeMismatch;
-        const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "AtomicOrder" }), null);
-        if (ty != .enum_type or ty.enum_type != value.enum_value.ty) return error.TypeMismatch;
-        break :blk (try s.comptimeEnum(ref.toIndex().?, ty.enum_type, value)).enum_arg;
-    } else try literalName(&s.file.program, ref);
-    return std.meta.stringToEnum(std.lang.AtomicOrder, name) orelse error.MissingMember;
+// AstGen carries the element type of stores, RMWs and exchanges on the value coercion.
+fn atomicCast(p: *const Program, operand: Inst.Ref) ?Inst.As {
+    const i = operand.toIndex() orelse return null;
+    if (p.tag(i) != .as_node) return null;
+    return p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
 }
 
-fn invalidOrder(s: *Sema, node: Ast.Node.Offset, from_end: usize, message: []const u8) error{TypeMismatch} {
+fn atomicArg(s: *Sema, node: Ast.Node.Offset, index: usize) Ast.Node.Index {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
-    const params = p.tree.builtinCallParams(&buf, node.toAbsolute(s.baseline)).?;
-    s.report(s.file, p.tree.nodeToSpan(params[params.len - from_end]), .{ .lowering = message });
+    return p.tree.builtinCallParams(&buf, node.toAbsolute(s.baseline)).?[index];
+}
+
+fn invalidAtomic(s: *Sema, node: Ast.Node.Offset, index: usize, message: []const u8) error{TypeMismatch} {
+    s.report(s.file, s.file.program.tree.nodeToSpan(s.atomicArg(node, index)), .{ .lowering = message });
     return error.TypeMismatch;
+}
+
+fn atomicEnum(s: *Sema, comptime T: type, ref: Inst.Ref, node: Ast.Node.Offset, index: usize, depth: u32) !T {
+    const name = if (T == std.lang.AtomicOrder) "AtomicOrder" else "AtomicRmwOp";
+    const p = &s.file.program;
+    const alloc = s.evaluation.scratch;
+    const literal = if (ref.toIndex()) |i| p.tag(i) == .decl_literal or p.tag(i) == .enum_literal else false;
+    const value: Local = if (literal) .{ .enum_literal = try literalName(p, ref) } else try s.infer(ref, depth + 1, null);
+    const message = if (value == .enum_literal) blk: {
+        if (std.meta.stringToEnum(T, value.enum_literal)) |tag| return tag;
+        break :blk try alloc.print("enum 'lang.{s}' has no member named '{s}'", .{ name, value.enum_literal });
+    } else if (enumOfValue(value)) |ty| {
+        if (!std.mem.eql(u8, ty.key.file.path, "std:lang.zig") or !std.mem.eql(u8, ty.name orelse "", name)) return error.TypeMismatch;
+        const tag = try s.comptimeEnum(ref.toIndex().?, ty, value);
+        return std.meta.stringToEnum(T, tag.enum_arg) orelse error.MissingMember;
+    } else blk: {
+        const found = switch (value) {
+            .boolean => "bool",
+            .integer => |n| if (n == .literal) "comptime_int" else try atomicIntName(alloc, n.value.ty),
+            else => return error.TypeMismatch,
+        };
+        break :blk try alloc.print("expected type 'lang.{s}', found '{s}'", .{ name, found });
+    };
+    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", name }), null);
+    const err = s.invalidAtomic(node, index, message);
+    if (ty == .enum_type) {
+        const key = ty.enum_type.key;
+        const decl = key.file.program.zir.getEnumDecl(key.index).src_node;
+        try s.addNote(&s.diagnostic.?, key.file, key.file.program.tree.nodeToSpan(decl), "enum declared here");
+    }
+    return err;
+}
+
+fn atomicIntName(alloc: std.mem.Allocator, ty: Int) ![]const u8 {
+    return alloc.print("{s}{d}", .{ if (ty.signedness() == .signed) "i" else "u", ty.bits() });
 }
 
 fn atomicPointerCell(s: *Sema, ref: Inst.Ref, elem: Inst.Ref, write: bool, depth: u32) !?OptionalSingle {
@@ -37694,20 +37730,25 @@ fn publishAtomicPointer(s: *Sema, value: OptionalSingle) !void {
 fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.Cmpxchg, p.data(inst).extended.operand).data;
-    const success = try s.atomicOrder(args.success_order);
-    const failure = try s.atomicOrder(args.failure_order);
-    if (success == .unordered) return s.invalidOrder(args.node, 2, "success atomic ordering must be monotonic or stricter");
-    if (failure == .unordered) return s.invalidOrder(args.node, 1, "failure atomic ordering must be monotonic or stricter");
-    if (@backingInt(failure) > @backingInt(success)) return s.invalidOrder(args.node, 1, "failure atomic ordering must be no stricter than success");
-    if (failure == .release or failure == .acq_rel) return s.invalidOrder(args.node, 1, "failure atomic ordering must not be release or acq_rel");
+    const coercion = atomicCast(p, args.expected_value);
+    if (coercion) |as| {
+        if (Program.floatWidth(as.dest_type)) |width| return s.invalidAtomic(args.node, 0, try s.evaluation.scratch.print("expected bool, integer, enum, packed struct, or pointer type; found 'f{d}'", .{@backingInt(width)}));
+        try s.checkAtomicPointer(args.node, args.ptr, as.dest_type, false);
+    }
+    const success = try s.atomicEnum(std.lang.AtomicOrder, args.success_order, args.node, 4, depth);
+    const failure = try s.atomicEnum(std.lang.AtomicOrder, args.failure_order, args.node, 5, depth);
+    if (atomic_rules.cmpxchg(success, failure)) |issue| return switch (issue) {
+        .unordered_success => s.invalidAtomic(args.node, 4, "success atomic ordering must be monotonic or stricter"),
+        .unordered_failure => s.invalidAtomic(args.node, 5, "failure atomic ordering must be monotonic or stricter"),
+        .stricter_failure => s.invalidAtomic(args.node, 5, "failure atomic ordering must be no stricter than success"),
+        .release_failure => s.invalidAtomic(args.node, 5, "failure atomic ordering must not be release or acq_rel"),
+    };
 
     // Both targets implement weak exchanges without spurious failures. The
     // returned old word alone determines success, without another load.
     if (s.cursorAt(args.ptr)) |cursor| {
         if (cursor.optional or (cursor.passing != .writable and cursor.passing != .read_only)) return error.TypeMismatch;
-        const cast = args.expected_value.toIndex() orelse return error.TypeMismatch;
-        if (p.tag(cast) != .as_node) return error.TypeMismatch;
-        const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+        const as = coercion orelse return error.TypeMismatch;
         const info = try pointer.decode(&p.zir, as.dest_type) orelse return error.TypeMismatch;
         const ty = try (try s.boundType(info.elem)).integer();
         if (cursor.passing != info.passing or !cursor.elem.same(.{ .scalar = .{ .integer = ty } })) return error.TypeMismatch;
@@ -37727,8 +37768,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             .local_storage = local,
         } };
     }
-    if (args.expected_value.toIndex()) |cast| if (p.tag(cast) == .as_node) {
-        const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+    if (coercion) |as| {
         const local = s.locals.get(args.ptr);
         const owned = if (local != null and local.? == .single_slot) local.?.single_slot else null;
         const cell = if (owned) |slot| blk: {
@@ -37757,7 +37797,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             result.present = try s.intCast(.typed(byte, failed), usize_type, false);
             return .{ .optional_single = result };
         }
-    };
+    }
     const cell = try s.atomicCell(args.ptr, depth);
     const ptr = cell.ptr;
     const width = try cell.width();
@@ -37787,21 +37827,48 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     return .{ .optional = .{ .ty = payload, .ref = merged } };
 }
 
-fn floatRmw(s: *Sema, ptr: @FieldType(Local, "scalar_ptr"), operand: Inst.Ref, operation: std.lang.AtomicRmwOp, depth: u32) !Local {
+fn checkAtomicPointer(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, elem: Inst.Ref, load: bool) !void {
+    const ptr = s.pointerAt(ref);
+    const actual = if (ptr) |address| address.ty else blk: {
+        const operand = s.referencedInteger(ref) orelse return;
+        if (operand != .value) return;
+        break :blk operand.value.ty;
+    };
+    const target = s.file.program.typeValue(elem).integer() catch return;
+    const writable = ptr != null and ptr.?.writable;
+    const misaligned = ptr != null and underaligned(ptr.?.element(), ptr.?.field_alignment);
+    if (actual == target and (load or writable) and !misaligned) return;
+    const alloc = s.evaluation.scratch;
+    const from = try atomicIntName(alloc, actual);
+    const to = try atomicIntName(alloc, target);
+    const alignment = if (misaligned) try alloc.print("align({d}) ", .{ptr.?.field_alignment.?.toByteUnits()}) else "";
+    const span = s.file.program.tree.nodeToSpan(s.atomicArg(node, 1));
+    const err = s.invalidAtomic(node, 1, try alloc.print("expected type '*{s}{s}', found '*{s}{s}{s}'", .{ if (load) "const " else "", to, alignment, if (writable) "" else "const ", from }));
+    if (actual != target) {
+        try s.addNote(&s.diagnostic.?, s.file, span, try alloc.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
+        if (!actual.canCoerceTo(target)) try s.addNote(&s.diagnostic.?, s.file, span, try alloc.print("{t} {d}-bit int cannot represent all possible {t} {d}-bit values", .{ target.signedness(), target.bits(), actual.signedness(), actual.bits() }));
+    } else if (!load and !writable) {
+        try s.addNote(&s.diagnostic.?, s.file, span, "cast discards const qualifier");
+    } else {
+        try s.addNote(&s.diagnostic.?, s.file, span, try alloc.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ ptr.?.field_alignment.?.toByteUnits(), ptr.?.element().layout().alignment }));
+    }
+    return err;
+}
+
+fn rmwOrder(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, depth: u32) !void {
+    const order = try s.atomicEnum(std.lang.AtomicOrder, ref, node, 4, depth);
+    if (!atomic_rules.Access.rmw.permits(order)) return s.invalidAtomic(node, 4, "@atomicRmw atomic ordering must not be unordered");
+}
+
+fn floatRmw(s: *Sema, ptr: @FieldType(Local, "scalar_ptr"), args: Inst.AtomicRmw, node: Ast.Node.Offset, operation: std.lang.AtomicRmwOp, depth: u32) !Local {
     const width = ptr.ty.float;
     if (!ptr.writable) return error.TypeMismatch;
     try checkAlignment(.{ .scalar = ptr.ty }, ptr.alignment, null);
-    const op: ir.AtomicRmw = switch (operation) {
-        .Xchg => .Xchg,
-        .Add => .FAdd,
-        .Sub => .FSub,
-        .Min => .FMin,
-        .Max => .FMax,
-        else => return error.TypeMismatch,
-    };
+    const op = atomic_rules.rmw(.float, operation) orelse return s.invalidAtomic(node, 2, "@atomicRmw with float only allowed with .Xchg, .Add, .Sub, .Max, and .Min");
+    try s.rmwOrder(node, args.ordering, depth);
     if (width == .word and op != .Xchg) return error.UnsupportedExpression;
     // AstGen coerces to the builtin's type, which must match the cell exactly.
-    const value = try s.infer(operand, depth + 1, null);
+    const value = try s.infer(args.operand, depth + 1, null);
     if (value != .float or s.values.items[value.float].width != width) return error.TypeMismatch;
     return .{ .float = try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
@@ -37824,21 +37891,18 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     const p = &s.file.program;
     const data = p.data(inst).pl_node;
     const args = p.zir.extraData(Args, data.payload_index).data;
-    const order = try s.atomicOrder(args.ordering);
+    const coercion = if (Args != Inst.AtomicLoad) atomicCast(p, args.operand) else null;
+    const elem = if (Args == Inst.AtomicLoad) args.elem_type else if (coercion) |cast| cast.dest_type else .none;
+    if (elem != .none) try s.checkAtomicPointer(data.src_node, args.ptr, elem, Args == Inst.AtomicLoad);
+    const order_index = if (Args == Inst.AtomicLoad) 2 else 3;
+    const order = if (Args != Inst.AtomicRmw) try s.atomicEnum(std.lang.AtomicOrder, args.ordering, data.src_node, order_index, depth) else {};
     const invalid: ?[]const u8 = switch (Args) {
-        Inst.AtomicLoad => if (order == .release or order == .acq_rel) "@atomicLoad atomic ordering must not be release or acq_rel" else null,
-        Inst.AtomicStore => if (order == .acquire or order == .acq_rel) "@atomicStore atomic ordering must not be acquire or acq_rel" else null,
-        Inst.AtomicRmw => if (order == .unordered) "@atomicRmw atomic ordering must not be unordered" else null,
+        Inst.AtomicLoad => if (!atomic_rules.Access.load.permits(order)) "@atomicLoad atomic ordering must not be release or acq_rel" else null,
+        Inst.AtomicStore => if (!atomic_rules.Access.store.permits(order)) "@atomicStore atomic ordering must not be acquire or acq_rel" else null,
+        Inst.AtomicRmw => null,
         else => unreachable,
     };
-    if (invalid) |message| return s.invalidOrder(data.src_node, 1, message);
-    // AstGen carries the store and RMW element type on the value coercion.
-    const coercion = if (Args != Inst.AtomicLoad) blk: {
-        const i = args.operand.toIndex() orelse break :blk null;
-        if (p.tag(i) != .as_node) break :blk null;
-        break :blk p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-    } else null;
-    const elem = if (Args == Inst.AtomicLoad) args.elem_type else if (coercion) |cast| cast.dest_type else .none;
+    if (invalid) |message| return s.invalidAtomic(data.src_node, order_index, message);
     if (Args != Inst.AtomicRmw and elem != .none) if (try p.optionalCallbackAlias(elem)) |alias| {
         const binding = try s.globalBinding(args.ptr) orelse return error.TypeMismatch;
         const g = binding.dependency.kind.global;
@@ -37861,9 +37925,9 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .atomic_load = ptr } }),
         } };
     };
-    const op = if (Args == Inst.AtomicRmw) std.meta.stringToEnum(std.lang.AtomicRmwOp, try literalName(p, args.operation)) orelse return error.MissingMember else {};
+    const op = if (Args == Inst.AtomicRmw) try s.atomicEnum(std.lang.AtomicRmwOp, args.operation, data.src_node, 2, depth) else {};
     if (Args == Inst.AtomicRmw) if (s.pointerLocal(args.ptr)) |addr| {
-        if (addr == .scalar_ptr and addr.scalar_ptr.ty == .float) return s.floatRmw(addr.scalar_ptr, args.operand, op, depth);
+        if (addr == .scalar_ptr and addr.scalar_ptr.ty == .float) return s.floatRmw(addr.scalar_ptr, args, data.src_node, op, depth);
     };
     if (Args != Inst.AtomicStore and elem != .none) if (try s.atomicPointerCell(args.ptr, elem, Args == Inst.AtomicRmw, depth)) |slot| {
         var value = slot;
@@ -37871,6 +37935,7 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
             value.ptr = try s.add(.{ .width = .qword, .kind = .{ .atomic_load = slot.ptr } });
         } else {
             if (op != .Xchg) return error.TypeMismatch;
+            try s.rmwOrder(data.src_node, args.ordering, depth);
             const replacement = try s.optionalSingleValue(slot.ty, coercion.?.operand, depth + 1);
             try s.publishAtomicPointer(replacement);
             value.ptr = try s.add(.{ .width = .qword, .kind = .{ .atomic_rmw = .{
@@ -37897,6 +37962,15 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         const load = try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } });
         return cell.result(try s.restorePadding(ptr.ty, load, .low));
     }
+    const update = if (Args == Inst.AtomicRmw) blk: {
+        const kind: atomic_rules.Cell = if (cell.boolean) .boolean else if (cell.enumeration != null) .enumeration else .integer;
+        const selected = atomic_rules.rmw(kind, op) orelse return s.invalidAtomic(data.src_node, 2, if (cell.boolean)
+            "@atomicRmw with bool only allowed with .Xchg"
+        else
+            "@atomicRmw with enum only allowed with .Xchg");
+        try s.rmwOrder(data.src_node, args.ordering, depth);
+        break :blk selected;
+    } else {};
     // Exchange returns the old tag. An undefined replacement poisons the
     // storage without first constructing a valid member of the enum.
     const value = if (Args == Inst.AtomicRmw and op == .Xchg and cell.enumeration != null and
@@ -37909,16 +37983,13 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         if (ptr.ty.bits() == 0) return .void_value;
         return s.atomicStore(ptr.ptr, width, value, order);
     }
-    if ((cell.enumeration != null or cell.boolean) and op != .Xchg) return error.TypeMismatch;
     if (ptr.ty.bits() == 0) return cell.result(value);
     // Arithmetic at storage width can leave noncanonical padding for a later CAS.
     if (ptr.ty.bits() != @backingInt(width) and op != .Xchg) return error.UnsupportedExpression;
     const old = try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
         .value = value,
-        .op = switch (op) {
-            inline else => |tag| @field(ir.AtomicRmw, @tagName(tag)),
-        },
+        .op = update,
         .signed = ptr.ty.signedness() == .signed,
     } } });
     return cell.result(try s.restorePadding(ptr.ty, old, .low));
@@ -51389,6 +51460,8 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             return s.optionalCompare(.neq, value);
         },
         .extended => {
+            // Diagnose the exchange before rejecting its optional result as a condition.
+            if (p.data(cmp).extended.opcode == .cmpxchg) _ = try s.lowerCmpxchg(cmp, depth);
             if (p.data(cmp).extended.opcode != .in_comptime) return error.UnsupportedCondition;
             // Comptime.evaluate holds depth above zero for the whole graph,
             // including ordinary calls reached from the wrapper.

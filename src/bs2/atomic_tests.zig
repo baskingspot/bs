@@ -847,6 +847,53 @@ test "atomic stores publish nullable callback addresses with the requested order
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const wrong: ?G = null; @atomicStore(?F, &slot, wrong, .release); return 0; }", "start"));
 }
 
+test "atomic diagnostics select the offending argument before the surrounding condition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { ";
+    inline for (.{
+        .{ "var x = false; _ = @atomicRmw(bool, &x, .", "Add, true, .unordered);", "@atomicRmw with bool only allowed with .Xchg" },
+        .{ "const E = enum(u8) { a, b }; var x: E = .a; _ = @atomicRmw(E, &x, .", "Or, .b, .release);", "@atomicRmw with enum only allowed with .Xchg" },
+        .{ "var x: f32 = 0; _ = @atomicRmw(f32, &x, .", "Xor, 1, .acquire);", "@atomicRmw with float only allowed with .Xchg, .Add, .Sub, .Max, and .Min" },
+        .{ "var x: f64 = 0; _ = @cmpxchgStrong(", "f64, &x, 1, 2, .unordered, .unordered);", "expected bool, integer, enum, packed struct, or pointer type; found 'f64'" },
+        .{ "var x: i32 = 0; while (!@cmpxchgWeak(i32, &x, 0, 1, .monotonic, .", "acquire)) {}", "failure atomic ordering must be no stricter than success" },
+        .{ "var x: u32 = 0; _ = @atomicLoad(i32, ", "&x, .release);", "expected type '*const i32', found '*u32'" },
+        .{ "const x: u32 = 0; @atomicStore(u32, ", "&x, 1, .release);", "expected type '*u32', found '*const u32'" },
+        .{ "var x: i32 align(1) = 0; _ = @cmpxchgStrong(i32, ", "&x, 0, 1, .seq_cst, .release);", "expected type '*i32', found '*align(1) i32'" },
+    }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ case[0] ++ case[1] ++ " return 0; }", "start"));
+        try testing.expectEqualStrings(case[2], s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(head.len + case[0].len + 1, s.diagnostic.?.location.column);
+    }
+}
+
+test "qualified atomic operands use the standard enums and point back to their declarations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Order = @import("std").builtin.AtomicOrder;
+        \\const Op = @import("std").lang.AtomicRmwOp;
+        \\export fn start() u8 { var x: u8 = 40;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "_ = @atomicRmw(u8, &x, Op.Add, 2, Order.release); return x; }" },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\"); pub const builtin = lang;" },
+        .{ .path = "std:lang.zig", .bytes = "pub const AtomicOrder = enum { monotonic, release };\npub const AtomicRmwOp = enum { Xchg, Add };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{
+        .{ "_ = @cmpxchgWeak(u8, &x, 0, 1, Order.release, @as(u32, 1));", "expected type 'lang.AtomicOrder', found 'u32'", 1 },
+        .{ "_ = @atomicRmw(u8, &x, .Bad, 2, .monotonic);", "enum 'lang.AtomicRmwOp' has no member named 'Bad'", 2 },
+    }) |case| {
+        files[0].bytes = head ++ case[0] ++ " return x; }";
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+        try testing.expectEqualStrings(case[1], s.diagnostic.?.reason.lowering);
+        const note = s.diagnostic.?.notes[0];
+        try testing.expectEqualStrings("std:lang.zig", note.file.?);
+        try testing.expectEqual(case[2], note.location.line);
+    }
+}
+
 test "atomic order restrictions and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();

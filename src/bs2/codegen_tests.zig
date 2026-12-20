@@ -5,6 +5,7 @@ pub const parallel_copies = @import("codegen/parallel_copies/root.zig");
 pub const sysv_amd64 = @import("codegen/sysv_amd64/root.zig");
 pub const x86_64 = @import("codegen/x86_64/root.zig");
 pub const assignment_join = @import("compiler/assignment_join/root.zig");
+pub const atomic_rules = @import("compiler/atomic_rules/root.zig");
 pub const call_borrow = @import("compiler/call_borrow/root.zig");
 pub const call_layout = @import("compiler/call_layout/root.zig");
 pub const float_coercion = @import("compiler/float_coercion/root.zig");
