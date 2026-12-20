@@ -3857,7 +3857,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 const init_node = local.ast.init_node.unwrap().?;
                 if (try s.runtimeBinding(ref, init_node)) return error.RuntimeArgument;
                 if (try s.bindComptimeFailure(ref)) continue;
-                if (s.comptime_argument) if (ref.toIndex()) |value| if (p.tag(value) == .as_node) {
+                if (s.comptime_argument or s.value_block != null) if (ref.toIndex()) |value| if (p.tag(value) == .as_node) {
                     if (try s.immutableSplat(ref, depth)) |seq| {
                         try s.bindConst(ref, .{ .sequence = seq });
                         continue;
@@ -37437,7 +37437,8 @@ const PointerCast = struct {
                 break :blk .{ r.ptr, r.ty.layout.size, r.borrow == .writable, r.local_projection };
             } else blk: {
                 const seq = source.sequence;
-                if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
+                const elem = if (seq.elem == .row) seq.elem.row.element() else seq.elem;
+                if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
                 if (dst.alignment != null) try checkAlignment(seq.elem, seq.alignment, dst.alignment);
                 const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
                 break :blk .{ seq.ptr, count * seq.elem.layout().size, seq.writer != .none, seq.local_storage };
@@ -82404,7 +82405,14 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
     const bytes = try s.arena.alloc(u8, layout.size);
     for (0..a.len) |j| @memcpy(bytes[j * stride ..][0..stride], pattern);
     if (a.sentinel) |end| constant_data.writeBits(bytes[a.len * stride ..], end);
-    const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+    var binding = s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } });
+    // A comptime block may return a flattened pointer to the entire byte matrix.
+    if (row != null and s.evaluation.depth != 0) {
+        const types = &s.evaluation.snapshots;
+        binding.sealed_array = @intCast(types.items.len);
+        try types.append(s.arena, .{ .array = .{ .elem = .byte, .len = layout.size } });
+    }
+    const ptr = try s.dataAddress(binding);
     return .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true, .sentinel = a.sentinel };
 }
 

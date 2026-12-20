@@ -7,6 +7,20 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime block flattens splatted rows into an array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const text: *const [6]u8 = comptime rows: {
+        \\        const buf: [2][3]u8 = @splat("abc".*);
+        \\        break :rows @ptrCast(&buf);
+        \\    };
+        \\    return text.len + text[2] + text[3];
+        \\}
+    , "start", 6 + 'c' + 'a');
+}
+
 test "inline slice of splatted rows retains its bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
