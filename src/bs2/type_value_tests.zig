@@ -2767,6 +2767,84 @@ test "reflected child records keep their declaring file and distinct defaults" {
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "reflected optional fields distinguish missing defaults from null and false" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, init: anytype) T {
+        \\    var out: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        \\        if (@hasField(@TypeOf(init), name)) {
+        \\            @field(out, name) = @field(init, name);
+        \\        } else if (attr.defaultValue(F)) |v| {
+        \\            @field(out, name) = v;
+        \\        } else {
+        \\            @field(out, name) = true;
+        \\        }
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() u32 {
+        \\    const S = struct { a: u32, missing: ?bool, empty: ?bool = null, flag: ?bool = false };
+        \\    const x = make(S, .{ .a = 42 });
+        \\    if (x.missing != true or x.empty != null or x.flag != false) return 0;
+        \\    const y = S{ .a = 1, .missing = null };
+        \\    if (y.flag != false or y.empty != null) return 1;
+        \\    return x.a;
+        \\}
+    , "start", 42);
+}
+
+test "reflected sentinel slice fields retain termination through defaults and overrides" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, init: anytype) T {
+        \\    var out: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        \\        if (@hasField(@TypeOf(init), name)) {
+        \\            @field(out, name) = @field(init, name);
+        \\        } else if (attr.defaultValue(F)) |v| {
+        \\            @field(out, name) = v;
+        \\        }
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() u32 {
+        \\    const S = struct { text: [:0]const u8 = "abc" };
+        \\    const x = make(S, .{});
+        \\    if (x.text[0] != 'a' or x.text[x.text.len] != 0) return 1;
+        \\    const y = make(S, .{ .text = "xyz" });
+        \\    if (y.text[1] != 'y') return 2;
+        \\    const z = S{};
+        \\    return z.text[2];
+        \\}
+    , "start", 99);
+}
+
+test "a generic result keeps a local record's comptime fields out of runtime stores" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn seed(comptime T: type) T {
+        \\    var x: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_attrs) |name, attr| {
+        \\        if (attr.@"comptime") continue;
+        \\        @field(x, name) = 37;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u32 {
+        \\    const S = struct { comptime n: u32 = 5, val: u32 };
+        \\    const x = seed(S);
+        \\    return x.n + x.val;
+        \\}
+    , "start", 42);
+}
+
 test "a reflected vector field without a default returns a typed null" {
     var s = Session.init(gpa);
     defer s.deinit();

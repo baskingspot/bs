@@ -15265,7 +15265,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             // Only null bypasses scalar evaluation. Preserve annotations and
             // source locations on the original path for integer defaults.
             if ((p.unalias(initializer, null) catch initializer) == .null_value) break :blk .null_value;
-            if (payload != .integer) return error.UnsupportedExpression;
+            if (payload != .integer and payload != .boolean) return error.UnsupportedExpression;
             break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), payload.scalar());
         },
         .tag, .optional_tag => |tag| blk: {
@@ -45393,20 +45393,22 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
-        if (field.ty == .slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_anyerror or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
+        if (field.ty == .slice or field.ty == .sentinel_slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_anyerror or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
             if (!overridden) {
                 if (field.ty == .optional_context) {
                     _ = try s.storeContext(ptr, offset + field.offset, field.ty.optional_context, true, .null_value, depth);
-                } else if (field.ty == .slice and !field.ty.slice.optional) {
+                } else if (field.ty == .sentinel_slice or (field.ty == .slice and !field.ty.slice.optional)) {
                     const owner = &s.files.by_path.get(record.file).?.program;
                     const body = field.default_body orelse return error.UnsupportedBody;
                     if (body.len != 2 or owner.tag(body[0]) != .str or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
-                    const slice = field.ty.slice;
-                    if (slice.writable or !slice.elem.same(.byte) or alignmentBytes(slice.elem, slice.alignment) != 1) return error.TypeMismatch;
+                    if (field.ty == .slice) {
+                        const slice = field.ty.slice;
+                        if (slice.writable or !slice.elem.same(.byte) or alignmentBytes(slice.elem, slice.alignment) != 1) return error.TypeMismatch;
+                    } else if (field.ty.sentinel_slice.end != .zero_byte) return error.TypeMismatch;
                     // Layout replay cannot detect edits to the literal bytes.
                     try s.visit(&.{});
                     const bytes = owner.data(body[0]).str.get(owner.zir);
-                    try s.writeSliceField(ptr, offset + field.offset, (try s.comptimeBytes(bytes)).sequence);
+                    try s.writeSliceField(ptr, offset + field.offset, (try s.inlineString(.{ .literal = bytes })).sequence);
                 } else if (field.ty == .slice) {
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
                 } else try s.storeField(ptr, offset + field.offset, record, field.ty, .null_value, depth);
@@ -45437,7 +45439,12 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         if (field.ty.scalarOptional()) |payload| {
-            const bits = if (default == .null_value) null else (try s.constant(default.integer.number, payload.integer)).kind.constant;
+            const bits: ?u64 = switch (default) {
+                .null_value => null,
+                .boolean => |b| @intFromBool(b),
+                .integer => |n| (try s.constant(n.number, payload.integer)).kind.constant,
+                else => unreachable,
+            };
             const opt = try s.optionalScalarConstant(payload, bits);
             try s.storeOptional(ptr, offset + field.offset, opt.optional);
             continue;
@@ -55923,8 +55930,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             s.retention.stores_descriptor = true;
             return s.storePair(field.ptr, field.offset, seq.ptr, seq.len);
         }
-        if (field.ty == .slice) {
-            const local = if (field.pointer_only) blk: {
+        const terminated = field.ty == .sentinel_slice and !field.ty.sentinel_slice.optional and field.ty.sentinel_slice.end == .zero_byte;
+        if (field.ty == .slice or terminated) {
+            const local = if (terminated) blk: {
+                const seq = try s.sequenceAs(store.rhs, .{ .elem = .byte, .passing = .slice_z }, 0);
+                try s.writeSliceField(field.ptr, field.offset, seq);
+                break :blk seq.local_storage;
+            } else if (field.pointer_only) blk: {
                 const slice = field.ty.slice;
                 const value = try s.manyArgument(store.rhs, .{ .elem = slice.elem, .passing = .forMany(!slice.writable, false), .alignment = slice.alignment }, 0);
                 const ptr = value.slice_ptr;
@@ -55939,13 +55951,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return;
             }
             const owner = &root.record;
-            if (field.ty.slice.elem == .slice) owner.owns_table = false;
+            if (!terminated and field.ty.slice.elem == .slice) owner.owns_table = false;
             if (local) owner.borrowLocal(s.in_loop) catch |err| {
                 // A sibling field or another call argument may carry the
                 // local borrow. Check the actual transfers across back edges
                 // and recheck the callee on every edit.
                 if (s.evaluation.depth != 0 or s.query_depth != 0 or
-                    field.pointer_only or !field.ty.slice.elem.same(.byte)) return err;
+                    terminated or field.pointer_only or !field.ty.slice.elem.same(.byte)) return err;
                 const rhs = p.tag(store.rhs.toIndex() orelse return err);
                 if (s.in_loop) {
                     if (owner.borrow != .none or rhs != .@"try") return err;
@@ -69123,6 +69135,15 @@ fn armAlias(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: P
     return value;
 }
 
+fn localRecordArgument(s: *Sema, owner: Inst.Index, ordinal: usize) !Program.Argument {
+    const scope = try s.localScope(ordinal);
+    const record = if (scope.factory != null)
+        try s.factoryLayout(&scope)
+    else
+        try s.bodyRecord(owner) orelse return error.UnsupportedSignature;
+    return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
+}
+
 fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, saved: **const Local, depth: u32) !Program.Argument {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -69184,12 +69205,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
                 .symbol = try s.anonymousSymbol(decl.src_node),
             } };
         };
-        const scope = try s.localScope(ordinal);
-        const record = if (scope.factory != null)
-            try s.factoryLayout(&scope)
-        else
-            try s.bodyRecord(owner) orelse return error.UnsupportedSignature;
-        return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
+        return s.localRecordArgument(owner, ordinal);
     }
     if (namespace.projection(&p.zir, ref)) |field| {
         const scope = try s.localScope(try s.localOrdinal(field.owner));
@@ -76785,11 +76801,15 @@ const ArgumentBinding = struct {
                 }
             }
             const ty = try s.typeArgument(i, arg, returns_names, &named.inline_locals[index], depth);
-            // A reflected declaration has no symbol of its own. Reuse the
-            // destination's specialization only for that exact declaration.
             if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and ty == .inline_struct and ty.inline_struct == .declared) {
-                const record = call_context.record orelse break :blk ty;
                 const t = ty.inline_struct.declared;
+                // Reflection can use a declaration alone, but a runtime result
+                // needs the local record's layout even with comptime fields.
+                if (t.file == s.file and t.schema().layout == .auto and t.schema().field_comptime_bits != null and !comptimeField(p, t.inst.toRef()))
+                    if (s.localOrdinal(t.inst)) |ordinal| break :blk try s.localRecordArgument(t.inst, ordinal) else |_| {};
+                // A reflected declaration has no symbol of its own. Reuse the
+                // destination's specialization only for that exact declaration.
+                const record = call_context.record orelse break :blk ty;
                 const ns = Files.Namespace.init(s.files.by_path.getIndex(t.file.path).?, t.inst, null);
                 if (!ns.identifies(s.files, record)) break :blk ty;
                 break :blk .{ .record_type = try s.recordTypeArgument(record) orelse break :blk ty };
@@ -83612,6 +83632,12 @@ const RecordAttributes = struct {
         }
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
         const ty = binding.type_value;
+        if (ty == .optional) {
+            // A default of null still has a present outer optional.
+            const initializer = body orelse return .{ .inline_optional = .null_value };
+            const bits = if (try p.scalarBody(initializer) == .null_value) null else try a.defaultBits(s, ty.optional.scalar(), initializer);
+            return .{ .inline_optional = try s.presentValue(try s.optionalScalarConstant(ty.optional, bits)) };
+        }
         if (ty == .vector and body == null) return .{ .inline_optional = try s.wrapWide(ty, null) };
         if (ty == .single_pointer and body == null) {
             const addr = try ty.single_pointer.address();

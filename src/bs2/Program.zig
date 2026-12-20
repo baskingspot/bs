@@ -367,6 +367,7 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     if (body.len == 3 and p.tag(body[0]) == .decl_val and p.tag(body[1]) == .ptr_type and p.data(body[1]).ptr_type.flags.has_align) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
+    if (view.passing == .slice_z and view.elem == .u8_type) return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
     if (!view.passing.isMany() and view.passing != .slice and view.passing != .mutable_slice) return null;
     const elem: Element = if (try pointer.decode(&p.zir, view.elem)) |child| blk: {
         if (view.passing.isC()) return null;
@@ -973,7 +974,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
 
 fn optionalField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     const payload = try p.optionalPayload(ref) orelse return null;
-    if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
+    if (payload == .float) return error.UnsupportedSignature;
     return .{ .optional = payload };
 }
 
@@ -1514,7 +1515,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (context != null and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .ptr_type and p.data(f.ty.toIndex().?).ptr_type.flags.has_align)
             try context.?.fieldType(p, arena, f, resolver)
         else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
-            if (f.default_body != null and (context == null or slice != .many)) return null;
+            if (f.default_body) |body| {
+                if (slice == .sentinel_slice) {
+                    if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
+                } else if (context == null or slice != .many) return null;
+            }
             break :blk slice;
         } else if (f.type_body.len == 1 and f.ty == .anyerror_type and f.default_body == null)
             .anyerror_value
