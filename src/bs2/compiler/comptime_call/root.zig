@@ -256,6 +256,7 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { mask, buil
     const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
         .validate_struct_init_result_ty => if (kind != .builtin_call) return error.UnsupportedBody,
+        .typeof_builtin, .type_info => if (kind != .scalar) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,

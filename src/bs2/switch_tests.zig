@@ -7,6 +7,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime switch selects a type info payload without reading the runtime value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(bits: usize) usize { return @max(@divCeil(bits, 8), 1); }
+        \\fn size(x: anytype) usize {
+        \\    const len = comptime switch (@typeInfo(@TypeOf(x))) {
+        \\        .comptime_int => count(x),
+        \\        .int => |info| count(info.bits),
+        \\        else => @compileError("integer required"),
+        \\    };
+        \\    return len;
+        \\}
+        \\fn run(x: u32) usize { return size(x) + size(9); }
+        \\export fn start() usize { return run(1); }
+    , "start", 6);
+}
+
 test "while switch can continue before a terminal unreachable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
