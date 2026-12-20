@@ -5,6 +5,25 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "widened unsigned product peers with a known signed modulus" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn reduce(x: u8, y: u8, comptime p: i8) u8 {
+        \\    return @intCast((@as(u16, x) * @as(u16, y)) % p);
+        \\}
+        \\export fn start() u8 { return reduce(200, 7, 13); }
+    , "start", 9);
+    try testing.expectError(error.OutOfRange, s.begin(
+        \\fn reduce(x: u16) u16 { return x % @as(i8, -13); }
+        \\export fn start() u16 { return reduce(1400); }
+    , "start"));
+    try testing.expectError(error.UnsupportedMixedSign, s.begin(
+        \\fn reduce(x: u16, p: i8) u16 { return x % p; }
+        \\export fn start() u16 { return reduce(1400, 13); }
+    , "start"));
+}
+
 test "bitwise operations preserve zero-bit integers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

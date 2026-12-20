@@ -96081,7 +96081,13 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
 }
 
 fn arithmetic(s: *Sema, source: ?OverflowSite.Source, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
-    const peer = try commonType(lhs, rhs);
+    const peer = commonType(lhs, rhs) catch blk: {
+        // For incompatible integer ranges Zig 0.17 still picks the first
+        // widest type if either value is known. Coercion checks the fit.
+        var peers: ScalarPeers = .empty;
+        for ([_]Operand{ lhs, rhs }) |n| try peers.add(.{ .integer = n.value.ty }, s.knownInt(n) != null);
+        break :blk (try peers.result()).integer;
+    };
     const unsigned = peer != null and peer.?.signedness() == .unsigned;
     const op: ir.Op = switch (tag) {
         .add => .add,
