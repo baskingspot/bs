@@ -7711,7 +7711,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (wrapped != null or iteration.guardedExit(p.tree, node)) {
                     const guard = if (wrapped) |action| try p.comptimeBreak(block, action, s.baseline) else try p.ifStatement(inst);
                     const target = try p.exitTarget(guard.action, if (unroll) .break_inline else .@"break");
-                    const advances = if (s.loop_continue) |loop| target == loop.target else false;
+                    const advances = if (s.loop_continue) |loop| target == loop.targets.step else false;
                     if (!unroll and (target == s.value_block or advances)) {
                         if (try s.statementIf(block, stmt, result, depth)) return true;
                         continue;
@@ -46517,7 +46517,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
             .binding => blk: {
                 if (!binding) break :blk .returns;
-                const loop: ?switch_cases.Loop = if (s.loop_continue) |l| .{ .exit = l.exit, .step = l.target } else null;
+                const loop: ?switch_cases.Loop = if (s.loop_continue) |l| l.targets else null;
                 if (record_value) break :blk .{ .catch_record = loop };
                 if (s.inline_loop) |dest| if (dest.tuple != null and dest.runtime_depth == s.runtime_depth)
                     break :blk .{ .catch_label = dest.target };
@@ -48181,8 +48181,7 @@ const LoopDestination = union(enum) { value: *LoopValue, void_label: Inst.Index,
 const LoopHeader = struct {
     parent: ?*const LoopHeader,
     header: ir.Ref,
-    target: Inst.Index,
-    exit: ?Inst.Index,
+    targets: switch_cases.Loop,
     value: ?*LoopValue,
     field: ?*ForField,
     flow: iteration.Flow,
@@ -48217,7 +48216,7 @@ const LoopHeader = struct {
     fn find(start: *const LoopHeader, target: Inst.Index) ?*const LoopHeader {
         var current: ?*const LoopHeader = start;
         while (current) |loop| : (current = loop.parent) {
-            if (loop.target == target or loop.exit == target) return loop;
+            if (loop.targets.step == target or loop.targets.exit == target) return loop;
         }
         return null;
     }
@@ -48281,7 +48280,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const transfer = updates.outer_target;
     if (transfer) |target| {
         const parent = s.loop_continue orelse return error.UnsupportedBody;
-        if (field != null or s.folded_return != null or (target != parent.target and (target != parent.exit or parent.value != null or parent.field != null))) return error.UnsupportedBody;
+        if (field != null or s.folded_return != null or (target != parent.targets.step and (target != parent.targets.exit or parent.value != null or parent.field != null))) return error.UnsupportedBody;
     }
     if (value != null and updates.fallback != null) updates.exhaustion = &.{};
     const handler = if (updates.exhaustion.len == 0) null else if (syntax) |loop|
@@ -48549,8 +48548,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .carried = carried[0..len],
         .limit = limit,
         .step = parts[1],
-        .target = updates.continue_block,
-        .exit = if (writes.outer_break) outer_block orelse outer_label else if (writes.local_break) updates.block else null,
+        .targets = .{
+            .step = updates.continue_block,
+            .exit = if (writes.outer_break) outer_block orelse outer_label else if (writes.local_break) updates.block else null,
+            .parent = if (enclosing) |loop| &loop.targets else null,
+        },
         .value = value,
         .field = field,
         .flow = flow,
@@ -48844,7 +48846,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const target = try p.breakTarget(cond.action);
                 const test_edge = try s.conditionBranch(inst, cond.condition, 0);
                 if (test_edge == .known and !test_edge.known) continue;
-                if (target != updates.continue_block and target != current_loop.exit) {
+                if (target != updates.continue_block and target != current_loop.targets.exit) {
                     const dest = current_loop.find(target) orelse return error.UnsupportedBody;
                     if (dest.value != null or dest.field != null) return error.UnsupportedBody;
                     _ = try p.voidTarget(cond.action);
@@ -48854,7 +48856,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     s.variables = try variables.clone(s.arena);
                     defer s.variables = variables;
                     try s.runActions(dest.base, cleanups.firstRun(p.zir, cond.yes), false);
-                    try s.repeatFromArm(dest, if (target == dest.exit) .exit else .advance, result);
+                    try s.repeatFromArm(dest, if (target == dest.targets.exit) .exit else .advance, result);
                     try s.beginElse(split);
                     continue;
                 }
@@ -48975,7 +48977,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         // with exhaustion. Keep writes from the parent's step off it.
         var saved: [ir.max_loop_values]ir.Ref = undefined;
         for (parent.carried, 0..) |current, j| saved[j] = current.*;
-        try s.repeatFromArm(parent, if (target == parent.exit) .exit else .advance, result);
+        try s.repeatFromArm(parent, if (target == parent.targets.exit) .exit else .advance, result);
         for (parent.carried, 0..) |current, j| current.* = saved[j];
         try s.afterGuard(taken.runtime);
     }
@@ -49467,7 +49469,7 @@ fn repeatFromArm(s: *Sema, loop: *const LoopHeader, action: enum { advance, exit
         .exit => loop.flow.edge(.@"break"),
         .skip_field => blk: {
             const field = loop.field orelse return error.UnsupportedBody;
-            if (loop.exit != field.block or field.label != s.catch_label or loop.base != field.label.?.base) return error.UnsupportedBody;
+            if (loop.targets.exit != field.block or field.label != s.catch_label or loop.base != field.label.?.base) return error.UnsupportedBody;
             const flag = loop.carried.len - 1;
             field.label_exit = refs[flag].*;
             marker = try s.coerce(.{ .literal = ForField.skipped }, byte);
@@ -50414,7 +50416,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const order = cond.statementOrder(p.tree, p.zir, block, fallback_node, .{
         .value_block = s.value_block != null,
         .inline_loop = s.inline_loop != null,
-        .step = if (s.loop_continue) |loop| loop.target else null,
+        .step = if (s.loop_continue) |loop| loop.targets.step else null,
         .loop_value = s.loopValueExit(),
         .label = if (s.catch_label) |label| label.target else null,
     });
@@ -50760,7 +50762,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     if (exits or skips or terminal == .@"continue") {
         const loop = destination orelse s.loop_continue orelse return error.UnsupportedBody;
         if (loop != s.loop_continue and (loop.value != null or loop.field != null)) return error.UnsupportedBody;
-        if (!exits and !skips and try p.voidTarget(last) != loop.target) return error.UnsupportedBody;
+        if (!exits and !skips and try p.voidTarget(last) != loop.targets.step) return error.UnsupportedBody;
         const ty = result orelse return error.UnsupportedBody;
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
@@ -50899,7 +50901,7 @@ const CatchLabel = struct {
 
 fn loopValueExit(s: *const Sema) ?Inst.Index {
     const loop = s.loop_continue orelse return null;
-    return if (loop.value != null) loop.exit else null;
+    return if (loop.value != null) loop.targets.exit else null;
 }
 
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
@@ -71925,7 +71927,7 @@ fn switchGuard(s: *Sema, split: ir.Ref, exit: Inst.Index) !void {
         return s.afterGuard(split);
     } else {
         const loop = s.loop_continue orelse return error.UnsupportedExpression;
-        if (loop.value != null or loop.field != null or try p.breakTarget(exit) != loop.exit) return error.UnsupportedExpression;
+        if (loop.value != null or loop.field != null or try p.breakTarget(exit) != loop.targets.exit) return error.UnsupportedExpression;
         try s.repeatFromArm(loop, .exit, s.body_result orelse return error.UnsupportedBody);
     }
     try s.beginElse(split);

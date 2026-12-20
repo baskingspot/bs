@@ -499,9 +499,15 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
 pub const Loop = struct {
     exit: ?Inst.Index,
     step: Inst.Index,
+    parent: ?*const Loop = null,
 
     fn accepts(loop: Loop, dest: Inst.Index, operand: Inst.Ref) bool {
-        return operand == .void_value and (dest == loop.exit or dest == loop.step);
+        if (operand != .void_value) return false;
+        var current: ?*const Loop = &loop;
+        while (current) |l| : (current = l.parent) {
+            if (dest == l.exit or dest == l.step) return true;
+        }
+        return false;
     }
 };
 

@@ -119,6 +119,36 @@ test "a returned label retries a failed record catch before publishing the paylo
     , "start", 3579);
 }
 
+test "a record catch can retry the inner loop or advance the outer loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { id: u32 };
+        \\fn open(n: u8) error{Retry, Missing, Denied}!Entry {
+        \\    if (n == 0) return error.Retry;
+        \\    if (n == 1) return error.Missing;
+        \\    if (n == 2) return error.Denied;
+        \\    return .{ .id = n };
+        \\}
+        \\fn find(n: u8) !u32 {
+        \\    var i: u8 = 0;
+        \\    outer: while (i < 2) : (i += 1) {
+        \\        var first = true;
+        \\        again: while (true) {
+        \\            const item = open(if (first) n else 3) catch |err| switch (err) {
+        \\                error.Retry => { first = false; continue :again; },
+        \\                error.Missing => continue :outer,
+        \\                error.Denied => |e| return e,
+        \\            };
+        \\            return item.id;
+        \\        }
+        \\    }
+        \\    return 5;
+        \\}
+        \\export fn start() u32 { return (find(0) catch 7)*10 + (find(1) catch 7); }
+    , "start", 35);
+}
+
 test "a labeled break before a catch binding skips the rest of the branch" {
     var s = Session.init(gpa);
     defer s.deinit();
