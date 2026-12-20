@@ -16410,3 +16410,33 @@ test "a numeric array shift through a recovered parent does not publish the owne
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(w);" ++ tail, "start"));
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "w.arr[i] = @intFromPtr(w); saved = w.arr[i];" ++ tail, "start"));
 }
+
+test "an expanded scalar method lends its inline array but cannot publish its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Sink = struct { ptr: *anyopaque };
+        \\const Entry = struct {
+        \\    data: [2]u8,
+        \\    inline fn read(e: *Entry, out: Sink) !usize {
+        \\        const dst: *usize = @ptrCast(@alignCast(out.ptr));
+    ;
+    const tail =
+        \\    }
+        \\};
+        \\fn outer(out: Sink) !usize {
+        \\    var e = Entry{ .data = .{ 5, 37 } };
+        \\    return try e.read(out);
+        \\}
+        \\export fn run() usize {
+        \\    var n: usize = 0;
+        \\    const value = outer(.{ .ptr = &n }) catch return 0;
+        \\    return value + n;
+        \\}
+    ;
+    const safe = head ++ "dst.* = e.data[0]; return e.data[1];" ++ tail;
+    try tests.checkSource(&s, safe, "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dst.* = @intFromPtr(e); return 0;" ++ tail, "run"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dst.* = 0; return @intFromPtr(e);" ++ tail, "run"));
+    try tests.checkSource(&s, safe, "run", 42);
+}

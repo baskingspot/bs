@@ -801,6 +801,26 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
 
 pub const BoundFactory = struct { file: *const File, value: Program.Factory };
 
+pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
+    const p = &caller.program;
+    const ref = try p.result(body);
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_val) return files.bindFactory(scratch, caller, body, reached);
+    checkAlias(p, body[0 .. body.len - 1], ref) catch return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&p.zir, ref, null, &fields) catch return null;
+    var origin: Origin = .empty;
+    const target = files.bind(.scalar, scratch, caller, path, reached, &origin) catch |err| switch (err) {
+        error.MissingFile, error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (target.index == null or target.field != null or target.receiver != null) return null;
+    const decl = target.decl;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const selected = try files.selectedBody(scratch, &target.file.program, decl.value_body orelse return null, reached);
+    return files.bindFactory(scratch, target.file, selected, reached);
+}
+
 pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
     if (body.len != 4) return null;
     const p = &caller.program;

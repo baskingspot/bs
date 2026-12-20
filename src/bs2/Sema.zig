@@ -17242,7 +17242,7 @@ fn factoryAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.
     const p = &file.program;
     const decl = p.decls.get(try p.declName(ref)) orelse return null;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
-    const bound = try s.files.bindFactory(s.arena, file, decl.value_body orelse return null, reached) orelse return null;
+    const bound = try s.files.bindFactoryAlias(s.arena, file, decl.value_body orelse return null, reached) orelse return null;
     try p.checkDecl(decl);
     return bound;
 }
@@ -48731,6 +48731,12 @@ const PointerLayout = struct {
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
         const call = (try p.result(body)).toIndex() orelse return null;
+        if (bound.owner == null and mode != .member and (p.tag(call) == .field_ptr_load or p.tag(call) == .decl_val)) {
+            const factory = try s.files.bindFactoryAlias(s.arena, bound.file, body, &reached) orelse return null;
+            try p.checkDecl(decl);
+            try s.visit(reached.items);
+            return .{ .record = try s.factoryLayout(&try s.factoryAliasScope(factory.file, factory.value)) };
+        }
         if (bound.owner == null and p.tag(call) == .call and mode != .member) {
             try p.checkDecl(decl);
             const result = try directFactoryRecord(s, bound.file, body, call, &reached);
@@ -67857,6 +67863,23 @@ const CallArguments = struct {
         return storage;
     }
 
+    // Only the receiver contributes local storage. Check writes through the
+    // other records against the resolved frame, including on replay.
+    fn lendsReceiverStorage(a: *const CallArguments, s: *const Sema, result: Program.Result) bool {
+        if (result != .scalar and result != .error_scalar) return false;
+        if (s.in_loop or a.local_scalar or a.records.items.len < 2) return false;
+        if (a.records.items.len + @as(usize, @intFromBool(result.indirectLayout() != null)) != a.layout.count) return false;
+        const receiver = a.records.items[0];
+        if (!receiver.local_address or !receiver.owned or receiver.local or receiver.temporary_slot != null) return false;
+        const base = receiver.base orelse return false;
+        const owner = s.locals.getPtr(base).?.record;
+        if (owner.writer != base or owner.local_projection or owner.ptr != a.inputs[0] or !owner.ty.hasInlineArray()) return false;
+        for (a.records.items[1..]) |arg| {
+            if (arg.local or arg.local_address or arg.local_sequence or arg.temporary_slot != null) return false;
+        }
+        return true;
+    }
+
     fn lentByteInput(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, sig: *const Program.Signature) ?u8 {
         if (sig.result != .plain_void or (s.body_result orelse return null) != .plain_void) return null;
         // Only the byte view may carry a second borrow into the handle.
@@ -69181,6 +69204,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // frame alone does not prove the callback leaves it unpublished.
             if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null)) {
                 checked_storage = true;
+            } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
+                s.retention.lent_inputs = .full;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
                 s.retention.lent_inputs.set(input);

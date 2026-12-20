@@ -684,6 +684,33 @@ test "local aliases retain imported factory options" {
     }, "start", 52);
 }
 
+test "a typed variable resolves its initializer through an imported factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const A = lib.Small;
+        \\fn inc(comptime T: type, n: T, a: *A) void { a.n += n; }
+        \\export fn start() u32 {
+        \\    var a: A = .init();
+        \\    inc(u32, 5, &a);
+        \\    return a.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Small = Make(u32, .{ .n = 37, .flag = true });
+        \\fn Config(comptime T: type) type { return struct { n: T, flag: bool }; }
+        \\fn Make(comptime T: type, comptime cfg: Config(T)) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub fn init() @This() { return .{ .n = if (cfg.flag) cfg.n else 8 }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory width selection preserves nonbuiltin integer types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
