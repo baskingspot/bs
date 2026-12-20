@@ -20367,6 +20367,26 @@ test "record pointer calls check identity, write access and retained slices" {
     , "start"));
 }
 
+test "switch stores only the logical bytes of a multiword integer in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Order = enum { little, big };
+        \\fn put(p: *[20]u8, x: u160, order: Order) void {
+        \\    p.* = switch (order) { .little => @bitCast(x), .big => @bitCast(@byteSwap(x)) };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [24]u8 = @splat(42);
+        \\    const x = 0x0102030405060708090a0b0c0d0e0f1011121314;
+        \\    put(buf[0..20], x, .little);
+        \\    if (buf[0] != 20 or buf[8] != 12 or buf[19] != 1) return 1;
+        \\    put(buf[0..20], x, .big);
+        \\    if (buf[0] != 1 or buf[8] != 9 or buf[19] != 20) return 2;
+        \\    return buf[20];
+        \\}
+    , "start", 42);
+}
+
 test "fixed mutable borrows store signed bytes through a checked subslice" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

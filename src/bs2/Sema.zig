@@ -55879,10 +55879,8 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             return true;
         }
         if (dst.elem.scalar.integer != byte) return error.TypeMismatch;
-        const ty = switch (len) {
-            0...16 => try Int.init(.unsigned, @intCast(len * 8)),
-            else => return error.UnsupportedExpression,
-        };
+        if (len > std.math.maxInt(u16) / 8) return error.UnsupportedExpression;
+        const ty = try Int.init(.unsigned, @intCast(len * 8));
         const context: ArmContext = .{ .array = .{ .lhs = store.lhs, .ty = ty } };
         const value = if (p.tag(rhs) == .switch_block) blk: {
             const block = p.zir.getSwitchBlock(rhs);
@@ -55893,7 +55891,9 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             break :blk try s.switchValue(key, sw, 0, context);
         } else try context.value(s, store.rhs, 0);
         if (len == 0) return true;
-        if (!std.math.isPowerOfTwo(len)) {
+        if (len > 16) {
+            try s.snapshotStorage(dst.ptr, value.sequence.ptr, try dst.elem.layout().array(@intCast(len)));
+        } else if (!std.math.isPowerOfTwo(len)) {
             // Integer storage includes padding that does not belong to the array.
             const tmp = if (value == .wide) try s.stackWide(value.wide) else try s.stackInteger(value.integer.value, false);
             try s.copyToFreshArray(dst.ptr, tmp.ptr, @intCast(len));
@@ -99979,6 +99979,7 @@ const ArmContext = union(enum) {
             const len = ty.bits() / 8;
             const src = try s.arraySource(null, i.toRef(), .{ .scalar = .{ .integer = byte } }, len, null, depth);
             if (try src.fixedLen(s) != len) return error.TypeMismatch;
+            if (len > 16) return .{ .sequence = .{ .ptr = src.ptr, .len = src.len, .elem = src.elem, .array = true } };
             if (len == 0 or !std.math.isPowerOfTwo(len)) return error.UnsupportedExpression;
             return s.loadScalar(src.ptr, .{ .integer = ty });
         }
@@ -99987,6 +99988,18 @@ const ArmContext = union(enum) {
         if (as) |a| if (cast.lhs != a.dest_type) return error.TypeMismatch;
         const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
         if (p.tag(dest) != .elem_type or try s.resultLocationPtr(dest) != ctx.array.lhs) return error.TypeMismatch;
+        if (ctx.array.ty.bits() > 128) {
+            // Join the selected storage, excluding any padding in the final word.
+            const input = try s.infer(cast.rhs, depth + 1, null);
+            const ty = multiwordType(input) orelse return error.UnsupportedExpression;
+            if (ty.bits() != ctx.array.ty.bits()) return error.InvalidBitCast;
+            return .{ .sequence = .{
+                .ptr = try s.wordPointer(.{ .integer = ty }, input),
+                .len = try s.coerce(.{ .literal = ty.bits() / 8 }, usize_type),
+                .elem = .{ .scalar = .{ .integer = byte } },
+                .array = true,
+            } };
+        }
         if (ctx.array.ty.isWordPair() and ctx.array.ty.signedness() == .unsigned) {
             const input = try s.bitCastOperand(i, depth + 1, .{ .integer = ctx.array.ty });
             if (input != .wide or input.wide.ty != ctx.array.ty) return error.InvalidBitCast;
@@ -100518,7 +100531,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             var peer_count: usize = 1;
             for (1..arms.len + 1) |n| {
                 const ref = if (n == arms.len) sw.fallback.result else sw.cases[n].arm.result;
-                if (AggregateJoin.deferredArray(s, ref)) continue;
+                if (context == .array or AggregateJoin.deferredArray(s, ref)) continue;
                 peers[peer_count] = try s.boundPeer(ref);
                 peer_count += 1;
             }
