@@ -70866,7 +70866,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
-            if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null)) {
+            if ((sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
+                result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null))
+            {
                 checked_storage = true;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
                 // Keep the full resolved-frame check. For the additional

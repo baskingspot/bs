@@ -11458,6 +11458,37 @@ test "an expanded receiver loan distinguishes the callback context from inline s
     try testing.expect(s.committed.?.reused > 0);
 }
 
+test "a forwarded tagged result cannot publish a local array through a helper" {
+    const source =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Result = union(enum) { bytes: []const u8, empty };
+        \\const Scratch = struct { buf: [2]u8 };
+        \\export fn start() u8 {
+        \\    const r = wrap(.{ .ptr = null }) catch return 1;
+        \\    return r.bytes[1];
+        \\}
+        \\fn wrap(h: Handle) error{Busy}!Result {
+        \\    var scratch = Scratch{ .buf = .{ 7, 19 } };
+        \\    return init(h, &scratch);
+        \\}
+        \\inline fn init(h: Handle, p: *Scratch) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .bytes = view(p) };
+        \\}
+        \\fn view(p: *Scratch) []const u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "_ = p; return \"AB\"; }", "start", 66);
+    const escape = source ++ "return &p.buf; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "_ = p; return \"AC\"; }", "start", 67);
+}
+
 test "an expanded borrow can send a byte through a callback without lending the descriptor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
