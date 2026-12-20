@@ -30178,7 +30178,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value == .bool_vector and elem == .boolean and s.values.items[value.bool_vector].width == try maskWidth(target.vector.len)) return value;
                 if (value == .widened_bytes and isWordVector(target)) return value;
-                if (value == .sequence) return error.UnsupportedVectorValue;
+                if (value == .sequence and !value.arrayValue()) return error.UnsupportedVectorValue;
                 return s.coerceLanes(value, target.vector.len, elem);
             }
             if (target != .ref) break :blk false;
@@ -85377,7 +85377,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             return base.sequence;
         },
         .decl_val, .field_ptr_load, .field_ptr_named_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
-        .negate, .negate_wrap, .bit_not, .bool_not => {
+        .negate, .negate_wrap, .bit_not, .bool_not, .bit_and, .bit_or, .xor => {
             const v = try s.infer(arg, depth, null);
             if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;
             return s.vectorArray(v);

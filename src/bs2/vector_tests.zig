@@ -11,6 +11,29 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "bitwise vector results replace an entire array field of matching length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Set = struct { ints: [6]usize };
+        \\fn add(set: *Set, other: Set) void {
+        \\    set.ints =
+    ;
+    const suffix =
+        \\}
+        \\export fn start() u8 {
+        \\    var set = Set{ .ints = .{ 0x100000000, 6, 128, 15, 0, 1024 } };
+        \\    add(&set, .{ .ints = .{ 3, 10, 65, 12, 97, 257 } });
+        \\    if (set.ints[0] != 0x100000003 or set.ints[1] != 14) return 1;
+        \\    if (set.ints[2] != 193 or set.ints[3] != 15) return 2;
+        \\    if (set.ints[4] != 97 or set.ints[5] != 1281) return 3;
+        \\    return 47;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " @as(@Vector(6, usize), set.ints) | @as(@Vector(6, usize), other.ints);" ++ suffix, "start", 47);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " @Vector(2, usize){ 1, 2 } | @Vector(2, usize){ other.ints[0], other.ints[1] };" ++ suffix, "start"));
+}
+
 test "computed vector array result uses the argument lane and length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
