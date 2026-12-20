@@ -84635,6 +84635,11 @@ const ArgumentBinding = struct {
         }
         if (value == .incomplete_pointer) {
             const ptr = &value.incomplete_pointer;
+            // Keep nullable contexts inline: the erased single argument has no nullability bit.
+            if (!param.is_comptime and ptr.identity == null and ptr.optional and ptr.base == null) {
+                if (ptr.local) frame.local.data = true;
+                return named.inlineLocal(index, value);
+            }
             if (ptr.identity == null and !ptr.optional) {
                 op.inferred = .{ .erased = .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local } };
                 var one = Program.Result.Single.init(.{ .incomplete = null }, .forSingle(ptr.writable, false));

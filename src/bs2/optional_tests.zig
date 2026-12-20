@@ -3678,6 +3678,29 @@ test "anytype keeps a full word optional's presence separate from its payload" {
     try tests.checkSource(&s, source ++ " 1; }", "start", 0x4000000000000015);
 }
 
+test "anytype preserves nullable opaque fields through reflection and payload forwarding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { ctx: ?*anyopaque };
+        \\fn inspect(p: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(p))) {
+        \\        .optional => return if (p) |v| inspect(v) else 2,
+        \\        .pointer => |info| return switch (@typeInfo(info.child)) {
+        \\            .@"opaque" => if (@TypeOf(p) == *anyopaque) 40 else 0,
+        \\            else => 0,
+        \\        },
+        \\        else => return 1,
+        \\    }
+        \\}
+        \\fn forward(box: Box) u8 { return inspect(@field(box, "ctx")); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 9;
+        \\    return forward(.{ .ctx = null }) + forward(.{ .ctx = &n });
+        \\}
+    , "start", 42);
+}
+
 test "forwarding an optional pointer through anytype retains its type and borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
