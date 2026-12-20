@@ -3871,6 +3871,32 @@ test "an explicit comptime call sees the same qualified tag as a runtime call" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.ok); }", "start"));
 }
 
+test "reflected enum backing types follow the defining namespace across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        const Kind = enum(@Int(.unsigned, bits)) { end = (1 << bits) - 1, _ };
+        \\        const bits =
+    ;
+    const suffix =
+        \\    };
+        \\};
+        \\const Other = enum(u12) { end = 4095, _ };
+        \\fn read() @typeInfo(Outer.Inner.Kind).@"enum".tag_type {
+        \\    const T = @typeInfo(Outer.Inner.Kind).@"enum".tag_type;
+        \\    return @as(T, @bitSizeOf(T));
+        \\}
+        \\export fn start() u16 {
+        \\    if (Outer.Inner.Kind == Other) return 0;
+        \\    return read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "12;" ++ suffix, "start", 12);
+    try tests.checkSource(&s, prefix ++ "13;" ++ suffix, "start", 13);
+}
+
 test "nested aliases share computed tags and method scope with the defining enum" {
     var s = Session.init(gpa);
     defer s.deinit();
