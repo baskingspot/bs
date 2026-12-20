@@ -46641,7 +46641,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
     var borrows_local = false;
     for (fields, 0..) |init_field, index| {
         var field = try record.initField(fields, index);
-        if ((field.ty == .record_slice or field.ty == .slice) and init_field.operand == .undef) {
+        if (init_field.operand == .undef and !field.fixed and (field.ty == .record_slice or field.ty == .slice or field.ty == .sentinel_slice)) {
             try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = 16 }, usize_type));
             continue;
         }

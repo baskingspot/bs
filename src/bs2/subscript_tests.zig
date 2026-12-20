@@ -1370,6 +1370,30 @@ test "assignment diagnoses the immutable destination, not the binding of a writa
     , "start", 42);
 }
 
+test "undefined sentinel slice fields require a descriptor before use" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const View = struct { n: u8, bytes: [:0]const u8 };
+        \\fn read(n: u8) u8 {
+    ;
+    const tail =
+        \\    return v.n + v.bytes[0] + v.bytes[v.bytes.len];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\    var v = View{ .n = n, .bytes = undefined };
+        \\    v.bytes = "!";
+    ++ tail ++ "export fn start() u8 { return read(9); }", "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++
+        \\    const v = View{ .n = n, .bytes = undefined };
+    ++ tail ++ "export fn start() u8 { return comptime read(9); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    const bytes: []const u8 = "!";
+        \\    const v = View{ .n = n, .bytes = bytes };
+    ++ tail ++ "export fn start() u8 { return read(9); }", "start"));
+}
+
 test "a sentinel slice through a record pointer includes the endpoint" {
     var s = Session.init(gpa);
     defer s.deinit();
