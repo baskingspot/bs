@@ -3954,6 +3954,77 @@ test "nested runtime guards break from a labeled conditional operand" {
     , "start", 17);
 }
 
+test "a value block can exit an enclosing void label before or after retry" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn choose(n: u8, retry: bool, calls: *u8) u8 {
+        \\    done: {
+        \\        const value = pick: {
+        \\            const first = n + 1;
+        \\            if (first == 1) {
+        \\                break :done;
+        \\            } else if (!retry) {
+        \\                break :pick first;
+        \\            }
+        \\            calls.* += 1;
+        \\            if (n == 2) break :done;
+        \\            break :pick n + 10;
+        \\        };
+        \\        return value;
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (choose(0, true, &calls) != 42 or calls != 0) return 1;
+        \\    if (choose(3, false, &calls) != 4 or calls != 0) return 2;
+        \\    if (choose(3, true, &calls) != 13 or calls != 1) return 3;
+        \\    const last = choose(2, true, &calls);
+        \\    if (calls != 2) return 4;
+        \\    return last;
+        \\}
+    , "start", 42);
+}
+
+test "a value block joins fallible tagged union calls across a label exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Result = union(enum) { skip, number: u8 };
+        \\fn fetch(n: u8) error{Failed}!Result {
+        \\    if (n == 0) return .skip;
+        \\    if (n == 9) return error.Failed;
+        \\    return .{ .number = n };
+        \\}
+        \\fn again(n: u8, retry: bool) error{Failed}!bool {
+        \\    if (n == 0) return error.Failed;
+        \\    return retry;
+        \\}
+        \\fn choose(n: u8, retry: bool) error{Failed}!Result {
+        \\    done: {
+        \\        const value = pick: {
+        \\            const first = try fetch(n);
+        \\            if (first == .skip) break :done else if (!try again(n, retry)) break :pick first;
+        \\            const next = try fetch(n - 1);
+        \\            if (next == .skip) break :done;
+        \\            break :pick next;
+        \\        };
+        \\        return value;
+        \\    }
+        \\    return .skip;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((choose(0, true) catch return 1) != .skip) return 2;
+        \\    if ((choose(1, true) catch return 3) != .skip) return 4;
+        \\    const a = choose(10, false) catch return 5;
+        \\    const b = choose(33, true) catch return 6;
+        \\    _ = choose(10, true) catch return a.number + b.number;
+        \\    return 7;
+        \\}
+    , "start", 42);
+}
+
 test "nested value blocks keep the break value on either side of a return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

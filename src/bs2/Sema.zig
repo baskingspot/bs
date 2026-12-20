@@ -10012,6 +10012,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
             if (s.value_block) |target| {
+                if (s.catch_label) |outer| if (p.tag(block) == .block and outer.target != target and valueTarget(p, body) == @backingInt(target)) {
+                    if (try s.outerBreakGuard(outer, block, stmt, statements[count..], body[index + 1 ..], result, depth)) |done| {
+                        if (done) return true;
+                        continue;
+                    }
+                };
                 // The guard and the trailing break are peers. Only the
                 // false edge evaluates statements between the two.
                 if (p.tag(block) == .block and p.tree.nodeTag(stmt) == .if_simple and
@@ -10021,12 +10027,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const guard = try p.ifBlock(block);
                     if (try p.breakTarget(guard.action) == target) {
                         if (count != statements.len) {
-                            const edge = try s.conditionBranch(block, guard.condition, depth);
-                            if (edge == .known and !edge.known) continue;
-                            const selected = p.data(guard.action).@"break".operand;
-                            const value = if (edge == .known) try s.infer(selected, depth + 1, s.breakScalar()) else try s.breakFallback(edge.runtime, selected, null, statements[count..], body[index + 1 ..], result, depth);
-                            try s.bindConst(target.toRef(), value);
-                            return true;
+                            if (try s.valueGuard(block, guard, statements[count..], body[index + 1 ..], result, depth)) return true;
+                            continue;
                         }
                         const dest: ValueArm.Label = .{ .target = target, .depth = depth, .scalar = null, .slice = null };
                         try s.bindConst(target.toRef(), try s.guardedValue(dest, block, guard, try p.result(body)));
@@ -94666,6 +94668,43 @@ fn breakScalar(s: *const Sema) ?Program.Scalar {
     return if (label.target == s.value_block) label.scalar else null;
 }
 
+// An outer break skips the value's consumer. Only its false edge can
+// reach a following guard that supplies the inner block's value.
+fn outerBreakGuard(s: *Sema, outer: *CatchLabel, block: Inst.Index, stmt: Ast.Node.Index, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?bool {
+    const p = &s.file.program;
+    const branch_ast = p.tree.fullIf(stmt) orelse return null;
+    if (branch_ast.payload_token != null or !singleBreak(p.tree, branch_ast.ast.then_expr)) return null;
+    const cond = try p.conditional(block);
+    if (valueTarget(p, cond.yes) != @backingInt(outer.target) or valueTarget(p, cond.no) != @backingInt(block)) return null;
+    if (p.data(cond.yes[cond.yes.len - 1]).@"break".operand != .void_value) return null;
+    const nested = if (branch_ast.ast.else_expr.unwrap()) |fallback| blk: {
+        if (p.tree.nodeTag(fallback) != .if_simple or s.deferred.items.len != s.value_base) return null;
+        const inner = p.tree.ifSimple(fallback);
+        if (inner.payload_token != null or !singleBreak(p.tree, inner.ast.then_expr)) return null;
+        const i = (try p.result(cond.no)).toIndex() orelse return null;
+        const guard = try p.ifBlock(i);
+        if (try p.breakTarget(guard.action) != s.value_block) return null;
+        break :blk .{ i, guard };
+    } else null;
+    const edge = try s.conditionBranch(block, cond.condition, depth);
+    if (edge == .runtime) {
+        if (s.runtime_depth != outer.depth + outer.pending.items.len) return error.UnsupportedBody;
+        try outer.exit(s, edge.runtime, cond.yes, outer.trace);
+    } else if (edge.known) return error.UnsupportedBody;
+    const i, const guard = nested orelse return false;
+    const taken = try s.valueGuard(i, guard, tail, body, result, depth + 1);
+    return taken;
+}
+
+fn valueGuard(s: *Sema, block: Inst.Index, guard: Program.IfStatement, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !bool {
+    const edge = try s.conditionBranch(block, guard.condition, depth);
+    if (edge == .known and !edge.known) return false;
+    const selected = s.file.program.data(guard.action).@"break".operand;
+    const value = if (edge == .known) try s.infer(selected, depth + 1, s.breakScalar()) else try s.breakFallback(edge.runtime, selected, null, tail, body, result, depth);
+    try s.bindConst(s.value_block.?.toRef(), value);
+    return true;
+}
+
 fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.Bin, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
@@ -94674,27 +94713,35 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     const slice = if (first == .sequence and !first.sequence.array) try pointers.arm(s, first) else null;
     const word: struct { Program.Scalar, ir.Ref } = switch (first) {
         .enum_value => |e| .{ .{ .integer = try e.ty.runtimeTag() }, e.ref },
+        .tagged_field => |field| .{ .{ .integer = usize_type }, try s.fieldPtr(field.ptr, field.offset) },
         else => if (slice == null) try s.localWord(first) else undefined,
     };
     if (slice == null and word[0] != .integer and word[0] != .boolean) return error.UnsupportedBody;
     const width = if (slice != null and s.inline_depth != 0) result.storage().integer() else null;
     const supplied: [4]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slice.?.ptr, slice.?.len.? } else undefined;
+    const label = s.catch_label;
+    if (label) |l| l.depth += 1;
+    defer if (label) |l| {
+        l.depth -= 1;
+    };
+    const stays = if (label != null and slice == null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     const yes = try s.endArm(if (slice) |a| a.ptr else word[1]);
     try s.beginElse(split);
+    const dummy = if (label != null and slice == null) try s.coerce(.{ .literal = 0 }, word[0].storage().integer()) else undefined;
     const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
     const incoming = s.variables;
     errdefer s.variables = incoming;
     const pending = s.early_returns.items.len;
     var other: PointerPeers.Arm = undefined;
-    const right = blk: {
+    var right = blk: {
         const locals = s.locals;
         s.locals = try locals.clone(s.arena);
         defer s.restoreLocals(locals);
         s.variables = try incoming.clone(s.arena);
         if (payload_var) |binding| if (try s.inferVariable(binding.lhs, binding.rhs)) |variable| try s.bindVariable(binding.lhs, variable);
         const p = &s.file.program;
-        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null and first != .enum_value) {
+        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null and first != .enum_value and first != .tagged_field) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == tail[0]) {
                 const value = try s.breakSwitch(inst, .{ .break_value = s.value_block.? }, depth + 1, word[0], null);
                 const ty, const bits = try s.localWord(value);
@@ -94712,9 +94759,32 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
             break :joined target;
         } else try p.result(body);
         if (first == .enum_value) break :blk try s.enumFieldValue(first.enum_value.ty, fallback, depth + 1);
+        if (first == .tagged_field) {
+            const value = try s.infer(fallback, depth + 1, null);
+            if (value != .tagged_field or !value.tagged_field.ty.sameType(first.tagged_field.ty)) return error.TypeMismatch;
+            if (first.tagged_field.borrows_local or value.tagged_field.borrows_local) return error.UnsupportedBody;
+            break :blk try s.fieldPtr(value.tagged_field.ptr, value.tagged_field.offset);
+        }
         if (slice == null) break :blk try s.scalarValue(word[0], fallback, depth + 1);
         other = try pointers.arm(s, try s.infer(fallback, depth + 1, null));
         break :blk other.ptr;
+    };
+    // Carry the outer exit alongside the value across the inner join. The
+    // dummy word is never consumed: its edge resumes at the outer label.
+    var escaped: ?ir.Ref = null;
+    if (label) |l| if (l.crosses(split)) {
+        if (slice != null or pending != s.early_returns.items.len) return error.UnsupportedBody;
+        s.variables.shrinkRetainingCapacity(incoming.count());
+        var pair = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), right };
+        while (l.crosses(split)) {
+            const exit = l.pending.pop().?;
+            s.runtime_depth -= 1;
+            var defs = try assignment_join.plan(s.variables, exit.left, s.variables);
+            const flag = s.blocks.items[exit.yes].exit.jump.value;
+            pair = try s.mergeReturns(exit.split, exit.yes, try s.endArm(pair[0]), &defs, .{ flag, dummy }, pair);
+        }
+        escaped = pair[0];
+        right = pair[1];
     };
     var plan = try assignment_join.plan(incoming, incoming, s.variables);
     s.variables = incoming;
@@ -94734,8 +94804,16 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     const no = try s.endArm(right);
     const ty, const left = word;
-    try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left, right }});
-    const merged = try s.merge(split, yes, no, ty.storage());
+    const merged = if (escaped) |flag| blk: {
+        const pair = try s.mergeReturns(split, yes, no, &plan, .{ stays, left }, .{ flag, right });
+        const escape = try s.runtimeCompare(.neq, pair[0], try s.coerce(.{ .literal = 0 }, byte), byte);
+        try label.?.exit(s, escape.runtime, null, null);
+        break :blk pair[1];
+    } else blk: {
+        try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left, right }});
+        break :blk try s.merge(split, yes, no, ty.storage());
+    };
+    if (first == .tagged_field) return s.snapshotVariant(merged, 0, first.tagged_field.ty, false);
     if (first == .enum_value) return .{ .enum_value = .{ .ty = first.enum_value.ty, .ref = merged } };
     return .typed(ty, merged);
 }
