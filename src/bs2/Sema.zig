@@ -79720,6 +79720,21 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
         return set;
     }
 
+    // A file function has neither captures nor instance arguments. Share
+    // completed queries across callers, but only read at the outermost
+    // level so a hit cannot skip a nested frame's depth check.
+    const shared = if (decl.instance.len == 0 and decl.enclosing == null and s.files.active_selector == null)
+        if (s.files.discovery) |*d| d else null
+    else
+        null;
+    const key = .{ decl.file, decl.decl.src_node };
+    if (depth == 0) if (shared) |d| {
+        if (d.frame_errors.get(key)) |set| {
+            if (!ranked and set.members.len > 1) return error.UnsupportedSignature;
+            return set;
+        }
+    };
+
     // Analyze with runtime parameters and a private quota, never the
     // caller's arguments or capture order. Only the names escape.
     const scratch = s.evaluation.scratch;
@@ -79738,6 +79753,13 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
     if ((inferred.count() orelse return error.UnsupportedSignature) > 1 and !ranked) return error.UnsupportedSignature;
     const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
     try cache.put(scratch, decl.symbol, set);
+    if (shared) |d| {
+        if (!d.frame_errors.contains(key)) {
+            const members = try d.arena.alloc([]const u8, set.members.len);
+            for (members, set.members) |*out, name| out.* = try d.arena.dupe(u8, name);
+            try d.frame_errors.putNoClobber(d.arena, key, .{ .members = members, .owners = &.{} });
+        }
+    }
     return set;
 }
 

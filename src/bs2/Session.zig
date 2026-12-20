@@ -538,7 +538,7 @@ const Snapshot = struct {
 
     fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
         const scratch = try reserve(&s.pending);
-        s.files.selections = .{ .arena = scratch };
+        s.files.discovery = .{ .arena = scratch };
         var queue: Queue = .{
             .gpa = s.arena.child_allocator,
             .scratch = scratch,
@@ -2358,7 +2358,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     files.modules = .empty;
     files.overlap = null;
     files.retry = null;
-    files.selections = null;
+    files.discovery = null;
     queue.work.deinit(s.gpa);
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();

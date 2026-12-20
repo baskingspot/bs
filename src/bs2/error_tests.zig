@@ -388,6 +388,40 @@ test "shared inferred optional calls keep distinct failures without expanding ev
     try tests.checkSource(&s, source ++ "fn read(n: u8) error{A,Z}!?Index { return try a(n); }" ++ check, "start", 42);
 }
 
+test "inferred optional frames distinguish identical declaration indices across files and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\fn left(n: u8) error{A,M,Z}!?u32 { return try @import("left.zig").leaf(n); }
+        \\fn right(n: u8) error{A,M,Z}!?u32 { return try @import("right.zig").leaf(n); }
+        \\fn check(n: u8) u32 {
+        \\    _ = left(n) catch |err| switch (err) {
+        \\        error.A => return 3,
+        \\        error.M => return 7,
+        \\        error.Z => return 11,
+        \\    };
+        \\    return 0;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = check(0);
+        \\    _ = right(1) catch |err| switch (err) {
+        \\        error.Z => return a * 2 + 11,
+        \\        else => return 0,
+        \\    };
+        \\    return 1;
+        \\}
+    ;
+    const prefix = "pub fn leaf(n: u8) !?u32 { if (n == 2) return error.M; return error.";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "left.zig", .bytes = prefix ++ "A; }" },
+        .{ .path = "right.zig", .bytes = prefix ++ "Z; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = prefix ++ "Z; }";
+    try tests.checkFiles(&s, &files, "start", 33);
+}
+
 test "expanded optional enum poll distinguishes exhaustion from failure" {
     var s = Session.init(gpa);
     defer s.deinit();

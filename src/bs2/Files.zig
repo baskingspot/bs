@@ -54,8 +54,9 @@ missing: ?Need,
 codes: error_flow.Codes,
 coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(struct { *const Inst.Data, ?*const File, Inst.Ref }, *const Inst.Data),
-selections: ?struct {
+discovery: ?struct {
     arena: Allocator,
+    frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, Program.ErrorSet) = .empty,
     arms: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, struct {
         body: []const Inst.Index,
         reached: []const Namespace,
@@ -842,11 +843,11 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         var budget: Selector = .{ .scratch = scratch, .reached = reached };
         // Nested selectors must still charge the outer predicate budget.
         // Within discovery, observed files and the target never change.
-        if (files.active_selector != null or files.selections == null) {
+        if (files.active_selector != null or files.discovery == null) {
             body = try files.selectedArm(p, i, &budget);
             continue;
         }
-        const cache = &files.selections.?;
+        const cache = &files.discovery.?;
         const key = .{ p, i };
         if (cache.arms.get(key)) |arm| {
             try reached.appendSlice(scratch, arm.reached);
