@@ -182,6 +182,19 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 try steps.append(scratch, .{ .op = .load, .dst = i, .src = st.ptr });
                 break :blk .{ .op = .store, .dst = st.ptr, .src = st.value };
             },
+            .and_bytes => |mask| blk: {
+                // Either input can survive unchanged when the other is all ones.
+                for ([_]ir.ByteVector{ mask.lhs, mask.rhs }) |input| try steps.append(scratch, switch (input.kind) {
+                    .address => .{ .op = .copy, .dst = mask.dst, .src = input.ref, .bytes = @backingInt(mask.mask_width) },
+                    .splat => .{ .op = .store, .dst = mask.dst, .src = input.ref, .offset = .any },
+                });
+                break :blk .{ .op = .move, .dst = i, .src = mask.dst };
+            },
+            .store_widened_bytes => |c| blk: {
+                // Eight input bytes spread across both words of the destination.
+                try steps.append(scratch, .{ .op = .copy, .dst = c.dst, .src = c.src, .bytes = 8, .offset = .any });
+                break :blk .{ .op = .move, .dst = i, .src = c.dst };
+            },
             inline .copy_bytes, .comptime_move, .snapshot_bytes => |c| blk: {
                 const len = if (@hasField(@TypeOf(c), "bytes")) c.bytes else @backingInt(c.mask_width);
                 if (len != 0) try steps.append(scratch, .{ .op = .copy, .dst = c.dst, .src = c.src, .bytes = len });

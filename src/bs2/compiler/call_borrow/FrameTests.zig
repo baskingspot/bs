@@ -93,6 +93,33 @@ test "a nested receiver returns only the selected word of the borrowed record" {
     }
 }
 
+test "masking then widening copies the contents, not the address of the vector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1 }) |source| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            slot,
+            slot,
+            slot,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = source } } },
+            .{ .width = .byte, .kind = .{ .constant = 255 } },
+            .{ .width = .qword, .kind = .{ .and_bytes = .{
+                .lhs = .{ .kind = .splat, .ref = 5 },
+                .rhs = .{ .kind = .address, .ref = 2 },
+                .dst = 3,
+                .mask_width = .byte,
+            } } },
+            .{ .width = .qword, .kind = .{ .store_widened_bytes = .{ .dst = 0, .src = 6 } } },
+        }, &.{}, 7);
+        const summary = (try Frame.solve(a, testing.allocator, &.{.init(body, &.{})}))[0];
+        try testing.expect(!summary.unknown);
+        try testing.expectEqual(source == 0, summary.closed());
+    }
+}
+
 test "a published container reaches a loan through a later store only when the pointees alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
