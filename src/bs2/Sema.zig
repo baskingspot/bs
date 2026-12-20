@@ -67952,6 +67952,7 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     };
     var address = source_address orelse return error.TypeMismatch;
     const incoming = !address.local and !address.borrows_local and s.values.items[address.ptr].kind == .parameter;
+    const start = s.values.items.len;
     address.ptr = s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0) catch |err| {
         if (err == error.OutOfBounds) {
             var buf: [2]Ast.Node.Index = undefined;
@@ -67961,6 +67962,9 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         }
         return err;
     };
+    // Only an ill-defined layout requires a field of an actual parent.
+    const kind = &s.values.items[address.ptr].kind;
+    if (elem == .record and elem.record.kind == .auto and address.ptr >= start and kind.* == .binary and kind.binary.op == .sub_wrap) kind.binary.pointer_check = .parent;
     // A forwarded field pointer says nothing about the lifetime of a
     // sibling table. Recovery permits reading it, not publishing it.
     if (elem == .record and elem.record.hasBorrow(.record_address)) {

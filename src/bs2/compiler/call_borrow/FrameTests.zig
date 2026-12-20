@@ -67,6 +67,43 @@ test "float comparison returns a boolean but a cast can still carry borrowed bit
     }
 }
 
+test "only parent recovery requires room before a callback receiver" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 8, 16 }) |prefix| {
+        const values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = prefix - 8, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = prefix } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        };
+        const root = try analyze(a, &values, &.{4}, 7);
+        const wrapper = try analyze(a, &values, &.{5}, 7);
+        for ([_]bool{ false, true }) |parent| {
+            const leaf = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = 16 } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_wrap, .lhs = 0, .rhs = 1, .pointer_check = if (parent) .parent else .none } } },
+                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 8, .numeric_field = true } } },
+            }, &.{}, 3);
+            const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{1}}), .init(leaf, &.{}) });
+            try testing.expectEqual(parent and prefix < 16, summaries[0].closed());
+            const forward = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+            }, &.{1}, 2);
+            const nested = try Frame.solve(a, testing.allocator, &.{ .init(wrapper, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(leaf, &.{}) });
+            try testing.expectEqual(parent and prefix < 16, nested[0].closed());
+        }
+    }
+}
+
 test "a nested receiver returns only the selected word of the borrowed record" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

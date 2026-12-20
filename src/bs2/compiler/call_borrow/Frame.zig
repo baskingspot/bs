@@ -36,7 +36,7 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent } = .none,
     variant: ?u8 = null,
     dst: Ref,
     src: Ref,
@@ -236,7 +236,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .sub, .sub_wrap => if (f.values[op.rhs].kind == .constant) .from(0 -% f.values[op.rhs].kind.constant) else .any,
                     else => .any,
                 };
-                break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset };
+                break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset, .refinement = if (op.pointer_check == .parent) .parent else .none };
             },
             .call => |c| blk: {
                 if (c.variadic or c.abi.extended_result != null) return null;
@@ -358,6 +358,8 @@ const Address = struct {
     via: Offset = .direct,
     offset: Offset = .zero,
     first: Offset = .direct,
+    prefix: u16 = 0,
+    child_prefix: u16 = 0,
     numeric_field: bool = false,
     fragment_only: bool = false,
 
@@ -369,7 +371,20 @@ const Address = struct {
     }
 
     inline fn eql(p: Address, q: Address) bool {
-        return p.base == q.base and p.via == q.via and p.offset == q.offset and p.first == q.first and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+        return p.base == q.base and p.via == q.via and p.offset == q.offset and p.first == q.first and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+    }
+
+    // @fieldParentPtr requires storage before the receiver. Defer that
+    // requirement through forwarded arguments until the owner is known.
+    fn requirePrefix(p: Address, bytes: u16) ?Address {
+        if (bytes == 0 or p.first != .direct or @backingInt(p.offset) >= 0x10000) return p;
+        if (p.base >= local and p.offset.residue() < bytes) return null;
+        var value = p;
+        if (p.base < outside and p.offset == .zero) {
+            const prefix = if (p.via == .direct) &value.prefix else &value.child_prefix;
+            prefix.* = @max(prefix.*, bytes);
+        }
+        return value;
     }
 
     // A checked byte cast traps on a whole stack address. A symbolic
@@ -462,7 +477,7 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
     var siblings: usize = 0;
     for (list.items) |*old| {
         if (old.variant != variant) continue;
-        if (old.from.base != from.base or old.from.numeric_field != from.numeric_field or old.from.fragment_only != from.fragment_only) continue;
+        if (old.from.base != from.base or old.from.prefix != from.prefix or old.from.child_prefix != from.child_prefix or old.from.numeric_field != from.numeric_field or old.from.fragment_only != from.fragment_only) continue;
         // Every load sees a write at an unknown destination. Bound the
         // resulting cross product as in insert, retaining four fields
         // before reading any field at the same depth of the same input.
@@ -493,7 +508,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var item = value;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.base != item.base or old.via != item.via or old.first != item.first or old.numeric_field != item.numeric_field or old.fragment_only != item.fragment_only) continue;
+        if (old.base != item.base or old.via != item.via or old.first != item.first or old.prefix != item.prefix or old.child_prefix != item.child_prefix or old.numeric_field != item.numeric_field or old.fragment_only != item.fragment_only) continue;
         if (old.offset == .any or old.offset == item.offset) return false;
         siblings += 1;
         if (siblings >= 4) item.offset = .any;
@@ -676,6 +691,8 @@ const Scan = struct {
                 .base = p.base,
                 .first = if (p.first == .direct) p.via else p.first,
                 .via = if (p.first == .direct) p.offset else .deeper,
+                .prefix = p.prefix,
+                .child_prefix = p.child_prefix,
                 .numeric_field = numeric_field,
             });
             return;
@@ -790,6 +807,16 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.from.child_prefix > from.child_prefix or old.to.child_prefix > to.child_prefix) {
+                old.from.child_prefix = @min(old.from.child_prefix, from.child_prefix);
+                old.to.child_prefix = @min(old.to.child_prefix, to.child_prefix);
+                s.changed = true;
+            }
+            if (old.from.prefix > from.prefix or old.to.prefix > to.prefix) {
+                old.from.prefix = @min(old.from.prefix, from.prefix);
+                old.to.prefix = @min(old.to.prefix, to.prefix);
+                s.changed = true;
+            }
             if (!old.address_store and e.address_store) {
                 old.address_store = true;
                 s.changed = true;
@@ -845,7 +872,8 @@ const Scan = struct {
             return;
         }
         if (p.base >= args.len) return error.TooComplex;
-        for (s.values[args[p.base]].items) |actual| {
+        for (s.values[args[p.base]].items) |arg| {
+            const actual = arg.requirePrefix(p.prefix) orelse continue;
             if (p.first != .direct) {
                 s.intermediate.clearRetainingCapacity();
                 try s.read(&s.intermediate, actual.shift(p.first), false);
@@ -856,7 +884,10 @@ const Scan = struct {
                         for (s.intermediate.items) |child| try s.read(&s.children, child.shift(.any), false);
                         for (s.children.items) |child| try s.descendants(into, child, p.numeric_field);
                     },
-                    else => for (s.intermediate.items) |child| try s.read(into, child.shift(p.via), p.numeric_field),
+                    else => for (s.intermediate.items) |child| {
+                        const receiver = child.requirePrefix(p.child_prefix) orelse continue;
+                        try s.read(into, receiver.shift(p.via), p.numeric_field);
+                    },
                 }
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
@@ -900,7 +931,8 @@ const Scan = struct {
                     .external => try s.add(step.dst, .{ .base = outside }),
                     .argument => try s.add(step.dst, .{ .base = step.src }),
                     .move => for (0..s.values[step.src].items.len) |idx| {
-                        const p = s.values[step.src].items[idx];
+                        var p = s.values[step.src].items[idx];
+                        if (step.refinement == .parent and step.offset != .any) p = p.requirePrefix(@intCast(@abs(step.offset.residue()))) orelse continue;
                         try s.add(step.dst, p.transfer(step.offset, step.refinement == .checked_byte) orelse continue);
                     },
                     .load => {
