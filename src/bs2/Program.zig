@@ -10731,6 +10731,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     if (p.data(f.owner).extended.opcode == .enum_decl and try f.isSelf(p, i.toRef()))
                         return resolver.enumResult(try resolver.selfEnum(resolver.enclosing.?), false);
                     if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), i)) |name| {
+                        if (try f.siblingRecord(c.arena, p, slot, resolver)) |r| return .{ .record = r };
                         const alias = try resolver.factoryAliasArgument(parent, name);
                         if (alias == .type_arg and alias.type_arg == .ref) return .{ .scalar = try alias.type_arg.scalar() };
                         break :blk alias;

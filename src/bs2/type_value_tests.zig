@@ -11,6 +11,23 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested method returns a sibling record specialized by its parent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime n: u8) type {
+        \\    return struct {
+        \\        pub const Row = struct { bytes: [n]u8 };
+        \\        pub const Reader = struct {
+        \\            pub fn read() Row { return .{ .bytes = @splat(9) }; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(3);
+        \\export fn start() u8 { const a = A.Reader.read(); return a.bytes[2]; }
+    , "start", 9);
+}
+
 test "nested method reads and calls through a sibling factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();
