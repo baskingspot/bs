@@ -4479,7 +4479,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
 // can acquire pointers into this evaluation's arena.
 fn capturedFactory(source: *const Program.Factory) ?Program.Factory {
     if (source.origin != .file or source.parent != null or source.field_scope != null or source.scratch_receiver) return null;
-    for (source.args) |arg| if (arg != .type_arg and arg != .function) return null;
+    for (source.args) |arg| if (arg != .type_arg and arg != .function and arg != .literal) return null;
     var factory = source.*;
     factory.record = null;
     factory.members = .empty;

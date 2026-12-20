@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed array length uses the width of a factory member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Repr(comptime Float: type) type {
+        \\    const bits = if (Float == f32) 23 else 52;
+        \\    return packed struct {
+        \\        pub const Mantissa = @Int(.unsigned, 1 + bits);
+        \\    };
+        \\}
+        \\fn count(bits: usize) usize { return @divCeil(bits, 8); }
+        \\fn size(comptime Float: type) u32 {
+        \\    const R = Repr(Float);
+        \\    var bytes: [count(1 + @bitSizeOf(R.Mantissa))]u8 = undefined;
+        \\    bytes[0] = 0;
+        \\    return bytes.len;
+        \\}
+        \\export fn start() u32 { return size(f32) * 10 + size(f64); }
+    , "start", 47);
+}
+
 test "generic method returns a float and a named enum in a runtime tuple" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
