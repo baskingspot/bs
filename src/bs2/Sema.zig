@@ -38595,7 +38595,7 @@ fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, 
     if (body.len != 2 or owner.tag(body[0]) != .decl_literal or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
     const file = s.files.by_path.get(child.file).?;
     const factory = child.factory.?;
-    try PointerLayout.checkFactory(&file.program.zir, factory.owner);
+    if (factory.scope != .checked) try PointerLayout.checkFactory(&file.program.zir, factory.owner);
     const decl = file.declaration(factory.origin.file);
     const scope: Program.Enclosing = .{ .source = decl.source(), .prefix = decl.symbol, .owner = factory.owner, .factory = factory, .factory_file = file };
     const value = try s.factoryLiteral(owner, scope, try literalName(owner, body[0].toRef()), depth + 1);
@@ -38723,7 +38723,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 }
                 continue;
             }
-            const child = info.factory orelse return error.UnsupportedBody;
+            const child = info.factory orelse info.default_factory orelse return error.UnsupportedBody;
             if (body.len == 2 and owner.tag(body[0]) == .struct_init_empty_result and try owner.result(body) == body[0].toRef()) {
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, child, &.{}, null, depth + 1)) borrows_local = true;
@@ -43914,6 +43914,9 @@ const PointerLayout = struct {
         optional_errors: ?*ErrorNames = null,
         tagged_union: ?*const TaggedUnion = null,
         factory: ?*const Program.Record = null,
+        // A default can use the borrowed specialization during lowering,
+        // but saved signatures must not keep its scratch arguments.
+        default_factory: ?*const Program.Record = null,
         scalar_factory: bool = false,
         // A factory owner alone cannot identify the struct argument. Keep
         // the layout until a projection needs the specialized receiver.
@@ -45798,6 +45801,7 @@ const PointerLayout = struct {
         }
         const dest = destination.?;
         dest.scalar_factory = try scalarStorage(s, record);
+        if (dest.raw.default_body != null) dest.default_factory = record;
         if (record.fields.len == 1 and record.fields[0].ty == .optional_records) {
             if (!std.meta.eql(record.fields[0].ty.optional_records.layout, record.layout)) return error.UnsupportedSignature;
             dest.value = record.fields[0].ty;

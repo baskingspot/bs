@@ -1559,8 +1559,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
-        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
-            if (ty != .many and (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null)) return null;
+        if (context != null and f.default_body != null and ty == .record_pointer and ty.record_pointer.optional) {
+            const body = f.default_body.?;
+            if (body.len != 1 or try p.result(body) != .null_value) return null;
+        } else if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
+            if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
             if (ty != .many or !try p.undefinedDefault(body)) {
                 if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
@@ -5814,6 +5817,7 @@ pub const Factory = struct {
             if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
             if ((ptr.passing == .writable or ptr.passing == .read_only) and ptr.elem == body[0].toRef() and try f.isSelf(p, ptr.elem))
                 return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
+            if (try p.optionalRecordPointer(arena, field, f.owner, resolver)) |ty| return ty;
             if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
             _ = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
             return .optional_many;

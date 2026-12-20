@@ -2680,6 +2680,23 @@ test "a forwarded layout factory borrows the enum through a conditional return" 
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
+test "a factory optional pointer to a file record needs only its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V, header: ?*const Header = null };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); const State = struct { data: lib.Table(u32, u8) }; export fn start() usize { return @sizeOf(State); }" },
+        .{ .path = "lib.zig", .bytes = "const Header = struct { n: [32]u64 };" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[1].bytes = "const Header = struct {};" ++ body;
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
 test "a factory field alias calls a qualified factory with a nested type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3200,6 +3217,26 @@ test "layout follows a conditional sibling alias to a captured record or void" {
         \\    return a.size() + 3 * b.size();
         \\}
     , "start", 8);
+}
+
+test "a specialized factory field uses its own declaration literal default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { pair: lib.Pair(u32, u8) = .initial };
+        \\fn read(state: State) u32 { return @sizeOf(@TypeOf(state)); }
+        \\export fn start() u32 { return read(.{}); }
+    ;
+    const head = "pub fn Pair(comptime K: type, comptime V: type) type { return struct { key: K, value: V, pub const ";
+    const tail = ": @This() = .{ .key = 31, .value = 7 }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = head ++ "initial" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = head ++ "renamed" ++ tail;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
 }
 
 test "a qualified factory alias initializes its nested factory defaults" {
