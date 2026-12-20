@@ -6392,6 +6392,27 @@ test "a factory captures the array element of a slice field" {
     , "start", 42);
 }
 
+test "a factory method resets a record field from its defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        before: T,
+        \\        state: State,
+        \\        fn reset(self: *@This()) void { self.state = .{}; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var b = Box(u8){ .before = 5, .state = .{ .a = 0, .b = 4 } };
+        \\    b.reset();
+        \\    return b.before + b.state.a * 10 + b.state.b;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const State = struct { a: u8 = 3, b: u8 = 7 };", "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(source ++ "const State = struct { a: u8, b: u8 = 7 };", "start"));
+}
+
 test "a factory pointer field preserves a captured array's length and access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

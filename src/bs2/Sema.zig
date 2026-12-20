@@ -49475,23 +49475,23 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (field.ty == .record) {
-            if (s.locals.get(field.base).? == .incomplete_pointer) {
-                if (store.rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result and !s.locals.contains(store.rhs)) {
-                    if (field.ty.record.publishesBorrow()) s.retention.stores_descriptor = true;
-                    if (try s.initRecord(field.ptr, field.offset, field.ty.record, &.{}, null, 0)) return error.UnsupportedBody;
-                    return;
-                };
-            }
-            const src = try s.recordOperand(store.rhs, field.ty.record, 0);
+            const rhs = store.rhs.toIndex() orelse return error.TypeMismatch;
+            const src = if (p.tag(rhs) == .struct_init_empty_result and !s.locals.contains(store.rhs))
+                null
+            else
+                try s.recordOperand(store.rhs, field.ty.record, 0);
+            const borrows_local = if (src) |value| value.borrows_local else false;
             const root = s.locals.getPtr(field.base).?;
             if (root.* == .record and root.record.borrow == .none) {
                 root.record.owns_table = false;
-                if (src.borrows_local) try root.record.borrowLocal(s.in_loop);
+                if (borrows_local) try root.record.borrowLocal(s.in_loop);
             } else {
-                if (src.borrows_local) return error.UnsupportedBody;
-                if (src.ty.publishesBorrow()) s.retention.stores_descriptor = true;
+                if (borrows_local) return error.UnsupportedBody;
+                if (field.ty.record.publishesBorrow()) s.retention.stores_descriptor = true;
             }
-            return s.copyRecordFields(try s.fieldPtr(field.ptr, field.offset), src);
+            if (src) |value| return s.copyRecordFields(try s.fieldPtr(field.ptr, field.offset), value);
+            if (try s.initRecord(field.ptr, field.offset, field.ty.record, &.{}, null, 0)) return error.UnsupportedBody;
+            return;
         }
         if (optionalSentinelBytes(field.ty) and s.locals.get(field.base).? == .incomplete_pointer) {
             const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, store.rhs, 0);
