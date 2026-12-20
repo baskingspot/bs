@@ -5273,6 +5273,33 @@ test "slicing an orelse call evaluates the optional many pointer once" {
     , "start", 42);
 }
 
+test "optional many pointer peers preserve the selected slice address and its lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(b: []u8, present: bool, first: bool) u8 {
+        \\    const maybe = if (present) b.ptr else null;
+        \\    const p = if (first) maybe else if (present) b.ptr else null;
+        \\    const bytes = p orelse return 7;
+        \\    bytes[0] += 1;
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var b = [_]u8{16};
+        \\    return read(&b, true, false) + read(&b, true, true) + read(&b, false, false);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(present: bool) ?[*]u8 {
+        \\    var buf = [_]u8{42};
+        \\    const b: []u8 = &buf;
+        \\    const p = if (present) b.ptr else null;
+        \\    return p;
+        \\}
+        \\export fn start() u8 { const p = leak(true) orelse return 1; return p[0]; }
+    , "start"));
+}
+
 test "optional byte pointers preserve writability and null on direct returns" {
     var s = Session.init(gpa);
     defer s.deinit();

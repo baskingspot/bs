@@ -85909,6 +85909,19 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             arm_value = .{ .optional_single = address };
         }
     }
+    if (else_ref == .null_value and arm_value == .slice_ptr and !arm_value.slice_ptr.is_c) {
+        const ptr = arm_value.slice_ptr;
+        // A nullable address cannot carry a direct cast's bounds or backing record.
+        if (ptr.extent != null or ptr.record_array != null or ptr.column != null) return error.UnsupportedExpression;
+        if (ptr.allow_zero) return error.TypeMismatch;
+        const address = try s.coerceOptionalPointer(.{
+            .child = ptr.elem,
+            .passing = (try ptr.info()).passing(),
+            .alignment = ptr.alignment,
+            .nested = false,
+        }, arm_value, false);
+        arm_value = .{ .optional_single = address };
+    }
     if (arm_value == .optional_single and !arm_value.optional_single.ty.tagged()) {
         const left = arm_value.optional_single;
         const yes = try s.endArm(left.ptr);
