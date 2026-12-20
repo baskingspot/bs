@@ -17235,6 +17235,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const p = &s.file.program;
     if (p.tag(i) == .import) {
+        if (!import_path.isZon(target.start.import)) return try s.nominalLocal(base) orelse error.ExpectedNamespace;
         const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
         if (try s.zonValue(i, imp.res_ty)) |value| return value;
         const observation = try s.observeZonScalar(target, s.next_order, s.scalarResultType(p, imp.res_ty), .{ .inst = i, .baseline = s.baseline });

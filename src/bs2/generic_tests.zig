@@ -39,6 +39,29 @@ test "a returned array type retains its row and length across files and edits" {
     try tests.checkFiles(&s, &files, "start", 80);
 }
 
+test "a comptime record carries an imported file as a type alongside a ZON value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Params = struct { module: type };
+        \\fn Box(comptime params: Params) type {
+        \\    return struct {
+        \\        pub fn read() u8 { return params.module.answer; }
+        \\    };
+        \\}
+        \\const B = Box(.{ .module = @import("lib.zig") });
+        \\export fn probe() u8 {
+        \\    const n: u8 = @import("n.zon");
+        \\    return B.read() + n;
+        \\}
+    };
+    var lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub const answer = 42;" };
+    const n: Session.Source = .{ .path = "n.zon", .bytes = "17" };
+    try tests.checkFiles(&s, &.{ root, lib, n }, "probe", 59);
+    lib.bytes = "pub const answer = 5;";
+    try tests.checkFiles(&s, &.{ root, lib, n }, "probe", 22);
+}
+
 test "anonymous factory result lays out sibling types with a computed field size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
