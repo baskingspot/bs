@@ -21273,6 +21273,30 @@ pub const NamedParams = struct {
         return parent.memberRecord(arena, &params.file.program, name, params);
     }
 
+    pub fn optionRecord(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!?*const Program.Record {
+        const p = &params.file.program;
+        const body = field.type_body;
+        if (body.len != 5 or body[3].toRef() != field.ty or p.tag(body[2]) != .field_ptr or p.tag(body[1]) != .ref) return null;
+        const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
+        const option = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
+        const member = p.zir.extraData(Inst.Field, p.data(body[3]).pl_node.payload_index).data;
+        if (member.lhs != body[2].toRef() or option.lhs != body[1].toRef() or p.data(body[1]).un_tok.operand != body[0].toRef()) return null;
+        const arg = try f.capture(p, slot);
+        if (arg != .options) return null;
+        const name = p.zir.nullTerminatedString(option.field_name_start);
+        for (arg.options.fields) |item| {
+            if (!std.mem.eql(u8, item.name, name)) continue;
+            if (item.value != .factory_type) return null;
+            const scope = item.value.factory_type;
+            const file = scope.factory_file.?;
+            const decl = try factoryMemberDecl(params.file, file, scope.factory.?, p.zir.nullTerminatedString(member.field_name_start));
+            const child = try Program.Factory.structDecl(&file.program, decl, .layout_only) orelse return null;
+            const record = try params.sema.factoryLayout(try params.sema.armScope(scope, decl, child));
+            return record;
+        }
+        return error.MissingMember;
+    }
+
     pub fn siblingFieldRecord(params: *NamedParams, outer: *const Program.Factory, name: []const u8) anyerror!?*const Program.Record {
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;

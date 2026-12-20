@@ -1770,6 +1770,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 if (selector.lhs == f.type_body[0].toRef() and try c.isSelf(p, selector.lhs))
                     break :blk try c.aliasField(p.zir.nullTerminatedString(selector.field_name_start), resolver);
             };
+            if (context) |c| if (try resolver.optionRecord(c, f)) |r| break :blk .{ .record = r };
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
             break :blk try resolver.namedField(arena, f);

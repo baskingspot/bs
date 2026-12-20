@@ -11,6 +11,27 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous factory result selects a nested record through a type option" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct { pub const Row = struct { n: T }; };
+        \\}
+        \\const Options = struct { Schema: type };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub fn read() !struct { row: opts.Schema.Row } {
+        \\            return .{ .row = .{ .n = 6 } };
+        \\        }
+        \\    };
+        \\}
+        \\const Rows = Table(u8);
+        \\const A = Page(.{ .Schema = Rows });
+        \\export fn start() u8 { const a = A.read() catch unreachable; return a.row.n; }
+    , "start", 6);
+}
+
 test "anonymous method result captures the factory array size" {
     var s = Session.init(gpa);
     defer s.deinit();
