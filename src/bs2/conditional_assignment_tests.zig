@@ -605,6 +605,29 @@ test "conditional union initializer selects a literal or copies a field" {
     , "start", 41);
 }
 
+test "nested conditional union initializer captures pointers or returns an error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = extern struct { value: u32 };
+        \\const Box = struct {
+        \\    const Choice = union(enum) { item: *Item, list: [*]u32 };
+        \\    fn choose(a: ?*Item, b: ?[*]u32) error{Missing}!u32 {
+        \\        const choice: Choice = if (a) |x| .{ .item = x } else if (b) |y| .{ .list = y } else return error.Missing;
+        \\        return switch (choice) { .item => |p| p.value, .list => |p| p[1] };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var item = Item{ .value = 17 };
+        \\    var items = [_]u32{ 9, 25 };
+        \\    const first = Box.choose(&item, &items) catch return 0;
+        \\    const second = Box.choose(null, &items) catch return 0;
+        \\    _ = Box.choose(null, null) catch return first + second;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "conditional assignment to a tagged field mixes a bare tag and a payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

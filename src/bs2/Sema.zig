@@ -25679,7 +25679,19 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
         const union_type = try s.localUnionDecl(i);
         return union_type;
     };
-    const local = s.locals.get(ref) orelse try s.rootContainer(p.declName(ref) catch return null) orelse return null;
+    const local = s.locals.get(ref) orelse blk: {
+        const name = p.declName(ref) catch return null;
+        if (s.caller.enclosing) |scope| if (scope.source == null and scope.factory == null) {
+            if (try namespace.siblingDecl(&p.zir, scope.container(), .decl(name))) |member| {
+                const child = taggedSibling(p, member) orelse return null;
+                try p.checkDecl(p.zir.getDeclaration(member));
+                try s.visit(&.{});
+                const union_type = try s.namedUnion(s.file, child);
+                return union_type;
+            }
+        };
+        break :blk try s.rootContainer(name) orelse return null;
+    };
     if (local == .nominal_type and local.nominal_type.isTaggedUnion()) {
         const t = local.nominal_type;
         const union_type = try s.namedUnion(t.file, t.index);
@@ -53953,6 +53965,19 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 const tagged = if (array == null) try s.localUnion(target) else null;
                 const elem = if (array == null and tagged == null) try s.recordElement(ty) else null;
                 if (elem) |e| if (e != .record) return error.UnsupportedExpression;
+                const nodes = [_]Ast.Node.Index{ branch_node.ast.then_expr, branch_node.ast.else_expr.unwrap() orelse return error.UnsupportedExpression };
+                if (tagged) |u| {
+                    const flow = value_flow.plan(null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
+                    switch (flow.result()) {
+                        .yes, .no => |live| {
+                            // A returning arm has no union storage to merge.
+                            try s.valueExit(i, node, edge, if (live == .yes) cond.no else cond.yes, live == .no, depth);
+                            const slot = try s.unionInitArm(i, if (live == .yes) cond.yes else cond.no, nodes[@intFromBool(live == .no)], dest, ty, u, depth + 1);
+                            return .{ .local = .{ .union_slot = slot } };
+                        },
+                        else => {},
+                    }
+                }
                 s.runtime_depth += 1;
                 defer s.runtime_depth -= 1;
                 const incoming = s.variables;
@@ -53961,14 +53986,13 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 var refs: [2]ir.Ref = undefined;
                 var vars: [2]Variables = undefined;
                 var borrows = false;
-                const nodes = [_]Ast.Node.Index{ branch_node.ast.then_expr, branch_node.ast.else_expr.unwrap() orelse return error.UnsupportedExpression };
                 for ([_][]const Inst.Index{ cond.yes, cond.no }, nodes, 0..) |instructions, expr, n| {
                     if (n == 1) try s.beginElse(edge.runtime);
                     s.variables = try incoming.clone(s.arena);
                     if (array != null) {
                         refs[n] = try s.arrayInitArm(i, instructions, expr, dest, target, depth + 1);
                     } else if (tagged) |u| {
-                        const field = try s.unionInitArm(i, instructions, dest, u, depth + 1);
+                        const field = try s.unionInitArm(i, instructions, expr, dest, ty, u, depth + 1);
                         borrows = borrows or field.borrows_local;
                         refs[n] = field.ptr;
                     } else {
@@ -54051,10 +54075,16 @@ fn arrayInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
     return (try s.arrayInitializer(ty, store.rhs)).sequence.ptr;
 }
 
-fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, dest: Inst.Ref, ty: *const UnionType, depth: u32) !UnionSlot {
+fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.Node.Index, dest: Inst.Ref, target: Inst.Ref, ty: *const UnionType, depth: u32) anyerror!UnionSlot {
     const p = &s.file.program;
-    if (arm.len < 2 or try p.voidTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
+    if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
     const last = arm[arm.len - 2];
+    var components: aggregate.Stores = .empty;
+    if (p.tag(last) == .block and p.tree.fullIf(ungroup(p.tree, expr)) != null) {
+        const selected = try s.collectSelected(&components, arm[0 .. arm.len - 1], expr, depth, dest, target);
+        if (selected == .local and selected.local == .union_slot) return selected.local.union_slot;
+        if (selected != .stores) return error.UnsupportedExpression;
+    } else if (p.data(arm[arm.len - 1]).@"break".operand != .void_value) return error.UnsupportedExpression;
     var slot = try s.unionSlot(ty, null);
     if (p.tag(last) == .store_node) {
         const store = p.storeOperands(last);
@@ -54067,9 +54097,7 @@ fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, dest: Inst
             slot.borrows_local = src.borrows_local;
         } else try s.storeUnion(slot, value);
     } else {
-        if (p.tag(last) != .validate_ptr_struct_init) return error.UnsupportedExpression;
-        var components: aggregate.Stores = .empty;
-        try s.collectComponents(&components, arm[0 .. arm.len - 1]);
+        if (p.tag(last) == .validate_ptr_struct_init) try s.collectComponents(&components, arm[0 .. arm.len - 1]);
         slot.writable = true;
         try s.initUnionElement(slot, (try components.take(dest)).toIndex().?, &components);
         slot.writable = false;
@@ -59709,6 +59737,13 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     const ty = slot.ty.fields.values()[index];
     if (try slot.ty.valueEnum(s, ty)) |e| return s.storeTag(slot.ptr, slot.storage.payload_offset, e, field.operand, 0);
     if (try pointer.decode(&slot.ty.file.program.zir, ty)) |ptr| {
+        if (ptr.passing == .many or ptr.passing == .mutable_many) {
+            const elem = try s.variantElement(slot.ty.file, slot.ty.owner, ptr.elem);
+            if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedUnionType;
+            if (try s.storeManyField(slot.ptr, slot.storage.payload_offset, .{ .elem = elem, .passing = ptr.passing }, field.operand, 0)) return error.UnsupportedBody;
+            s.retention.stores_descriptor = true;
+            return;
+        }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             const elem = try s.variantElement(slot.ty.file, slot.ty.owner, ptr.elem);
             if (elem != .incomplete and elem != .record) return error.UnsupportedUnionType;
