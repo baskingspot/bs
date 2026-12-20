@@ -24696,6 +24696,10 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .{ .wide = try s.wideValue(operand, depth + 1, value_type.layout_int) };
     } else if (value_type.extendedFloat()) {
         payload.* = try s.floatArm(ty, try s.infer(operand, depth + 1, null));
+    } else if (try owner.file.program.optionalPayload(ty)) |child| {
+        const scalar: Program.Scalar = .{ .optional = child };
+        if (scalar.wideOptional()) return error.UnsupportedUnionType;
+        payload.* = .typed(scalar, try s.scalarValue(scalar, operand, depth + 1));
     } else if (try owner.slicePayload(ty)) |slice| {
         const seq = try s.sequenceArgument(operand, slice.elem, if (slice.writable) .mutable_slice else .slice, depth + 1);
         if (seq.local_storage) return error.UnsupportedUnionType;
@@ -24940,6 +24944,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
             s.retention.stores_descriptor = true;
             try s.storeOptionalSingle(try s.fieldPtr(slot.ptr, offset), ptr);
         },
+        .optional => |opt| try s.storeOptional(slot.ptr, offset, opt),
         inline .incomplete_pointer, .function_pointer => |ptr| try s.storeWord(try s.fieldPtr(slot.ptr, offset), usize_type, 0, ptr.ptr),
         .tagged_field => |field| try s.copyVariant(try s.fieldPtr(slot.ptr, offset), try s.fieldPtr(field.ptr, field.offset), field.ty.layout),
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
@@ -77852,6 +77857,16 @@ const ArgumentBinding = struct {
         const index = op.index;
         const arg = op.ref;
         const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
+        if (!param.optional and !param.is_comptime and param.ty == .type_of and instance[param.ty.type_of] == .inline_local) {
+            if (UnionType.of(named.inline_locals[param.ty.type_of].*)) |ty| {
+                const value = if (op.value) |v|
+                    try s.unionArgumentValue(v.*, ty, ordinary)
+                else
+                    try s.unionArgument(i, arg, ty, depth + 1, ordinary);
+                const bound = try named.inlineLocal(index, value);
+                return bound;
+            }
+        }
         if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_local) {
             const ty = named.inline_locals[param.ty.parameter].*;
             if (ty == .reflected_pointer) {

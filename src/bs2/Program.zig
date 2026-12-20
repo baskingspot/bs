@@ -8381,8 +8381,18 @@ pub const Signature = struct {
             if (param.ty == .type_of) {
                 const i = param.ty.type_of;
                 const source = sig.instance[i];
+                if (sig.error_params.isSet(i) and sig.passing[i] == .value and !param.optional) {
+                    sig.error_params.set(index);
+                    sig.aggregate_info[index] = sig.aggregate_info[i];
+                    break :blk sig.scalars[i];
+                }
                 if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
                 if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single.ty);
+                if (source == .inferred_record and sig.passing[i].isSingle() and !param.optional) {
+                    sig.passing[index] = sig.passing[i];
+                    if (source.inferred_record.optional) sig.optional_pointers.set(index);
+                    return sig.setElement(index, .{ .record = source.inferred_record.ty.record });
+                }
                 if (source == .inferred_vector) break :blk try sig.vectorParameter(index, i, source.inferred_vector);
                 if ((source == .fixed or source == .inferred_record) and sig.passing[i] == .value and !sig.callbacks.isSet(i) and !sig.named_params.isSet(i)) {
                     const elem = sig.parameter(i).elem;

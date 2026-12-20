@@ -182,6 +182,84 @@ test "conditional union field initializer binds the optional payload only when p
     , "start", 42);
 }
 
+test "type-of error union parameters preserve the payload and error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(fail: bool) !u8 { if (fail) return error.Bad; return 21; }
+        \\fn add(a: anytype, b: @TypeOf(a)) u8 {
+        \\    return (a catch 1) + (b catch 0);
+        \\}
+        \\export fn start() u8 {
+        \\    if (add(get(true), get(false)) != 22) return 1;
+        \\    return add(get(false),
+    ;
+    try tests.checkSource(&s, source ++ "get(false)); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "error.Other); }", "start"));
+}
+
+test "type-of record pointer parameters retain address and access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const S = struct { n: u32 };
+        \\fn same(a: anytype, b: @TypeOf(a)) bool { return a == b; }
+        \\export fn start() u8 {
+        \\    const a = S{ .n = 12 };
+        \\    var b = S{ .n = 12 };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    if (!same(&a, &a) or same(&a, &b)) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "return @intFromBool(same(&b, &a)); }", "start"));
+}
+
+test "type-of union parameters enforce the original tag type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { a, b: u8 };
+        \\const Other = union(enum) { a, b: u8 };
+        \\fn same(a: anytype, b: @TypeOf(a)) bool {
+        \\    const T = @typeInfo(@TypeOf(a)).@"union".tag_type.?;
+        \\    const x: T = a;
+        \\    const y: T = b;
+        \\    return x == y;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = U{ .a = {} };
+        \\    if (!same(a, .a)) return 1;
+        \\    const b =
+    ;
+    const tail = "{ .b = 1 }; return if (same(a, b)) 2 else 42; }";
+    try tests.checkSource(&s, source ++ "U" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other" ++ tail, "start"));
+}
+
+test "tagged union scalar optionals distinguish zero from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { f: ?f32, n: ?u16 };
+        \\export fn start() u8 {
+        \\    const x = U{ .f = 24 };
+        \\    const y = U{ .f = null };
+        \\    const z = U{ .n = 0 };
+        \\    if (x.f.? != 24 or y.f != null or z.n == null) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const U = union(enum) { f: ?f32, n: ?u16 };
+        \\export fn start() u8 {
+        \\    const x = U{ .f = true };
+        \\    return @intFromBool(x.f != null);
+        \\}
+    , "start"));
+}
+
 test "comptime returns capture reflected pointer types" {
     var s = Session.init(gpa);
     defer s.deinit();
