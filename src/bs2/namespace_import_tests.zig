@@ -87,6 +87,37 @@ test "a returned record uses an imported factory type through a namespace member
     }, "start", 37);
 }
 
+test "a sibling field alias follows an imported options factory across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\const Options = struct { count: comptime_int };
+        \\pub fn Make(comptime opts: Options) type {
+        \\    return struct {
+        \\        data: [opts.count]u8,
+    ;
+    const initial = "pub const initial = @This(){ .data = @splat(7) }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Shelf = struct {
+        \\    pub const Item = @import("item.zig").Item;
+        \\    item: Item,
+        \\    pub const full = Shelf{ .item = Item.initial };
+        \\};
+        \\export fn start() u8 { const shelf = Shelf.full; return shelf.item.data[2]; }
+        },
+        .{ .path = "item.zig", .bytes =
+        \\const common = @import("common.zig");
+        \\const Make = common.Make;
+        \\pub const Item = Make(.{ .count = 3 });
+        },
+        .{ .path = "common.zig", .bytes = factory ++ initial },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[2].bytes = factory ++ "pub const initial = @This(){ .data = @splat(19) }; }; }";
+    try tests.checkFiles(&s, &files, "start", 19);
+}
+
 test "a returned record copies an imported field with a named default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
