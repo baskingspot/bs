@@ -1138,6 +1138,24 @@ test "a nested field takes an anonymous record fallback from its optional peer" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " bytes.len" ++ suffix, "start"));
 }
 
+test "an inferred mutable record owns a copy of the unwrapped optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u32 };
+        \\fn get(n: u32) ?Item {
+        \\    if (n == 0) return null;
+        \\    return .{ .value = n };
+        \\}
+        \\export fn start() u32 {
+        \\    const saved = get(17);
+        \\    var item = saved.?;
+        \\    item.value += 8;
+        \\    return item.value + saved.?.value;
+        \\}
+    , "start", 42);
+}
+
 test "try replaces an optional record through a pointer only on success" {
     var s = Session.init(gpa);
     defer s.deinit();

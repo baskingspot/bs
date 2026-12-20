@@ -33698,8 +33698,10 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
             return null;
         }
         const tag = s.file.program.tag(rhs.toIndex() orelse return error.UnsupportedBody);
-        // A try payload, selected constant, catch or indexed element can alias existing storage.
-        if (s.locals.contains(rhs) or tag == .block or tag == .decl_val or tag == .switch_block_err_union or tag == .elem_ptr_load) {
+        // Payloads, selected constants and indexed elements can alias existing storage.
+        if (s.locals.contains(rhs) or tag == .block or tag == .decl_val or tag == .switch_block_err_union or
+            tag == .elem_ptr_load or tag == .optional_payload_safe or tag == .optional_payload_unsafe)
+        {
             try s.bindMutableAggregate(dest, try s.recordCopy(value.record));
             return null;
         }
