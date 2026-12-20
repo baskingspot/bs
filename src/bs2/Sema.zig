@@ -73367,7 +73367,7 @@ fn pointerType(s: *Sema, ref: Inst.Ref) anyerror!?pointer.Info {
     return info;
 }
 
-fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Record {
+pub fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) anyerror!*const Program.Record {
     if (scope.factory.?.record) |r| return r;
     const active = &s.evaluation.active_layouts;
     for (active.items) |prefix| if (std.mem.eql(u8, scope.prefix, prefix)) return error.DependencyLoop;
@@ -85411,6 +85411,12 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
     }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    // A captured type can be used only as a namespace. Defer its layout until needed.
+    if (value == .factory) {
+        const scope = try s.symbols.create(Program.Enclosing);
+        scope.* = value.factory.*;
+        return .{ .factory_type = scope };
+    }
     if (value == .error_union_type) return s.factoryUnionArg(value) catch |err| switch (err) {
         error.UnsupportedSignature => .fixed,
         else => return err,

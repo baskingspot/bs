@@ -2692,6 +2692,30 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "factory constructor takes nested options with captured defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Storage(comptime width: usize) type {
+        \\    return struct { value: u8, bytes: [width]u8 = undefined };
+        \\}
+        \\fn Box(comptime width: usize, comptime initial: u8) type {
+        \\    const State = Storage(width * 2);
+        \\    return struct {
+        \\        const Self = @This();
+        \\        state: State,
+        \\        pub const Options = struct { value: u8 = initial };
+        \\        pub fn init(options: Options) Self { return Self{ .state = .{ .value = options.value } }; }
+        \\    };
+        \\}
+        \\const A = Box(2, 7);
+        \\const B = Box(3, 23);
+        \\export fn start() u8 {
+        \\    return 2 * A.init(.{}).state.value + B.init(.{}).state.value + A.init(.{ .value = 5 }).state.value;
+        \\}
+    , "start", 42);
+}
+
 test "nested iterator points to the parent factory's Self alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

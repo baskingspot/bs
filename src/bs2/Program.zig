@@ -6433,6 +6433,12 @@ pub const Factory = struct {
 
     fn resultRecord(arg: Argument, resolver: anytype) !?*const Record {
         if (arg == .record_type) return arg.record_type.record;
+        if (@TypeOf(resolver) != @TypeOf(null) and arg == .factory_type) {
+            const scope = arg.factory_type;
+            if (namespace.structIndex(&scope.factory_file.?.program.zir, scope.owner.toRef()) == null) return null;
+            const record = try resolver.sema.factoryLayout(scope);
+            return record;
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_struct and arg.inline_struct == .declared) {
             const record = try resolver.declaredRecord(arg.inline_struct.declared);
             return record;
