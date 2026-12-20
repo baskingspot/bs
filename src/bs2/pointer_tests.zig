@@ -838,6 +838,33 @@ test "pointer field stores can link caller records but cannot publish a callee l
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn link(x: *S, r: *R) void { var n = x.n; n += 1; r.p = &n; }", "start"));
 }
 
+test "an indirect record store checks the backing address after a constructor edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Source = struct { value: u8 };
+        \\const Handle = struct { ptr: *const Source };
+        \\const State = struct { pad: usize, handle: Handle };
+        \\const Context = struct { state: *State };
+        \\const shared = Source{ .value = 41 };
+        \\fn install(ctx: Context) void {
+        \\    var scratch = Source{ .value = 7 };
+        \\    ctx.state.handle = make(&scratch);
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = undefined;
+        \\    state.pad = 1;
+        \\    install(.{ .state = &state });
+        \\    return state.handle.ptr.value + @as(u8, @intCast(state.pad));
+        \\}
+        \\fn make(p: *const Source) Handle {
+    ;
+    const good = source ++ "_ = p; return .{ .ptr = &shared }; }";
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return .{ .ptr = p }; }", "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "undefined pointer defaults keep the field writable and readable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

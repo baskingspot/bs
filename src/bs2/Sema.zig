@@ -61491,7 +61491,9 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 root.record.owns_table = false;
                 if (borrows_local) try root.record.borrowLocal(s.in_loop);
             } else {
-                if (borrows_local) return error.UnsupportedBody;
+                // A constructor may use scratch without returning a pointer to it.
+                // Recheck the copy against this revision's actual call targets.
+                if (borrows_local) try s.requireFrameCheck();
                 if (field.ty.record.publishesBorrow()) s.retention.stores_descriptor = true;
             }
             if (src) |value| return s.copyRecordFields(try s.fieldPtr(field.ptr, field.offset), value);
