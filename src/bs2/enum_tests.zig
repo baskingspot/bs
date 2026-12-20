@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop input coerces a tuple to an enum array by length and nominal element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Color = enum(u16) { red = 2, blue = 300 };
+        \\const Other = enum(u16) { blue = 300 };
+        \\fn total(comptime T: type, items: anytype) u16 {
+        \\    var sum: u16 = 0;
+        \\    for (@as([
+    ;
+    const body =
+        \\]T, items)) |item| sum += @backingInt(item);
+        \\    return sum;
+        \\}
+        \\export fn start() u16 { return total(Color, .{ .red,
+    ;
+    const tail = ", .red }); }";
+    const inferred = head ++ "items.len" ++ body;
+    gpa.free(try s.compile(inferred ++ "Color.blue" ++ tail, "start"));
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(head ++ "2" ++ body ++ ".blue" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(inferred ++ "true" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(inferred ++ "Other.blue" ++ tail, "start"));
+}
+
 test "a reflected enum tag type supplies a function result" {
     var s = Session.init(gpa);
     defer s.deinit();

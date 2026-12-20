@@ -32189,6 +32189,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (p.data(child).extended.opcode == .struct_decl) return try s.undefinedAggregate(child.toRef()) orelse error.UnsupportedSignature;
             };
             const binding = try s.typeBinding(outer);
+            if (binding == .enum_array_type) {
+                const input = try s.infer(cast.operand, depth + 1, null);
+                return s.enumArrayCast(i, binding.enum_array_type, input);
+            }
             if (binding == .pair_array_type and binding.pair_array_type.lane.child().extendedFloat()) {
                 const v = binding.pair_array_type;
                 const input = try s.infer(cast.operand, depth + 1, null);
@@ -42278,6 +42282,22 @@ fn storeUnionElement(s: *Sema, array: Local, index: usize, item: Local) !void {
     try s.storeUnion(slot, item);
 }
 
+fn enumArrayCast(s: *Sema, site: Inst.Index, array: @FieldType(Local, "enum_array_type"), input: Local) !Local {
+    const elem: Program.Element = .{ .enumeration = array.elem };
+    if (input != .tuple and input != .tuple_storage) return s.coerceArrayValue(input, .{ .elem = elem, .len = array.len, .sentinel = array.sentinel });
+    if (array.len != tupleLen(input)) return error.ArrayLengthMismatch;
+    _ = try array.elem.runtimeTag();
+    const seq = try s.arrayStorage(elem, array.len, array.sentinel);
+    for (0..array.len) |index| {
+        const item = try s.tupleElement(input, index);
+        const value = try s.enumValue(site, array.elem, item);
+        if (value != .enum_value) return error.UnsupportedEnum;
+        try s.storeTagBits(seq.ptr, @intCast(index * elem.layout().size), array.elem, value.enum_value.ref);
+    }
+    if (array.sentinel) |bits| try s.storeSentinel(seq.ptr, elem, array.len, bits);
+    return .{ .sequence = seq };
+}
+
 fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (input == .tuple) if (try s.unionArrayType(ty, input.tuple.values.len)) |u| {
@@ -47515,6 +47535,10 @@ fn storeTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, operand: Inst.Re
     if (e.tag.isWordPair()) return s.storeWideEnum(try s.fieldPtr(ptr, offset), e, operand);
     if (operand == .undef) return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .enumeration = e });
     const bits = try s.enumFieldValue(e, operand, depth);
+    try s.storeTagBits(ptr, offset, e, bits);
+}
+
+fn storeTagBits(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, bits: ir.Ref) !void {
     if (e.tag.bits() == 0) return;
     _ = try s.add(.{ .width = Program.storageWidth(e.tag), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
 }
