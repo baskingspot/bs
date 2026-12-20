@@ -22037,6 +22037,12 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (try s.localAt(ref, depth)) |base| {
                 const borrowed = TupleStorage.address(base);
                 if (TupleStorage.get(borrowed) != null) return borrowed;
+                // localAt already evaluated the call. Give the temporary a
+                // read-only address without replaying its side effects.
+                if (p.tag(i) == .ref and base == .integer and base.integer == .value and base.integer.value.address == null) {
+                    if (referenceBase(p, ref).toIndex()) |call| if (error_flow.isCall(p.tag(call)))
+                        return .{ .pointer = try s.stackInteger(base.integer.value, false) };
+                }
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base, referenceBase(p, ref));
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };

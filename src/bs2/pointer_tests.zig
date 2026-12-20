@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic borrow of an integer call result evaluates the call once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn next(n: *u32) u32 {
+        \\    n.* += 1;
+        \\    return n.* + 300;
+        \\}
+        \\fn read(ptr: anytype) u32 { return ptr.*; }
+        \\export fn start() u32 {
+        \\    var n: u32 = 6;
+        \\    const result = read(&next(&n));
+        \\    return result * 10 + n;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 3077);
+}
+
 test "constant pointer subtraction cannot precede the containing value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
