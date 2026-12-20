@@ -10211,6 +10211,38 @@ test "a returned catch prong ends in a conditional with two explicit returns" {
     try tests.checkSource(&s, head ++ "6" ++ tail, "start", 174);
 }
 
+test "returned catch switch breaks to an enclosing label and forwards residual errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8, item: *u8) error{Skip, Lost, Bad}!*u8 {
+        \\    if (n == 1) return error.Skip;
+        \\    if (n == 2) return error.Lost;
+        \\    if (n == 3) return error.Bad;
+        \\    return item;
+        \\}
+        \\fn choose(n: u8, item: *u8, other: *u8) error{Bad, Lost}!*u8 {
+        \\    if (n != 0) attempt: {
+        \\        return read(n, item) catch |err| switch (err) {
+        \\            error.Skip => break :attempt,
+        \\            else => |e| return e,
+        \\        };
+        \\    }
+        \\    return other;
+        \\}
+        \\fn probe(n: u8) u8 {
+        \\    var a: u8 = 7;
+        \\    var b: u8 = 9;
+        \\    const value = choose(n, &a, &b) catch |err| return if (err == error.Lost) 4 else 5;
+        \\    return value.*;
+        \\}
+        \\export fn start() u8 {
+        \\    if (probe(0) != 9 or probe(1) != 9 or probe(2) != 4 or probe(3) != 5) return 0;
+        \\    return probe(4);
+        \\}
+    , "start", 7);
+}
+
 test "a returned catch switch remaps one error and forwards another by name" {
     var s = Session.init(gpa);
     defer s.deinit();

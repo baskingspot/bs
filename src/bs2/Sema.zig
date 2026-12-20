@@ -63933,8 +63933,10 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             // still leave the enclosing label across an inner value block.
             break :blk switch_cases.exitArm(p.zir, sw, target) != null;
         };
+        const labeled_return = use == .returned and !statement and s.catch_label != null and
+            switch_cases.exitArm(p.zir, sw, s.catch_label.?.target) != null;
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
-            .returned => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
+            .returned => if (labeled_return) .{ .catch_label = s.catch_label.?.target } else if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
             .stored => .catch_return,
             .slice => unreachable,
             .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
@@ -64082,8 +64084,11 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             return false;
         };
         if (use == .attempt) return error.UnsupportedBody;
-        if (statement or (binding and labeled_binding)) {
-            if (known_success) return false;
+        if (statement or (binding and labeled_binding) or labeled_return) dispatch: {
+            if (known_success) {
+                if (labeled_return) try s.bindPayload(ref, call);
+                return false;
+            }
             // An explicit return inside the handler has its own cleanup
             // instructions. Keep the enclosing return's run for success.
             const outer = s.exit_defers;
@@ -64128,7 +64133,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                     try label.breakArm(s, split, try switch_cases.statement(arm.index, p.tree, handler), arm.body, result, depth);
                     if (fallback) {
                         const remaining = live.pop() orelse {
-                            if (labeled_binding) {
+                            if (labeled_binding or labeled_return) {
                                 if (s.armOperand(try p.result(success.body)) != ref) return error.UnsupportedBody;
                                 try s.bindPayload(ref, call);
                             }
@@ -64139,6 +64144,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                 }
                 cases.cases = live.items;
             }
+            // Only the remaining errors and the success payload return.
+            if (labeled_return) break :dispatch;
             if (labeled_binding) return s.catchBinding(block, &call, status, cases, result, handler, depth);
             const failed = try s.failureEdge(call.ty, status);
             if (failed == .known) return failed.known and try s.statementSwitch(block, handler, key, cases, result, depth);
