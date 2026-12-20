@@ -824,6 +824,24 @@ test "a byte cursor past a padded header returns writable generic records" {
     , "start", 59);
 }
 
+test "an incoming record with a context can expose its allocation as bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Context = struct { ptr: *anyopaque };
+        \\export fn start() usize {
+        \\    var n: u8 = 9;
+        \\    var c = Context{ .ptr = &n };
+        \\    return size(&c);
+        \\}
+        \\fn size(p: *const Context) usize {
+    ;
+    const tail = "); return @intFromPtr(bytes[0..@sizeOf(Context)].ptr) - @intFromPtr(p) + @sizeOf(Context); }";
+    try tests.checkSource(&s, head ++ "const bytes = @as([*]u8, @ptrCast(@constCast(p))" ++ tail, "start", 8);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const bytes = @as([*]u8, @ptrCast(p)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var copy = p.*; const bytes = @as([*]u8, @ptrCast(&copy)" ++ tail, "start"));
+}
+
 test "an aligned record pointer advances by whole words after a many pointer cast" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
