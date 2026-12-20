@@ -1468,6 +1468,7 @@ const Local = union(enum) {
     optional_function: struct { ty: *const FunctionType, value: ?Callback },
     inline_slot: *const FunctionType,
     runtime_inline: *const FunctionType,
+    runtime_generic,
     function_slot: FunctionPointer,
     runtime_comptime_ptr: struct { child: Inst.Ref, writable: bool },
     incomplete_pointer: struct {
@@ -2331,9 +2332,15 @@ const FunctionType = struct {
     }
 
     fn same(a: FunctionType, b: FunctionType, s: *Sema, cmp: Inst.Index) anyerror!bool {
+        return a.matches(b, s, cmp, .identity);
+    }
+
+    fn matches(a: FunctionType, b: FunctionType, s: *Sema, cmp: Inst.Index, comptime mode: enum { identity, const_pointer }) anyerror!bool {
         if (a.convention != b.convention or a.varargs != b.varargs or a.params.len != b.params.len) return false;
         for (a.params, b.params) |x, y| {
-            if (x.is_comptime != y.is_comptime or x.is_noalias != y.is_noalias) return false;
+            if (x.is_noalias != y.is_noalias) return false;
+            // A const pointer can omit `comptime` when the type already requires it.
+            if (x.is_comptime != y.is_comptime and !(mode == .const_pointer and y.is_comptime and x.ty != null and genericSlot(x.ty))) return false;
             if (!try sameSlot(s, cmp, x.ty, y.ty)) return false;
         }
         return a.generic_error == b.generic_error and try sameSlot(s, cmp, a.result, b.result);
@@ -9567,6 +9574,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const selected, _ = try s.comptimeIfOperand(rhs, depth);
                     break :blk aggregate.initializerOperand(&p.zir, alloc.toRef(), selected);
                 } else rhs;
+                if (mutable and aligned == null) if (try s.optionalCallbackSlot(ty, operand)) |slot| {
+                    try s.initCursor(slot, .{ .lhs = ref, .rhs = operand });
+                    store = null;
+                    continue;
+                };
                 const initial_value = s.typedAggregateAt(ty, operand, &components, init_node) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     if (mutable and initial == .undef and try s.bindUndefinedPacked(ref, ty)) {
@@ -31358,7 +31370,7 @@ fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
 // A constant address still names its declaration. A load or a runtime
 // selection has only the prototype, even if its inputs are known symbols.
 fn knownCallee(s: *Sema, value: Local) !?Local {
-    if (value == .runtime_inline) return null;
+    if (value == .runtime_inline or value == .runtime_generic) return null;
     if (value == .extern_function) return .{ .function_pointer = value.extern_function };
     if (value != .function_pointer) return value;
     const address = s.values.items[value.function_pointer.ptr].kind;
@@ -31429,6 +31441,25 @@ fn callbackFromInt(s: *Sema, op: Inst.Index, sig: *const Program.Signature, dept
         return ptr;
     }
     return s.addressFromInt(op, sig.codeAlignmentBytes(), depth, optional);
+}
+
+fn optionalCallbackSlot(s: *Sema, ty: Inst.Ref, arg: Inst.Ref) !?*Cursor {
+    const p = &s.file.program;
+    const i = (try p.typeOperand(ty)).toIndex() orelse return null;
+    const ptr = switch (p.tag(i)) {
+        .decl_val => blk: {
+            const found = try s.caller.lookup(try p.declName(i.toRef()));
+            if (found != .file) return null;
+            const ptr = try p.optionalCallbackDecl(p.decls.values()[found.file]) orelse return null;
+            try s.reads.append(s.arena, .declSource(p, found.file));
+            break :blk ptr;
+        },
+        .optional_type => (try p.typeOperand(p.data(i).un_node.operand)).toIndex() orelse return null,
+        else => return null,
+    };
+    if (p.tag(ptr) != .ptr_type or p.data(ptr).ptr_type.flags.is_mutable) return null;
+    const sig = try s.localCallbackType(ptr, arg) orelse return null;
+    return try s.newCursor(.{ .callback = sig }, .read_only, true);
 }
 
 fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Local {
@@ -31520,7 +31551,10 @@ fn callbackAddress(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, 
         else => return error.TypeMismatch,
     };
     const params = try s.callbackParams(expected);
-    if (!try params.matches(s, try s.callbackParams(fp.signature), false)) return error.TypeMismatch;
+    if (!try params.matches(s, try s.callbackParams(fp.signature), false)) {
+        if (local == .optional_callback) try s.callbackMismatch(arg, expected, fp.signature, true);
+        return error.TypeMismatch;
+    }
     if (expected.codeAlignmentBytes() > fp.signature.codeAlignmentBytes()) {
         if (cast == null) return error.TypeMismatch;
         try s.requireCastAlignment(fp.ptr, null, expected.codeAlignmentBytes());
@@ -31591,7 +31625,7 @@ fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: 
         if (use.check.signature.codeAlignmentBytes() > info.signature.codeAlignmentBytes() or
             !try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false))
         {
-            try s.callbackMismatch(use.check.operand, use.check.signature, &info.signature);
+            try s.callbackMismatch(use.check.operand, use.check.signature, &info.signature, false);
             return error.TypeMismatch;
         }
     }
@@ -33871,7 +33905,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     }
     if (cursor.optional and (cursor.passing.isSingle() or cursor.passing.isMany())) {
         if (cursor.elem == .callback) {
-            const ptr = if (rhs == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(rhs, cursor.elem.callback, depth);
+            const ptr = try s.optionalCallbackArgument(rhs, cursor.elem.callback, depth);
             return s.storeCursorAddress(cursor, ptr, false);
         }
         const value = try s.optionalSingleValue(cursor.singleType(), rhs, depth);
@@ -49859,6 +49893,24 @@ const PointerLayout = struct {
             return .{ .signature = signature, .optional = alias.optional };
         }
 
+        fn loadFunction(f: Field, s: *Sema, file: *const Files.File, ptr: ir.Ref, offset: u32, writable: bool, access: Inst.Ref) !?Local {
+            if (try f.callback()) |cb| {
+                const fp: FunctionPointer = .{ .signature = cb.signature, .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } }) };
+                return if (cb.optional) .{ .optional_callback = fp } else .{ .function_pointer = fp };
+            }
+            const p = &file.program;
+            const idx = f.raw.ty.toIndex() orelse return null;
+            const optional = p.tag(idx) == .optional_type;
+            const child = if (optional) p.data(idx).un_node.operand else f.raw.ty;
+            if (LayoutQuery.prototypeInst(p, child) == null) return null;
+            if (file != s.file or s.knownInt(.typed(usize_type, ptr)) != null) return error.UnsupportedExpression;
+            const node = expression_site.instruction(p.zir, s.baseline, access) orelse return error.TypeMismatch;
+            const ty = try s.arena.print("{s}{s}", .{ if (optional) "?" else "", try s.typeNameBytes(child, 0) });
+            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.arena.print("cannot load comptime-only type '{s}'", .{ty}) });
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.tokenToSpan(p.tree.nodeMainToken(node) + 1), try s.arena.print("pointer of type '*{s}{s}' is runtime-known", .{ if (writable) "" else "const ", ty }));
+            return error.TypeMismatch;
+        }
+
         fn optionalRecord(f: Field, s: *Sema) !Program.Record.FieldType {
             const child = try f.optionalPayload(s);
             // Stores through an alias cannot charge a borrow to the owner.
@@ -50508,6 +50560,8 @@ const PointerLayout = struct {
                 return optionalStorage(try factoryStorage(s, file, scope, call, depth, reached), f);
             }
         };
+        // Bare functions contribute no runtime bytes to the pointee's alignment.
+        if (field != null and LayoutQuery.prototypeInst(p, child) != null) return .{ .size = 0, .alignment = 1 };
         if (ref.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .enum_decl) {
             try checkFactory(&p.zir, inst);
             return enumStorage(s, try s.fileEnum(file, inst, null), null, field);
@@ -50540,6 +50594,10 @@ const PointerLayout = struct {
                 break :blk ptr.passing();
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
+            if (field != null and ptr.passing == .read_only and LayoutQuery.prototypeInst(p, ptr.elem) != null) {
+                field.?.callback_alias = .{ .program = p, .child = child.toIndex().?, .optional = child != ref };
+                break :blk ptr.passing;
+            }
             if (field != null and child == ref and ptr.passing == .slice) {
                 if (p.sliceField(field.?.raw.type_body, child) catch null) |ty| if (ty == .slice and ty.slice.elem == .slice) {
                     field.?.value = ty;
@@ -52851,7 +52909,7 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
             .value = if (field.nested) |nested| blk: {
                 const record = try PointerLayout.valueRecord(s, nested, null) orelse break :blk field.value;
                 break :blk .{ .record = record };
-            } else if (field.value == .record_pointer or field.value == .slice) field.value else try file.program.optionalRecordPointer(s.arena, field.raw.*, ns.container, null) orelse field.value,
+            } else if (field.value == .record_pointer or field.value == .slice or field.callback_alias != null) field.value else try file.program.optionalRecordPointer(s.arena, field.raw.*, ns.container, null) orelse field.value,
             .aligned_bytes = field.aligned_bytes,
             .file = file,
             .enumeration = field.enumeration orelse if (field.value == .tag)
@@ -74068,12 +74126,12 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (!known_required) local_target = try s.localCallee(ref, depth);
         if (local_target) |value| {
             switch (value) {
-                .optional_function, .optional_callback, .runtime_inline => {
+                .optional_function, .optional_callback, .runtime_inline, .runtime_generic => {
                     var scratch: [2]Ast.Node.Index = undefined;
                     const site = if (builtin_call) p.tree.builtinCallParams(&scratch, node).?[1] else p.tree.fullCall(scratch[0..1], node).?.ast.fn_expr;
-                    if (value == .runtime_inline) {
+                    if (value == .runtime_inline or value == .runtime_generic) {
                         s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = "unable to resolve comptime value" });
-                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(site), "function being called inline must be comptime-known");
+                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(site), if (value == .runtime_inline) "function being called inline must be comptime-known" else "generic function being called must be comptime-known");
                         return error.UnsupportedSignature;
                     }
                     const is_pointer = value == .optional_callback;
@@ -74477,7 +74535,29 @@ const ArgumentBinding = struct {
             var cell = (try s.infer(arg, depth + 1, null)).typeCell() orelse return error.TypeMismatch;
             cell.writable = false;
             break :blk try named.inlineLocal(index, .{ .comptime_address = .{ .type_cell = cell } });
-        } else if (param.is_comptime and param.ty == .callback) blk: {
+        } else if (param.ty == .callback) blk: {
+            const cb = param.ty.callback;
+            const child = callee.zir.extraData(Inst.PtrType, callee.data(cb.ptr).ptr_type.payload_index).data.elem_type;
+            if (LayoutQuery.prototypeInst(callee, child)) |func| {
+                const proto: Program.generic.Prototype = .{ .func = func, .outer = cb.outer };
+                const info = callee.zir.getFnInfo(func);
+                for (info.param_body[0..info.total_params_len]) |slot| {
+                    const ty = proto.parameter(callee.zir, slot) catch continue;
+                    if (ty != .type_of) continue;
+                    const expected = try s.declaredPrototype(decl, proto, instance[0..cb.outer.len]);
+                    const key = try s.functionArgument(arg, depth + 1);
+                    const value: Callback = .{ .returned = key };
+                    const actual = try s.functionType(value);
+                    if (!try expected.matches(actual.*, s, i, .const_pointer)) {
+                        try s.functionMismatch(arg.toIndex() orelse i, expected, actual, .function_pointer);
+                        return error.TypeMismatch;
+                    }
+                    if (param.is_comptime) break :blk try named.inlineLocal(index, .{ .function = value });
+                    if (expected.generic()) break :blk try named.inlineLocal(index, .runtime_generic);
+                    break :blk try named.inlineLocal(index, .{ .function_pointer = try s.runtimeCallback(value) });
+                }
+            }
+            if (!param.is_comptime) break :blk null;
             const expected = try sig.specializeCallback(callee, param.ty, named);
             if (param.optional and arg == .null_value) break :blk .{ .singleton = .null };
             const key = try s.functionArgument(arg, depth + 1);
@@ -79398,23 +79478,30 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     return slot;
 }
 
-fn callbackMismatch(s: *Sema, operand: Inst.Ref, expected: *const Program.Signature, actual: *const Program.Signature) !void {
+fn callbackMismatch(s: *Sema, operand: Inst.Ref, expected: *const Program.Signature, actual: *const Program.Signature, optional: bool) !void {
     if (operand == .none) return;
     const i = operand.toIndex() orelse return;
     const dst = s.callbackPrototype(expected) catch |err| return if (err == error.OutOfMemory) err else {};
     const src = s.callbackPrototype(actual) catch |err| return if (err == error.OutOfMemory) err else {};
-    try s.functionMismatch(i, dst, src, .{ .pointers = .{ .wanted = expected, .actual = actual } });
+    try s.functionMismatch(i, dst, src, if (optional) .optional_pointers else .{ .pointers = .{ .wanted = expected, .actual = actual } });
 }
 
 const FunctionCast = union(enum) {
     bare,
     optional,
+    optional_pointers,
+    function_pointer,
     pointers: struct { wanted: *const Program.Signature, actual: *const Program.Signature },
 };
 
 fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actual: *const FunctionType, cast: FunctionCast) !void {
     const p = &s.file.program;
-    if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return;
+    const span = if (p.tag(i) == .decl_val or p.tag(i) == .decl_ref) blk: {
+        // AstGen folds &name into a decl_ref located at the identifier.
+        const ident = p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
+        const start = if (p.tag(i) == .decl_ref and ident > 0 and p.tree.tokenTag(ident - 1) == .ampersand) ident - 1 else ident;
+        break :blk p.tree.tokensToSpan(start, ident, start);
+    } else p.tree.nodeToSpan(expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return);
     const scratch = s.evaluation.scratch;
     var comparison: function_coercion.Comparison = .{
         .wanted = s.functionSpelling(expected) catch |err| return if (err == error.OutOfMemory) err else {},
@@ -79425,8 +79512,8 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     };
     if (expected.params.len == actual.params.len) {
         for (expected.params, actual.params, 0..) |dst, src, index| {
-            if (dst.ty == null or src.ty == null) continue;
-            if (try FunctionType.sameSlot(s, i, dst.ty, src.ty) or acceptsConstParameter(dst.ty.?.type_value, src.ty.?.*)) continue;
+            if (try FunctionType.sameSlot(s, i, dst.ty, src.ty)) continue;
+            if (dst.ty != null and src.ty != null and acceptsConstParameter(dst.ty.?.type_value, src.ty.?.*)) continue;
             comparison.bad_param = index;
             break;
         }
@@ -79437,17 +79524,22 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     else
         null;
     const note = alignment_note orelse try comparison.note(scratch) orelse return;
-    const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else if (cast == .optional) "?" else "";
-    const src_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.actual.code_alignment) else "";
-    // AstGen folds &name into a decl_ref located at the identifier.
-    const ident = p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
-    const start = if (p.tag(i) == .decl_ref and ident > 0 and p.tree.tokenTag(ident - 1) == .ampersand) ident - 1 else ident;
-    const span = p.tree.tokensToSpan(start, ident, start);
-    try s.reportFunctionMismatch(span, comparison, dst_prefix, src_prefix, pointers != null and alignment_note == null, note);
+    const prefix: []const u8 = switch (cast) {
+        .optional_pointers => "?*const ",
+        .function_pointer => "*const ",
+        else => "",
+    };
+    const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else if (cast == .optional) "?" else prefix;
+    const src_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.actual.code_alignment) else prefix;
+    try s.reportFunctionMismatch(span, comparison, dst_prefix, src_prefix, (pointers != null or prefix.len != 0) and alignment_note == null, note);
     if (comparison.bad_param) |index| {
         if (alignment_note != null or !comparison.result_ok or expected.convention != actual.convention or expected.varargs != actual.varargs or expected.generic() != actual.generic()) return;
-        const incoming = expected.params[index].ty.?.type_value;
-        const target = actual.params[index].ty.?.type_value;
+        const incoming = (expected.params[index].ty orelse return).type_value;
+        const target = (actual.params[index].ty orelse return).type_value;
+        if (incoming.integer()) |from| {
+            const to = target.integer() catch return;
+            if (!from.canCoerceTo(to)) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("{t} {d}-bit int cannot represent all possible {t} {d}-bit values", .{ to.signedness(), to.bits(), from.signedness(), from.bits() }));
+        } else |_| {}
         if (incoming == .pointer and target == .pointer and incoming.pointer.size == .c and target.pointer.size == .many and !target.pointer.attrs.allow_zero) {
             try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("'{s}' could have null values which are illegal in type '{s}'", .{ comparison.wanted.params[index].ty, comparison.actual.params[index].ty }));
         }
@@ -81805,6 +81897,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.typeDiagnostic(node, "type '*{s}{s}' does not support field access", .{ if (ptr.writable) "" else "const ", child }, &.{});
         }
         const f = try s.pointerField(ptr.identity, name);
+        if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
         if (f.value == .optional_single and f.value.optional_single.passing.isMany()) return s.loadOptionalSingle(.{
@@ -82506,10 +82599,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 f.ty = .{ .record = view };
                 return s.recordField(record, f, base, owner);
             }
-            if (try member.callback()) |cb| {
-                const fp: FunctionPointer = .{ .signature = cb.signature, .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }) };
-                break :blk if (cb.optional) .{ .optional_callback = fp } else .{ .function_pointer = fp };
-            }
+            if (try member.loadFunction(s, s.files.by_path.get(record.ty.file).?, record.ptr, f.offset, record.borrow == .writable, owner)) |value| break :blk value;
             if (member.value == .error_union) {
                 const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name);
                 return s.loadErrorRecord(ns, &member, record.ptr, f.offset, record.borrows_local);

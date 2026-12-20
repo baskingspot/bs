@@ -247,6 +247,76 @@ test "non-type argument identifies the record and the parameter" {
     , "root.zig:3:26: error: expected type 'type', found 'root.Box'\nroot.zig:1:13: note: struct declared here\nroot.zig:2:21: note: parameter type declared here\n");
 }
 
+test "runtime field loads distinguish optional functions from function pointers" {
+    try expectUnionDiagnostic(
+        \\const Hooks = struct { run: ?fn (u8) void };
+        \\export fn start(n: usize) bool {
+        \\    const h: *const Hooks = @ptrFromInt(n);
+        \\    return h.run != null;
+        \\}
+    , "root.zig:4:13: error: cannot load comptime-only type '?fn (u8) void'\nroot.zig:4:14: note: pointer of type '*const ?fn (u8) void' is runtime-known\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expect(try s.supply(
+        \\const Hooks = struct { run: ?*const fn (c_int) callconv(.c) void };
+        \\export fn start(arg: ?*anyopaque) bool {
+        \\    const h: ?*Hooks = @ptrFromInt(@intFromPtr(arg));
+        \\    return h.?.run != null;
+        \\}
+    ) == null);
+}
+
+test "dependent callback slots use the argument type, not the type argument" {
+    try expectUnionDiagnostic(
+        \\fn take(x: anytype, f: *const fn (u16, @TypeOf(x)) void) void { _ = f; }
+        \\fn sink(_: u16, _: u8) void {}
+        \\export fn start() void { take(u8, sink); }
+    , "root.zig:3:35: error: expected type '*const fn (u16, type) void', found '*const fn (u16, u8) void'\n" ++
+        "root.zig:3:35: note: pointer type child 'fn (u16, u8) void' cannot cast into pointer type child 'fn (u16, type) void'\n" ++
+        "root.zig:3:35: note: non-generic function cannot cast into a generic function\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(x: anytype, f: *const fn (@TypeOf(x)) u8) u8 { return f(x); }
+        \\fn identity(x: u8) u8 { return x; }
+        \\export fn start() u8 { return take(@as(u8, 42), identity); }
+    , "start", 42);
+}
+
+test "a type parameter can drop comptime but a runtime generic pointer cannot be called" {
+    const head = "fn take(x: anytype, f: *const fn (@TypeOf(x)) u8) u8 { ";
+    const tail =
+        \\ }
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return take(u32, size); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "_ = f; return 42;" ++ tail, "start", 42);
+    try expectUnionDiagnostic(head ++ "return f(x);" ++ tail, "root.zig:1:63: error: unable to resolve comptime value\nroot.zig:1:63: note: generic function being called must be comptime-known\n");
+}
+
+test "optional callbacks check the parameter even when the source holds null" {
+    const body =
+        \\const B = ?*const fn (u8) void;
+        \\export fn start() u8 {
+        \\    var x: A = undefined;
+        \\    var y: B = null;
+        \\    x = y;
+        \\    _ = &y;
+        \\    return @intFromBool(x == null);
+        \\}
+    ;
+    try expectUnionDiagnostic("const A = ?*const fn (u16) void;\n" ++ body, "root.zig:6:9: error: expected type '?*const fn (u16) void', found '?*const fn (u8) void'\n" ++
+        "root.zig:6:9: note: pointer type child 'fn (u8) void' cannot cast into pointer type child 'fn (u16) void'\n" ++
+        "root.zig:6:9: note: parameter 0 'u8' cannot cast into 'u16'\n" ++
+        "root.zig:6:9: note: unsigned 8-bit int cannot represent all possible unsigned 16-bit values\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, "const A = ?*const fn (u8) void;\n" ++ body, "start", 1);
+}
+
 test "non-type generic function retains its inferred error set" {
     try expectUnionDiagnostic(
         \\fn make(comptime T: type) !T { return undefined; }
