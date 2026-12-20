@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array results preserve qualified record elements across layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Lib = @import("lib.zig");
+        \\fn pair(x: u32) [2]Lib.Item {
+        \\    return .{ .{ .a = x, .b = 7 }, .{ .a = 11, .b = x + 3 } };
+        \\}
+        \\export fn start() u32 {
+        \\    const items = pair(5);
+        \\    return items[0].b * 10 + items[1].b + @offsetOf(Lib.Item, "b");
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "pub const Item = extern struct { a: u32, b: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 82);
+    files[1].bytes = "pub const Item = extern struct { b: u32, a: u32 };";
+    try tests.checkFiles(&s, &files, "start", 78);
+    files[1].bytes = "pub const Item = extern struct { b: u32, a: u8 };";
+    try testing.expectError(error.NarrowingReturn, s.beginFiles(&files, "start"));
+}
+
 test "a record copies an array of qualified enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();

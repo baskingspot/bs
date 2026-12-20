@@ -7810,41 +7810,39 @@ pub const Signature = struct {
         return fixedArrayLen(instance, p, array, try dimension(instance, p, array.params, array.len, 0), null);
     }
 
-    fn arrayElement(instance: []const Argument, p: *const Program, params: []const Inst.Index, child: Inst.Ref, resolver: anytype) !TypeValue {
-        const elem = try arrayTypeValue(instance, p, params, child);
-        if (elem != .ref) return elem;
-        const i = elem.ref.toIndex() orelse return elem;
-        if (p.tag(i) == .vector_type) {
-            const bin = p.storeOperands(i);
-            const count = try dimension(instance, p, params, bin.lhs, 0);
-            const lane = try arrayTypeValue(instance, p, params, bin.rhs);
-            return .{ .vector = .{ .len = std.math.cast(u32, count) orelse return error.UnsupportedSignature, .lane = try lane.vectorLane() } };
-        }
-        if (@TypeOf(resolver) == @TypeOf(null) or (!p.namedSignatureType(i) and generic.captureSlot(p.zir, i) == null)) return elem;
-        return switch (try resolver.signatureType(child)) {
-            .vector => |v| .{ .vector = v },
-            .integer => |int| .{ .ref = try intRef(int) },
-            else => error.UnsupportedSignature,
+    fn arrayElement(instance: []const Argument, p: *const Program, params: []const Inst.Index, child: Inst.Ref, resolver: anytype) !Element {
+        if (child.toIndex()) |i| if (std.mem.findScalar(Inst.Index, params, i)) |index| {
+            if (instance[index] == .record_type) return .{ .record = instance[index].record_type.record };
         };
+        const elem = try arrayTypeValue(instance, p, params, child);
+        if (elem == .vector) return .{ .vector = elem.vector };
+        if (elem == .ref) if (elem.ref.toIndex()) |i| {
+            if (p.tag(i) == .vector_type) {
+                const bin = p.storeOperands(i);
+                const count = try dimension(instance, p, params, bin.lhs, 0);
+                const lane = try arrayTypeValue(instance, p, params, bin.rhs);
+                return .{ .vector = .{ .len = std.math.cast(u32, count) orelse return error.UnsupportedSignature, .lane = try lane.vectorLane() } };
+            }
+            if (@TypeOf(resolver) != @TypeOf(null) and (p.namedSignatureType(i) or generic.captureSlot(p.zir, i) != null)) return switch (try resolver.signatureType(child)) {
+                .vector => |v| .{ .vector = v },
+                .integer => |int| .{ .scalar = try .fromElementRef(try intRef(int)) },
+                .record => |record| if (record.hasBorrow(.any)) error.UnsupportedSignature else .{ .record = record },
+                else => error.UnsupportedSignature,
+            };
+        };
+        return .{ .scalar = if (elem.is(.void_type)) .void_value else try elem.scalar() };
     }
 
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
-        if (array.elem.toIndex()) |i| if (std.mem.findScalar(Inst.Index, array.params, i)) |index| {
-            if (instance[index] == .record_type) {
-                const record = instance[index].record_type.record;
-                _ = try record.layout.array(len);
-                return .{ .elem = .{ .record = record }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
-            }
-        };
         const elem = try arrayElement(instance, p, array.params, array.elem, resolver);
         if (elem == .vector) return .vectors(elem.vector, std.math.cast(u32, len) orelse return error.UnsupportedSignature);
-        if (elem.is(.bool_type)) return .fixed(.{ .elem = .boolean, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature });
-        if (elem == .ref) if (floatWidth(elem.ref)) |width| {
-            const scalar: Scalar = .{ .float = width };
-            _ = try scalar.layout().array(len);
-            return .fixed(.{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature });
+        if (elem == .scalar) switch (elem.scalar) {
+            .integer => |int| return .fixed(try .init(int, len)),
+            .boolean, .float => {},
+            else => return error.UnsupportedSignature,
         };
-        return .fixed(try .init(try elem.integer(), len));
+        _ = try elem.layout().array(len);
+        return .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
     }
 
     fn fixedArrayLen(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !FixedArray {
@@ -7900,7 +7898,8 @@ pub const Signature = struct {
         }
         const elem = try arrayElement(sig.instance, p, array.params, child, resolver);
         if (elem == .vector and rows == null) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = leaf, .vector = elem.vector }, .value);
-        const scalar: Scalar = if (elem.is(.void_type)) .void_value else try elem.scalar();
+        if (elem != .scalar) return error.UnsupportedSignature;
+        const scalar = elem.scalar;
         if (scalar == .optional) return error.UnsupportedSignature;
         sig.arrayParameter(index, .{ .elem = scalar, .len = len }, .value);
         if (leaf) |n| {
