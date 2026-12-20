@@ -6,6 +6,23 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "field defaults truncate to the declared integer across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Config = struct { mask: u8 = @truncate(seed) };
+        \\const config: Config = .{};
+        \\export fn main() u8 { return config.mask; }
+    ;
+    try tests.checkSource(&s, "const seed = 0x1234;\n" ++ body, "main", 52);
+    try tests.checkSource(&s, "const seed: u16 = 0x5678;\n" ++ body, "main", 120);
+    try testing.expectError(error.TypeMismatch, s.begin("const seed: i16 = 1;\n" ++ body, "main"));
+    try tests.checkSource(&s,
+        \\const Config = struct { delta: i5 = @truncate(0x3d) };
+        \\export fn main() u8 { const c: Config = .{}; return if (c.delta == -3) 17 else 0; }
+    , "main", 17);
+}
+
 test "a file constructor returning @This() follows imported field layouts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

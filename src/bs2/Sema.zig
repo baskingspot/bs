@@ -11727,8 +11727,24 @@ fn optionalInteger(p: *const Program, ref: Inst.Ref) !Program.Scalar {
 
 fn scalarInitializer(s: *Sema, file: *const Files.File, ref: Inst.Ref, ty: Program.Scalar, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !ScalarValue {
     if (ty == .optional and ref == .null_value) return .null_value;
+    const dest = if (ty == .optional) ty.optional.scalar() else ty;
+    const p = &file.program;
+    // For a direct field default AstGen records the enclosing struct in
+    // the cast, so use the initializer's resolved result type.
+    if (ref.toIndex()) |i| if (p.tag(i) == .truncate) {
+        const cast = p.storeOperands(i);
+        if (dest != .integer) return error.TypeMismatch;
+        const input = try s.scalarExpr(file, cast.rhs, walk, depth + 1, baseline);
+        if (input != .integer) return error.TypeMismatch;
+        if (input.integer.ty) |from| {
+            if (dest.integer.bits() != 0 and from.signedness() != dest.integer.signedness()) return error.TypeMismatch;
+        }
+        const n: Number = .{ .small = input.integer.number };
+        const low = try n.truncated(s.arena, dest.integer);
+        return .{ .integer = .{ .number = low.small, .ty = dest.integer } };
+    };
     const value = try s.scalarExpr(file, ref, walk, depth, baseline);
-    return s.coerceScalar(value, if (ty == .optional) ty.optional.scalar() else ty);
+    return s.coerceScalar(value, dest);
 }
 
 fn scalarName(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, baseline: Ast.Node.Index) !Files.ScalarDecl {
@@ -13131,7 +13147,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
                 const result = try s.evaluate(owner, default[default.len - 1], node);
                 break :blk try s.coerceScalar(try evaluatedScalar(result), ty);
             }
-            break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty);
+            break :blk try s.scalarInitializer(file, initializer, ty, &walk, 0, record.baseline);
         },
         .optional => |payload| blk: {
             // Only null bypasses scalar evaluation. Preserve annotations and

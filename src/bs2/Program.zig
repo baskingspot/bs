@@ -10402,7 +10402,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .reify_int, .type_info => {},
         .from_backing_int_arg_ty, .from_backing_int, .backing_int => {},
-        .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .int_from_float, .abs => {},
+        .float, .float128, .bitcast, .int_cast, .truncate, .float_cast, .float_from_int, .int_from_float, .abs => {},
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bit_not, .clz, .ctz, .pop_count, .typeof_builtin => {},
         .shl, .shr, .shl_sat, .shl_exact, .shr_exact, .typeof_log2_int_type, .as_shift_operand => {},
