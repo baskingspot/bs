@@ -2839,6 +2839,21 @@ test "qualified factory constants use the selected captures even inside another 
     , "start", 55);
 }
 
+test "packed factory fields can have zero bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime n: u16) type {
+        \\    return packed struct(Word) {
+        \\        const Word = @Int(.unsigned, n);
+        \\        word: Word,
+        \\    };
+        \\}
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return 10 * size(Box(0)) + size(Box(5)); }
+    , "start", 1);
+}
+
 test "packed factory methods follow edits to the captured width and initial value" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -16576,7 +16576,7 @@ const NamedParams = struct {
         var walk: ScalarWalk = .specialization(params.file, f);
         const backing = try s.packedBacking(params.file, f.owner, &walk, 0);
         const ty = try s.packedField(params.file, try p.scalarBody(field.type_body), &walk, 0);
-        if (ty != .integer or ty.integer.bits() == 0) return error.UnsupportedSignature;
+        if (ty != .integer) return error.UnsupportedSignature;
         if (ty.integer.bits() > 64) return error.UnsupportedDeclaration;
         var layout: PackedLayout = .{ .overlay = false };
         _ = try layout.place(ty.integer);
