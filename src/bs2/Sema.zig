@@ -42173,9 +42173,9 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
-    if (s.evaluation.depth == 0 and elem == .record and elem.record.hasBorrow(.slice) and array.sentinel == null and array.len() != 0) {
-        // Keep the descriptors and anonymous strings together. Only the checked
-        // constant stores can move out of the frame, never a borrowed pointer.
+    if (s.evaluation.depth == 0 and elem == .record and array.sentinel == null and array.len() != 0) {
+        // Freeze constant record fields, keeping any string descriptors with
+        // their anonymous strings. A borrowed pointer must stay in the frame.
         const bindings = s.bindings.items.len;
         var value = try s.initArray(array, null, depth);
         const seq = &value.sequence;
@@ -42200,13 +42200,13 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
                 constant_data.writeBits(tree.bytes.items[store.offset..][0 .. @backingInt(v.width) / 8], input.constant);
             }
         }
-        if (tree.slots.items.len == 0 or bindings + tree.slots.items.len != s.bindings.items.len) return value;
+        if (bindings + tree.slots.items.len != s.bindings.items.len) return value;
         try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
         s.bindings.shrinkRetainingCapacity(bindings);
         s.values.shrinkRetainingCapacity(seq.ptr);
         seq.ptr = try tree.address(s);
         seq.len = try s.coerce(.{ .literal = array.len() }, usize_type);
-        s.bindings.items[s.values.items[seq.ptr].kind.data].string_descriptors = true;
+        s.bindings.items[s.values.items[seq.ptr].kind.data].string_descriptors = tree.slots.items.len != 0;
         seq.local_storage = false;
         return value;
     }
@@ -70202,6 +70202,17 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
+        .union_value => |v| {
+            if (is_comptime) return error.RuntimeArgument;
+            // Expand the snapshot with its active field, including any loan
+            // in the payload that must survive the call.
+            switch (v.payload.*) {
+                .field_address => |addr| frame.local.data = frame.local.data or addr.local or addr.borrows_local,
+                .union_slice => return error.UnsupportedExpression,
+                else => _ = try s.checkTuple(&.{v.payload.*}, false, frame, remaining, depth + 1),
+            }
+            needs_expansion = true;
+        },
         inline .tagged_field, .union_slot => |v| {
             if (is_comptime) return error.RuntimeArgument;
             if (v.borrows_local) frame.local.data = true;

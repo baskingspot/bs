@@ -10787,6 +10787,19 @@ test "captured slices retain the array declaration and nominal child across edit
     try tests.checkSource(&s, valid ++ "red); return if (H == Pool.Handle(&Pool.blue)) 17 else 29; }", "start", 29);
 }
 
+test "a slice of constant records outlives its initializer frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8, y: u16 };
+        \\fn rows() []const R { return &[_]R{ R{ .x = 8, .y = 257 }, R{ .x = 42, .y = 513 } }; }
+        \\export fn start() u8 {
+        \\    const items = rows();
+        \\    return if (items[0].y == 257 and items[1].y == 513) items[1].x else 0;
+        \\}
+    , "start", 42);
+}
+
 test "anytype record slices borrow the elements and reflect the declared view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -13170,6 +13183,19 @@ test "an anytype parameter retains a returned union's type and tag" {
         \\}
         \\export fn start() u8 { return size(make(true)) * 10 + size(make(false)); }
     , "start", 45);
+}
+
+test "an inferred tuple preserves a union's active scalar field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 { return args[0].code; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { code: u8, f: f32 };
+        \\    const u: U = .{ .code = 42 };
+        \\    return read(.{u});
+        \\}
+    , "start", 42);
 }
 
 test "a tuple forwards a returned tagged union and the selected slice" {
