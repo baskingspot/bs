@@ -4015,13 +4015,14 @@ pub const Result = union(enum) {
     bare_error: ?ErrorSet,
     // Expanded directly into the failure arm of an open error union.
     bare_status,
-    error_wide: struct { payload: Int, errors: ?ErrorSet },
+    error_wide: struct { payload: WidePayload, errors: ?ErrorSet },
     error_vector: struct { payload: Vector, errors: ?ErrorSet, optional: bool = false },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: Wrapper = .plain },
     error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, wrapper: Wrapper },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet, optional: bool = false },
 
+    pub const WidePayload = union(enum) { integer: Int, extended: Inst.Ref };
     const Wrapper = enum { plain, optional, optional_union };
     const ErrorScalar = struct {
         payload: Scalar,
@@ -4249,7 +4250,7 @@ pub const Result = union(enum) {
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;
         if (a == .extended) return a.extended == b.extended;
-        if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
+        if (a == .error_wide and !std.meta.eql(a.error_wide.payload, b.error_wide.payload)) return false;
         if (a == .error_vector and (a.error_vector.optional != b.error_vector.optional or !std.meta.eql(a.error_vector.payload, b.error_vector.payload))) return false;
         if (a == .array) return a.array.same(b.array);
         if (a == .error_array and (a.error_array.wrapper != b.error_array.wrapper or !a.error_array.payload.same(b.error_array.payload))) return false;
@@ -7981,6 +7982,11 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
+        if (spec.wrapper == .fallible) if (sig.constantFloatType(p, spec.result)) |ref| {
+            if (ref == .comptime_float_type or spec.optional_payload) return error.UnsupportedSignature;
+            sig.result = .{ .error_wide = .{ .payload = .{ .extended = ref }, .errors = set } };
+            return;
+        };
         if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and resolver.packed_result != null) {
             if (spec.optional_payload) return error.UnsupportedSignature;
             sig.result = try resolver.falliblePackedResult(set);
@@ -8203,7 +8209,7 @@ pub const Signature = struct {
             const int = ty.integer;
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .wide = int },
-                .fallible => .{ .error_wide = .{ .payload = int, .errors = set } },
+                .fallible => .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } },
                 .optional => return error.UnsupportedSignature,
             };
             return;
@@ -8930,7 +8936,8 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
         .error_scalar => |v| .{ .error_scalar = .{ .payload = v.payload, .packed_decl = v.packed_decl, .errors = set } },
         .error_vector => |v| .{ .error_vector = .{ .payload = v.payload, .errors = set } },
         .scalar => |scalar| try Result.errorScalar(scalar, set),
-        .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = int, .errors = set } } else error.UnsupportedSignature,
+        .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } } else error.UnsupportedSignature,
+        .extended => |ty| .{ .error_wide = .{ .payload = .{ .extended = ty }, .errors = set } },
         else => error.UnsupportedSignature,
     };
 }
@@ -9537,7 +9544,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             break :blk .{ .error_tagged = .{ .payload = tagged, .errors = set } };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try Result.errorVector(try p.literalVector(i), set);
-        if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = int, .errors = set } };
+        if (p.typeValue(ty.payload).extendedFloat()) break :blk .{ .error_wide = .{ .payload = .{ .extended = ty.payload }, .errors = set } };
+        if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
             .tuple_decl => {
                 const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node);

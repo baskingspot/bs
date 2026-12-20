@@ -14848,6 +14848,7 @@ fn ignoredResult(s: *Sema, node: Ast.Node.Index, result: Program.Result) anyerro
     const ty = switch (result) {
         .scalar => |scalar| try scalarTypeValue(scalar),
         .wide => |int| Program.TypeValue{ .layout_int = int },
+        .extended => |ty| Program.TypeValue{ .ref = ty },
         else => return error.TypeMismatch,
     };
     return s.ignoredValue(node, s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch);
@@ -14902,7 +14903,10 @@ fn ignoredPayload(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     if (call.nominalPayload()) return error.TypeMismatch;
     return switch (call.ty) {
         .error_scalar => |e| s.ignoredResult(node, .{ .scalar = e.payload }),
-        .error_wide => |e| s.ignoredResult(node, .{ .wide = e.payload }),
+        .error_wide => |e| s.ignoredResult(node, switch (e.payload) {
+            .integer => |int| .{ .wide = int },
+            .extended => |ty| .{ .extended = ty },
+        }),
         else => error.TypeMismatch,
     };
 }
@@ -52057,7 +52061,10 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     }
     if (call.ty == .error_single or call.ty == .error_optional_single) return s.bindConst(ref, try s.singleResult(ref, call));
     if (call.ty == .error_slice) return s.bindConst(ref, try s.sliceResult(ref, call));
-    if (call.ty == .error_wide) return s.bindConst(ref, try s.loadWide(call.result_ptr.?, call.ty.error_wide.payload));
+    if (call.ty == .error_wide) return s.bindConst(ref, switch (call.ty.error_wide.payload) {
+        .integer => |int| try s.loadWide(call.result_ptr.?, int),
+        .extended => |ty| try s.loadExtended(call.result_ptr.?, ty),
+    });
     const ty = call.ty.error_scalar.payload;
     if (call.ty.error_scalar.packed_decl) |decl| {
         var walk: ScalarWalk = .{};
@@ -58869,7 +58876,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
                         if (call.borrows_local) return error.UnsupportedBody;
                     } else if (result == .error_wide) {
-                        if (call.ty.error_wide.payload != result.error_wide.payload) return error.TypeMismatch;
+                        if (!std.meta.eql(call.ty.error_wide.payload, result.error_wide.payload)) return error.TypeMismatch;
                     } else return error.TypeMismatch;
                     try s.checkPropagation(result, call, node);
                     return s.returnFallibleCall(call, result);
@@ -58896,7 +58903,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 } else if (result == .error_slice) {
                     if (call.ty != .slice and !(result.error_slice.optional and call.ty == .optional_slice)) return error.TypeMismatch;
                     try s.bindConst(ref, try s.sliceResult(ref, call));
-                } else if (result == .error_wide and call.ty == .wide) {
+                } else if (result == .error_wide and (call.ty == .wide or call.ty == .extended)) {
                     try s.bindConst(ref, try s.wideResult(call));
                 } else {
                     try s.locals.put(s.arena, ref, try s.scalarResult(call));
@@ -59158,23 +59165,30 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         try s.assignVector(try s.vectorSlots(s.return_ptr.?, result.error_vector.payload), ref, depth + 1);
         return s.endAggregateReturn(result);
     }
-    if (result == .error_wide) {
-        const value = try s.wideValue(ref, depth + 1, result.error_wide.payload);
-        try s.storePair(s.return_ptr.?, 0, value.lo, value.hi);
-        return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
-    }
-    if (result == .wide or result == .extended) {
+    if (result == .wide or result == .extended or result == .error_wide) {
         if (result == .wide and !result.wide.isWordPair()) {
             const src = try s.wordPointer(.{ .integer = result.wide }, try s.indirectInput(.{ .layout_int = result.wide }, ref, depth + 1));
             try s.copyToFreshArray(s.return_ptr.?, src, Program.wordBytes(result.wide));
             return s.endReturn(s.return_ptr.?);
         }
-        const value = if (result == .wide) try s.wideValue(ref, depth + 1, result.wide) else blk: {
-            const previous = s.extended_result;
-            defer s.extended_result = previous;
-            s.extended_result = result.extended;
-            break :blk try s.extendedOperand(result.extended, try s.infer(ref, depth + 1, null));
+        const payload: Program.Result.WidePayload = switch (result) {
+            .wide => |int| .{ .integer = int },
+            .extended => |ty| .{ .extended = ty },
+            else => result.error_wide.payload,
         };
+        const value = switch (payload) {
+            .integer => |int| try s.wideValue(ref, depth + 1, int),
+            .extended => |ty| blk: {
+                const previous = s.extended_result;
+                defer s.extended_result = previous;
+                s.extended_result = ty;
+                break :blk try s.extendedOperand(ty, try s.infer(ref, depth + 1, null));
+            },
+        };
+        if (result == .error_wide) {
+            try s.storePair(s.return_ptr.?, 0, value.lo, value.hi);
+            return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+        }
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = value.hi } } });
         return s.endReturn(value.lo);
     }

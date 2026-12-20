@@ -9,6 +9,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic fallible extended float returns preserve both words and status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Bad};
+        \\fn read(comptime T: type, fail: bool) E!T { if (fail) return error.Bad; return 0x1.000000000000001p0; }
+        \\fn relay(fail: bool) error{Other, Bad}!f128 { return read(f128, fail); }
+        \\export fn start() u8 {
+        \\    const x = read(f80, false) catch return 1;
+        \\    const y = relay(false) catch return 2;
+        \\    if (relay(true)) |_| return 3 else |err| if (err != error.Bad) return 4;
+        \\    return if (x > 1.0 and y > 1.0) 42 else 5;
+        \\}
+    , "start", 42);
+}
+
 test "generic indirect error arguments keep the payload and remap the status" {
     var s = Session.init(gpa);
     defer s.deinit();
