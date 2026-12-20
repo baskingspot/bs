@@ -1179,6 +1179,51 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
     try testing.expectEqual(81, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "a forwarded factory method recognizes the caller's enum declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("list.zig");
+        \\const Node = struct { pub const Index = enum(u32) { root = 67, _ }; };
+        \\const Other = enum(u32) { root = 67, _ };
+        \\const Parser = struct {
+        \\    scratch: lib.List(Node.Index) = .empty,
+        \\    fn parse(p: *@This()) void { p.scratch.append(
+    ;
+    const tail =
+        \\.root); }
+        \\};
+        \\export fn start() usize {
+        \\    var p: Parser = .{};
+        \\    p.parse();
+        \\    return p.scratch.capacity;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Node.Index" ++ tail },
+        .{ .path = "list.zig", .bytes =
+        \\const impl = @import("impl.zig");
+        \\pub fn List(comptime T: type) type { return impl.Aligned(T, null); }
+        },
+        .{ .path = "impl.zig", .bytes =
+        \\const Alignment = enum { a, fn toByteUnits(_: @This()) u32 { return 1; } };
+        \\pub fn Aligned(comptime T: type, comptime alignment: ?Alignment) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub const Slice = if (alignment) |a| []align(a.toByteUnits()) T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        pub const empty: Self = .{ .items = &.{}, .capacity = 0 };
+        \\        pub fn append(self: *Self, v: T) void { self.capacity = @backingInt(v); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 67);
+    files[0].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "generic factory methods accept a captured sibling struct beside an inferred argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

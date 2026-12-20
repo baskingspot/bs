@@ -22179,8 +22179,15 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             if (ty != try s.fileNamedEnum(ty.key.file, .decl("Signedness"), false)) return error.TypeMismatch;
             break :blk ty.fields.get(@tagName(sign)) orelse return error.MissingMember;
         },
-        inline .enum_value, .wide_enum, .indexed_enum => |v| {
+        inline .enum_value, .wide_enum, .indexed_enum => |v, tag| {
             if (v.ty == ty) return value;
+            // A factory's captured enum and the caller's argument may have
+            // been resolved by separate lowerings of the same declaration.
+            if (std.meta.eql(v.ty.key, ty.key) and ty.key.file.program.data(ty.key.index).extended.opcode == .enum_decl) {
+                var normalized = v;
+                normalized.ty = ty;
+                return @unionInit(Local, @tagName(tag), normalized);
+            }
             try s.enumDiagnostic(site, "incompatible enum types from distinct declarations", .{});
             return error.TypeMismatch;
         },
