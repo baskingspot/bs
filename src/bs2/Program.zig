@@ -5673,7 +5673,8 @@ pub const Factory = struct {
         if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
         if (ty == .single_pointer and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .address = try ty.single_pointer.addressElement() }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
-        return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
+        const scalar = if (ptr.passing.terminated()) try ty.scalar() else try ty.valueScalar();
+        return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
 
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
@@ -9799,7 +9800,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 sig.pointerParameter(index, ptr);
             } else {
                 sig.passing[index] = .value;
-                sig.scalars[index] = if (arg == .inferred) arg.inferred else try arg.type_arg.scalar();
+                sig.scalars[index] = if (arg == .inferred) arg.inferred else try arg.type_arg.valueScalar();
             }
             if (ty.data.name == .empty) sig.discarded.set(index);
             _ = try sig.place(&layout, index);

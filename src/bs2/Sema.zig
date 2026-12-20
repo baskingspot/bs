@@ -69152,6 +69152,9 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
 // Use the complete side for alignment and borrow checks only after
 // matching the slice field's declaration.
 fn matchElements(s: *Sema, source: *Program.Element, target: Program.Element) !Program.Element {
+    // Array storage carries a layout; a slice signature carries just the integer.
+    if (source.* == .wide_integer and target == .scalar and target.scalar == .integer and
+        source.wide_integer.ty == target.scalar.integer and target.scalar.integer.isWordPair()) source.* = target;
     if (source.* == .union_storage and target == .incomplete) return try s.capturedUnionElement(target.incomplete) orelse error.TypeMismatch;
     if (source.* == .incomplete and target == .union_storage) source.* = try s.capturedUnionElement(source.incomplete) orelse return error.TypeMismatch;
     if (source.* == .incomplete and target == .record) {

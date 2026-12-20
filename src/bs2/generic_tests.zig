@@ -11635,6 +11635,43 @@ test "generic method result follows a sibling type alias and freezes option fiel
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "factory method accepts a captured wide parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Word(comptime T: type) type {
+        \\    return struct {
+        \\        fn high(x: T) u8 { return @intCast(x >> 64); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Word(u128).high(@as(u128, 27) << 64); }
+    , "start", 27);
+}
+
+test "factory record with a slice of wide words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type {
+        \\    return struct { bits: T, words: []const T };
+        \\}
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        data: [2]T,
+        \\        fn make(self: *const @This()) Pair(T) {
+        \\            return .{ .bits = 3, .words = &self.data };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var a = Buffer(u128){ .data = @splat(5) };
+        \\    a.data[1] = @as(u128, 13) << 64;
+        \\    const p = a.make();
+        \\    return p.words.len + @as(usize, @intCast(p.words[1] >> 64));
+        \\}
+    , "start", 15);
+}
+
 test "generic method result keeps outer type and inner option captures" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
