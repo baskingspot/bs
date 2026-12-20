@@ -49573,6 +49573,11 @@ const LoopValue = struct {
     }
 
     fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
+        if (v.slice) |cursor| if (cursor.optional) {
+            const source = returnOperand(&s.file.program, s.armOperand(operand));
+            try s.storeCursor(cursor, try s.optionalSliceValue(cursor.sequenceType(), source, v.depth + 1));
+            return cursor.slot;
+        };
         if (operand == .null_value and v.outer != null and v.allow_descriptor) {
             v.null_break = true;
             return s.coerce(.{ .literal = 0 }, usize_type);
@@ -68213,6 +68218,19 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
 fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, depth: u32) !Sequence {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    if (arg.toIndex()) |i| if (p.tag(i) == .block_inline and !slice.passing.allowZero() and !s.locals.contains(arg)) {
+        // Breaks and exhaustion are mutually exclusive. Give every arm the
+        // same destination, including null, which must initialize both words.
+        const cursor = try s.newCursor(slice.elem, slice.passing, true);
+        cursor.field_alignment = slice.alignment;
+        cursor.sentinel_bits = slice.sentinel_bits;
+        return (try s.loopValue(i, .{
+            .depth = depth,
+            .arg_type = null,
+            .slice = cursor,
+            .ty = .{ .integer = usize_type },
+        })).optional_slice;
+    };
     // Keep a pure descriptor in this frame and prove its backing bytes are static.
     if (arg.toIndex()) |i| if (p.tag(i) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);

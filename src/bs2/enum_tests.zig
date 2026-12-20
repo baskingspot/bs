@@ -118,6 +118,30 @@ test "noinline specializations preserve anonymous enum identity across edits" {
     try tests.checkSource(&s, prefix ++ "enum { no, yes }" ++ suffix, "start", 1);
 }
 
+test "inline for joins runtime slice breaks with null on exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u8) { short = 9, x = 3, _ };
+        \\fn lookup(n: u8) ?[:0]const u8 {
+        \\    const info = @typeInfo(E).@"enum";
+        \\    return inline for (info.field_names, info.field_values) |name, value| {
+        \\        if (n == value) break name;
+        \\    } else null;
+        \\}
+        \\export fn start() u8 {
+        \\    const name = lookup(
+    ;
+    const suffix =
+        \\    ) orelse return 42;
+        \\    return name[0] + @as(u8, @intCast(name.len));
+        \\}
+    ;
+    inline for (.{ "9", "3", "1", "9" }, .{ 120, 121, 42, 120 }) |input, expected| {
+        try tests.checkSource(&s, prefix ++ input ++ suffix, "start", expected);
+    }
+}
+
 test "inline for preserves field names in a constant slice of strings" {
     var s = Session.init(gpa);
     defer s.deinit();
