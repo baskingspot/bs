@@ -1480,6 +1480,30 @@ test "three wide input copies publish the last word but not the source address" 
     }
 }
 
+test "a fifth snapshot publishes the last word only with an external destination" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = 2048;
+    var values: [11]ir.Value = undefined;
+    for (0..6) |i| values[i] = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    for (1..6) |i| values[5 + i] = .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = @intCast(i), .bytes = bytes } } };
+    const helper = try analyze(a, &values, &.{}, 1);
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = bytes, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 2 }) |last| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            buffer,
+            buffer,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = bytes - 8, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 6 } } },
+        }, &.{ 1, 2, 2, 2, 2, last }, 0);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(actual[0].closed());
+        try testing.expectEqual(last == 2, actual[1].closed());
+    }
+}
+
 test "two adjacent input snapshots distinguish their last words" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

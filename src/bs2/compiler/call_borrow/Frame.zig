@@ -1023,9 +1023,9 @@ pub const Summary = struct {
 const Scan = struct {
     // Index the ordered effects by the fields that never widen. Slots hold
     // index + 1 so zero is empty. At most half are occupied, even at the cap.
-    // Three full input copies can each contribute max_paths distinct
-    // transfers. Leave room for the helper's other stores and result.
-    const max_effects = 4 * max_paths;
+    // Each full input copy can contribute max_paths distinct transfers.
+    // Combining the ELF loader's callees needs more than five such sets.
+    const max_effects = 8 * max_paths;
     const Slot = std.math.IntFittingRange(0, 2 * max_effects - 1);
     effect_slots: [2 * max_effects]u16 = @splat(0),
     applied: [64]Applied = undefined,
