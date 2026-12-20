@@ -9,6 +9,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error set diagnostics point to the offending operand or operator" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        .{ "u8 || u16", 1, "expected error set type, found 'u8'" },
+        .{ "error{} || u16", 12, "expected error set type, found 'u16'" },
+        .{ "i32!u8", 1, "expected error set type, found 'i32'" },
+        .{ "error.Z <= error.A", 9, "operator <= not allowed for type 'error{A,Z}'" },
+        .{ "error.A & error.B", 9, "invalid operands to binary bitwise expression: 'error_set' and 'error_set'" },
+    }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const E =\n" ++ case[0] ++ "; _ = E; return 0; }", "start"));
+        try testing.expect(s.diagnostic.?.reason == .lowering);
+        try testing.expectEqualStrings(case[2], s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(case[1], s.diagnostic.?.location.column);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { if (\ntrue || false) return 1; return 0; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected error set type, found 'bool'", d.reason.lowering);
+    try testing.expectEqual(1, d.location.column);
+    try testing.expectEqual(6, d.notes[0].location.column);
+    try testing.expectEqualStrings("'||' merges error sets; 'or' performs boolean OR", d.notes[0].message);
+}
+
+test "error set diagnostics resolve bitwise operands in a file initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const A = error.First;
+        \\const E = A | error.Second;
+        \\export fn start() u8 { const x: E = undefined; _ = x; return 0; }
+    , "start"));
+    try testing.expectEqualStrings("invalid operands to binary bitwise expression: 'error_set' and 'error_set'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(13, s.diagnostic.?.location.column);
+}
+
+test "error set diagnostics distinguish missing members and invalid casts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const E = error{Z,A}; const x";
+    const tail = "; _ = x; return 0; }";
+    inline for (.{ "E.Bad", "@field(E, \"Bad\")" }) |field| {
+        try testing.expectError(error.MissingMember, s.begin(head ++ " = " ++ field ++ tail, "start"));
+        try testing.expect(s.diagnostic.?.reason == .lowering);
+        try testing.expectEqualStrings("no error named 'Bad' in 'error{A,Z}'", s.diagnostic.?.reason.lowering);
+    }
+    inline for (.{
+        .{ "E = @errorCast(error{B,A}.B)", "'error.B' not a member of error set 'error{A,Z}'" },
+        .{ "E = @errorCast(error.B)", "error sets 'error{B}' and 'error{A,Z}' have no common errors" },
+        .{ "E = @errorCast(1)", "expected error set or error union type, found 'comptime_int'" },
+        .{ "i32 = @errorCast(E.A)", "expected error set or error union type, found 'int'" },
+        .{ "E = .A", "expected type 'error{A,Z}', found '@EnumLiteral()'" },
+    }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ": " ++ case[0] ++ tail, "start"));
+        try testing.expectEqualStrings(case[1], s.diagnostic.?.reason.lowering);
+    }
+    try tests.checkSource(&s, head ++ ": E = @errorCast(error{B,A}.A); return if (x == (E || error{B}).A) 42 else 0; }", "start", 42);
+}
+
 test "a labeled loop returns a named error only on exhaustion" {
     var s = Session.init(gpa);
     defer s.deinit();

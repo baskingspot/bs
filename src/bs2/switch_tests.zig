@@ -5476,6 +5476,87 @@ test "unnamed enum items match their bits without covering missing named tags" {
     try testing.expectError(error.TypeMismatch, s.begin("const F = enum(u8) { a = 3, _ };" ++ head ++ "F.a => 1, else => 4" ++ tail, "start"));
 }
 
+test "switch coverage precedes statement arm validation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const E = enum { a, b, c }; fn f(e: E) void { switch (e) { ";
+    const tail = " } } export fn pick() u8 { f(.a); return 11; }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ "E.a => 1, E.c => 2," ++ tail, "pick"));
+    try testing.expectEqualStrings("unhandled enumeration value: 'b'", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ "E.a => 1, E.a => 2, else => 3," ++ tail, "pick"));
+    try testing.expectEqualStrings("duplicate switch value '.a'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "E.a => 1, else => 3," ++ tail, "pick"));
+    const invalid = head ++ "E.a => {}, .b, _ => {}," ++ tail;
+    try testing.expectError(error.InvalidSwitchUnderscore, s.begin(invalid, "pick"));
+    const under = s.diagnostic.?.notes[0].span;
+    try testing.expectEqualStrings("_", invalid[under.start..under.end]);
+    try tests.checkSource(&s, head ++ "E.a => {}, else => {}," ++ tail, "pick", 11);
+    const boolean = "fn f(b: bool) void { switch (b) { ";
+    const call = " } } export fn pick() u8 { f(false); return 4; }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(boolean ++ "false => 1," ++ call, "pick"));
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(boolean ++ "true, false => 1, false => 2," ++ call, "pick"));
+    try testing.expectEqualStrings("duplicate switch value 'false'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, boolean ++ "true, false => {}," ++ call, "pick", 4);
+    const failure = "const E = error{A,B}; fn f(e: E!u8) void { if (e) |x| _ = x else |err| switch (err) { ";
+    const invoke = " } } export fn pick() u8 { f(error.A); return 5; }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(failure ++ "error.A => 1," ++ invoke, "pick"));
+    try testing.expectEqualStrings("unhandled error value: 'error.B'", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(failure ++ "error.A => 1, error.A => 2," ++ invoke, "pick"));
+    try testing.expectEqualStrings("duplicate switch value 'error.A'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, failure ++ "error.A => {}, error.B => {}," ++ invoke, "pick", 5);
+}
+
+test "switch notes use the imported enum's source and name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const E = @import(\"api.zig\").E; export fn pick() u8 { return switch (E.b) { ";
+    const tail = " }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ ".b => 3" ++ tail },
+        .{ .path = "api.zig", .bytes = "pub const E = enum(u8) {\n a = 9,\n b = 2,\n c = 6,\n};" },
+    };
+    try testing.expectError(error.MissingSwitchCase, s.beginFiles(&files, "pick"));
+    const notes = s.diagnostic.?.notes;
+    try testing.expectEqual(3, notes.len);
+    for (notes) |note| try testing.expectEqualStrings("api.zig", note.file.?);
+    try testing.expectEqualStrings("unhandled enumeration value: 'a'", notes[0].message);
+    try testing.expectEqualStrings("c = 6", files[1].bytes[notes[1].span.start..notes[1].span.end]);
+    try testing.expectEqualStrings("enum 'api.E' declared here", notes[2].message);
+    files[0].bytes = head ++ ".a, .c => 7, E.c => 2, else => 3" ++ tail;
+    try testing.expectError(error.DuplicateSwitchValue, s.beginFiles(&files, "pick"));
+    const duplicate = s.diagnostic.?;
+    try testing.expectEqualStrings(".c", files[0].bytes[duplicate.span.start..duplicate.span.end]);
+    try testing.expectEqualStrings("api.zig", duplicate.notes[1].file.?);
+    files[0].bytes = head ++ ".a, .bad => 7, E.b => 2, else => 3" ++ tail;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "pick"));
+    const unknown = s.diagnostic.?;
+    try testing.expectEqualStrings("enum 'api.E' has no member named 'bad'", unknown.reason.lowering);
+    try testing.expectEqualStrings(".bad", files[0].bytes[unknown.span.start..unknown.span.end]);
+    try testing.expectEqualStrings("api.zig", unknown.notes[0].file.?);
+    files[0].bytes = head ++ ".a, .c => 7, .b => 3" ++ tail;
+    try tests.checkFiles(&s, &files, "pick", 3);
+}
+
+test "switch checks the full set of a known error and requires else for anyerror" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const E = error{ A, B, C }; export fn pick() u8 { return switch (E.B) { ";
+    const tail = " }; }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ "error.B => 1" ++ tail, "pick"));
+    try testing.expectEqualStrings("unhandled error value: 'error.A'", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("unhandled error value: 'error.C'", s.diagnostic.?.notes[1].message);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ "error.A, error.C => 9, error.A => 1, else => 0" ++ tail, "pick"));
+    try testing.expectEqualStrings("duplicate switch value 'error.A'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ ".B => 1, else => 0" ++ tail, "pick"));
+    try testing.expectEqualStrings("expected type 'error{A,B,C}', found '@EnumLiteral()'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "error.A, error.C => 9, error.B => 1" ++ tail, "pick", 1);
+    const open = "fn f(x: anyerror) u8 { return switch (x) { error.A => 2, error.C => 5, ";
+    const calls = " }; } export fn pick() u8 { return f(error.A) + 2 * f(error.B) + 4 * f(error.C); }";
+    try testing.expectError(error.MissingSwitchCase, s.begin(open ++ calls, "pick"));
+    try testing.expectEqualStrings("else prong required when switching on type 'anyerror'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, open ++ "else => 7" ++ calls, "pick", 36);
+}
+
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

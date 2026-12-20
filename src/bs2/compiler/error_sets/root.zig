@@ -32,6 +32,23 @@ pub const Set = struct {
         return dest.missing(src.members orelse return false) == null;
     }
 
+    pub fn intersects(a: Set, b: Set) bool {
+        const fields = b.members orelse return a.members == null or a.members.?.len != 0;
+        for (fields) |name| if (a.contains(name)) return true;
+        return false;
+    }
+
+    /// Canonical spelling must not reorder reflected fields or private codes.
+    pub fn sorted(set: Set, arena: Allocator) !Set {
+        const members = try arena.dupe([]const u8, set.members orelse return .all);
+        std.mem.sort([]const u8, members, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        return .{ .members = members };
+    }
+
     pub fn eql(a: Set, b: Set) bool {
         const left = a.members orelse return b.members == null;
         const right = b.members orelse return false;
@@ -82,14 +99,8 @@ pub const Conversion = enum {
     pub const Source = enum { bare, payload_or_error };
 
     pub fn needsGuard(mode: Conversion, src: Set, dest: Set, source: Source) !bool {
-        if (mode == .explicit and source == .bare) {
-            // Disjoint unions still share a success path. Bare errors don't.
-            if (dest.members) |fields| {
-                for (fields) |name| {
-                    if (src.contains(name)) break;
-                } else return error.TypeMismatch;
-            } else if (src.members != null and src.members.?.len == 0) return error.TypeMismatch;
-        }
+        // Disjoint unions still share a success path. Bare errors don't.
+        if (mode == .explicit and source == .bare and !src.intersects(dest)) return error.TypeMismatch;
         if (src.subsetOf(dest)) return false;
         if (mode == .implicit) return error.TypeMismatch;
         return true;

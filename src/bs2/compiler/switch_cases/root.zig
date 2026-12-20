@@ -86,6 +86,7 @@ pub const Range = struct { first: i128, last: i128 };
 pub const Coverage = struct {
     ranges: []const Range,
     duplicate: ?struct { previous: usize, current: usize },
+    missing_default: bool = false,
 
     pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
 
@@ -520,8 +521,8 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     const block = zir.getSwitchBlock(i);
     if (block.has_continue != (mode == .dispatch)) return error.UnsupportedExpression;
     const open_tags = if (block.has_under) blk: {
-        if (!named) return error.UnsupportedExpression;
-        break :blk labels.openTags() orelse return error.UnsupportedExpression;
+        if (!named) return error.InvalidSwitchUnderscore;
+        break :blk labels.openTags() orelse return error.InvalidSwitchUnderscore;
     } else null;
     const scalar = !named and @TypeOf(labels) != @TypeOf(null);
     const boolean = scalar and labels.boolean;
@@ -549,14 +550,14 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         if (fallback.is_inline and !residual and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture != .none;
-        if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
+        if (residual) break :blk try reader.pendingArm(fallback.body, .@"else", true);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
             const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
             if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
                 break :blk .init(fallback.body, exit.toRef(), .@"else");
         };
-        var arm = try reader.arm(fallback.body, .@"else", false);
+        var arm = try reader.pendingArm(fallback.body, .@"else", false);
         if (by_ref) arm.storage_capture = fallback.capture;
         break :blk arm;
     } else null;
@@ -569,6 +570,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     var used: usize = 0;
     var under: ?Arm = null;
     var outside_set: ?[]const u8 = null;
+    var ordinal: usize = 0;
     var it = block.iterateCases();
     while (it.next()) |c| {
         const info = c.prong_info;
@@ -580,6 +582,8 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         const raw = reader.take(info.body_len);
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
+        // itemNode counts omitted catch labels too, but never `_`.
+        defer ordinal += c.item_infos.len - @intFromBool(has_under);
         var omitted: usize = 0;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
@@ -599,7 +603,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
                     }
                     break :blk try labels.errorValue(key);
                 },
-                .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
+                .enum_literal => |name| try labels.member(zir.nullTerminatedString(name), ordinal + n - @intFromBool(has_under)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
                     break :blk try labels.qualified(try reader.itemRef(body, if (catching) .name else .enumeration));
@@ -625,7 +629,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         }
         items.len -= omitted;
         if (omitted != 0 and items.len == 0) continue;
-        const arm = try reader.arm(raw, c.index, capture);
+        const arm = try reader.pendingArm(raw, c.index, capture);
         if (has_under) under = arm;
         for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
             range.first = try reader.integer(pair[0], labels);
@@ -654,8 +658,14 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         const complete = if (closed_tags) |values| used == values.len else covered;
         if (complete != (other == null)) {
             if (!named and !scalar) return error.UnsupportedExpression;
+            if (named and !complete) if (labels.openTags()) |tags| {
+                for (tags) |tag_value| {
+                    if (!coverage.contains(tag_value)) break;
+                } else coverage.missing_default = true;
+            };
             return if (complete) error.UnreachableElse else error.MissingSwitchCase;
         }
+        if (reader.invalid_body) return error.UnsupportedBody;
         if (complete and used == 0) return error.UnsupportedExpression;
         const missing = if (inline_else) try complement(arena, ranges[0..used], max_items - used, closed_tags, bits, if (scalar and bits != null) labels.minimum() else 0) else &.{};
         const cases = try expandInline(arena, storage, block.prong_infos, max_items - used - missing.len, missing, other);
@@ -696,6 +706,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
                 n_cases += 1;
             }
         }
+        if (reader.invalid_body) return error.UnsupportedBody;
         return .{
             .operand = block.main_operand,
             .cases = storage[0..n_cases],
@@ -711,6 +722,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         } else if (other == null) {
             // For an incomplete switch, diagnose a misspelled member first.
             if (outside_set) |name| _ = try labels.errorValue(name);
+            coverage.missing_default = labels.count() == null;
             return error.MissingSwitchCase;
         } else if (residual) {
             // Codes start at one and are private to the expanded call.
@@ -725,6 +737,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
             }
             n_cases += try reader.errorCases(arena, storage[n_cases..], other.?, labels.errorNames(), ranges[start..used], block.else_case.?.is_inline);
         }
+        if (reader.invalid_body) return error.UnsupportedBody;
         // Only after proving coverage can the last arm serve as the default.
         if (used == labels.count()) {
             if (n_cases == 0) return error.UnsupportedExpression;
@@ -861,6 +874,19 @@ const Reader = struct {
     target: Inst.Index,
     offset: usize,
     mode: Mode = .expression,
+    invalid_body: bool = false,
+
+    // Zig checks the label partition before demanding statement bodies.
+    // Keep walking the interleaved ZIR, but never dispatch an invalid arm.
+    fn pendingArm(r: *Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
+        return r.arm(raw, index, forwarding) catch |err| switch (err) {
+            error.UnsupportedBody => {
+                r.invalid_body = true;
+                return .init(raw, .void_value, index);
+            },
+            else => return err,
+        };
+    }
 
     fn take(r: *Reader, len: u32) []const Inst.Index {
         const body = r.zir.bodySlice(r.offset, len);
@@ -1691,7 +1717,7 @@ test "catch switch partitions private codes before choosing a default" {
             for (l.names, 1..) |key, code| if (std.mem.eql(u8, key, name)) return code;
             return error.TypeMismatch;
         }
-        fn member(_: Self, _: []const u8) !i128 {
+        fn member(_: Self, _: []const u8, _: usize) !i128 {
             return error.TypeMismatch;
         }
         fn qualified(_: Self, _: Inst.Ref) !i128 {

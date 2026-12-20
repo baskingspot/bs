@@ -10992,6 +10992,32 @@ fn scalarName(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWal
     return s.bindConstant(file, path, walk, node);
 }
 
+const error_bitwise = "invalid operands to binary bitwise expression: 'error_set' and 'error_set'";
+
+// Error literals have no scalar replay representation. Resolve their names
+// only after the scalar folder has rejected the initializer.
+fn checkErrorBitwise(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void {
+    const p = &bound.file.program;
+    const root = (p.result(bound.decl.value_body orelse return) catch return).toIndex() orelse return;
+    switch (p.tag(root)) {
+        .bit_and, .bit_or, .xor => {},
+        else => return,
+    }
+    const bin = p.zir.extraData(Inst.Bin, p.data(root).pl_node.payload_index).data;
+    for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |operand| {
+        const i = operand.toIndex() orelse return;
+        if (p.tag(i) == .error_value) continue;
+        if (p.tag(i) != .decl_val) return;
+        const alias = try s.scalarName(bound.file, i, walk, bound.decl.src_node);
+        const body = alias.decl.value_body orelse return;
+        if (alias.decl.kind != .@"const" or alias.decl.type_body != null or body.len != 2 or
+            alias.file.program.tag(body[0]) != .error_value or try alias.file.program.result(body) != body[0].toRef()) return;
+    }
+    const node = p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
+    s.report(bound.file, p.tree.nodeToSpan(node), .{ .lowering = error_bitwise });
+    return error.TypeMismatch;
+}
+
 fn enumFieldCountOperand(p: *const Program, i: Inst.Index) ?Inst.Ref {
     var ref = i.toRef();
     inline for (.{ "len", "field_names", "enum" }, 0..) |name, n| {
@@ -12902,6 +12928,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         return s.presentValue(payload);
     }
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
+        if (err == error.UnsupportedExpression and s.diagnostic == null) try s.checkErrorBitwise(bound, &walk);
         if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
             error.ExpressionTooDeep => .constant_depth,
@@ -19369,9 +19396,52 @@ fn probeErrorSet(s: *Sema, path: names.Path) !?error_sets.Set {
     };
 }
 
+fn errorSetName(s: *Sema, set: error_sets.Set) ![]const u8 {
+    const members = (try set.sorted(s.arena)).members orelse return "anyerror";
+    return s.arena.print("error{{{s}}}", .{try std.mem.join(s.arena, ",", members)});
+}
+
+fn bareSet(s: *Sema, value: Local) !?error_sets.Set {
+    return switch (value) {
+        .error_literal => |v| try v.typeOf(s.arena),
+        .error_identity => .all,
+        .captured_error => |v| if (v.names.open) .all else .{ .members = v.names.names.keys() },
+        .undef_error => |set| set,
+        else => null,
+    };
+}
+
+fn badErrorOperand(s: *Sema, i: Inst.Index, lhs: Local, rhs: ?Local) !Local {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const operands = p.tree.nodeData(node).node_and_node;
+    const bool_merge = lhs == .boolean and rhs != null and rhs.? == .boolean;
+    const right = lhs == .error_set or (lhs == .type_value and rhs != null and (rhs.? == .boolean or rhs.? == .integer));
+    const bad = if (right) rhs orelse return error.TypeMismatch else lhs;
+    const name = switch (bad) {
+        .type_value => |ty| try s.typeSpelling(ty),
+        .boolean => "bool",
+        .integer => |n| if (n == .literal) "comptime_int" else try s.typeSpelling(try scalarTypeValue(.{ .integer = n.value.ty })),
+        else => return error.TypeMismatch,
+    };
+    const expected: []const u8 = if (bool_merge or bad == .type_value) "error set type" else "type 'type'";
+    const message = try s.evaluation.scratch.print("expected {s}, found '{s}'", .{ expected, name });
+    s.report(s.file, p.tree.nodeToSpan(if (right) operands[1] else operands[0]), .{ .lowering = message });
+    if (bool_merge) try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "'||' merges error sets; 'or' performs boolean OR");
+    return error.TypeMismatch;
+}
+
+fn errorMember(s: *Sema, set: error_sets.Set, name: []const u8) !Local {
+    const value = error_sets.Value.field(set, name) catch |err| {
+        s.reason = .{ .lowering = try s.evaluation.scratch.print("no error named '{s}' in '{s}'", .{ name, try s.errorSetName(set) }) };
+        return err;
+    };
+    return .{ .error_literal = value };
+}
+
 fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local {
     const set = try s.errorFieldSet(target, depth) orelse return null;
-    return .{ .error_literal = try .field(set, name) };
+    return try s.errorMember(set, name);
 }
 
 fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?Local {
@@ -19387,7 +19457,7 @@ fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?L
             break :blk owned;
         };
     }
-    return .{ .error_literal = try .field(set, bytes) };
+    return try s.errorMember(set, bytes);
 }
 
 fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_sets.Set {
@@ -21290,7 +21360,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .error_union_type => {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const set = try s.typeBinding(bin.lhs);
-            if (set != .error_set) return error.TypeMismatch;
+            if (set != .error_set) return s.badErrorOperand(i, set, null);
             if (closedSet(set.error_set)) |errors| if (try p.optionalPointer(bin.rhs)) |opt| {
                 if (opt == .optional_single) return AddressJoin.shape(errors, opt.optional_single, s);
             };
@@ -21303,7 +21373,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const lhs = try s.infer(try Program.generic.castTarget(p.zir, bin.lhs), depth + 1, null);
             const rhs = try s.infer(try Program.generic.castTarget(p.zir, bin.rhs), depth + 1, null);
-            if (lhs != .error_set or rhs != .error_set) return error.TypeMismatch;
+            if (lhs != .error_set or rhs != .error_set) return s.badErrorOperand(i, lhs, rhs);
             return .{ .error_set = try lhs.error_set.merge(rhs.error_set, s.arena) };
         },
         .decl_literal => {
@@ -22109,8 +22179,12 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return s.convertUnion(ty, cast.rhs, depth + 1, .explicit);
                 }
                 const binding = try s.typeBinding(target);
-                if (binding != .error_set) return error.TypeMismatch;
-                return s.convertError(try s.infer(cast.rhs, depth + 1, null), binding.error_set, .explicit);
+                if (binding != .error_set) return s.badErrorCast(try typeId(binding));
+                const value = try s.infer(cast.rhs, depth + 1, null);
+                return s.convertError(value, binding.error_set, .explicit) catch |err| switch (err) {
+                    error.TypeMismatch => s.errorCastFailure(value, binding.error_set),
+                    else => err,
+                };
             }
             if (opcode == .field_parent_ptr) return s.fieldParentPtr(i, depth);
             if (opcode == .ptr_cast_no_dest) {
@@ -22805,6 +22879,10 @@ fn booleanVectorOperand(s: *Sema, value: Local) !Local {
 }
 
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
+    if ((tag == .bit_and or tag == .bit_or or tag == .xor) and try s.bareSet(lhs) != null and try s.bareSet(rhs) != null) {
+        s.reason = .{ .lowering = error_bitwise };
+        return error.TypeMismatch;
+    }
     if (lhs == .empty_vector and rhs == .empty_vector) {
         const peer = try Program.AggregatePeer.resolve(&.{ (try s.aggregatePeer(lhs)).?, (try s.aggregatePeer(rhs)).? }, s.evaluation.scratch);
         if (peer != .vector) return error.TypeMismatch;
@@ -30527,6 +30605,10 @@ fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
 fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
+    if (try s.errorSetType(ref)) |set| {
+        s.reason = .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found '@EnumLiteral()'", .{try s.errorSetName(set)}) };
+        return error.TypeMismatch;
+    }
     const target = ref.toIndex() orelse return null;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const name = p.zir.nullTerminatedString(field.field_name_start);
@@ -50489,6 +50571,47 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
     return out;
 }
 
+fn badErrorCast(s: *Sema, tag: std.lang.TypeId) !Local {
+    s.reason = .{ .lowering = try s.evaluation.scratch.print("expected error set or error union type, found '{s}'", .{@tagName(tag)}) };
+    return error.TypeMismatch;
+}
+
+fn errorCastFailure(s: *Sema, value: Local, dest: error_sets.Set) !Local {
+    const src = try s.bareSet(value) orelse switch (value) {
+        .fallible, .open_void, .undef_union => {
+            s.reason = .{ .lowering = "cannot cast an error union type to error set" };
+            return error.TypeMismatch;
+        },
+        .integer => |n| return s.badErrorCast(if (n == .literal) .comptime_int else .int),
+        .boolean => return s.badErrorCast(.bool),
+        .float_literal => return s.badErrorCast(.comptime_float),
+        .float => return s.badErrorCast(.float),
+        .type_value, .error_set => return s.badErrorCast(.type),
+        else => return error.TypeMismatch,
+    };
+    const target = try s.errorSetName(dest);
+    if (!src.intersects(dest)) {
+        s.reason = .{ .lowering = try s.evaluation.scratch.print("error sets '{s}' and '{s}' have no common errors", .{ try s.errorSetName(src), target }) };
+        return error.TypeMismatch;
+    }
+    if (value == .error_literal) s.reason = .{ .lowering = try s.evaluation.scratch.print("'error.{s}' not a member of error set '{s}'", .{ value.error_literal.name, target }) };
+    return error.TypeMismatch;
+}
+
+// anyerror carries a symbol address. Zero means no member matched: a
+// narrowing cast traps there, while a switch takes its else prong.
+fn errorMemberCode(s: *Sema, identity: ir.Ref, members: []const []const u8) !ir.Ref {
+    var code = try s.coerce(.{ .literal = 0 }, byte);
+    for (members, 1..) |name, index| {
+        const address = try s.dataAddress(s.inlineData(.{ .error_name = name }));
+        const edge = try s.runtimeCompare(.eq, identity, address, usize_type);
+        const yes = try s.endArm(try s.coerce(.{ .literal = index }, byte));
+        try s.beginElse(edge.runtime);
+        code = try s.merge(edge.runtime, yes, try s.endArm(code), .byte);
+    }
+    return code;
+}
+
 fn convertError(s: *Sema, value: Local, dest: error_sets.Set, mode: error_sets.Conversion) !Local {
     if (value == .error_literal) {
         const v = value.error_literal;
@@ -50500,15 +50623,7 @@ fn convertError(s: *Sema, value: Local, dest: error_sets.Set, mode: error_sets.C
     const codes = try set.fieldCodes(s.arena);
     if (value == .error_identity) {
         _ = try mode.needsGuard(.all, dest, .bare);
-        // anyerror parameters carry a symbol address, not a dense status.
-        var code = try s.coerce(.{ .literal = 0 }, byte);
-        for (set.members, 1..) |name, index| {
-            const address = try s.dataAddress(s.inlineData(.{ .error_name = name }));
-            const edge = try s.runtimeCompare(.eq, value.error_identity, address, usize_type);
-            const yes = try s.endArm(try s.coerce(.{ .literal = index }, byte));
-            try s.beginElse(edge.runtime);
-            code = try s.merge(edge.runtime, yes, try s.endArm(code), .byte);
-        }
+        const code = try s.errorMemberCode(value.error_identity, set.members);
         const missing = try s.runtimeCompare(.eq, code, try s.coerce(.{ .literal = 0 }, byte), byte);
         try s.endTrap();
         try s.beginElse(missing.runtime);
@@ -51966,6 +52081,10 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     errdefer s.expressionFailure(s.file, s.baseline, condition);
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
         .compile_error => return s.compileError(cmp),
+        .merge_error_sets => {
+            _ = try s.infer(condition, depth + 1, null);
+            return error.UnsupportedCondition;
+        },
         .is_non_null_ptr => {
             const ptr = p.data(cmp).un_node.operand;
             if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalSliceField(source)) |descriptor| {
@@ -52434,6 +52553,16 @@ fn wideLess(s: *Sema, op: std.math.CompareOperator, a: Wide, b: Wide) !ir.Ref {
 }
 
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
+    if (op != .eq and op != .neq) {
+        if (try s.bareSet(left)) |a| if (try s.bareSet(right)) |b| {
+            const p = &s.file.program;
+            const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
+            const symbol = p.tree.tokenSlice(p.tree.nodeMainToken(node));
+            const name = try s.errorSetName(try a.merge(b, s.arena));
+            s.reason = .{ .lowering = try s.evaluation.scratch.print("operator {s} not allowed for type '{s}'", .{ symbol, name }) };
+            return error.TypeMismatch;
+        };
+    }
     if (left == .optional_callback and right == .optional_callback) {
         if ((op != .eq and op != .neq) or !left.optional_callback.signature.eql(right.optional_callback.signature)) return error.TypeMismatch;
         return s.compare(op, left.optional_callback.ptr, right.optional_callback.ptr, usize_type);
@@ -54349,14 +54478,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try error_peers.addUnion(s.arena, ty, local == .undef_union, &peers);
             continue;
         }
-        if (local == .error_literal or local == .error_identity or local == .captured_error or local == .undef_error) {
-            const ty: error_sets.Set = switch (local) {
-                .error_literal => |v| try v.typeOf(s.arena),
-                .error_identity => .all,
-                .captured_error => |v| if (v.names.open) .all else .{ .members = v.names.names.keys() },
-                .undef_error => |set| set,
-                else => unreachable,
-            };
+        if (try s.bareSet(local)) |ty| {
             try error_peers.sets.append(s.arena, ty);
             continue;
         }
@@ -64576,15 +64698,7 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
         if (union_ty.set != .explicit) return error.TypeMismatch;
         // A merged set can borrow scratch space. Keep a canonical order
         // so equivalent sets also produce the same specialization name.
-        errors = if (union_ty.set.explicit.members) |names_in_set| blk: {
-            const members = try s.symbols.dupe([]const u8, names_in_set);
-            std.mem.sort([]const u8, members, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
-            break :blk .{ .members = members };
-        } else .all;
+        errors = try union_ty.set.explicit.sorted(s.symbols);
         result = union_ty.payload;
     }
     if (actual.result) |slot| check_result: {
@@ -68999,12 +69113,23 @@ const SwitchLabels = struct {
         unreachable;
     }
 
-    pub fn member(labels: SwitchLabels, name: []const u8) !i128 {
-        if (labels.ty != .enumeration) return error.TypeMismatch;
-        return @intCast(try labels.sema.tagMember(labels.sema.file, labels.ty.enumeration, name) orelse {
-            try labels.sema.enumDiagnostic(labels.owner, "enum has no member named '{s}'", .{name});
-            return error.MissingMember;
-        });
+    pub fn member(labels: SwitchLabels, name: []const u8, ordinal: usize) !i128 {
+        const s = labels.sema;
+        if (labels.ty == .enumeration) {
+            if (try s.tagMember(s.file, labels.ty.enumeration, name)) |tag| return @intCast(tag);
+        }
+        const p = &s.file.program;
+        const node = p.data(labels.owner).pl_node.src_node.toAbsolute(s.baseline);
+        const item = switch_cases.itemNode(p.tree, node, ordinal) orelse node;
+        if (labels.ty == .errors) {
+            const ty = try s.errorSetName(if (labels.ty.errors.open) .all else .{ .members = labels.errorNames() });
+            try s.enumDiagnostic(item, "expected type '{s}', found '@EnumLiteral()'", .{ty});
+            return error.TypeMismatch;
+        }
+        const ty = labels.ty.enumeration;
+        try s.enumDiagnostic(item, "enum '{s}' has no member named '{s}'", .{ try s.switchEnumName(ty), name });
+        if (switchEnumNode(ty)) |decl| try s.addNote(&s.diagnostic.?, ty.key.file, ty.key.file.program.tree.nodeToSpan(decl), "enum declared here");
+        return error.MissingMember;
     }
 
     fn enumTag(labels: SwitchLabels, ref: Inst.Ref) anyerror!Literal {
@@ -69050,15 +69175,22 @@ fn labelLimit(zir: *const frontend.Zir, i: Inst.Index, depth: u32) u32 {
     return @max(zir.getSwitchBlock(i).totalItemsLen(), 63 - depth);
 }
 
-fn switchNote(s: *Sema, node: Ast.Node.Index, message: []const u8) Diagnostic.Note {
-    const d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
-    return .{ .file = null, .location = d.location, .span = d.span, .message = message };
+fn switchNote(s: *Sema, file: *const Files.File, node: Ast.Node.Index, message: []const u8) Diagnostic.Note {
+    const d = sourceDiagnostic(file, file.program.tree.nodeToSpan(node), .{ .lowering = message });
+    return .{ .file = if (file == s.file) null else file.path, .location = d.location, .span = d.span, .message = message };
 }
 
-fn switchEnumNode(s: *Sema, ty: *const Enum) ?Ast.Node.Index {
-    const p = &s.file.program;
-    if (ty.key.file != s.file or p.tag(ty.key.index) != .extended or p.data(ty.key.index).extended.opcode != .enum_decl) return null;
+fn switchEnumNode(ty: *const Enum) ?Ast.Node.Index {
+    const p = &ty.key.file.program;
+    if (p.tag(ty.key.index) != .extended or p.data(ty.key.index).extended.opcode != .enum_decl) return null;
     return p.zir.getEnumDecl(ty.key.index).src_node;
+}
+
+fn switchEnumName(s: *Sema, ty: *const Enum) ![]const u8 {
+    return s.containerName(ty.key.file, ty.key.index) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => ty.name orelse "(anonymous)",
+    };
 }
 
 fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: switch_cases.Coverage) !void {
@@ -69066,20 +69198,17 @@ fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: swi
     const alloc = s.evaluation.scratch;
     var notes: std.ArrayList(Diagnostic.Note) = .empty;
     switch (labels.ty) {
-        .errors => |set| {
-            if (set.open) return s.enumDiagnostic(node, "else prong required when switching on type 'anyerror'", .{});
+        .errors => {
+            if (coverage.missing_default) return s.enumDiagnostic(node, "else prong required when switching on type 'anyerror'", .{});
             for (labels.errorNames(), 1..) |name, code| {
-                if (!coverage.contains(code)) try notes.append(alloc, s.switchNote(node, try alloc.print("unhandled error value: 'error.{s}'", .{name})));
+                if (!coverage.contains(code)) try notes.append(alloc, s.switchNote(s.file, node, try alloc.print("unhandled error value: 'error.{s}'", .{name})));
             }
         },
         .enumeration => |ty| {
-            if (ty.nonexhaustive and !s.file.program.zir.getSwitchBlock(labels.owner).has_under) {
-                for (ty.fields.values()) |tag| {
-                    if (!coverage.contains(tag)) break;
-                } else return s.enumDiagnostic(node, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{});
-            }
-            const decl = s.switchEnumNode(ty) orelse return;
-            const tree = &s.file.program.tree;
+            if (coverage.missing_default) return s.enumDiagnostic(node, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{});
+            const decl = switchEnumNode(ty) orelse return;
+            const file = ty.key.file;
+            const tree = &file.program.tree;
             var buf: [2]Ast.Node.Index = undefined;
             var index: usize = 0;
             for (tree.fullContainerDecl(&buf, decl).?.ast.members) |member| {
@@ -69088,13 +69217,9 @@ fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: swi
                 defer index += 1;
                 if (coverage.contains(ty.fields.values()[index])) continue;
                 const name = ty.fields.keys()[index];
-                try notes.append(alloc, s.switchNote(member, try alloc.print("unhandled enumeration value: '{s}'", .{name})));
+                try notes.append(alloc, s.switchNote(file, member, try alloc.print("unhandled enumeration value: '{s}'", .{name})));
             }
-            const name = s.containerName(s.file, ty.key.index) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => ty.name orelse "(anonymous)",
-            };
-            try notes.append(alloc, s.switchNote(decl, try alloc.print("enum '{s}' declared here", .{name})));
+            try notes.append(alloc, s.switchNote(file, decl, try alloc.print("enum '{s}' declared here", .{try s.switchEnumName(ty)})));
         },
     }
     s.diagnostic.?.notes = notes.items;
@@ -69115,13 +69240,13 @@ fn duplicateSwitchLabel(labels: anytype, node: Ast.Node.Index, coverage: switch_
     if (first != last) {
         try s.enumDiagnostic(current, "duplicate switch ranges", .{});
         if (std.meta.eql(a, b)) {
-            try notes.append(alloc, s.switchNote(previous, "previous range here"));
+            try notes.append(alloc, s.switchNote(s.file, previous, "previous range here"));
         } else {
-            try notes.append(alloc, s.switchNote(previous, "overlaps with previous range here"));
-            try notes.append(alloc, s.switchNote(previous, try alloc.print("ranges overlap from '{d}' to '{d}'", .{ first, last })));
+            try notes.append(alloc, s.switchNote(s.file, previous, "overlaps with previous range here"));
+            try notes.append(alloc, s.switchNote(s.file, previous, try alloc.print("ranges overlap from '{d}' to '{d}'", .{ first, last })));
         }
     } else {
-        try notes.append(alloc, s.switchNote(previous, if (a.first != a.last) "previous value inside range here" else "previous value here"));
+        try notes.append(alloc, s.switchNote(s.file, previous, if (a.first != a.last) "previous value inside range here" else "previous value here"));
         if (@TypeOf(labels).named) switch (labels.ty) {
             .errors => try s.enumDiagnostic(current, "duplicate switch value 'error.{s}'", .{labels.errorNames()[@intCast(first - 1)]}),
             .enumeration => |ty| {
@@ -69129,7 +69254,7 @@ fn duplicateSwitchLabel(labels: anytype, node: Ast.Node.Index, coverage: switch_
                     try s.enumDiagnostic(current, "duplicate switch value '.{s}'", .{ty.fields.keys()[index]})
                 else
                     try s.enumDiagnostic(current, "duplicate switch value '{d}'", .{first});
-                if (s.switchEnumNode(ty)) |decl| try notes.append(alloc, s.switchNote(decl, "enum declared here"));
+                if (switchEnumNode(ty)) |decl| try notes.append(alloc, s.switchNote(ty.key.file, decl, "enum declared here"));
             },
         } else if (labels.boolean) {
             try s.enumDiagnostic(current, "duplicate switch value '{}'", .{first != 0});
@@ -69148,6 +69273,18 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     return switch_cases.decodeChecked(s.arena, p.zir, i, labelLimit(&p.zir, i, depth), labels, mode, &coverage) catch |err| {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         switch (err) {
+            error.InvalidSwitchUnderscore => {
+                const sw = p.tree.fullSwitch(node) orelse return err;
+                for (sw.ast.cases) |case| {
+                    for (p.tree.fullSwitchCase(case).?.ast.values) |value| {
+                        if (p.tree.nodeTag(value) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(value)), "_")) continue;
+                        try s.enumDiagnostic(node, "'_' prong only allowed when switching on non-exhaustive enums", .{});
+                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(value), "'_' prong here");
+                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "consider using 'else'");
+                        return err;
+                    }
+                }
+            },
             error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
             error.MissingSwitchCase => {
                 try s.enumDiagnostic(node, "switch must handle all possibilities", .{});
@@ -69272,14 +69409,28 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
     if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
     if (operand == .packed_words and operand.packed_words.ty == .record)
         return WideDispatch.decode(s, i, depth, mode, operand, operand.packed_words.ty.record.carrier);
-    if (operand == .captured_error) {
-        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
+    if (operand == .captured_error or operand == .error_literal or operand == .error_identity) {
+        var open: ErrorNames = .{ .open = true, .names = .empty };
+        const codes = switch (operand) {
+            .captured_error => |e| e.names,
+            .error_literal => |e| if (closedSet(try e.typeOf(s.arena))) |set| try set.fieldCodes(s.arena) else &open,
+            .error_identity => &open,
+            else => unreachable,
+        };
+        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = codes }, .owner = i };
         const error_mode: switch_cases.Mode = switch (mode) {
             .returns => if (try s.aggregateSwitchExit(s.file.program.zir.getSwitchBlock(i))) |owner| .{ .catch_label = owner } else .error_statement,
             .statement, .loop_statement => .error_statement,
             else => mode,
         };
-        return .{ .typed(byte, operand.captured_error.ref), try decodeLabels(labels, depth, error_mode) };
+        const cases = try decodeLabels(labels, depth, error_mode);
+        const code = switch (operand) {
+            .captured_error => |e| e.ref,
+            .error_literal => |e| try s.coerce(.{ .literal = codes.lookup(e.name) orelse 0 }, byte),
+            .error_identity => |identity| try s.errorMemberCode(identity, labels.errorNames()),
+            else => unreachable,
+        };
+        return .{ .typed(byte, code), cases };
     }
     const address: ?FieldAddress = switch (operand) {
         .record, .pointer, .scalar_ptr => try FieldAddress.fromLocal(operand),
