@@ -56439,19 +56439,28 @@ fn copyVariant(s: *Sema, dest: ir.Ref, src: ir.Ref, layout: Layout) !void {
     };
 }
 
-// One side is a private snapshot. Access each scalar at its own width,
-// without treating padding as an initialized field or a device register.
+// One side is a private snapshot. Transfer full-width wide integers in
+// machine words, without touching any padding between fields.
 fn volatileRecord(s: *Sema, ty: *const Program.Record, dst: ir.Ref, src: ir.Ref, access: enum { read, write }) !void {
     for (ty.fields) |field| {
         if (field.fixed or field.ty == .void_value) continue;
-        const scalar = switch (field.ty) {
+        const wide = switch (field.ty) {
+            .wide => |int| int,
+            .array => |a| if (a.elem == .wide_integer) a.elem.wide_integer.ty else null,
+            else => null,
+        };
+        var count = if (field.ty == .array) field.ty.array.count() else 1;
+        const scalar: Program.Scalar = if (wide) |int| blk: {
+            if (int.bits() != 128) return error.UnsupportedBody;
+            count *= 2;
+            break :blk .{ .integer = usize_type };
+        } else switch (field.ty) {
             .scalar => |scalar| scalar,
             .array => |a| try a.scalar(),
             else => return error.UnsupportedBody,
         };
         if (scalar.zeroBit()) continue;
         if (scalar != .integer or scalar.integer.bits() > 64) return error.UnsupportedBody;
-        const count = if (field.ty == .array) field.ty.array.count() else 1;
         if (count > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
         for (0..count) |i| {
             const offset: u32 = @intCast(field.offset + i * scalar.layout().size);

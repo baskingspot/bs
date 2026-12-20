@@ -96,6 +96,53 @@ test "generic volatile record slices transfer each field once and skip padding" 
     ++ start, "start"));
 }
 
+test "volatile record transfers visit both words of each wide integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn fill(comptime T: type, s: []volatile T, value: T) void {
+        \\    @memset(s, value);
+        \\    _ = s[0];
+        \\}
+        \\fn Item(comptime len: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: u128,
+        \\        data: [len]u128,
+        \\        fn update(self: *Self) void {
+        \\            var v: Self = undefined;
+        \\            v.n = 0x1234567800000000aabbccdd;
+        \\            v.data[0] = 0x10000000000000003;
+        \\            v.data[1] = 0xff0000000000000001;
+        \\            fill(Self, self[0..1], v);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Item(2) = undefined;
+        \\    a.update();
+        \\    if (a.n != 0x1234567800000000aabbccdd) return 1;
+        \\    if (a.data[0] != 0x10000000000000003 or a.data[1] != 0xff0000000000000001) return 2;
+        \\    return 42;
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var trace: std.ArrayList(u8) = .empty;
+    while (try s.next(arena.allocator())) |job| {
+        for (job.input.values) |v| switch (v.kind) {
+            .store => |w| if (w.is_volatile) try trace.append(arena.allocator(), if (v.width == .qword) 'W' else 'w'),
+            .load => |l| if (l.is_volatile) try trace.append(arena.allocator(), if (v.width == .qword) 'R' else 'r'),
+            else => {},
+        };
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expectEqualStrings("WWWWWWRRRRRR", trace.items);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "generic volatile slices retain qualifiers and caller lifetime" {
     var s = Session.init(gpa);
     defer s.deinit();
