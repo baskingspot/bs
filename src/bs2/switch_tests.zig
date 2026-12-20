@@ -31,6 +31,35 @@ test "a comptime switch takes the address of a field or a conditional record loc
     , "start", 36);
 }
 
+test "field stores follow a switched pointer across reassignment and respect pointee constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { pad: u8, len: u8 };
+        \\const Box = struct { item: Item };
+        \\fn choose(comptime side: enum { left, right }) u8 {
+        \\    var box: Box = .{ .item = .{ .pad = 5, .len = 9 } };
+        \\    var item: Item = .{ .pad = 3, .len = 23 };
+        \\    var p: *
+    ;
+    const tail =
+        \\Item = switch (side) { .left => &box.item, .right => &item };
+        \\    p.len += 2;
+        \\    const before = item.len;
+        \\    p = &item;
+        \\    p.len = 31;
+        \\    return box.item.len * 2 + before + item.len;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(.left) != 76) return 0;
+        \\    return choose(.right);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 74);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}
+
 test "a runtime for expression in a switch arm yields the break or exhaustion tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -548,6 +548,10 @@ const Cursor = struct {
     local_storage: bool = false,
     borrow_slot: ?ir.Ref = null,
 
+    fn pointsToRecord(cursor: *const Cursor) bool {
+        return cursor.elem == .record and cursor.passing.isSingle() and !cursor.optional and cursor.word_view == null;
+    }
+
     fn sequenceType(cursor: Cursor) Program.Result.Slice {
         return .{ .elem = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .sentinel_bits = cursor.sentinel_bits };
     }
@@ -54099,8 +54103,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     };
     const parent = lhs.toIndex() orelse return error.UnsupportedBody;
     if (std.mem.eql(u8, name, "len")) if (s.cursorAt(lhs)) |cursor| {
-        if (!cursor.passing.isSlice() or cursor.optional) return error.TypeMismatch;
-        return .{ .base = lhs, .ptr = cursor.slot, .offset = 8, .record = null, .ty = .{ .scalar = .{ .integer = usize_type } } };
+        if (cursor.passing.isSlice() and !cursor.optional)
+            return .{ .base = lhs, .ptr = cursor.slot, .offset = 8, .record = null, .ty = .{ .scalar = .{ .integer = usize_type } } };
     };
     const base = if (p.tag(parent) == .ref) p.data(parent).un_tok.operand else lhs;
     try s.checkWrappedMember(i, base);
@@ -54181,7 +54185,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         if (!slot.writable) return error.TypeMismatch;
         return .{ .base = base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = try s.unionMember(slot, name) };
     }
-    const dest = if (obj == .cursor and p.tag(parent) == .make_ptr_const) try s.loadCursor(base, obj.cursor) else obj;
+    const dest = if (obj == .cursor and (obj.cursor.pointsToRecord() or p.tag(parent) == .make_ptr_const)) try s.loadCursor(base, obj.cursor) else obj;
     if (dest == .incomplete_pointer) {
         const ptr = dest.incomplete_pointer;
         if (!ptr.writable) return error.TypeMismatch;
@@ -54246,14 +54250,16 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         const index = try TupleStorage.member(obj, name);
         return .{ .base = base, .ptr = t.ptr, .offset = t.offsets[index], .record = null, .ty = .{ .scalar = try t.writable(index) } };
     }
-    if (obj != .record) {
+    if (dest != .record) {
         try s.checkSliceMember(i, obj, name);
         return error.TypeMismatch;
     }
-    const r = obj.record;
+    const r = dest.record;
     const index = try r.ty.fieldIndex(name);
     const f = r.ty.fields[index];
     if (f.fixed) return error.UnsupportedBody;
+    // A reassignable pointer cannot own a borrow stored in its pointee.
+    if (obj == .cursor and f.ty != .scalar and f.ty != .tag) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
     return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.targetFieldType(r.ty, index, intermediate), .direct_index = index };
@@ -55794,8 +55800,10 @@ fn immutableDestination(s: *Sema, dest: Inst.Ref) bool {
             .missing => false,
         },
         .field_ptr => blk: {
-            if (s.localProjection(dest)) |projection| if (projection.obj == .record_pointer_slot)
-                break :blk !projection.obj.record_pointer_slot.writable(projection.base);
+            if (s.localProjection(dest)) |projection| {
+                if (projection.obj == .record_pointer_slot) break :blk !projection.obj.record_pointer_slot.writable(projection.base);
+                if (projection.obj == .cursor and projection.obj.cursor.pointsToRecord()) break :blk !projection.obj.cursor.passing.writableSingle();
+            }
             const field = (s.recordProjection(dest) catch return false) orelse return false;
             break :blk !field.record.writable(referenceBase(p, field.base));
         },
