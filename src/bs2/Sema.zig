@@ -660,7 +660,9 @@ const Variable = struct {
                     return s.add(try s.constant(code, v.ty.integer));
                 }
             };
-            if (slot.ty == .error_record or slot.ty == .error_vector or slot.ty == .error_void or v.enum_type != null) {
+            if (slot.ty == .error_record or slot.ty == .error_vector or slot.ty == .error_void or v.enum_type != null or
+                (slot.ty == .error_scalar and slot.ty.indirectLayout() != null and slot.ty.errors() != null))
+            {
                 if (try s.unionSource(rhs, slot)) |call| {
                     try checkStoredPayload(slot.ty, v.enum_type, call);
                     try s.checkPropagation(slot.ty, call, s.baseline);
@@ -1861,6 +1863,7 @@ const Local = union(enum) {
     // A cast across an auto layout can name a field, but cannot read it.
     symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
     error_void_address: struct { ptr: ir.Ref, writable: bool, local: bool, alignment: ?std.mem.Alignment, set: Program.ErrorSet },
+    error_union_address: struct { dest: ErrorDestination, writable: bool, local: bool, alignment: ?std.mem.Alignment },
     packed_value: struct { ty: PackedType, ref: ir.Ref, address: ?ir.Ref = null },
     optional_packed: struct { ty: PackedType, ref: ir.Ref, status: ?ir.Ref = null },
     packed_ptr: PackedPointer,
@@ -4511,6 +4514,11 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 const payload = try s.arena.create(Local);
                 payload.* = try integerTypeValue(i.payload);
                 break :blk .{ .error_union_type = .{ .set = .{ .explicit = i.errors.explicit() }, .payload = payload } };
+            },
+            .explicit_error_record => |r| blk: {
+                const payload = try s.arena.create(Local);
+                payload.* = .{ .record_type = .{ .record = r.elem.payload, .symbol = r.symbol } };
+                break :blk .{ .error_union_type = .{ .set = .{ .explicit = r.elem.errors.explicit() }, .payload = payload } };
             },
             .explicit_error_void => |set| blk: {
                 const payload = try s.arena.create(Local);
@@ -22371,6 +22379,14 @@ pub const NamedParams = struct {
             const p = &params.file.program;
             if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| captured: {
                 const arg = factory.capture(p, slot) catch break :captured;
+                if (arg == .explicit_error_integer) {
+                    const i = arg.explicit_error_integer;
+                    return Program.Result.errorScalar(.{ .integer = i.payload }, i.errors);
+                }
+                if (arg == .explicit_error_record) {
+                    const r = arg.explicit_error_record.elem;
+                    return .{ .error_record = .{ .payload = r.payload, .errors = r.errors } };
+                }
                 if (arg == .explicit_error_void or arg == .inferred_error_void)
                     return .{ .error_void = try params.sema.capturedVoidErrors(arg) };
             }
@@ -39102,6 +39118,18 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
         if (!allowed and !column) return error.TypeMismatch;
     }
     var view: Many = switch (source) {
+        .error_union_address => |addr| blk: {
+            if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.TypeMismatch;
+            const layout = addr.dest.ty.layout;
+            break :blk .{
+                .ptr = addr.dest.ptr,
+                .elem = .byte,
+                .extent = try s.coerce(.{ .literal = layout.size }, usize_type),
+                .alignment = addr.alignment orelse .fromByteUnits(layout.alignment),
+                .writable = addr.writable,
+                .local_storage = addr.local,
+            };
+        },
         .error_void_address => |addr| blk: {
             if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.TypeMismatch;
             break :blk .{
@@ -46953,7 +46981,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (a.sentinel) |bits| try s.storeSentinel(dst, a.elem, a.len, bits);
             },
             .void_value => try s.checkVoidPayload(init_field.operand, depth),
-            .error_union => return error.UnsupportedBody,
+            .error_union => |eu| {
+                const dest: ErrorDestination = .{ .ptr = ptr, .base = offset + field.offset, .ty = eu };
+                try dest.store(s, init_field.operand, depth);
+            },
             .optional_records => |a| {
                 if (init_field.operand == .undef) {
                     if (a.layout.size != 0) try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = a.layout.size }, usize_type));
@@ -48709,6 +48740,12 @@ fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, ba
             } };
         }
     }
+    if (member.ty == .error_union) return .{ .error_union_address = .{
+        .dest = .{ .ptr = ptr, .base = 0, .ty = member.ty.error_union },
+        .writable = record.writable(base),
+        .local = record.borrow == .none or record.local_projection or record.borrows_local,
+        .alignment = record.ty.fieldPointer(record.field_alignment, member),
+    } };
     if (member.ty == .error_void_storage) return .{ .error_void_address = .{
         .set = try s.voidFieldErrors(record.ty, member.ty.error_void_storage),
         .ptr = ptr,
@@ -58823,6 +58860,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (s.sliceDestination(store.lhs)) |addr| return addr.store(s, store.rhs);
     if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
+    if (s.pointerLocal(store.lhs)) |dest| if (dest == .error_union_address) {
+        const addr = dest.error_union_address;
+        if (!addr.writable or s.file.program.tag(store.lhs.toIndex().?) != .ref_deref) return error.TypeMismatch;
+        return addr.dest.store(s, store.rhs, 0);
+    };
     if (s.pointerLocal(store.lhs)) |dest| if (dest == .error_void_address) {
         const addr = dest.error_void_address;
         if (!addr.writable or s.file.program.tag(store.lhs.toIndex().?) != .ref_deref) return error.TypeMismatch;
@@ -60921,7 +60963,7 @@ fn unionSource(s: *Sema, ref: Inst.Ref, dest: *ErrorLocal) !?Emitted {
         .vector => |v| try s.constantVector(v),
         .enum_value => |e| .{ .enum_value = e },
         .optional_enum => |e| .{ .optional_enum = e },
-        .emitted => |call| if (call.ty == .record) .{ .record = call.recordValue() } else return error.TypeMismatch,
+        .emitted => |call| if (call.ty == .record) .{ .record = call.recordValue() } else try s.scalarResult(call),
         else => return error.TypeMismatch,
     });
     return null;
@@ -61312,6 +61354,44 @@ const ErrorDestination = struct {
 
     fn errors(d: ErrorDestination) Program.ErrorSet {
         return .{ .members = d.ty.codes.names.keys(), .owners = &.{} };
+    }
+
+    fn result(d: ErrorDestination) !Program.Result {
+        if (d.ty.record) |r| return .{ .error_record = .{ .payload = r, .errors = d.errors() } };
+        return Program.Result.errorScalar(.{ .integer = d.ty.integer orelse return error.UnsupportedBody }, d.errors());
+    }
+
+    fn store(d: ErrorDestination, s: *Sema, operand: Inst.Ref, depth: u32) !void {
+        const ty = try d.result();
+        if (ty.indirectLayout()) |layout| {
+            const storage = try Layout.errorUnion(layout, Program.ErrorSet.layout);
+            return s.storeErrorRecord(try s.fieldPtr(d.ptr, d.base), ty, storage, operand);
+        }
+        const call = (try s.convertUnion(.{ .ty = ty }, operand, depth + 1, null)).fallible;
+        try d.storeStatus(s, try s.errorStatus(call));
+        const int = d.ty.integer.?;
+        try d.storeValue(s, .typed(int, try s.unpackPayload(call.value, Program.storageWidth(int))));
+    }
+
+    fn load(d: ErrorDestination, s: *Sema) !Local {
+        const ty = try d.result();
+        const status = (try s.loadFieldError(d.ptr, d.base + d.ty.error_offset, d.ty.codes)).ref;
+        const offset = d.base + d.ty.payloadOffset();
+        if (ty.indirectLayout()) |layout| {
+            var call: Emitted = .{ .ty = ty, .value = status, .result_ptr = try s.fieldPtr(d.ptr, offset) };
+            const dest = try s.stackSpace(layout);
+            try s.copyPresentPayload(dest, call, .shared);
+            call.result_ptr = dest;
+            return .{ .fallible = call };
+        }
+        // An erased writer need only initialize the status on failure.
+        const present = try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const word = try s.add(.{ .width = Program.storageWidth(d.ty.integer.?), .kind = .{ .load = .{ .ptr = d.ptr, .offset = offset } } });
+        const yes = try s.endArm(try s.packPayload(word));
+        try s.beginElse(present.runtime);
+        const no = try s.endArm(try s.coerce(.typed(byte, status), usize_type));
+        const value = try s.merge(present.runtime, yes, no, .qword);
+        return .{ .fallible = .{ .ty = ty, .value = value } };
     }
 
     fn storeStatus(d: ErrorDestination, s: *Sema, status: ir.Ref) !void {
@@ -67803,7 +67883,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     // A field may supply either the whole error union or a plain success
     // record. Keep the projection so the success path doesn't read it twice.
     if (!s.locals.contains(ref) and (tag == .optional_payload_unsafe or tag == .optional_payload_safe or
-        (tag == .extended and p.data(i).extended.opcode == .error_cast) or (tag == .field_ptr_load and (result == .error_record or result == .error_void))))
+        (tag == .extended and p.data(i).extended.opcode == .error_cast) or (tag == .field_ptr_load and (result == .error_record or result == .error_void or result == .error_scalar))))
     {
         const value = try s.infer(ref, depth + 1, null);
         try s.locals.put(s.arena, ref, value);
@@ -76645,6 +76725,15 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
             .local = ctx.local,
             .writable = ptr.passing == .writable,
         } };
+        if (try arg.errorField(s.arena)) |eu| {
+            try s.requireAlignment(ctx.ptr, eu.layout.alignment);
+            return .{ .error_union_address = .{
+                .dest = .{ .ptr = ctx.ptr, .base = 0, .ty = eu },
+                .local = ctx.local,
+                .writable = ptr.passing == .writable,
+                .alignment = null,
+            } };
+        }
         if (arg == .inferred_error_void or arg == .explicit_error_void) {
             try s.requireAlignment(ctx.ptr, Program.ErrorSet.layout.alignment);
             return .{ .error_void_address = .{
@@ -90944,7 +91033,8 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const a = try s.recordArrayField(record.ty, try record.ty.fieldIndex(f.name));
             break :blk s.copyArrayField(record.ptr, f.offset, a, null);
         },
-        .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
+        .error_union => |eu| (ErrorDestination{ .ptr = record.ptr, .base = f.offset, .ty = eu }).load(s),
+        .optional_records, .record_slice, .empty_error_record => error.UnsupportedBody,
         .vector => |v| blk: {
             const ptr = try s.fieldPtr(record.ptr, f.offset);
             if (v.lane.child().is(.bool_type)) break :blk s.loadBoolField(ptr, v.len);

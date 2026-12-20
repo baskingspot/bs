@@ -3346,6 +3346,81 @@ test "a fallible factory result reflects each callback and short circuits" {
     , "start", 42);
 }
 
+test "factory methods return captured error unions without changing error ranks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u32 };
+        \\const Failure = error{Zed, Alpha};
+        \\fn Box(T: type) type { return struct {
+        \\    result: T,
+        \\    fn take(b: *@This()) T { return b.result; }
+        \\}; }
+        \\fn run(f: anytype, n: u8) Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\    return .{ .result = f(n) };
+        \\}
+        \\fn number(n: u8) Failure!u32 {
+        \\    if (n == 1) return error.Alpha;
+        \\    if (n == 2) return error.Zed;
+        \\    return 65537;
+        \\}
+        \\fn item(n: u8) Failure!Item { return .{ .value = try number(n) }; }
+        \\export fn start() u8 {
+        \\    var a = run(number, 0);
+        \\    var b = run(item, 0);
+        \\    if ((a.take() catch return 1) != 65537) return 2;
+        \\    const x = b.take() catch return 3;
+        \\    if (x.value != 65537) return 4;
+        \\    var c = run(number, 2);
+        \\    if (c.take()) |_| return 5 else |e| if (e != error.Zed) return 6;
+        \\    var d = run(item, 1);
+        \\    if (d.take()) |_| return 7 else |e| if (e != error.Alpha) return 8;
+        \\    var e1 = run(number, 1);
+        \\    if (e1.take()) |_| return 9 else |e| if (e != error.Alpha) return 10;
+        \\    var e2 = run(item, 2);
+        \\    if (e2.take()) |_| return 11 else |e| if (e != error.Zed) return 12;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "an erased writer stores captured integer and record error unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u32 };
+        \\fn number() error{A,B}!u64 { return 0x100000001; }
+        \\fn item() error{A,B}!Item { return error.B; }
+        \\fn Box(T: type) type { return struct {
+        \\    result: T,
+        \\    fn take(b: *@This()) T {
+        \\        const bytes: []u8 = @ptrCast(&b.result);
+        \\        if (bytes.len != @sizeOf(T)) unreachable;
+        \\        return b.result;
+        \\    }
+        \\}; }
+        \\fn run(f: anytype) Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\    const T = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\    const C = struct {
+        \\        fn write(out: *anyopaque) void {
+        \\            const ptr: *T = @ptrCast(@alignCast(out));
+        \\            ptr.* = f();
+        \\        }
+        \\    };
+        \\    var b: Box(T) = undefined;
+        \\    C.write(&b);
+        \\    return b;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = run(number);
+        \\    if ((a.take() catch return 1) != 0x100000001) return 2;
+        \\    var b = run(item);
+        \\    if (b.take()) |_| return 3 else |e| if (e != error.B) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible factory result captures a callback error union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

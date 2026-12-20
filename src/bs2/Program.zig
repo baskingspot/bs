@@ -2098,6 +2098,7 @@ pub const Record = struct {
         const natural = switch (field.ty) {
             .array => |a| a.elem.layout().alignment,
             .error_void_storage => ErrorSet.layout.alignment,
+            .error_union => |eu| eu.layout.alignment,
             .optional_record => |r_child| r_child.layout.alignment,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout().alignment,
             else => field.ty.addressElement().?.layout().alignment,
@@ -5785,6 +5786,23 @@ pub const Argument = union(enum) {
         }
     };
 
+    pub fn errorField(arg: Argument, arena: Allocator) !?@FieldType(Record.FieldType, "error_union") {
+        const storage = switch (arg) {
+            .explicit_error_integer => |i| try Layout.errorUnion((Scalar{ .integer = i.payload }).layout(), ErrorSet.layout),
+            .explicit_error_record => |r| if (r.elem.payload.hasBorrow(.any)) return error.UnsupportedSignature else r.elem.storage,
+            else => return null,
+        };
+        const is_int = arg == .explicit_error_integer;
+        const errors = if (is_int) arg.explicit_error_integer.errors else arg.explicit_error_record.elem.errors;
+        return .{
+            .codes = try errors.fieldCodes(arena),
+            .layout = storage.layout,
+            .error_offset = storage.error_offset,
+            .integer = if (is_int) arg.explicit_error_integer.payload else null,
+            .record = if (is_int) null else arg.explicit_error_record.elem.payload,
+        };
+    }
+
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
@@ -6581,27 +6599,8 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (field.ty == body[0].toRef()) if (try Factory.resultRecord(arg, resolver)) |record| return .{ .record = record };
-                if (field.ty == body[0].toRef() and field.default_body == null) switch (arg) {
-                    .explicit_error_integer => |i| {
-                        const storage = try Layout.errorUnion((Scalar{ .integer = i.payload }).layout(), ErrorSet.layout);
-                        return .{ .error_union = .{
-                            .codes = try i.errors.fieldCodes(arena),
-                            .layout = storage.layout,
-                            .error_offset = storage.error_offset,
-                            .integer = i.payload,
-                        } };
-                    },
-                    .explicit_error_record => |r| {
-                        if (r.elem.payload.hasBorrow(.any)) return error.UnsupportedSignature;
-                        return .{ .error_union = .{
-                            .codes = try r.elem.errors.fieldCodes(arena),
-                            .layout = r.elem.storage.layout,
-                            .error_offset = r.elem.storage.error_offset,
-                            .record = r.elem.payload,
-                        } };
-                    },
-                    else => {},
-                };
+                if (field.ty == body[0].toRef() and field.default_body == null)
+                    if (try arg.errorField(arena)) |eu| return .{ .error_union = eu };
                 if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union and field.ty == body[0].toRef()) {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
