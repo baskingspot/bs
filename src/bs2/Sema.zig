@@ -5950,6 +5950,11 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 else => return err,
             };
             const name = bound.field orelse return err;
+            if (try s.projectedFactoryScope(bound, &walk)) |e| {
+                try reached.appendSlice(s.arena, walk.reached.items);
+                origin.* = .empty;
+                return s.resolve(.decl(name), .{ .factory = &e }, reached, origin, null);
+            }
             const owner = &bound.file.program;
             if (receiver) |out| if (bound.owner) |container| if (bound.decl.type_body == null) {
                 const initializer = (try owner.result(bound.decl.value_body.?)).toIndex() orelse return err;
@@ -14100,14 +14105,18 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
         error.PrivateFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
-    // A call in a namespace can produce a type rather than a record value.
     const name = bound.field orelse return bound;
-    const container: names.Container = .{ .owner = bound.owner orelse return bound, .scope = .file };
-    const specialized = try s.siblingFactoryScope(bound.file, container, walk.factory(bound.file), bound.decl, &walk.reached) orelse return bound;
+    const specialized = try s.projectedFactoryScope(bound, walk) orelse return bound;
     const source = specialized.factory_file.?;
     const factory = specialized.factory.?;
     const decl = try factoryMemberDecl(file, source, factory, name);
     return .{ .file = source, .decl = decl, .index = null, .owner = factory.owner, .factory = factory };
+}
+
+// A call in a namespace can produce a type rather than a record value.
+fn projectedFactoryScope(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Program.Enclosing {
+    const container: names.Container = .{ .owner = bound.owner orelse return null, .scope = .file };
+    return s.siblingFactoryScope(bound.file, container, walk.factory(bound.file), bound.decl, &walk.reached);
 }
 
 pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Program.Record, operand: Inst.Ref) !Inst.Ref {

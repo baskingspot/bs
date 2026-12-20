@@ -4479,6 +4479,22 @@ test "a qualified factory alias sizes an array across length edits" {
     try tests.checkSource(&s, source ++ "27);", "start", 27);
 }
 
+test "a qualified factory alias calls a static method without a receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Offset(comptime n: u8) type {
+        \\    return struct {
+        \\        pub fn apply(value: u8) u8 { return value + n; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Catalog.Small.apply(8); }
+        \\const Catalog = struct { pub const Small = Offset(
+    ;
+    try tests.checkSource(&s, source ++ "5); };", "start", 13);
+    try tests.checkSource(&s, source ++ "19); };", "start", 27);
+}
+
 test "a factory reads nested constants in the type argument's namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
