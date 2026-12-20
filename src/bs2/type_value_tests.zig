@@ -7066,6 +7066,24 @@ test "a mutable record selected from a const binding has its own storage" {
     , "start", 37);
 }
 
+test "a sibling parameter borrows a slice in an imported variant record" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const Item = @import("item.zig");
+        \\const Owner = struct {
+        \\    const Choice = union(enum) { empty, item: Item };
+        \\    const Options = struct { choice: Choice };
+        \\    fn read(opts: Options) u8 { return opts.choice.item.bytes[1]; }
+        \\};
+        \\export fn start() u8 { return Owner.read(.{ .choice = .{ .item = .{ .bytes = "a*" } } }); }
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "item.zig", .bytes = "bytes: []const u8," },
+    }, "start", 42);
+}
+
 test "a tagged union payload names an imported root record" {
     var session = Session.init(gpa);
     defer session.deinit();

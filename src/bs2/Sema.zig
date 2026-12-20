@@ -21010,11 +21010,13 @@ pub const NamedParams = struct {
         return params.fileRecord(try p.result(p.zir.getDeclaration(member).value_body.?), .value);
     }
 
+    pub const SignatureUse = enum { result, parameter };
+
     pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?NamedType {
-        return params.siblingType(ref, .value);
+        return params.siblingType(ref, .result);
     }
 
-    pub fn siblingType(params: *NamedParams, ref: Inst.Ref, use: enum { value, pointer }) !?NamedType {
+    pub fn siblingType(params: *NamedParams, ref: Inst.Ref, use: SignatureUse) !?NamedType {
         const e = params.enclosing orelse return null;
         const p = &params.file.program;
         if (try params.nestedRecord(ref)) |record| return .{ .record = record };
@@ -21088,9 +21090,9 @@ pub const NamedParams = struct {
             const s = params.sema;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const record = try params.siblingLayout(index, &reached) orelse return err;
-            // A pointer parameter passes an address, even when the pointee
-            // contains fields whose borrows prevent a by-value copy.
-            if (use == .value and !try copyableResult(s, record)) return err;
+            // Parameters can borrow caller storage. Only a result must
+            // survive the callee's frame; argument copies are checked at the call.
+            if (use == .result and !try copyableResult(s, record)) return err;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return .{ .record = record };
         } orelse {
@@ -21211,6 +21213,10 @@ pub const NamedParams = struct {
     }
 
     pub fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
+        return params.signatureTypeFor(ref, .result);
+    }
+
+    fn signatureTypeFor(params: *NamedParams, ref: Inst.Ref, use: SignatureUse) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
         if (namespace.structIndex(&p.zir, ref)) |i| {
@@ -21246,13 +21252,13 @@ pub const NamedParams = struct {
                     if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
                 };
                 if (scope.factory_parent != null and try f.signatureMember(p, ref) == null) {
-                    if (try params.siblingResult(ref)) |ty| return ty;
+                    if (try params.siblingType(ref, use)) |ty| return ty;
                 }
             };
             if (scope.factory == null and p.tag(i) == .decl_val) {
                 if (scope.nestedUnionSelf(p, try p.declName(ref)))
                     return .{ .union_type = try s.namedUnion(params.file, scope.owner) };
-                if (try params.siblingResult(ref)) |ty| return ty;
+                if (try params.siblingType(ref, use)) |ty| return ty;
             }
             if (scope.source == null and scope.factory == null and p.tag(i) == .field_ptr_load) {
                 if (try params.lexicalType(scope, ref)) |ty| return ty;
@@ -23066,7 +23072,7 @@ pub const NamedParams = struct {
                 }
             }
         }
-        const value = try params.signatureType(ref);
+        const value = try params.signatureTypeFor(ref, .parameter);
         const int = switch (value) {
             .minimal => blk: {
                 passing.* = .minimal;
@@ -45845,7 +45851,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 if (s.locals.contains(item.operand)) return error.UnsupportedUnionType;
                 // initRecordElement tracks each literal field's borrow even
                 // when the destination belongs to the caller.
-                if (p.tag(i) == .validate_ptr_struct_init) break :direct;
+                if (p.tag(i) == .validate_ptr_struct_init or p.tag(i) == .struct_init or p.tag(i) == .struct_init_empty) break :direct;
                 // Only a fresh result slot can receive a storage-only call directly.
                 if (ptr != s.return_ptr or !error_flow.isCall(p.tag(i))) return error.UnsupportedUnionType;
                 const dest = try s.fieldPtr(ptr, base);
