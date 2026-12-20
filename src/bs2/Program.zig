@@ -3395,7 +3395,11 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var") {
             if (operand.toIndex()) |i| if (owner == null and p.tag(i) == .field_ptr_load) {
                 if ((try names.setPrefix(&p.zir, body, operand)).len != 1) return error.UnsupportedDeclaration;
-                return resolver.globalEnum(operand, try p.declAlignment(decl));
+                var fields: [names.max_fields][]const u8 = undefined;
+                var path = try names.read(&p.zir, operand, null, &fields);
+                const member = path.fields[path.fields.len - 1];
+                path.fields = path.fields[0 .. path.fields.len - 1];
+                return resolver.globalEnum(path, member, operand, try p.declAlignment(decl));
             };
             if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
                 const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
@@ -3447,7 +3451,14 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         }
         if (try p.fileType(ty)) break :blk try resolver.globalRecord(.main_struct_inst, null);
         const name = try p.declName(ty);
-        const container = try p.recordDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
+        const binding = p.decls.get(name) orelse return error.UnsupportedSignature;
+        if (decl.kind == .@"var" and decl.type_body != null and body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal) {
+            if (namespace.container(&p.zir, binding)) |child| if (p.data(child).extended.opcode == .enum_decl) {
+                const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+                return resolver.globalEnum(.decl(name), p.zir.nullTerminatedString(field.field_name_start), operand, try p.declAlignment(decl));
+            };
+        }
+        const container = try p.recordDecl(binding);
         break :blk try resolver.globalRecord(container, name);
     };
     if (record.layout.size == 0) return error.UnsupportedSignature;

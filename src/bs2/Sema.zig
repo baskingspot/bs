@@ -10118,12 +10118,8 @@ const LayoutQuery = struct {
 
     // The dependency outlives this lowering. Keep the declaration identity,
     // not the scratch enum or a pointer into its tag map.
-    pub fn globalEnum(q: LayoutQuery, operand: Inst.Ref, alignment: ?std.mem.Alignment) !Program.Global {
+    pub fn globalEnum(q: LayoutQuery, path: names.Path, member: []const u8, operand: Inst.Ref, alignment: ?std.mem.Alignment) !Program.Global {
         const s = q.sema;
-        var fields: [names.max_fields][]const u8 = undefined;
-        var path = try names.read(&q.file.program.zir, operand, null, &fields);
-        const member = path.fields[path.fields.len - 1];
-        path.fields = path.fields[0 .. path.fields.len - 1];
         const def = try s.typeDefinition(q.file, path, &q.scalar.?.walk.reached);
         const index = def.extended() orelse return error.UnsupportedDeclaration;
         if (def.file.program.data(index).extended.opcode != .enum_decl) return error.UnsupportedDeclaration;
@@ -16348,6 +16344,14 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     }
     if (source == null and binding == .function_type) return .{ .undef_function = binding.function_type };
     if (source == null and binding == .function_pointer_type) return .{ .undef_callback = binding.function_pointer_type };
+    if (source == null and binding == .enum_type and !binding.enum_type.nonexhaustive and binding.enum_type.fields.count() == 0) {
+        const name = try s.switchEnumName(binding.enum_type);
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const note = try s.evaluation.scratch.print("cannot coerce to uninstantiable type '{s}'", .{name});
+        const failure = s.typeDiagnostic(node, "expected type '{s}', found '@TypeOf(undefined)'", .{name}, &.{note});
+        if (failure == error.TypeMismatch) try s.enumDeclarationNote(binding.enum_type, "enum declared here");
+        return failure;
+    }
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
     if (source == null and (target.extendedFloat() or target.is(.enum_literal_type) or target.is(.comptime_int_type) or target.is(.comptime_float_type) or target.is(.type_type) or target.is(.void_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
@@ -22554,8 +22558,7 @@ fn unionPayloadDiagnostic(s: *Sema, u: *const UnionType, site: Ast.Node.Index, s
     const p = &u.file.program;
     const node = p.zir.getUnionDecl(u.owner).src_node;
     const name = try s.containerName(u.file, u.owner);
-    const tag_name = try s.switchEnumName(u.tag.?);
-    if (selected == null) try s.enumDiagnostic(site, "runtime coercion from enum '{s}' to union '{s}' which has non-void fields", .{ tag_name, name });
+    if (selected == null) try s.enumDiagnostic(site, "runtime coercion from enum '{s}' to union '{s}' which has non-void fields", .{ try s.switchEnumName(u.tag.?), name });
     var buf: [2]Ast.Node.Index = undefined;
     var index: usize = 0;
     var notes: std.ArrayList(Diagnostic.Note) = .empty;
@@ -22574,7 +22577,7 @@ fn unionPayloadDiagnostic(s: *Sema, u: *const UnionType, site: Ast.Node.Index, s
             if (payload == .noreturn_type) {
                 try s.enumDiagnostic(site, "cannot initialize union field with uninstantiable type '{s}'", .{ty});
             } else {
-                try s.enumDiagnostic(site, "coercion from enum '{s}' to union '{s}' must initialize '{s}' field '{s}'", .{ tag_name, name, ty, label });
+                try s.enumDiagnostic(site, "coercion from enum '{s}' to union '{s}' must initialize '{s}' field '{s}'", .{ try s.switchEnumName(u.tag.?), name, ty, label });
             }
             break :blk try arena.print("field '{s}' declared here", .{label});
         } else try arena.print("field '{s}' has {s}type '{s}'", .{ label, if (payload == .noreturn_type) "uninstantiable " else "", ty });
@@ -22781,19 +22784,21 @@ fn unionLiteral(s: *Sema, i: Inst.Index, owner: *const UnionType, items: []const
         if (s.diagnostic != null or (err != error.TypeMismatch and err != error.MissingMember)) return err;
         const p = &s.file.program;
         const node = expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return err;
+        if (items.len == 1) if (owner.fields.getIndex(items[0].name)) |index| {
+            if (owner.fields.values()[index] == .noreturn_type) try s.unionPayloadDiagnostic(owner, node, index);
+            return err;
+        };
         var buf: [2]Ast.Node.Index = undefined;
         if (p.tag(i) == .union_init) {
             const args = p.tree.builtinCallParams(&buf, node) orelse return err;
-            if (!owner.fields.contains(items[0].name)) try owner.missing(s, p.tree.nodeToSpan(args[1]), items[0].name);
+            try owner.missing(s, p.tree.nodeToSpan(args[1]), items[0].name);
             return err;
         }
         const literal = p.tree.fullStructInit(&buf, node) orelse return err;
         if (literal.ast.fields.len != items.len) return err;
         switch (items.len) {
             0 => s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "union initializer must initialize one field" }),
-            1 => if (!owner.fields.contains(items[0].name)) {
-                try owner.missing(s, p.tree.tokenToSpan(p.tree.firstToken(literal.ast.fields[0]) - 2), items[0].name);
-            },
+            1 => try owner.missing(s, p.tree.tokenToSpan(p.tree.firstToken(literal.ast.fields[0]) - 2), items[0].name),
             else => if (p.tag(i) == .validate_ptr_struct_init) {
                 s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "cannot initialize multiple union fields at once; unions can only have one active field" });
                 const notes = try s.evaluation.scratch.alloc(Diagnostic.Note, items.len - 1);
@@ -22877,6 +22882,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     const fields = &owner.fields;
     const active = fields.getIndex(items[0].name) orelse return error.MissingMember;
     const ty = fields.values()[active];
+    if (ty == .noreturn_type) return error.TypeMismatch;
     const payload = try s.arena.create(Local);
     const p = &s.file.program;
     const operand = items[0].operand;
@@ -26026,6 +26032,10 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .enum_from_int => {
             const cast = p.storeOperands(i);
             const ty = try s.enumTarget(cast.lhs) orelse return error.UnsupportedEnum;
+            if (try s.undefinedType(cast.rhs, depth + 1)) |source| {
+                _ = try source.integer();
+                return s.undefinedUse(s.file, p.tree.nodeToSpan(s.builtinArg(p.data(i).pl_node.src_node, 0)));
+            }
             const input = try s.infer(cast.rhs, depth + 1, null);
             if (input != .integer) {
                 const found: Program.TypeValue = switch (input) {
@@ -31313,6 +31323,9 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     }
                 }
             };
+            if (std.mem.eql(u8, name, "tag_type")) {
+                if (try s.infoOwner(field.lhs)) |info| if (info == .union_info) break :blk try s.unionInfoField(info.union_info, name);
+            }
             if (std.mem.eql(u8, name, "param_types") or std.mem.eql(u8, name, "param_attrs") or std.mem.eql(u8, name, "return_type")) {
                 if (try s.infoOwner(field.lhs)) |info| if (info == .function_info) break :blk try s.functionInfoField(info.function_info, name);
             }
@@ -77144,6 +77157,13 @@ fn diagnosticInt(ty: Int) Reason.Integer {
 
 fn scalarFailure(s: *Sema, err: anyerror, expected: Program.Scalar, ref: Inst.Ref) anyerror {
     if (s.diagnostic != null or s.error_file != null or err == error.OutOfMemory) return err;
+    if (s.rejected) |r| if (r.ref == ref and r.value == .enum_value and expected == .integer) {
+        const ty = r.value.enum_value.ty;
+        const site = expression_site.instruction(s.file.program.zir, s.baseline, ref) orelse return err;
+        try s.enumDiagnostic(site, "expected type '{f}', found '{s}'", .{ diagnosticInt(expected.integer), try s.switchEnumName(ty) });
+        try s.enumDeclarationNote(ty, "enum declared here");
+        return error.TypeMismatch;
+    };
     if (s.rejected) |r| if (r.ref == ref and r.value == .fallible) {
         const call = r.value.fallible;
         const p = &s.file.program;
@@ -82631,7 +82651,15 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     }
     const operand = block.main_operand.toIndex() orelse return null;
     if (p.tag(i) == .switch_block) switch (p.tag(operand)) {
-        .as_node => try s.switchDestination(i, p.zir.extraData(Inst.As, p.data(operand).pl_node.payload_index).data.dest_type),
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, p.data(operand).pl_node.payload_index).data;
+            try s.switchDestination(i, cast.dest_type);
+            if (cast.operand == .undef) if (try s.localUnion(cast.dest_type)) |u| {
+                try s.checkUndefinedUnion(operand, try p.typeOperand(cast.dest_type));
+                _ = try u.switchTag(s, i);
+                return s.undefinedUse(s.file, p.tree.nodeToSpan(block.switch_src_node_offset.toAbsolute(s.baseline)));
+            };
+        },
         .struct_init, .struct_init_empty => try s.switchDestination(i, (try s.readStruct(p, operand)).ty),
         .array_init => try s.switchDestination(i, (try aggregate.arrayInit(&p.zir, operand)).ty),
         .enum_literal => try s.switchTarget(i, .enum_literal, "@EnumLiteral()"),
@@ -83026,8 +83054,14 @@ const SwitchLabels = struct {
         }
         const ty = labels.ty.enumeration;
         try s.enumDiagnostic(item, "enum '{s}' has no member named '{s}'", .{ try s.switchEnumName(ty), name });
-        if (switchEnumNode(ty)) |decl| try s.addNote(&s.diagnostic.?, ty.key.file, ty.key.file.program.tree.nodeToSpan(decl), "enum declared here");
+        try labels.enumNote();
         return error.MissingMember;
+    }
+
+    fn enumNote(labels: SwitchLabels) !void {
+        const s = labels.sema;
+        const ty = labels.ty.enumeration;
+        if (switchEnumNode(ty)) |decl| try s.addNote(&s.diagnostic.?, ty.key.file, ty.key.file.program.tree.nodeToSpan(decl), "enum declared here");
     }
 
     fn enumTag(labels: SwitchLabels, ref: Inst.Ref) anyerror!Literal {
@@ -83041,6 +83075,11 @@ const SwitchLabels = struct {
         };
         const start = s.values.items.len;
         const ty = labels.ty.enumeration;
+        if (ref.toIndex()) |item| if (s.file.program.tag(item) == .decl_val and try s.nominalLocal(ref) != null) {
+            try s.enumDiagnostic(item, "expected type '{s}', found 'type'", .{try s.switchEnumName(ty)});
+            try labels.enumNote();
+            return error.TypeMismatch;
+        };
         const value = try s.enumValue(labels.owner, ty, try s.enumArgument(labels.owner, ref, 0, ty));
         const tag = s.knownEnumTag(value) orelse return error.RuntimeArgument;
         try s.discardComptimeArgument(start);
@@ -83226,6 +83265,7 @@ fn switchPointee(s: *Sema, block: Inst.Index) !?UnionSlot {
     const idx = p.zir.getSwitchBlock(block).main_operand.toIndex() orelse return null;
     if (p.tag(idx) != (if (p.tag(block) == .switch_block_ref) Inst.Tag.ref_deref else Inst.Tag.deref)) return null;
     const ptr = s.locals.get(p.data(idx).un_node.operand) orelse return null;
+    if (ptr == .union_slot) return ptr.union_slot;
     if (ptr != .incomplete_pointer) return null;
     var slot = try s.pointedUnion(ptr.incomplete_pointer) orelse return null;
     // A pointer captured by value from an incoming union predates this

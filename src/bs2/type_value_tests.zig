@@ -202,6 +202,53 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
 const union_head = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
 const union_note = "root.zig:1:11: note: union declared here\n";
 
+test "enum diagnostics distinguish the member, tag integer and undefined source" {
+    const head = "const E = enum(u8) { red = 9, green = 41 };\n";
+    const note = "root.zig:1:11: note: enum declared here\n";
+    try expectUnionDiagnostic(head ++ "var state: E = .green;\nexport fn a() void { switch (state) { .red, .blue => {}, else => {} } }", "root.zig:3:46: error: enum 'root.E' has no member named 'blue'\n" ++ note);
+    try expectUnionDiagnostic(head ++ "export fn d() void { var i: u8 = E.green; _ = &i; }", "root.zig:2:35: error: expected type 'u8', found 'root.E'\n" ++ note);
+    try expectUnionDiagnostic(head ++ "export fn c() void { const e: E = @enumFromInt(@as(u8, undefined)); _ = e; }", "root.zig:2:48: error: use of undefined value here causes illegal behavior\n");
+    try expectUnionDiagnostic("const Empty = enum {};\nexport fn b() void { const e: Empty = undefined; _ = e; }", "root.zig:2:39: error: expected type 'root.Empty', found '@TypeOf(undefined)'\nroot.zig:2:39: note: cannot coerce to uninstantiable type 'root.Empty'\nroot.zig:1:15: note: enum declared here\n");
+}
+
+test "union diagnostics distinguish an impossible field from a runtime tag" {
+    const head = "const U = union(enum) { n: u8, stop: noreturn };\n";
+    try expectUnionDiagnostic(head ++ "export fn e1() void { var u = U{ .stop = undefined }; _ = &u; }", "root.zig:2:32: error: cannot initialize union field with uninstantiable type 'noreturn'\nroot.zig:1:32: note: field 'stop' declared here\n" ++ union_note);
+    try expectUnionDiagnostic(head ++ "export fn h() void { var t = @typeInfo(U).@\"union\".tag_type.?.stop; var u: U = undefined; u = (&t).*; }", "root.zig:2:99: error: runtime coercion from enum '@typeInfo(root.U).@\"union\".tag_type.?' to union 'root.U' which has non-void fields\nroot.zig:1:25: note: field 'n' has type 'u8'\nroot.zig:1:32: note: field 'stop' has uninstantiable type 'noreturn'\n" ++ union_note);
+}
+
+test "union diagnostics distinguish undefined switch operands from type labels" {
+    const head = "const V = union(enum) { n: u8, flag: bool };\n";
+    try expectUnionDiagnostic(head ++ "export fn f() void { switch (@as(V, undefined)) { .n, .flag => {} } }", "root.zig:2:22: error: use of undefined value here causes illegal behavior\n");
+    try expectUnionDiagnostic(head ++ "const Wrong = struct {};\nexport fn g() void { var v: V = undefined; switch ((&v).*) { Wrong => |x| return x, else => {} } }", "root.zig:3:62: error: expected type '@typeInfo(root.V).@\"union\".tag_type.?', found 'type'\nroot.zig:1:11: note: enum declared here\n");
+}
+
+test "enum diagnostics allow explicit conversions and live union fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { red = 9, green = 41 };
+        \\var state: E = .green;
+        \\const U = union(enum) { n: u8, stop: noreturn };
+        \\export fn start() u8 {
+        \\    const old = @intFromEnum(state);
+        \\    state = .red;
+        \\    const e: E = @enumFromInt(9);
+        \\    const v = U{ .n = old };
+        \\    const tag = @typeInfo(U).@"union".tag_type.?.n;
+        \\    if (tag != .n or e != state) return 0;
+        \\    return switch (state) { .red => v.n + 1, .green => 0 };
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\const V = union(enum) { n: u8, flag: bool };
+        \\export fn start() u8 {
+        \\    var v: V = .{ .n = 37 };
+        \\    switch ((&v).*) { .n => |n| return n, .flag => return 0 }
+        \\}
+    , "start", 37);
+}
+
 test "backing conversions require explicit packed storage in both directions" {
     const head = "const Bits = packed union { byte: u8 };\n";
     const notes = "root.zig:1:21: note: backing integer type of union is inferred\nroot.zig:1:21: note: consider explicitly specifying the backing integer type\n";
