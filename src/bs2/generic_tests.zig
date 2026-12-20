@@ -2692,6 +2692,30 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "factory constant calls a sibling with a captured width and local array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Units(comptime width: u16) type {
+        \\    const labels = [_]u5{ 3, 1, 4 };
+        \\    return struct {
+        \\        pub const count = width / 2;
+        \\        pub fn label() u5 { return labels[2]; }
+        \\    };
+        \\}
+        \\fn Shelf(comptime width: u16, comptime reserved: u16) type {
+        \\    return struct {
+        \\        const free = Units(width).count - reserved;
+        \\        slots: [free]u8 = undefined,
+        \\    };
+        \\}
+        \\export fn start() usize { return @as(usize, Units(10).label()) + @sizeOf(Shelf(
+    ;
+    try tests.checkSource(&s, source ++ "90, 3)); }", "start", 46);
+    try tests.checkSource(&s, source ++ "80, 3)); }", "start", 41);
+    try tests.checkSource(&s, source ++ "80, 8)); }", "start", 36);
+}
+
 test "factory constructor takes nested options with captured defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

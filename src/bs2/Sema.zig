@@ -17874,6 +17874,17 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     if (use == .discard and s.evaluation.depth != 0) if (ref.toIndex()) |i| if (p.tag(i) == .deref) {
         return s.bindConst(ref, try s.inferLoad(i, 0, null, true));
     };
+    // A folded call discards its frame. Keep literal integer tables in
+    // immutable storage so a returned type can capture their bytes.
+    if (s.folded_return != null) if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
+        const literal = try p.arrayInit(i);
+        if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
+            const array = try p.arrayType(literal.ty);
+            if (p.typeValue(array.elem_type).integer() catch null) |int| {
+                if (int.bits() != 0 and int.bits() <= 64) return s.bindConst(ref, try s.arrayLiteral(i, 0, null, true));
+            }
+        };
+    };
     try s.bindConst(ref, try s.bindingValue(ref, 0));
 }
 
@@ -85411,6 +85422,19 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
     }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value.arrayValue()) {
+        const seq = value.sequence;
+        const ptr = s.values.items[seq.ptr].kind;
+        if (seq.elem == .scalar and seq.elem.scalar == .integer and seq.sentinel == null and seq.writer == .none and
+            ptr == .data and s.bindings.items[ptr.data].dependency.kind == .literal_aggregate)
+        {
+            const bytes = try s.knownStorage(seq);
+            return .{ .array_arg = .{
+                .ty = .{ .elem = seq.elem.scalar, .len = try seq.fixedLen(s) },
+                .bytes = try s.symbols.dupe(u8, bytes),
+            } };
+        }
+    }
     // A captured type can be used only as a namespace. Defer its layout until needed.
     if (value == .factory) {
         const scope = try s.symbols.create(Program.Enclosing);
