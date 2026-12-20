@@ -1886,7 +1886,8 @@ const Snapshot = struct {
         graph.propagate();
         var erased: ?[]const call_borrow.Frame.Summary = null;
         for (units, 0..) |*u, i| for (u.bindings(), u.relocations) |*dep, r| {
-            const site = dep.expanded_borrow orelse continue;
+            const expanded = dep.expanded_borrow orelse continue;
+            const site = expanded.site;
             if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                 if (!graph.retains(target)) continue;
                 // A helper can reach a callback without passing it the loan.
@@ -1894,6 +1895,7 @@ const Snapshot = struct {
                 // even if today's address-taken bodies only read them.
                 if (erased == null) erased = try s.frameProofs(scratch, .unknown);
                 const frame = erased.?[i];
+                if (expanded.receiver_only and !frame.unknown and !frame.loan_escapes) continue;
                 if (frame.closed() and frame.published(null).intersectWith(u.retention.lent_inputs).count() == 0) continue;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);

@@ -2093,7 +2093,7 @@ pub const Dependency = struct {
     recovered_inputs: call_borrow.Inputs,
     static_inputs: call_borrow.Inputs = .empty,
     record_arguments: enum { other, local, stack_slots },
-    expanded_borrow: ?Location = null,
+    expanded_borrow: ?struct { site: Location, receiver_only: bool } = null,
     dispatch_loan: bool,
     copied_receiver: bool,
     factory_slot: ?u8 = null,
@@ -70610,6 +70610,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var checked_storage = false;
     var check = result_borrow.check;
     if (result_borrow.require_unused.count() != 0) guarded: {
+        var receiver_only = false;
         const proof: call_borrow.Expansion = .{
             .values = s.values.items[body_start..],
             .first = body_start,
@@ -70661,6 +70662,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null)) {
                 checked_storage = true;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
+                // Keep the full resolved-frame check. For the additional
+                // erased-call proof only the receiver lends local storage.
+                try s.lendStorage(.{ .storage = frame.inputs[0] });
+                receiver_only = true;
                 s.retention.lent_inputs = .full;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
@@ -70670,7 +70675,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         // A helper can start forwarding to an unknown callback on replay.
         for (s.bindings.items[binding_start..]) |*binding| {
-            if (binding.call_ref != null) binding.dependency.expanded_borrow = result_borrow.check.?;
+            if (binding.call_ref == null) continue;
+            const prior = binding.dependency.expanded_borrow;
+            binding.dependency.expanded_borrow = .{
+                .site = result_borrow.check.?,
+                .receiver_only = receiver_only and (prior == null or prior.?.receiver_only),
+            };
         }
     } else if (check) |site| guarded: {
         const proof: call_borrow.Expansion = .{

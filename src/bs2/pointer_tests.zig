@@ -11417,6 +11417,47 @@ test "an expanded constructor lends a local byte slice until a helper returns it
     try tests.checkSource(&s, source ++ "_ = buf; return \"AC\"; }", "start", 74);
 }
 
+test "an expanded receiver loan distinguishes the callback context from inline storage" {
+    const head =
+        \\var saved: usize = 0;
+        \\const Handle = struct { ptr: *anyopaque, call: *const fn (*anyopaque) u8 };
+        \\const Buffer = struct {
+        \\    bytes: [2]u8,
+        \\    inline fn read(self: *Buffer, h: Handle) u8 {
+        \\        return self.bytes[1] + relay(h, self);
+        \\    }
+        \\};
+        \\fn leaf(p: *anyopaque) u8 { _ = p; return 5; }
+        \\fn run(h: Handle) u8 {
+        \\    var b = Buffer{ .bytes = .{ 7, 37 } };
+        \\    return b.read(h);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    return run(.{ .ptr = &n, .call = leaf });
+        \\}
+        \\fn relay(h: Handle, b: *Buffer) u8 {
+    ;
+    const safe = head ++ "_ = b; return h.call(h.ptr); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe, "start", 42);
+    inline for (.{
+        "return h.call(b); }",
+        "return h.call(&b.bytes[1]); }",
+        "saved = @intFromPtr(b); return h.call(h.ptr); }",
+        "_ = b; saved = @intFromPtr(h.ptr); return h.call(h.ptr); }",
+    }) |tail| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ tail, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(head ++ tail, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
 test "an expanded borrow can send a byte through a callback without lending the descriptor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
