@@ -21,6 +21,8 @@ count: u32,
 steps: []const Step,
 args: []const Ref,
 calls: []const Call,
+interiors: []const Interior = &.{},
+rounding: Rounding = .none,
 
 const Call = struct {
     binding: ?u32,
@@ -38,13 +40,13 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install, interior } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
     src: Ref,
     offset: Offset = .zero,
-    bytes: u32 = 0,
+    bytes: u32 = 0, // Copy length, or index into interiors for a shared-base store.
 };
 
 // An indexed element moves by whole strides. Keep the residue so that a
@@ -131,6 +133,97 @@ const Offset = enum(u32) {
     }
 };
 
+// Check the two operations that implement round-up, including the called
+// body on every replay. (x + mask) & ~mask cannot be less than x after a
+// checked unsigned addition. No assumption about a helper's name is needed.
+const Rounding = union(enum) {
+    none,
+    down,
+    up: u32,
+
+    fn detect(f: ir.Function, calls: []const Call) Rounding {
+        if (f.blocks.len != 1 or f.blocks[0].exit != .ret or f.result != .qword or f.values.len < 2) return .none;
+        const ret = f.blocks[0].exit.ret;
+        const k = f.values[ret].kind;
+        if (k != .binary and k != .call) return .none;
+        for (f.values[0..2], 0..) |v, i| {
+            if (v.kind != .parameter or v.kind.parameter != i or v.width != .qword) return .none;
+        }
+        if (k == .binary and k.binary.op == .bit_and and k.binary.lhs == 0 and k.binary.bits == 0) {
+            const mask = f.values[k.binary.rhs].kind;
+            if (mask == .binary and mask.binary.op == .xor and mask.binary.bits == 0 and f.values[mask.binary.rhs].kind == .constant and
+                f.values[mask.binary.rhs].kind.constant == std.math.maxInt(u64) and minusOne(f, mask.binary.lhs)) return .down;
+        }
+        if (k != .call or k.call.target != null or k.call.len != 2 or ret + 1 != f.values.len or calls.len == 0) return .none;
+        const args = f.arguments[k.call.start..][0..2];
+        const sum = f.values[args[0]].kind;
+        if (args[1] != 1 or sum != .binary or sum.binary.op != .add or sum.binary.bits != 0 or sum.binary.lhs != 0 or !minusOne(f, sum.binary.rhs)) return .none;
+        return .{ .up = @intCast(calls.len - 1) };
+    }
+
+    fn minusOne(f: ir.Function, ref: Ref) bool {
+        const k = f.values[ref].kind;
+        return k == .binary and k.binary.op == .sub and k.binary.bits == 0 and k.binary.lhs == 1 and
+            f.values[k.binary.rhs].kind == .constant and f.values[k.binary.rhs].kind.constant == 1;
+    }
+};
+
+const Interior = struct {
+    delta: Offset,
+    rounds: [2]u32 = undefined,
+    count: u8 = 0,
+
+    // Track the minimum payload offset through checked size additions and
+    // alignment calls. An unknown layout still starts somewhere at or after
+    // the base, so it may overlap the header.
+    fn analyzeOffset(f: ir.Function, steps: []const Step, index: Ref) Interior {
+        const delta: Offset = .increment(f.values, index);
+        if (delta != .any) return .{ .delta = delta };
+        var info: Interior = .{ .delta = .forward };
+        var ref = index;
+        for (0..12) |_| {
+            const v = f.values[ref];
+            if (v.width != .qword) break;
+            switch (v.kind) {
+                .constant => |n| {
+                    if (n <= 65535) info.delta = @fromBackingInt(@intCast(0x10000 + n));
+                    break;
+                },
+                .binary => |b| {
+                    if (b.bits != 0) break;
+                    if (b.op != .add and !(b.op == .mul and f.values[b.rhs].kind == .constant and f.values[b.rhs].kind.constant == 1)) break;
+                    ref = b.lhs;
+                },
+                .call => |c| {
+                    if (c.target != null or c.len != 2 or info.count == info.rounds.len) break;
+                    for (steps) |step| {
+                        if (step.op != .call or step.dst != ref) continue;
+                        info.rounds[info.count] = step.src;
+                        info.count += 1;
+                        break;
+                    } else break;
+                    ref = f.arguments[c.start];
+                },
+                else => break,
+            }
+        }
+        return info;
+    }
+
+    fn offset(info: Interior, node: Node, nodes: []const Node) Offset {
+        for (info.rounds[0..info.count]) |call| {
+            const targets = node.targets[call];
+            if (targets.len != 1) return .forward;
+            const up = nodes[targets[0]];
+            const rounding = (up.body orelse return .forward).rounding;
+            if (rounding != .up) return .forward;
+            const nested = up.targets[rounding.up];
+            if (nested.len != 1 or (nodes[nested[0]].body orelse return .forward).rounding != .down) return .forward;
+        }
+        return info.delta;
+    }
+};
+
 // null means unknown. A body with no observable transfers is known empty.
 const empty: Frame = .{ .count = 0, .steps = &.{}, .args = &.{}, .calls = &.{} };
 
@@ -142,6 +235,8 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
         .steps = try a.dupe(Step, f.steps),
         .args = try a.dupe(Ref, f.args),
         .calls = try a.dupe(Call, f.calls),
+        .interiors = try a.dupe(Interior, f.interiors),
+        .rounding = f.rounding,
     };
     return body;
 }
@@ -219,6 +314,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
     var steps: std.ArrayList(Step) = .empty;
     var calls: std.ArrayList(Call) = .empty;
     var args: std.ArrayList(Ref) = .empty;
+    var interiors: std.ArrayList(Interior) = .empty;
     var cb: usize = 0;
     const conditions = try Guard.conditions(scratch, f);
     // A branch that always traps cannot leave a dangling address after
@@ -278,6 +374,22 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     if (l.offset == 0 and f.values[l.ptr].kind == .binary) try steps.append(scratch, .{ .op = .load, .dst = st.value, .src = l.ptr });
                 }
                 try steps.append(scratch, .{ .op = .move, .dst = i, .src = st.value });
+                // A header and its trailing payload use the same SSA base.
+                // Pair each possible allocation with its own interior, never
+                // the stack alternative with the fallback (or vice versa).
+                const value = f.values[st.value].kind;
+                if (value == .binary and value.binary.pointer_check == .offset and value.binary.op == .add and value.binary.lhs == st.ptr) {
+                    try interiors.append(scratch, .analyzeOffset(f, steps.items, value.binary.rhs));
+                    break :blk .{
+                        .op = .store,
+                        .dst = st.ptr,
+                        .src = st.ptr,
+                        .offset = .from(st.offset),
+                        .variant = st.variant,
+                        .refinement = .interior,
+                        .bytes = @intCast(interiors.items.len - 1),
+                    };
+                }
                 break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant };
             },
             .atomic_store => |st| .{ .op = .store, .dst = st.ptr, .src = st.value },
@@ -469,7 +581,14 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         kept += 1;
     }
     if (!observable) return &empty;
-    const body: Frame = .{ .count = @intCast(f.values.len), .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
+    const body: Frame = .{
+        .count = @intCast(f.values.len),
+        .steps = steps.items[0..kept],
+        .args = args.items,
+        .calls = calls.items,
+        .interiors = interiors.items,
+        .rounding = .detect(f, calls.items),
+    };
     const owned = try body.clone(a);
     return owned;
 }
@@ -532,6 +651,9 @@ const Address = struct {
     // A handle word describes one store into a local wrapper. A backing
     // candidate or a load from it can cross calls before we see that store.
     allocator: enum { none, handle, backing, contents } = .none,
+    // Offset within a fresh extent, independent of where in a stack
+    // buffer the allocator placed it. Raw aliases still use offset.
+    relative: Offset = .any,
     owner: Owner = .none,
     arena_context: bool = false,
 
@@ -549,7 +671,7 @@ const Address = struct {
     inline fn sameSource(p: Address, q: Address) bool {
         return p.base == q.base and p.links == q.links and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
-            p.fragment_only == q.fragment_only and p.allocator == q.allocator and
+            p.fragment_only == q.fragment_only and p.allocator == q.allocator and p.relative == q.relative and
             p.owner == q.owner and p.arena_context == q.arena_context;
     }
 
@@ -587,6 +709,7 @@ const Address = struct {
         var shifted = p;
         shifted.projected = 0;
         shifted.offset = p.offset.plus(off);
+        shifted.relative = p.relative.plus(off);
         return shifted;
     }
 
@@ -606,6 +729,7 @@ const Effect = struct {
     requires: ?Guard = null,
     address_store: bool,
     stderr_install: bool = false,
+    interior: bool = false,
 
     const buffer_offset: Offset = .from(@offsetOf(std.Io.File.Writer, "interface") + @offsetOf(std.Io.Writer, "buffer"));
     const writer_offset: Offset = .from(@offsetOf(std.Io.LockedStderr, "file_writer"));
@@ -634,6 +758,7 @@ const Write = struct {
     from: Address,
     block: Offset,
     words: u64,
+    header: Offset = .any,
     variant: ?u8 = null,
 
     fn init(to: Offset, from: Address) Write {
@@ -676,12 +801,13 @@ const Write = struct {
 const Memory = std.ArrayList(Write);
 const max_paths = 256;
 
-fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u8) Error!bool {
+fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u8, header: Offset) Error!bool {
     var entry: Write = .init(offset, from);
     entry.variant = variant;
+    entry.header = header;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.variant != variant) continue;
+        if (old.variant != variant or old.header != header) continue;
         if (!old.from.sameSource(from)) continue;
         // Every load sees a write at an unknown destination. Bound the
         // resulting cross product as in insert, retaining four fields
@@ -1001,6 +1127,7 @@ const Scan = struct {
         for (s.memory[p.allocation()].items) |*e| {
             switch (request) {
                 .load => |set| if (e.overlaps(p.offset)) {
+                    if (!e.header.overlaps(p.relative)) continue;
                     if (s.current.variant != null and e.variant != null and s.current.variant != e.variant) continue;
                     _ = try insert(s.scratch, set, e.loaded(p.offset).checked(checked));
                 },
@@ -1083,6 +1210,7 @@ const Scan = struct {
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
+                old.interior == e.interior and
                 old.to.owner == e.to.owner and old.from.owner == e.from.owner and
                 (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
@@ -1110,6 +1238,7 @@ const Scan = struct {
         const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
         var e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
         e.stderr_install = s.current.refinement == .stderr_install;
+        e.interior = s.current.refinement == .interior;
         // Keep direct writes into different parents apart. Splitting every
         // pair of indirect paths multiplies the callback summary size.
         if (to.via != .direct) e.to.field_key = 0;
@@ -1122,6 +1251,8 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            s.widenOffset(&old.from.relative, from.relative);
+            s.widenOffset(&old.to.relative, to.relative);
             if (old.stderr_install and !e.stderr_install) {
                 old.stderr_install = false;
                 s.changed = true;
@@ -1194,7 +1325,8 @@ const Scan = struct {
         if (from.allocator == .handle) from.allocator = .none;
         if (to.base >= local) {
             if (s.current.refinement == .allocator_handle) from.allocator = .handle;
-            if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant)) {
+            const header = if (s.current.refinement == .interior) to.relative else .any;
+            if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant, header)) {
                 s.applied_mask = 0;
                 s.progress = true;
                 s.memory_version += 1;
@@ -1303,6 +1435,7 @@ const Scan = struct {
             const receiver = actual.requirePrefix(prefix, 0) orelse continue;
             const value = if (p.allocator == .backing) backing(receiver) orelse continue else receiver;
             into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
+            if (p.allocator == .backing) into.items[kept].relative = p.relative;
             if (p.owner != .none) into.items[kept].owner = owner;
             kept += 1;
         }
@@ -1350,8 +1483,11 @@ const Scan = struct {
                         for (s.values[step.src].items) |p| try s.read(&s.inputs, p.shift(step.offset), step.refinement == .numeric_field);
                         for (s.inputs.items) |p| try s.add(step.dst, p);
                     },
-                    .store => for (s.values[step.dst].items) |to| for (s.values[step.src].items) |from| {
-                        try s.store(to.shift(step.offset), from);
+                    .store => for (s.values[step.dst].items) |to| {
+                        const dest = to.shift(step.offset);
+                        if (step.refinement == .interior) {
+                            try s.store(dest, to.shift(f.interiors[step.bytes].offset(node, nodes)));
+                        } else for (s.values[step.src].items) |from| try s.store(dest, from);
                     },
                     .copy => try s.copy(step),
                     .result => for (s.values[step.src].items) |p| try s.store(.{ .base = result }, p),
@@ -1400,7 +1536,9 @@ const Scan = struct {
                                 for (s.inputs.items) |p| {
                                     var a = backing(p) orelse continue;
                                     a.owner = owner;
-                                    try s.add(step.dst, a.shift(.any));
+                                    a = a.shift(.any);
+                                    if (op == .alloc) a.relative = .zero;
+                                    try s.add(step.dst, a);
                                 }
                                 if (op == .remap) for (s.values[args[1]].items) |p| try s.add(step.dst, p.shift(.any));
                             }
@@ -1441,6 +1579,9 @@ const Scan = struct {
                                 }
                                 try s.resolve(&s.outputs, e.to, args);
                                 for (s.outputs.items) |to| for (s.inputs.items) |from| {
+                                    // Substitution must preserve the shared base even
+                                    // when the caller supplies the backing alternatives.
+                                    if (e.interior and (to.base >= local) != (from.base >= local)) continue;
                                     // Keep local table writes for later loads. Only the
                                     // fallback alternative has no surviving reader.
                                     if (private and to.base == outside and from.base >= local) continue;
@@ -1457,6 +1598,8 @@ const Scan = struct {
                                         s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
+                                    defer s.current.refinement = .none;
+                                    if (e.interior) s.current.refinement = .interior;
                                     if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
                                     if (nodes[target].allocator_wrapper) |slot| {
                                         if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;

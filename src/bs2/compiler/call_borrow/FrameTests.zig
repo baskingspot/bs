@@ -1458,6 +1458,83 @@ test "Allocator.alloc can return a pointer into the buffer supplied by its calle
     }
 }
 
+test "a header points into its own extent on both stack and fallback paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const up = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub, .lhs = 1, .rhs = 2 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 3 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+    }, &.{ 4, 1 }, 5);
+    const down = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub, .lhs = 1, .rhs = 2 } } },
+        .{ .width = .qword, .kind = .{ .constant = std.math.maxInt(u64) } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .xor, .lhs = 3, .rhs = 4 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .bit_and, .lhs = 0, .rhs = 5 } } },
+    }, &.{}, 6);
+    const edited = try analyze(a, &.{.{ .width = .qword, .kind = .{ .constant = 8 } }}, &.{}, 0);
+    const Case = enum { self, separate, raw_buffer, publish, reload, payload, overlap, raw_load };
+    for (std.enums.values(Case)) |case| {
+        errdefer print("case={t}\n", .{case});
+        const values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 128, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 6, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 32 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 7, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 7, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .constant = if (case == .overlap) 8 else 16 } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 4, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = switch (case) {
+                .separate => 10,
+                .raw_buffer => 0,
+                else => 9,
+            }, .rhs = 13, .pointer_check = .offset } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 9, .offset = 8, .value = 14 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 9, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = if (case == .raw_load) 0 else 16, .offset = if (case == .raw_load) 8 else 0 } } },
+        };
+        const f: ir.Function = .{
+            .values = &values,
+            .arguments = &.{ 5, 8, 8, 8, 11, 12 },
+            .blocks = &.{.{ .end = values.len, .exit = .{ .ret = switch (case) {
+                .publish => 9,
+                .reload => 16,
+                .payload, .overlap, .raw_load => 17,
+                else => 8,
+            } } }},
+            .result = .qword,
+        };
+        try f.validate();
+        const bindings: []const struct { call_ref: ?ir.Ref } = &.{.{ .call_ref = 13 }};
+        const call: Callbacks.Call = .{ .shape = null, .guarded = true, .auto = true, .allocator = .alloc };
+        const root = try Frame.analyze(a, a, f, bindings, &.{ call, call }) orelse return error.MissingFrame;
+        for ([_]*const Frame{ down, edited, down }) |round| {
+            const actual = try Frame.solve(a, testing.allocator, &.{
+                .{ .body = null, .library = true, .targets = &.{} },
+                .init(root, &.{ &.{0}, &.{0}, &.{2} }),
+                .init(up, &.{&.{3}}),
+                .init(round, &.{}),
+            });
+            try testing.expect(!actual[1].unknown);
+            try testing.expectEqual(case == .self or (case == .payload and round == down), actual[1].closed());
+        }
+    }
+}
+
 test "a private allocation may hold a stack-backed pointer until the table is published" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1490,6 +1567,31 @@ test "a private allocation may hold a stack-backed pointer until the table is pu
             .init(root, &.{&.{1}}),
         });
         try testing.expectEqual(!publish, actual[2].closed());
+    }
+    // Without a private-table proof the caller has to substitute the
+    // backing alternatives. A second store of the raw buffer through the
+    // same field must not inherit the first store's shared-base fact.
+    for ([_]bool{ false, true }) |overwrite| {
+        const values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 16 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 3, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 6, .pointer_check = .offset } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 7 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 9 } } },
+        };
+        const helper = try allocatorCall(a, .alloc, values[0..if (overwrite) values.len else 9], &.{ 1, 4, 4, 4 }, 4);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .init(helper, &.{&.{0}}),
+            .init(root, &.{&.{1}}),
+        });
+        try testing.expectEqual(!overwrite, actual[2].closed());
     }
 }
 
