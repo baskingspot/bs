@@ -4339,6 +4339,31 @@ test "tagged switch pointer captures follow the replacement allocation" {
     , "start", 58);
 }
 
+test "a labeled switch reloads a record field and lends the replacement payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Count = struct { n: usize, extra: usize };
+        \\const State = union(enum) { start, counting: Count, skipping: usize };
+        \\const Decoder = struct { prefix: usize, state: State };
+        \\fn step(d: *Decoder) void {
+        \\    again: switch (d.state) {
+        \\        .start => {
+        \\            d.state = .{ .counting = .{ .n = 7, .extra = 3 } };
+        \\            continue :again d.state;
+        \\        },
+        \\        .counting => |*count| { count.n += count.extra; },
+        \\        .skipping => |*remaining| { remaining.* -= 2; },
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var d: Decoder = .{ .prefix = 40, .state = .start };
+        \\    step(&d);
+        \\    return d.prefix + d.state.counting.n;
+        \\}
+    , "start", 50);
+}
+
 test "a single constant break leaves every switch loop write live" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

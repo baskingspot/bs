@@ -87123,13 +87123,16 @@ fn statementSlot(s: *Sema, block: Inst.Index) !?UnionSlot {
     }
     const projection = s.localProjection(source) orelse return null;
     if (projection.obj != .record) return null;
-    const record = projection.obj.record;
+    return s.projectedUnionSlot(projection.obj.record, projection.name, projection.base);
+}
+
+fn projectedUnionSlot(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref) !?UnionSlot {
     if (record.frozen != null) return null;
-    const index = try record.ty.fieldIndex(projection.name);
+    const index = try record.ty.fieldIndex(name);
     const field = record.ty.fields[index];
     if (field.ty != .layout_only and field.ty != .tagged) return null;
     const member = try PointerLayout.recordMember(s, record.ty, index);
-    return s.recordUnionSlot(record, field, member, projection.base);
+    return s.recordUnionSlot(record, field, member, base);
 }
 
 fn recordUnionSlot(s: *Sema, record: RecordValue, field: Program.Record.Field, member: PointerLayout.Field, base: Inst.Ref) !?UnionSlot {
@@ -87166,23 +87169,41 @@ fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionS
 // switch instead carries the replacement binding's address on each edge.
 const UnionDispatch = struct {
     ty: *const UnionType,
-    by_ref: bool,
+    by_ref: ?Layout.Union = null,
     payload: ir.Ref,
     // Record fields carry the whole value, including payloads wider than a word.
     tagged: ?*const Program.Record.Tagged = null,
 
+    fn reference(s: *Sema, ref: Inst.Ref) !UnionSlot {
+        if (try s.findLocal(ref)) |local| return switch (local) {
+            .union_slot => |slot| slot,
+            .union_value => |v| v.address orelse return error.UnsupportedUnionType,
+            else => error.TypeMismatch,
+        };
+        const projection = s.localProjection(ref) orelse return error.UnsupportedBody;
+        if (projection.obj == .record) return try s.projectedUnionSlot(projection.obj.record, projection.name, projection.base) orelse error.UnsupportedBody;
+        if (projection.obj != .incomplete_pointer) return error.UnsupportedBody;
+        const ptr = projection.obj.incomplete_pointer;
+        const f = try s.pointerField(ptr.identity, projection.name);
+        const u = f.field.tagged_union orelse return error.UnsupportedUnionType;
+        if (ptr.optional or f.field.raw.fixed or f.value == .optional_storage) return error.TypeMismatch;
+        if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedUnionAlignment;
+        return .{
+            .ty = try s.namedUnion(u.file, u.owner),
+            .storage = u.storage,
+            .ptr = try s.fieldPtr(ptr.ptr, f.offset),
+            .writable = ptr.writable,
+        };
+    }
+
     fn replace(d: UnionDispatch, s: *Sema, local: Local) !struct { ir.Ref, ir.Ref } {
         const tag = d.ty.tag orelse return error.UnsupportedUnionTag;
-        if (d.by_ref) {
-            const address = switch (local) {
-                .union_slot => |slot| slot,
-                .union_value => |v| v.address orelse return error.UnsupportedUnionType,
-                else => return error.TypeMismatch,
-            };
+        if (d.by_ref != null) {
+            const address = local.union_slot;
             if (address.ty != d.ty or !address.writable) return error.TypeMismatch;
             if (address.alignment) |a| if (a.toByteUnits() < address.storage.layout.alignment) return error.UnsupportedUnionAlignment;
             const key = try s.loadTag(address.ptr, address.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
-            return .{ key.enum_value.ref, try s.fieldPtr(address.ptr, address.storage.payload_offset) };
+            return .{ key.enum_value.ref, address.ptr };
         }
         if (local == .union_slot) {
             const slot = local.union_slot;
@@ -87238,29 +87259,22 @@ const UnionDispatch = struct {
             }
             if (sel.capture != .none) {
                 var value: Local = .void_value;
-                if (@TypeOf(d) == UnionSlot) {
-                    // The branch proves the member active. Only a loop needs
-                    // a separate payload carried across continue edges.
+                if (@TypeOf(d) == UnionSlot or d.by_ref != null) {
+                    const slot: UnionSlot = if (@TypeOf(d) == UnionSlot) d else .{ .ty = d.ty, .storage = d.by_ref.?, .ptr = d.payload, .writable = true };
+                    // The branch proves the member active at the current address.
                     const name = d.ty.fields.keys()[index];
                     value = if (sel.capture == .by_ref)
-                        try d.activeAddress(s, name, s.switchSource(owner))
+                        try slot.activeAddress(s, name, s.switchSource(owner))
                     else
-                        try d.readActive(s, field, name, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
-                    if (value == .pointer) d.ty.captureAlignment(p, d.storage, d.alignment, &value.pointer, sel);
+                        try slot.readActive(s, field, name, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
+                    if (value == .pointer) d.ty.captureAlignment(p, slot.storage, slot.alignment, &value.pointer, sel);
                 } else if (d.tagged) |tagged| {
                     if (sel.capture == .by_ref) return error.UnsupportedUnionType;
                     value = try s.variantPayload(.{ .tagged_field = .{ .ptr = d.payload, .ty = tagged, .borrows_local = false } }, index, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
                 } else if (field != .void_type) {
                     const scalar = try unionScalar(&d.ty.file.program, field);
-                    value = if (sel.capture == .by_ref) blk: {
-                        if (!d.by_ref or scalar != .integer or sel.whole_union) return error.UnsupportedUnionType;
-                        var ptr: Pointer = .{ .ptr = d.payload, .ty = scalar.integer, .writable = true, .local_storage = true };
-                        if (d.ty.alignments.len != 0) {
-                            ptr.field_alignment = d.ty.alignments[index];
-                            d.ty.captureAlignment(p, try s.unionStorage(d.ty), null, &ptr, sel);
-                        }
-                        break :blk .{ .pointer = ptr };
-                    } else try s.loadScalar(d.payload, scalar);
+                    if (sel.capture == .by_ref) return error.UnsupportedUnionType;
+                    value = try s.loadScalar(d.payload, scalar);
                 }
                 if (sel.whole_union) {
                     if (sel.capture == .by_ref) return error.UnsupportedUnionType;
@@ -87528,8 +87542,8 @@ const SwitchLoop = struct {
                         refs[1 + loop.keys.len] = &payload;
                         break :blk (try s.loadTag(payload, tagged.tag_offset.?, d.ty.tag.?)).enum_value.ref;
                     }
-                    const next = if (d.by_ref)
-                        try s.findLocal(operand) orelse return error.UnsupportedBody
+                    const next: Local = if (d.by_ref != null)
+                        .{ .union_slot = try UnionDispatch.reference(s, operand) }
                     else
                         try s.unionOperand(loop.owner, operand, d.ty, depth + 1);
                     const tag, payload = try d.replace(s, next);
@@ -87584,7 +87598,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     const p = &s.file.program;
     const main = p.zir.getSwitchBlock(i).main_operand;
     const by_ref = p.tag(i) == .switch_block_ref;
-    var operand = if (by_ref) try s.findLocal(main) orelse return error.UnsupportedBody else try s.infer(main, depth + 1, null);
+    var operand: Local = if (by_ref) .{ .union_slot = try UnionDispatch.reference(s, main) } else try s.infer(main, depth + 1, null);
     if (operand == .error_literal) {
         const set = closedSet(try operand.error_literal.typeOf(s.arena)) orelse return error.UnsupportedExpression;
         const codes = try set.fieldCodes(s.arena);
@@ -87597,22 +87611,25 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     var initial: Operand = undefined;
     if (operand == .tagged_field) {
         const field = operand.tagged_field;
-        if (by_ref or field.borrows_local or field.frozen != null) return error.UnsupportedBody;
+        if (field.borrows_local or field.frozen != null) return error.UnsupportedBody;
         const ty = try s.namedUnion(s.files.by_path.get(field.ty.file).?, field.ty.inst);
         const tag = ty.tag orelse return error.UnsupportedUnionTag;
         const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
         const copy = try s.snapshotVariant(field.ptr, field.offset, field.ty, false);
-        dispatch = .{ .ty = ty, .by_ref = false, .payload = copy.tagged_field.ptr, .tagged = field.ty };
+        dispatch = .{ .ty = ty, .payload = copy.tagged_field.ptr, .tagged = field.ty };
         initial = .typed(tag.tag, (try s.loadTag(dispatch.?.payload, pos, tag)).enum_value.ref);
     } else if (operand == .union_value or operand == .union_slot) {
         const ty = if (operand == .union_value) operand.union_value.ty else operand.union_slot.ty;
         const tag = ty.tag orelse return error.UnsupportedUnionTag;
         _ = try tag.runtimeTag();
-        dispatch = .{ .ty = ty, .by_ref = by_ref, .payload = if (by_ref) undefined else try s.stackSpace(.{ .size = 8, .alignment = 8 }) };
+        dispatch = .{
+            .ty = ty,
+            .by_ref = if (by_ref) operand.union_slot.storage else null,
+            .payload = if (by_ref) operand.union_slot.ptr else try s.stackSpace(.{ .size = 8, .alignment = 8 }),
+        };
         const key_ref, dispatch.?.payload = try dispatch.?.replace(s, operand);
         initial = .typed(tag.tag, key_ref);
     } else {
-        if (by_ref) return error.UnsupportedBody;
         if (wide) |ty| {
             initial = .typed(usize_type, try WideDispatch.address(s, ty, operand));
         } else initial, sw = try s.typedSwitch(i, depth, .dispatch, operand);
