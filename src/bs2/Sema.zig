@@ -60624,10 +60624,9 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const dest = s.locals.get(field.base).?;
             const indirect = dest == .record and dest.record.ptr != field.ptr;
             // Clearing a context cannot attach a new borrow to the caller's storage.
-            if (dest == .incomplete_pointer) {
-                if (store.rhs != .null_value) return error.UnsupportedBody;
-            } else if (!indirect and dest.record.borrow != .none) return error.UnsupportedBody;
             const optional = field.ty == .optional_context;
+            if (!(optional and store.rhs == .null_value) and !indirect and
+                (dest == .incomplete_pointer or dest.record.borrow != .none)) return error.UnsupportedBody;
             const context = try s.storeContext(field.ptr, field.offset, if (optional) field.ty.optional_context else field.ty.context, optional, store.rhs, 0) orelse return;
             if (indirect) {
                 // The outer record cannot track a borrow stored in its pointee.

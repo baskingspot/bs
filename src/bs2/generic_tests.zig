@@ -2930,16 +2930,22 @@ test "factory method returns its captured array through an early return" {
         \\        result: T,
         \\        fn get(f: *@This()) T {
         \\            const p = f.pending orelse return f.result;
-        \\            _ = p;
+        \\            const value: *u8 = @ptrCast(p);
+        \\            f.result[31] = value.*;
+        \\            f.pending = null;
         \\            return f.result;
         \\        }
         \\    };
         \\}
         \\export fn start() u8 {
         \\    var f: Slot([32]u8) = .{ .pending = null, .result = @splat(5) };
-        \\    f.result[31] = 37;
+        \\    f.result[31] = 11;
         \\    const a = f.get();
-        \\    return a[0] + a[31];
+        \\    var n: u8 = 37;
+        \\    f.pending = &n;
+        \\    const b = f.get();
+        \\    if (a[31] != 11 or b[0] != 5 or f.pending != null) return 1;
+        \\    return a[0] + b[31];
         \\}
     , "start", 42);
 }
