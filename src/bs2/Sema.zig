@@ -13824,7 +13824,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
+        .wide, .extended, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .record_many, .sentinel_slice, .void_value, .callback, .bare_error, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -25261,7 +25261,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (s.variables.contains(ptr)) return s.loadVariable(ptr);
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (try s.packedTarget(ptr, 0)) |target| return target.load(s);
-            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector or proj.field.ty == .wide) {
+            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector or proj.field.ty == .wide or proj.field.ty == .extended) {
                 return s.recordField(proj.record, proj.field, proj.base, ptr);
             };
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
@@ -39173,6 +39173,11 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             if (operand == .undef) return s.poisonElement(dst, .{ .vector = v });
             try s.assignVector(try s.vectorSlots(dst, v), operand, depth);
         },
+        .extended => |target| {
+            const dst = try s.fieldPtr(ptr, offset);
+            if (operand == .undef) return s.poisonElement(dst, .{ .extended = target });
+            try s.storeExtended(dst, target, try s.infer(operand, depth + 1, null));
+        },
         .wide => |int| {
             if (operand == .undef) return s.poison(try s.fieldPtr(ptr, offset), try s.coerce(.{ .literal = Program.Record.wide_layout.size }, usize_type));
             const value = try s.wideValue(operand, depth + 1, int);
@@ -40473,7 +40478,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (init_field.result_location != .none) s.contextual_enum = .{ .target = init_field.result_location, .ty = ty };
                 try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
             },
-            .scalar, .wide, .optional, .optional_many, .bare_error, .optional_error, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| try s.initVectorAt(ptr, offset + field.offset, v, init_field.operand, stores, depth),
             .array => |a| if (init_field.operand != .undef) {
                 if (a.elem == .address) return error.UnsupportedBody;
@@ -46375,7 +46380,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .void_value or field.ty == .type_fields or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
-        if (field.ty == .wide or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
+        if (field.ty == .wide or field.ty == .extended or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
         }
@@ -62889,6 +62894,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     else => null,
                 } else if (try s.recordProjection(ptr)) |proj| switch (proj.field.ty) {
                     .wide => |ty| ty,
+                    .extended => |ty| return .{ .type_value = .{ .ref = ty } },
                     else => null,
                 } else null;
                 if (wide) |ty| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
@@ -76948,6 +76954,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             if (opt.optional.status) |status| break :blk .{ .indirect_optional_enum = .{ .payload = .{ .ty = e, .ref = opt.optional.ref }, .status = status } };
             break :blk .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
         },
+        .extended => |target| s.loadExtended(try s.fieldPtr(record.ptr, f.offset), target),
         .wide => |int| blk: {
             // Borrowed storage need not contain the register pair's sign or zero extension.
             const pair = (try s.loadWide(try s.fieldPtr(record.ptr, f.offset), int)).wide;

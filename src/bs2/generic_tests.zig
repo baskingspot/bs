@@ -134,6 +134,43 @@ test "factory method returns a sibling factory call alias" {
     , "start", 317);
 }
 
+test "extended float field supplies the bit cast destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: f80, y: f128 };
+        \\fn read(a: u80, b: u128) u8 {
+        \\    var p: R = undefined;
+        \\    p.x = @bitCast(a);
+        \\    p.y = @bitCast(b);
+        \\    return if (p.x == -1.5 and p.y == 3.25) 42 else 1;
+        \\}
+        \\export fn start() u8 { return read(0xbfffc000000000000000, 0x4000a000000000000000000000000000); }
+    , "start", 42);
+}
+
+test "extended float fields survive assignment and a record return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return struct { x: T, y: i32 }; }
+        \\fn make(x: anytype) Pair(@TypeOf(x)) {
+        \\    var p: Pair(@TypeOf(x)) = undefined;
+        \\    p.y = -3;
+        \\    p.x = x;
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    inline for ([_]type{ f80, f128 }) |T| {
+        \\        var p: Pair(T) = undefined;
+        \\        p = make(@as(T, 1.5));
+        \\        if (p.x != 1.5 or p.y != -3) return 1;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

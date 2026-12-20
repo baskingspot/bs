@@ -1426,6 +1426,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .integer = int } }
         else if (pair) |int|
             .{ .wide = int }
+        else if (direct_auto and f.default_body == null and p.typeValue(f.ty).extendedFloat())
+            .{ .extended = f.ty }
         else if (try p.capturedPointerField(value, f, resolver)) |ptr|
             ptr
         else if (p.alignedSelf(f.ty)) |ptr| blk: {
@@ -1615,7 +1617,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
             .record_pointer, .tuple_enum_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
-            .wide => Record.wide_layout,
+            .wide, .extended => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
             .vector => |v| try v.layout(),
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
@@ -1995,6 +1997,7 @@ pub const Record = struct {
         callback: CallbackField,
         scalar: Scalar,
         wide: Int,
+        extended: Inst.Ref,
         vector: Vector,
         array: FieldArray,
         optional: Payload,
@@ -2166,7 +2169,7 @@ pub const Record = struct {
                 .bare_error, .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
-                .wide, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
+                .wide, .extended, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -5862,6 +5865,7 @@ pub const Factory = struct {
                         const a = arg.type_arg.array;
                         return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
                     }
+                    if (arg.type_arg.extendedFloat()) return .{ .extended = arg.type_arg.ref };
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
                     if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
                         return .{ .single = try arg.type_arg.single_pointer.address() };
