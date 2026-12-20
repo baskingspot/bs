@@ -484,6 +484,30 @@ test "noinline function values reject the inline convention on demand" {
     try checkConvention("noinline fn foo() callconv(.@\"inline\") void {}", 29, "'noinline' function cannot have calling convention 'inline'");
 }
 
+test "calling conventions check the target architecture on demand" {
+    try checkConvention("fn foo() callconv(.avr_signal) void {}", 20, "calling convention 'avr_signal' only available on architectures 'avr'");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(
+        \\export fn entry2() callconv(.{ .arm_aapcs = .{} }) void {}
+        \\export fn entry3() callconv(.avr_signal) void {}
+    ));
+    try testing.expectEqual(30, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("calling convention 'arm_aapcs' only available on architectures 'arm', 'armeb', 'thumb', 'thumbeb'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnosticAt(1).?.location.line);
+    try testing.expectEqualStrings("calling convention 'avr_signal' only available on architectures 'avr'", s.diagnosticAt(1).?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(
+        \\const Fn = fn () callconv(.{ .x86_stdcall = .{} }) void;
+        \\export fn entry() void { const a: Fn = undefined; _ = a; }
+    ));
+    try testing.expectEqual(1, s.diagnostic.?.location.line);
+    try testing.expectEqual(28, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("calling convention 'x86_stdcall' only available on architectures 'x86'", s.diagnostic.?.reason.lowering);
+}
+
 test "a sibling table checks every comptime index against the parameter width" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -198,10 +198,16 @@ test "naked functions reject Zig calls, returns and register constraints" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const leaf = "fn leaf() callconv(.naked) void { asm volatile (\"retq\"); }";
-    inline for (.{ "leaf();", "const ptr = &leaf; ptr();" }) |call| {
-        _ = try s.request("root.zig", null);
-        try testing.expectError(error.UnsupportedCallConv, s.supply(leaf ++ "export fn invoke() void { " ++ call ++ " }"));
-    }
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(leaf ++ "export fn invoke() void { const ptr = &leaf; ptr(); }"));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(leaf ++ "\nexport fn invoke() void { leaf(); }"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("unable to call function with calling convention 'naked'", d.reason.lowering);
+    try testing.expectEqual(27, d.location.column);
+    try testing.expectEqualStrings("function declared here", d.notes[0].message);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(1, d.notes[0].location.column);
     const prefix = "export fn leaf() callconv(.naked) void { ";
     _ = try s.request("root.zig", null);
     try testing.expectError(error.UnsupportedBody, s.supply(prefix ++ "return; }"));

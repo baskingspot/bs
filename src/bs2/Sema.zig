@@ -2346,6 +2346,7 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
     const tree = &decl.file.program.tree;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return err;
+    if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(decl.file, cc);
     const span = switch (site) {
         .declaration => return err,
         .result => tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return err),
@@ -8522,7 +8523,21 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
             }
-            if (try s.typedAggregate(cast.dest_type, cast.operand, &components)) |value| {
+            const aggregate_value = s.typedAggregate(cast.dest_type, cast.operand, &components) catch |err| {
+                // A named function type can fail the aggregate probe before
+                // typeBinding reaches the prototype itself.
+                if (err == error.UnsupportedExpression and s.diagnostic == null) {
+                    const dest = try p.typeOperand(cast.dest_type);
+                    if (p.tag(dest.toIndex() orelse return err) != .decl_val) return err;
+                    const binding = try s.caller.lookup(try p.declName(dest));
+                    if (binding != .file) return err;
+                    const decl = p.decls.values()[binding.file];
+                    const node = expression_site.Scalar.initializer.node(p.tree, decl.src_node) orelse return err;
+                    try s.checkPrototypeArch(s.file, node);
+                }
+                return err;
+            };
+            if (aggregate_value) |value| {
                 // Once the initializer has run, an empty array's only storage
                 // is its sentinel. Let comptime capture &arr and derived views.
                 var bound = value;
@@ -59049,6 +59064,47 @@ fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.S
     return .{ .signature = actual.signature, .result_enum = named.result };
 }
 
+fn checkPrototypeArch(s: *Sema, file: *const Files.File, node: Ast.Node.Index) !void {
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = file.program.tree.fullFnProto(&buf, node) orelse return;
+    if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(file, cc);
+}
+
+// Only diagnose literal conventions whose payload is known to be valid.
+fn checkConventionArch(s: *Sema, file: *const Files.File, cc: Ast.Node.Index) !void {
+    const tree = &file.program.tree;
+    const bare = tree.nodeTag(cc) == .enum_literal;
+    const token = if (bare) tree.nodeMainToken(cc) else blk: {
+        var buf: [2]Ast.Node.Index = undefined;
+        const literal = tree.fullStructInit(&buf, cc) orelse return;
+        if (literal.ast.type_expr != .none or literal.ast.fields.len != 1) return;
+        const payload = literal.ast.fields[0];
+        const options = tree.fullStructInit(&buf, payload) orelse return;
+        if (options.ast.type_expr != .none or options.ast.fields.len != 0) return;
+        break :blk tree.firstToken(payload) - 2;
+    };
+    const CC = std.lang.CallingConvention;
+    const tag = std.meta.stringToEnum(CC.Tag, tree.tokenSlice(token)) orelse return;
+    switch (tag) {
+        .auto, .async, .naked, .@"inline" => return,
+        inline else => |t| {
+            const Payload = @FieldType(CC, @tagName(t));
+            if (bare != (Payload == void)) return;
+            if (Payload != void and Payload != CC.CommonOptions and Payload != CC.X86RegparmOptions) return;
+            const message: ?[]const u8 = comptime blk: {
+                var text: []const u8 = "calling convention '" ++ @tagName(t) ++ "' only available on architectures ";
+                for (std.Target.Cpu.Arch.fromCallingConvention(t), 0..) |arch, i| {
+                    if (arch == .x86_64) break :blk null;
+                    text = text ++ (if (i == 0) "'" else ", '") ++ @tagName(arch) ++ "'";
+                }
+                break :blk text;
+            };
+            s.report(file, tree.nodeToSpan(cc), .{ .lowering = message orelse return });
+            return error.UnsupportedCallConv;
+        },
+    }
+}
+
 // A function value needs a legal convention even when no call ever
 // specializes its parameters or lowers its body.
 fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl, enclosing: ?Program.Enclosing) !void {
@@ -59060,6 +59116,7 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
     const bits = extra.data.bits;
 
     const cc: FunctionType.Convention = if (bits.has_cc_body or bits.has_cc_ref) blk: {
+        try s.checkPrototypeArch(file, decl.src_node);
         const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
         const value = ref.toIndex() orelse return;
         const literal = if (p.tag(value) == .block) p.conventionLiteral(value) catch return else value;
@@ -63649,7 +63706,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     else
         null;
     var sig: Program.Signature = if (function) |f| f.signature else try .init(s.arena, instance.len, undefined, instance);
-    if (sig.naked) return error.UnsupportedCallConv;
+    if (sig.naked) {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        var buf: [1]Ast.Node.Index = undefined;
+        const expr = if (p.tree.fullCall(&buf, node)) |call| call.ast.fn_expr else node;
+        s.report(s.file, p.tree.nodeToSpan(expr), .{ .lowering = "unable to call function with calling convention 'naked'" });
+        try s.addNote(&s.diagnostic.?, decl.file, callee.tree.nodeToSpan(decl.decl.src_node), "function declared here");
+        return error.UnsupportedCallConv;
+    }
     // Inferred sets normally collect names during expansion. A noinline
     // call needs the specialized body before we can interpret its status.
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
@@ -67566,6 +67630,7 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         if (Program.generic.isInline(p.zir, func)) {
             f.convention = .@"inline";
         } else if (bits.has_cc_body or bits.has_cc_ref) {
+            try s.checkPrototypeArch(s.file, p.data(func).pl_node.src_node.toAbsolute(s.baseline));
             const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
             f.convention = try convention(p, try fnOperand(p, ref));
         }
