@@ -8892,6 +8892,44 @@ test "a generic slice parameter computes its record element from earlier argumen
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const slots: [2]Slot(u16) = undefined;" ++ suffix, "start"));
 }
 
+test "computed field slices retain nominal identity and stride across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\ };
+        \\const Key = enum { a, b };
+        \\fn Child(comptime field: Key) type { return @FieldType(R, @tagName(field)); }
+        \\fn items(comptime field: Key, bytes: [*]u8, n: usize) []Child(field) {
+        \\    const F = Child(.a);
+        \\    if (n == 0) return &[_]F{};
+        \\    const p: [*]F = @ptrCast(@alignCast(bytes));
+        \\    return p[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var data: [8]u64 = undefined;
+        \\    const bytes: [*]u8 = @ptrCast(&data);
+        \\    const xs = items(.b, bytes, 2);
+    ;
+    const stride = "return @intFromPtr(&xs[1]) - @intFromPtr(&xs[0]) + items(.b, bytes, 0).len; }";
+    inline for (.{ u8, u32 }) |Word| {
+        const U = union { pair: struct { Word, Word }, second: u8 };
+        const E = enum(Word) { first, second };
+        inline for (.{ E, U }) |T| {
+            const ty = if (T == E) "enum(" ++ @typeName(Word) ++ ") { first, second }" else "union { pair: struct { Word, Word }, second: u8 }";
+            const head = "const Word = " ++ @typeName(Word) ++ "; const A = " ++ ty ++ "; const B = " ++ ty ++ "; const R = struct { a: A, b: ";
+            try tests.checkSource(&s, head ++ "A" ++ body ++ stride, "start", @sizeOf(T));
+            try testing.expectError(error.TypeMismatch, s.compile(head ++ "B" ++ body ++ stride, "start"));
+            if (T == U) try tests.checkSource(&s, head ++ "A" ++ body ++
+                \\    xs[1] = .{ .second = 42 };
+                \\    const copy = xs[1];
+                \\    xs[1] = .{ .second = 3 };
+                \\    return copy.second;
+                \\}
+            , "start", 42);
+        }
+    }
+}
+
 test "a computed void slice result retains its descriptor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

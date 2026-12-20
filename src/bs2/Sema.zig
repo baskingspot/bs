@@ -654,6 +654,7 @@ const UnionType = struct {
     kind: enum { tagged, ordinary, @"extern" },
     tag_only: bool = false,
     qualified_payload: bool = false,
+    tuple_payload: bool = false,
     pointer_payload: bool = false,
     comptime_payload: bool = false,
     tag: ?*const Enum = null,
@@ -691,6 +692,9 @@ const UnionType = struct {
         if (ty.kind == .@"extern" and try ty.qualifiedPayload(s, payload) == null) try checkExternField(&ty.file.program, payload);
         if (payload.toIndex()) |i| switch (ty.file.program.tag(i)) {
             .field_ptr_load => ty.qualified_payload = true,
+            .extended => if (isTupleDecl(&ty.file.program, i)) {
+                ty.tuple_payload = true;
+            },
             .ptr_type => ty.pointer_payload = true,
             else => {},
         };
@@ -9248,6 +9252,7 @@ const LayoutQuery = struct {
                 if (namespace.structIndex(&p.zir, ref) != null or names.isThis(&p.zir, ref)) return q.sema.recordElement(ref);
             }
             const local = if (q.scalar == null and q.file == q.sema.file) q.sema.locals.getPtr(ref) else null;
+            if (local) |binding| if (binding.* == .union_type) return q.sema.unionSliceElement(binding.union_type);
             if (local) |binding| if (binding.* == .enum_type) {
                 _ = try binding.enum_type.runtimeTag();
                 return .{ .enumeration = binding.enum_type };
@@ -17726,7 +17731,12 @@ const NamedParams = struct {
 
     pub fn computedSlice(params: *NamedParams, decl: Program.Decl, slice: @FieldType(Program.generic.Type, "computed_slice"), instance: []const Program.Argument) !Program.Result.Slice {
         const child = try params.computedType(decl, slice.child, instance);
-        const elem: Program.Element = if (child == .type_value and child.type_value == .pointer)
+        const elem: Program.Element = if (child == .enum_type) blk: {
+            _ = try child.enum_type.runtimeTag();
+            break :blk .{ .enumeration = child.enum_type };
+        } else if (child == .union_type)
+            try params.sema.unionSliceElement(child.union_type)
+        else if (child == .type_value and child.type_value == .pointer)
             .{ .slice = try .fromInfo(child.type_value.pointer) }
         else switch (try params.runtimeResult(child)) {
             .plain_void => .{ .scalar = .void_value },
@@ -19925,6 +19935,10 @@ fn unionSlot(s: *Sema, ty: *const UnionType, ptr: ?ir.Ref) !UnionSlot {
 
 fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
     if (ty.reified()) return error.UnsupportedSignature;
+    if (ty.kind == .ordinary) {
+        if (namespace.captures(&ty.file.program.zir, ty.owner).len != 0) return error.UnsupportedSignature;
+        return s.ordinaryUnionElement(ty.file, ty.owner);
+    }
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var field: Program.Record.FieldType = .layout_only;
     const storage = try PointerLayout.taggedStorage(s, ty.file, ty.owner, try fileContainerName(ty.file, ty.owner), &field, 0, &reached);
@@ -19955,7 +19969,7 @@ fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
     const query: LayoutQuery = .{ .sema = s, .file = ty.file };
     var shapes: LayoutQuery.Shapes = .empty;
     const inherited = s.forwardedUnion(ty.file, ty.owner) == ty;
-    const storage = if (ty.reified() or ty.qualified_payload or ty.file != s.file or inherited) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes, null)).storage;
+    const storage = if (ty.reified() or ty.qualified_payload or ty.tuple_payload or ty.file != s.file or inherited) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes, null)).storage;
     if (storage.layout.alignment > 16) return error.UnsupportedUnionLayout;
     return storage;
 }
@@ -30394,6 +30408,16 @@ fn receiverColumns(s: *Sema, record: RecordValue, base: Inst.Ref, len: usize) ?*
 // A column recovers its declared element, unlike a byte relocation. In
 // particular this doesn't make opaque optional payloads byte-copyable.
 fn backedField(s: *Sema, attr: RecordAttributes, elem: Program.Element) !bool {
+    if (elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null)) {
+        const ty = s.nominalIdentity(try attr.fieldType(s)) orelse return false;
+        if (ty.pointer_mutable != null) return false;
+        if (elem == .enumeration) {
+            const key = elem.enumeration.key;
+            return key.capture == null and ty.index == key.index and ty.file == key.file;
+        }
+        const u = elem.union_storage;
+        return ty.index == u.inst and std.mem.eql(u8, ty.file.path, u.ordinary_file.?);
+    }
     if (elem == .slice) {
         const ty = try attr.fieldType(s);
         if (ty != .type_value or ty.type_value != .pointer) return false;
@@ -30423,17 +30447,16 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = target.elem;
     switch (elem) {
-        .scalar, .row, .record, .record_address, .packed_record, .slice => {},
+        .scalar, .row, .record, .record_address, .packed_record, .slice, .enumeration => {},
         .address => |addr| if (!addr.optional) return error.UnsupportedExpression,
-        .union_storage => |u| {
-            const tagged = u.tagged orelse return error.UnsupportedExpression;
+        .union_storage => |u| if (u.tagged) |tagged| {
             const local = switch (source) {
                 .sequence => |seq| if (mode.isSlice() and seq.elem.same(.byte)) seq.local_storage else return error.UnsupportedExpression,
                 .slice_ptr => |ptr| if (!single and mode.isMany() and ptr.elem.same(.byte)) ptr.local_storage else return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             };
             if (tagged.has_slice and (local or s.evaluation.depth != 0)) return error.TypeMismatch;
-        },
+        } else if (u.ordinary_file == null) return error.UnsupportedExpression,
         else => return error.UnsupportedExpression,
     }
     // Even a caller that only reads .len depends on the stride and borrow checks.
@@ -30445,7 +30468,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     if (runtime_many) {
         if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
     }
-    if (elem == .slice and !column) {
+    if (!column and (elem == .slice or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
         if (!runtime_many or source.slice_ptr.local_storage or !source.slice_ptr.elem.same(.byte)) return error.UnsupportedExpression;
     }
     if (elem == .record and elem.record.hasBorrow(.any)) {
@@ -37625,7 +37648,11 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .incomplete, .const_indirect, .packed_record, .row, .record_row, .packed_row, .vector_row => unreachable,
-        .union_storage => |u| s.snapshotVariant(ptr, 0, u.tagged orelse return error.UnsupportedBody, seq.local_storage),
+        .union_storage => |u| if (u.tagged) |tagged| s.snapshotVariant(ptr, 0, tagged, seq.local_storage) else blk: {
+            var slot = try s.sequenceUnionSlot(seq);
+            slot.ptr = ptr;
+            break :blk s.unionCopy(slot);
+        },
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
         .optional_vector => |v| blk: {
@@ -65591,8 +65618,12 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
         if (local == .nominal_type) {
             const ty = local.nominal_type;
-            if (ty.pointer_mutable == null and namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null)
-                break :blk .{ .struct_type = .{ .declared = .{ .file = ty.file, .inst = ty.index } } };
+            if (ty.pointer_mutable == null) switch (ty.file.program.data(ty.index).extended.opcode) {
+                .enum_decl => break :blk .{ .enum_type = try child.fileEnum(ty.file, ty.index, null) },
+                .union_decl => break :blk .{ .union_type = try child.namedUnion(ty.file, ty.index) },
+                .struct_decl => break :blk .{ .struct_type = .{ .declared = .{ .file = ty.file, .inst = ty.index } } },
+                else => {},
+            };
         }
         if (local == .struct_type) switch (local.struct_type) {
             .tuple, .anonymous, .reified => break :blk .{ .struct_type = local.struct_type },
