@@ -1323,8 +1323,13 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
 }
 
 fn dependentField(p: *const Program, field: aggregate.Field) bool {
-    switch (p.tag(field.ty.toIndex() orelse return false)) {
+    const ty = field.ty.toIndex() orelse return false;
+    switch (p.tag(ty)) {
         .block => return true,
+        .optional_type => {
+            const child = p.data(ty).un_node.operand.toIndex() orelse return false;
+            if (p.tag(child) != .array_type) return false;
+        },
         .ptr_type => {
             const body = field.type_body;
             return body.len == 6 and p.tag(body[1]) == .field_ptr_load and p.tag(body[3]) == .array_type and
@@ -1882,10 +1887,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const alignment = p.fieldAlignment(value, body, resolver) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.OutOfRange => return null,
-            else => if (@TypeOf(resolver) != @TypeOf(null) and context == null)
-                try resolver.fieldAlignment(body, container.fields_baseline_src_node)
-            else
-                return null,
+            else => blk: {
+                if (@TypeOf(resolver) == @TypeOf(null)) return null;
+                if (context == null) break :blk try resolver.fieldAlignment(body, container.fields_baseline_src_node);
+                if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
+                break :blk try pointer.byteAlignment(try resolver.namedDimension(body[0].toRef()));
+            },
         };
         field.alignment = alignment;
         slot.alignment = @intCast(alignment.toByteUnits());
@@ -2281,10 +2288,11 @@ pub const Record = struct {
         enum_pointer: @FieldType(TypeValue, "tuple_pointer"),
         descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
-        // Copy and null initialization only. A null offset means the pointer itself encodes null.
+        // A null offset means the pointer itself encodes null.
         optional_storage: struct {
             layout: Layout,
             presence: ?u32,
+            array: ?FixedArray = null,
             has_slice: bool = false,
             view: enum { none, read_only_bytes, opaque_error } = .none,
         },
@@ -2500,6 +2508,7 @@ pub const Record = struct {
                 (access == .any or (access == .writable and ptr.writable)))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
+                if (a.elem == .slice and (access == .any or access == .slice or access == .descriptor or (access == .writable and a.elem.slice.writable))) return true;
                 if (a.elem == .optional_record_address and (access == .any or access == .writable or access == .record_address)) return true;
                 if (a.elem == .address and (access == .any or access == .descriptor or (access == .writable and a.elem.address.passing.isMutableMany()))) return true;
                 if (a.elem == .record_address and (access == .any or access == .writable or access == .record_address)) return true;
@@ -6749,6 +6758,13 @@ pub const Factory = struct {
             return p.autoField(arena, field, f.owner, "", null);
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", resolver);
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val) {
+                const member = try f.signatureMember(p, body[0].toRef()) orelse return error.UnsupportedSignature;
+                const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;
+                const child = try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
+                if (child.hasBorrow(.any)) return error.UnsupportedSignature;
+                return .{ .optional_record = child };
+            }
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
@@ -8081,6 +8097,10 @@ pub const Signature = struct {
     }
 
     fn dimension(instance: []const Argument, p: *const Program, params: []const Inst.Index, ref: Inst.Ref, depth: u32) !u64 {
+        return resolvedDimension(instance, p, params, ref, depth, null);
+    }
+
+    fn resolvedDimension(instance: []const Argument, p: *const Program, params: []const Inst.Index, ref: Inst.Ref, depth: u32, resolver: anytype) !u64 {
         if (depth >= 64) return error.UnsupportedSignature;
         if (ref.toIndex()) |i| switch (p.tag(i)) {
             .param_comptime => {
@@ -8103,13 +8123,13 @@ pub const Signature = struct {
                 if (count.toIndex()) |rhs| if (p.tag(rhs) == .as_shift_operand) {
                     count = p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data.operand;
                 };
-                const shift = try dimension(instance, p, params, count, depth + 1);
+                const shift = try resolvedDimension(instance, p, params, count, depth + 1, resolver);
                 return std.math.shlExact(u64, lhs, std.math.cast(u6, shift) orelse return error.Overflow);
             },
             .div, .div_exact, .add, .mul => {
                 const bin = p.storeOperands(i);
-                const lhs = try dimension(instance, p, params, bin.lhs, depth + 1);
-                const rhs = try dimension(instance, p, params, bin.rhs, depth + 1);
+                const lhs = try resolvedDimension(instance, p, params, bin.lhs, depth + 1, resolver);
+                const rhs = try resolvedDimension(instance, p, params, bin.rhs, depth + 1, resolver);
                 if (p.tag(i) == .add) return std.math.add(u64, lhs, rhs);
                 if (p.tag(i) == .mul) return std.math.mul(u64, lhs, rhs);
                 if (rhs == 0 or (p.tag(i) == .div_exact and lhs % rhs != 0)) return error.UnsupportedSignature;
@@ -8117,6 +8137,14 @@ pub const Signature = struct {
             },
             .field_ptr_load => {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                if (@TypeOf(resolver) != @TypeOf(null)) if (field.lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
+                    const param = p.data(ptr).un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
+                    const arg = instance[std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature];
+                    switch (arg) {
+                        .factory_type, .record_type, .inline_struct => return resolver.memberDimension(arg, p.zir.nullTerminatedString(field.field_name_start)),
+                        else => {},
+                    }
+                };
                 if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) {
                     const owner = field.lhs.toIndex() orelse return error.UnsupportedSignature;
                     if (p.tag(owner) == .field_ptr) {
@@ -8214,7 +8242,7 @@ pub const Signature = struct {
         const count = if (array.named_len or captured) blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             break :blk try resolver.namedDimension(array.len);
-        } else try dimension(sig.instance, p, array.params, array.len, 0);
+        } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
@@ -8232,8 +8260,10 @@ pub const Signature = struct {
             sig.aggregate_info[index] = .{ .nested_array = shape };
             return;
         };
-        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
         var child = array.elem;
+        const nested = if (child.toIndex()) |i| p.tag(i) == .array_type or p.tag(i) == .vector_type else false;
+        if (array.mode != .value and !nested)
+            return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
         var leaf: ?u32 = null;
         var rows: ?u32 = null;
         var planes: ?u32 = null;
@@ -8248,8 +8278,8 @@ pub const Signature = struct {
             child = row.elem_type;
         }
         const elem = try arrayElement(sig.instance, p, array.params, child, resolver);
-        if (elem == .vector and rows == null) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = leaf, .vector = elem.vector }, .value);
-        if (elem != .scalar) return error.UnsupportedSignature;
+        if (elem == .vector and rows == null) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = leaf, .vector = elem.vector }, array.mode);
+        if (array.mode != .value or elem != .scalar) return error.UnsupportedSignature;
         const scalar = elem.scalar;
         if (scalar == .optional) return error.UnsupportedSignature;
         sig.arrayParameter(index, .{ .elem = scalar, .len = len }, .value);
@@ -9391,7 +9421,7 @@ pub const Signature = struct {
             const len = if (array.computed) |root| blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.resultDimension(decl, root, sig.instance);
-            } else try dimension(sig.instance, p, array.params, array.len, 0);
+            } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
             if (array.mode == .value) {
                 if (spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = .{ .array = try arrayResult(sig.instance, p, array, len, resolver) };

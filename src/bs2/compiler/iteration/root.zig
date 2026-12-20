@@ -620,7 +620,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const tag = z.tag(inst);
         switch (tag) {
             .validate_const => {
-                if (scope == .inline_body and n < statements.len and constBinding(tree, zir, body, pos, statements[n], scope.inline_body)) n += 1;
+                if (scope != .step and n < statements.len) {
+                    const baseline = if (scope == .inline_body) scope.inline_body else scope.runtime_body;
+                    if (constBinding(tree, zir, body, pos, statements[n], baseline)) n += 1;
+                }
                 continue;
             },
             .loop => {

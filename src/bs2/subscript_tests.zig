@@ -8543,6 +8543,51 @@ test "inline tuple pointer captures project each field in declaration order" {
     , "main", 729012);
 }
 
+test "inline for passes frozen narrow integers to comptime parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn magnitude(comptime n: i12) u8 { return @intCast(-n); }
+        \\export fn start() u8 {
+        \\    const data = comptime blk: {
+        \\        var out: [4]i12 = undefined;
+        \\        for (0..4) |j| {
+        \\            const n = j + 5;
+        \\            out[j] = -@as(i12, @intCast(n));
+        \\        }
+        \\        break :blk out;
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    inline for (data) |n| { sum += magnitude(n); }
+        \\    return sum;
+        \\}
+    , "start", 26);
+}
+
+test "an inline loop can allocate aligned scratch space inside a runtime loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn loop(n: usize) u8 {
+        \\    var count = n;
+        \\    var total: u8 = 0;
+        \\    while (count > 0) {
+        \\        inline for ([_]usize{ 2, 1 }) |batch| {
+        \\            if (count >= batch) {
+        \\                var b: [batch]u8 align(16) = undefined;
+        \\                b[0] = batch;
+        \\                total += b[0];
+        \\                count -= batch;
+        \\                break;
+        \\            }
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return loop(5); }
+    , "start", 5);
+}
+
 test "an inline for initializer can continue the surrounding runtime loop" {
     var s = Session.init(gpa);
     defer s.deinit();

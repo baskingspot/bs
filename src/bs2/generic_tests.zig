@@ -20842,3 +20842,103 @@ test "static method reads a re-exported factory type and optional slice defaults
         },
     }, "start", 42);
 }
+
+test "factory Self result lays out an optional array and a projected optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const line = 8 * 2;
+        \\const width: usize = 7;
+        \\fn Container(comptime V: type, comptime op: fn (u8) u8) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Child = V.Item;
+        \\        a: [width]u8,
+        \\        backup: ?[width]u8,
+        \\        child: ?Child,
+        \\        values: [3 * width]u8 align(line),
+        \\        n: u8,
+        \\        fn add(self: *Self) void {
+        \\            self.child = Child.init();
+        \\            self.backup = self.a;
+        \\            self.a[2] = 0;
+        \\        }
+        \\        pub fn init(n: u8) Self {
+        \\            return .{ .a = @splat(7), .backup = null, .child = null, .values = undefined, .n = op(n) };
+        \\        }
+        \\    };
+        \\}
+        \\fn Config(comptime T: type) type { return struct { const Item = T; }; }
+        \\fn Node(comptime k: usize) type { return struct {
+        \\    x: [k]u32,
+        \\    const Self = @This();
+        \\    fn init() Self { return .{ .x = undefined }; }
+        \\}; }
+        \\const api = @This();
+        \\const Spec = Config(N);
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\const C = Container(Spec, inc);
+        \\export fn start() u8 {
+        \\    var c = C.init(41);
+        \\    if (c.child != null) return 1;
+        \\    if (c.backup != null) return 2;
+        \\    if (c.n != 42) return 3;
+        \\    c.add();
+        \\    if (c.child == null) return 4;
+        \\    if (c.backup == null or c.backup.?[2] != 7) return 5;
+        \\    return @sizeOf(@TypeOf(c));
+        \\}
+        \\const N = api.Node(
+    ;
+    try tests.checkSource(&s, source ++ "3);", "start", 64);
+    try tests.checkSource(&s, source ++ "9);", "start", 80);
+}
+
+test "a type parameter supplies both the array extent and a captured anonymous constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Shape(comptime w: usize, comptime h: usize) type {
+        \\    return struct { const width = w; const pos = .{ .x = w, .y = h }; };
+        \\}
+        \\fn fill(comptime T: type, comptime N: usize, out: *[N * T.width]u8) void {
+        \\    const point = T.pos;
+        \\    out[out.len - 1] = 10 * point.x + point.y;
+        \\}
+        \\const A = Shape(4, 2);
+        \\export fn start() u8 {
+        \\    var b: [12]u8 = undefined;
+        \\    fill(A, 3, &b);
+        \\    return b[11];
+        \\}
+    , "start", 42);
+}
+
+test "generic vector matrix pointers retain both dimensions and access mode" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn put(comptime N: usize, out: *[3][2]@Vector(N, u64)) void { out[2][1] = @splat(42); }
+        \\fn get(comptime N: usize, in: *const [3][2]@Vector(N, u64)) u8 { return @intCast(in[2][1][1]); }
+        \\export fn start() u8 {
+        \\    var b: [3][2]@Vector(2, u64) = undefined;
+        \\    put(2, &b);
+        \\    return get(2, &b);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer to a record can index a fixed array of read-only slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct {
+        \\    slices: [2][]const u8,
+        \\    fn at(self: *const View, i: usize, j: usize) u8 { return self.slices[i][j]; }
+        \\};
+        \\export fn start() u8 {
+        \\    const v: View = .{ .slices = .{ "a", "bc" } };
+        \\    return v.at(1, 1);
+        \\}
+    , "start", 'c');
+}

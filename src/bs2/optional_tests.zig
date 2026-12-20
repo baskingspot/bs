@@ -7093,9 +7093,11 @@ test "optional comptime integers preserve absence, sign and precision across cal
 test "replay observes imported optional comptime results without emitting a callee" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\fn get() ?comptime_int { return @import("lib.zig").value(u8); }
+        \\const fallback = get() orelse 23;
         \\export fn start() u8 {
         \\    const explicit = comptime get();
-        \\    return (explicit orelse 19) + (get() orelse 23);
+        \\    if (fallback != (get() orelse 23)) return 1;
+        \\    return (explicit orelse 19) + fallback;
         \\}
     };
     var heap = tests.simulationHeap();
