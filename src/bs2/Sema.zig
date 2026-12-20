@@ -4638,6 +4638,11 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 if (try p.isThisAlias(index)) return .{ .factory = parent };
                 defer s.caller.enclosing = enclosing;
                 s.caller.enclosing = parent.*;
+                // A direct alias closes over a slot in the parent's specialization.
+                if (capture == .decl_ref) if (try Program.Factory.memberInitializer(p, index)) |init_inst| {
+                    if (Program.generic.captureSlot(p.zir, init_inst) != null)
+                        return s.capturedScalar(parent.owner, init_inst);
+                };
                 if (try s.selectedCaptureDecl(decl)) |ref| {
                     if (namespace.structIndex(&p.zir, ref)) |child| return .{ .factory = try s.armScope(parent, decl, child) };
                     if (capture == .decl_val) return try s.findLocal(ref) orelse error.UnsupportedCapture;

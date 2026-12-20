@@ -5,6 +5,30 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested method sizes an array through a captured type alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Format = T;
+        \\        pub const Child = struct {
+        \\            pub fn size() u8 {
+        \\                const bytes: [Format.width]u8 = @splat(1);
+        \\                return bytes.len;
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const Small = struct { pub const width = 3; };
+        \\const Large = struct { pub const width = 12; };
+        \\const A = Box(Small);
+        \\const B = Box(Large);
+        \\export fn start() u8 { return A.Child.size() * 10 + B.Child.size(); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "nested method sizes an array through the outer factory's self alias" {
     var s = Session.init(gpa);
     defer s.deinit();
