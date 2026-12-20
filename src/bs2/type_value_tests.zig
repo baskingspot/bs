@@ -4605,6 +4605,24 @@ test "pointer metadata method returns null for a pointer to a sentinel array" {
     try tests.checkFiles(&session, &files, "start", 1);
 }
 
+test "pointer metadata method returns null for a reflected slice of unions" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = reflectionFiles(
+        \\const U = union(enum) { number: usize, children: []const U };
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(U).@"union".field_types, 0..) |T, i| {
+        \\        if (i == 1) {
+        \\            const ptr = @typeInfo(T).pointer;
+        \\            if (ptr.sentinel()) |_| return 1;
+        \\        }
+        \\    }
+        \\    return 42;
+        \\}
+    );
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
 test "pointer metadata methods follow edits to the selected return" {
     var session = Session.init(gpa);
     defer session.deinit();

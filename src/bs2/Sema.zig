@@ -78165,7 +78165,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     .function_pointer_type => .{ .kind = .Pointer, .child = null, .sentinel = null },
                     .pointer_info => |ptr| .{
                         .kind = .Pointer,
-                        .child = if (ptr.child == .array and ptr.sentinel == null) null else try ptr.child.scalar(),
+                        .child = ptr.child.scalar() catch |err| if (ptr.sentinel == null) null else return err,
                         .sentinel = ptr.sentinel,
                     },
                     .array_info => |a| .{ .kind = .Array, .child = a.ty.elem, .sentinel = a.sentinel },
@@ -84056,14 +84056,26 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
     return s.coerceSequence(arg, value.sequence, target);
 }
 
+// A factory's returned slice can outlive its capture scope. Only an
+// uncaptured element is fully identified by the declaration alone.
+fn matchUnionElement(s: *Sema, identity: ?*const Inst.Data, complete: Program.Element) !Program.Element {
+    if (complete.union_storage.tagged) |tagged| {
+        if (!tagged.captured and !tagged.bare and tagged.factory == null) {
+            const file = s.files.by_path.get(tagged.file).?;
+            if (identity == &file.program.zir.instructions.items(.data)[@backingInt(tagged.inst)]) return complete;
+        }
+    }
+    return try s.capturedUnionElement(identity) orelse error.TypeMismatch;
+}
+
 // Use the complete side for alignment and borrow checks only after
 // matching the slice field's declaration.
 fn matchElements(s: *Sema, source: *Program.Element, target: Program.Element) !Program.Element {
     // Array storage carries a layout; a slice signature carries just the integer.
     if (source.* == .wide_integer and target == .scalar and target.scalar == .integer and
         source.wide_integer.ty == target.scalar.integer and target.scalar.integer.isWordPair()) source.* = target;
-    if (source.* == .union_storage and target == .incomplete) return try s.capturedUnionElement(target.incomplete) orelse error.TypeMismatch;
-    if (source.* == .incomplete and target == .union_storage) source.* = try s.capturedUnionElement(source.incomplete) orelse return error.TypeMismatch;
+    if (source.* == .union_storage and target == .incomplete) return s.matchUnionElement(target.incomplete, source.*);
+    if (source.* == .incomplete and target == .union_storage) source.* = try s.matchUnionElement(source.incomplete, target);
     if (source.* == .incomplete and target == .record) {
         if (!s.identifiesRecord(source.incomplete orelse return error.TypeMismatch, target.record)) return error.TypeMismatch;
         source.* = target;

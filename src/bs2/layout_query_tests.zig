@@ -833,11 +833,16 @@ test "layout query reflects recursive union slice children and mutability" {
 test "layout query passes reflected recursive union slice as fallible result type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\const U = union(enum) { n: i64, children: []const U };
+        \\fn List(comptime Item: type) type {
+        \\    return struct {
+        \\        fn empty() error{Bad}![]Item { return &[_]Item{}; }
+        \\    };
+        \\}
         \\fn read(comptime T: type, fail: bool) error{Bad}!T {
         \\    if (fail) return error.Bad;
-        \\    return &[_]U{};
+        \\    return try List(@typeInfo(T).pointer.child).empty();
         \\}
         \\fn run(fail: bool) usize {
         \\    inline for (@typeInfo(U).@"union".field_types, 0..) |T, i| {
@@ -852,7 +857,11 @@ test "layout query passes reflected recursive union slice as fallible result typ
         \\    if (run(false) != 0) return 2;
         \\    return run(true);
         \\}
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const before, const after = comptime std.mem.cut(u8, source, "@typeInfo(T).pointer.child").?;
+    const other = "const Other = union(enum) { n: i64, children: []const Other };\n";
+    try testing.expectError(error.TypeMismatch, s.begin(other ++ before ++ "Other" ++ after, "start"));
 }
 
 test "recursive union runtime specializations follow the reflected slice child" {
