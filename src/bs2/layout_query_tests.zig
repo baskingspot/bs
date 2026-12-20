@@ -2472,6 +2472,31 @@ test "field defaults query the layout of each factory instance" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "partial nested record defaults preserve explicit fields and fill siblings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Lock = struct { state: u8, const init: Lock = .{ .state = 3 }; };
+        \\const Gate = struct { lock: Lock = .init, permits: u8 = 9, bias: u8
+    ;
+    const body =
+        \\};
+        \\export fn start() u8 {
+        \\    const Context = struct { gate: Gate = .{ .permits = 4 } };
+        \\    const ctx: Context =
+    ;
+    const tail =
+        \\;
+        \\    return ctx.gate.lock.state * 10 + ctx.gate.permits + ctx.gate.bias;
+        \\}
+    ;
+    const explicit = ".{ .gate = .{ .permits = 6, .bias = 7 } }";
+    try tests.checkSource(&s, head ++ " = 2" ++ body ++ ".{}" ++ tail, "start", 36);
+    try tests.checkSource(&s, head ++ " = 5" ++ body ++ ".{}" ++ tail, "start", 39);
+    try tests.checkSource(&s, head ++ " = 5" ++ body ++ explicit ++ tail, "start", 43);
+    try testing.expectError(error.MissingMember, s.begin(head ++ body ++ explicit ++ tail, "start"));
+}
+
 test "nested defaults replay sibling constants and check overridden layout expressions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

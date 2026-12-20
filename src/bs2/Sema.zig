@@ -15122,7 +15122,7 @@ fn zonRecord(s: *Sema, doc: ZonImport, node: Zoir.Node, ptr: ir.Ref, offset: u32
             else => return error.UnsupportedZonValue,
         }
     }
-    if (try s.recordDefaults(ptr, offset, record, fields, layout, 0)) return error.UnsupportedZonValue;
+    if (try s.recordDefaults(ptr, offset, record, fields, layout, 0, false)) return error.UnsupportedZonValue;
 }
 
 fn observeZonScalar(s: *Sema, target: names.Path, order: u32, ty: ?Program.Scalar, site: ?ZonSite) !Observation {
@@ -44502,7 +44502,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
         }
     }
-    return try s.recordDefaults(ptr, offset, record, fields, layout, depth) or borrows_local;
+    return try s.recordDefaults(ptr, offset, record, fields, layout, depth, false) or borrows_local;
 }
 
 // A method on a local receiver may return caller-owned storage. Recheck
@@ -44787,16 +44787,20 @@ fn namedSliceVariantDefault(s: *Sema, record: *const Program.Record, field: Prog
     return .{ .index = index, .bytes = owner.data(str).str.get(owner.zir) };
 }
 
-fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32) !bool {
+fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32, parent_overridden: bool) !bool {
     var borrows_local = false;
     var initialized = fields.len;
     for (record.fields, 0..) |field, index| {
         const reified_default = if (record.reified) |r| r.fields[index].default else null;
         const record_default = if (record.reified) |r| r.fields[index].record_default else null;
         if (field.default_body == null and reified_default == null and record_default == null) continue;
-        const overridden = for (fields) |explicit| {
+        const supplied = for (fields) |explicit| {
             if (std.mem.eql(u8, field.name, explicit.name)) break true;
         } else false;
+        // An overridden literal still needs every required field, but none
+        // of its defaults may overwrite the explicit parent value.
+        if (parent_overridden and !supplied) initialized += 1;
+        const overridden = parent_overridden or supplied;
         if (record_default) |bytes| {
             if (overridden) continue;
             const src = try s.frozenArrayAddress(.{ .record = field.ty.record }, bytes);
@@ -45148,10 +45152,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (p != &s.file.program) try s.visit(&.{});
             const child = field.ty.record;
             const nested = if (child.kind == .tuple) try s.tupleFields(p, child, initializer, null) else (try s.readStruct(p, initializer)).fields;
-            if (nested.len != child.fields.len) return error.MissingMember;
             for (nested, 0..) |entry, n| {
                 const member = try child.initField(nested, n);
-                if (member.ty != .scalar or member.ty.scalar != .integer or member.default_body != null) return error.UnsupportedBody;
+                if (member.ty != .scalar or member.ty.scalar != .integer or member.fixed) return error.UnsupportedBody;
                 if (entry.operand == .undef) {
                     if (!overridden) try s.storeScalar(ptr, offset + field.offset + member.offset, member.ty.scalar, .undef, depth);
                     continue;
@@ -45162,7 +45165,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 const bits = try s.add(value);
                 _ = try s.add(.{ .width = value.width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset + member.offset, .value = bits } } });
             }
-            if (!overridden) initialized += 1;
+            const borrowed = try s.recordDefaults(ptr, offset + field.offset, child, nested, try s.observeRecord(child), depth + 1, overridden);
+            if (overridden) continue;
+            borrows_local = borrows_local or borrowed;
+            initialized += 1;
             continue;
         }
         if (field.ty == .many and field.default_body != null and
