@@ -1512,6 +1512,27 @@ test "switch expressions on caught tagged results load each active payload befor
     try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "unreachable;" ++ tail, "answer"));
 }
 
+test "an inline switch joins a returning fallback before reading the record result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = struct { a: u8, b: u8 };
+        \\inline fn pick(n: u8) error{Bad}!u8 {
+        \\    const p: Pair = switch (n) {
+        \\        1 => .{ .a = 7, .b = 3 },
+        \\        2 => .{ .a = 4, .b = 9 },
+    ;
+    const tail =
+        \\    };
+        \\    return p.a + p.b;
+        \\}
+        \\fn run(n: u8) u8 { return pick(n) catch 19; }
+        \\export fn start() u8 { return run(1) + 2 * run(2) + 3 * run(3); }
+    ;
+    try tests.checkSource(&s, head ++ "else => .{ .a = 1, .b = 2 }," ++ tail, "start", 45);
+    try tests.checkSource(&s, head ++ "else => return error.Bad," ++ tail, "start", 93);
+}
+
 test "nested switch assignment excludes early returns from the join in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

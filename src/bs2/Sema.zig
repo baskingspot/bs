@@ -88390,7 +88390,9 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     // A return from an expanded call must skip its tail, not the caller's.
     // Define the placeholders before branching so every prong can use them.
     const word = dispatch.value != null and dispatch.value.? == .word;
-    var exits = if (dispatch.label == null and (word or !dispatch.hasDestination())) try ArmExits.init(s, result) else null;
+    // A shared result pointer needs no placeholder, but an inline return
+    // still has to join the live prongs before the result can be read.
+    var exits = if (dispatch.label == null and (word or dispatch.destination != null or !dispatch.hasDestination())) try ArmExits.init(s, result) else null;
     if (word and exits != null) {
         const slot = s.variables.getPtr(block.toRef()).?;
         slot.ref = try s.add(undefinedWord(slot.ty));
