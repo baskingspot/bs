@@ -3768,6 +3768,7 @@ test "a computed mutable slice checks the identity of a tagged union" {
     const tail = " })[1]; return ptr.n; }";
     try tests.checkSource(&s, head ++ "Value" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "Value }).ptr[1]; return ptr.n; }", "start", 42);
 }
 
 test "a factory method's comptime enum follows the captured struct's field order" {

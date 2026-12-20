@@ -32869,6 +32869,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
             switch (ptr.elem) {
                 .address, .row, .record, .packed_record, .slice, .enumeration => {},
                 .scalar => |ty| if (ty != .integer and (ty != .void_value or ptr.allow_zero)) return error.TypeMismatch,
+                .union_storage => |u| if (use != .borrow or u.tagged == null) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             }
             break :blk try ptr.indexed(s, target.lhs, index);
