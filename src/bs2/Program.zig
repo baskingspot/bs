@@ -4526,7 +4526,7 @@ pub const Option = struct {
 
     pub const Value = union(enum) {
         boolean: bool,
-        integer: struct { ty: Int, number: i128 },
+        integer: struct { ty: Int, number: Int.Literal },
         endian: std.lang.Endian,
         tag: struct { owner: []const u8, member: []const u8 },
         optional_bytes: ?[]const u8,
@@ -6216,7 +6216,7 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     for (expr[0 .. expr.len - 1]) |i| {
         if (i == init) continue;
         switch (caller.tag(i)) {
-            .validate_struct_init_result_ty, .struct_init_field_type, .int, .negate => {},
+            .validate_struct_init_result_ty, .struct_init_field_type, .int, .int_big, .negate => {},
             else => return error.UnsupportedExpression,
         }
     }
@@ -6235,8 +6235,17 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, record: *const Re
     const fields = try arena.alloc(Option, record.fields.len);
     for (literal.fields, 0..) |item, i| {
         const field = try record.initField(literal.fields, i);
-        if (field.ty != .scalar or field.default_body != null) return error.UnsupportedSignature;
-        fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = try caller.scalarOption(field.ty.scalar, item.operand) };
+        if (field.default_body != null) return error.UnsupportedSignature;
+        const value: Option.Value = switch (field.ty) {
+            .scalar => |ty| try caller.scalarOption(ty, item.operand),
+            .wide => |ty| blk: {
+                const n = try caller.integerLiteral(arena, item.operand);
+                if (!n.fits(ty)) return error.OutOfRange;
+                break :blk .{ .integer = .{ .ty = ty, .number = n.small } };
+            },
+            else => return error.UnsupportedSignature,
+        };
+        fields[try record.fieldIndex(item.name)] = .{ .name = field.name, .value = value };
     }
     return .{ .options = .{ .schema = schema, .fields = fields } };
 }
@@ -6333,7 +6342,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             };
             if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int_type or ref != expr[0].toRef())) return null;
             const ty = p.typeValue(ref);
-            if (!ty.is(.void_type)) _ = try ty.scalar();
+            if (!ty.is(.void_type)) _ = try ty.valueScalar();
             arg.* = .{ .type_arg = ty };
         } else {
             if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
@@ -8994,6 +9003,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.parentSelf(i.toRef())) |r| return .{ .record = r };
             const arg = try c.factory.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+            if (!c_abi and arg == .type_arg) if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };
         };
         // Decode a file alias like an inline error union so the payload

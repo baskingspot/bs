@@ -105,6 +105,26 @@ test "factory width selection preserves nonbuiltin integer types" {
     , "start", 21);
 }
 
+test "factory options retain both words of a captured integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Params(comptime T: type) type { return struct { n: T }; }
+        \\fn Make(comptime T: type, comptime cfg: Params(T)) type {
+        \\    return struct {
+        \\        const I = if (@bitSizeOf(T) < 8) u8 else T;
+        \\        fn identity(x: I) I { return x; }
+        \\        pub fn get() T { return identity(cfg.n); }
+        \\    };
+        \\}
+        \\const A = Make(u82, .{ .n = 0x100000000000000000009 });
+        \\export fn start() u8 {
+        \\    const C = A;
+        \\    return @truncate((C.get() >> 80) + C.get());
+        \\}
+    , "start", 10);
+}
+
 test "a nested parameter copy preserves defaulted factory fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

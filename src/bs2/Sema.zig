@@ -17787,8 +17787,7 @@ const NamedParams = struct {
 
     pub fn memberInteger(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!?Int {
         const ty = try params.memberSignatureType(f, ref, .integer) orelse return null;
-        const int = try ty.integer();
-        return int;
+        return ty.wordPair() orelse try ty.integer();
     }
 
     pub fn memberSignatureType(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref, comptime role: enum { integer, result, array }) anyerror!?Program.TypeValue {
@@ -73198,7 +73197,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             if (!std.mem.eql(u8, name, item.name)) continue;
             return switch (item.value) {
                 .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
-                .integer => |v| .{ .integer = .typed(v.ty, try s.add(try s.constant(v.number, v.ty))) },
+                .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
                 .endian => |order| blk: {
                     const ty = try s.resolveType(s.file, endian_path, null);
                     if (ty != .enum_type) return error.TypeMismatch;
