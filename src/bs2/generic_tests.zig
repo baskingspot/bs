@@ -16110,6 +16110,60 @@ test "qualified field factories forward the enclosing record argument" {
     }, "start", 4);
 }
 
+test "a factory slice alias keeps the alignment of its slice elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Items = []T;
+        \\        items: Items,
+        \\        fn init() Self { return Self{ .items = &[_]T{} }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const b = Box([]align(16) u8).init();
+        \\    return @intCast(42 + b.items.len);
+        \\}
+    , "start", 42);
+}
+
+test "generic nested slices check child alignment on both store and load" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(bytes: []align(16) u8) u8 { return bytes[0]; }
+        \\fn first(comptime T: type, rows: []const T) u8 { return read(rows[0]); }
+        \\export fn start() u8 {
+        \\    var bytes: [1]u8
+    ;
+    const tail = " u8, &.{&bytes}); }";
+    const valid = head ++ " align(16) = .{42}; return first([]align(16)" ++ tail;
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " align(1) = .{42}; return first([]align(16)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " align(16) = .{42}; return first([]align(8)" ++ tail, "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
+test "read-only nested slice views can weaken but not strengthen child alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn take(comptime T: type, rows: []const T) u8 { return rows[0][0]; }
+        \\fn pass(comptime T: type, rows: []const T) u8 { return take(
+    ;
+    const tail =
+        \\, rows); }
+        \\export fn start() u8 {
+        \\    var a: [1]u8 align(16) = .{42};
+        \\    return pass([]align(8) u8, &.{&a});
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]align(4) u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]align(16) u8" ++ tail, "start"));
+}
+
 test "an anytype argument resolves a borrowed record with a factory field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -2622,6 +2622,7 @@ pub const Element = union(enum) {
     pub const Slice = struct {
         child: union(enum) { integer: Int, nested: Int, record: *const Record },
         writable: bool,
+        alignment: ?std.mem.Alignment = null,
         sentinel: ?u64 = null,
         optional: bool,
 
@@ -2634,8 +2635,12 @@ pub const Element = union(enum) {
         }
 
         pub fn fromInfo(ptr: pointer.Info) !Slice {
-            if (ptr.size != .slice or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
-            return .{ .child = .{ .integer = ptr.child }, .writable = !ptr.attrs.is_const, .sentinel = ptr.sentinel, .optional = false };
+            if (ptr.size != .slice or ptr.attrs.allow_zero) return error.UnsupportedSignature;
+            return .{ .child = .{ .integer = ptr.child }, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment, .sentinel = ptr.sentinel, .optional = false };
+        }
+
+        pub fn sequenceType(s: Slice) Result.Slice {
+            return .{ .elem = s.element(), .passing = .forSlice(!s.writable, s.sentinel != null), .alignment = s.alignment, .sentinel_bits = s.sentinel };
         }
     };
 
@@ -6239,7 +6244,7 @@ pub const Factory = struct {
             .record_type => |ty| .{ .record = ty.record },
             .inferred_pointer => |ptr| blk: {
                 const slice = try Element.Slice.fromInfo(ptr);
-                break :blk .{ .slice = .{ .elem = slice.element(), .writable = slice.writable } };
+                break :blk .{ .slice = .{ .elem = slice.element(), .writable = slice.writable, .alignment = slice.alignment } };
             },
             else => error.UnsupportedSignature,
         };
@@ -7021,6 +7026,7 @@ pub const Signature = struct {
     scalars: []Scalar,
     passing: []pointer.Passing,
     alignments: []?std.mem.Alignment,
+    child_alignments: []?std.mem.Alignment,
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
     va_lists: std.bit_set.Static(max_parameters),
@@ -7120,6 +7126,7 @@ pub const Signature = struct {
             .scalars = try arena.alloc(Scalar, count),
             .passing = try arena.alloc(pointer.Passing, count),
             .alignments = try arena.alloc(?std.mem.Alignment, count),
+            .child_alignments = try arena.alloc(?std.mem.Alignment, count),
             .void_params = .empty,
             .error_params = .empty,
             .va_lists = .empty,
@@ -7157,7 +7164,7 @@ pub const Signature = struct {
 
     pub fn mutableCopy(sig: *const Signature, arena: Allocator) !Signature {
         var copy = sig.*;
-        inline for (.{ "aggregate_info", "scalars", "passing", "alignments", "extended", "vector_lens", "indirect_vectors" }) |name| {
+        inline for (.{ "aggregate_info", "scalars", "passing", "alignments", "child_alignments", "extended", "vector_lens", "indirect_vectors" }) |name| {
             const column = @field(sig, name);
             @field(copy, name) = try arena.dupe(std.meta.Elem(@TypeOf(column)), column);
         }
@@ -8691,6 +8698,7 @@ pub const Signature = struct {
         sig.optional_descriptors.setValue(index, child.optional);
         sig.slice_tables.setValue(index, child.child == .nested);
         sig.writable_children.setValue(index, child.writable);
+        sig.child_alignments[index] = child.alignment;
         sig.aggregate_info[index] = .{ .record = if (child.child == .record) child.child.record else null };
         switch (child.child) {
             .integer, .nested => |int| sig.scalars[index] = .{ .integer = int },
@@ -8812,6 +8820,7 @@ pub const Signature = struct {
                 else
                     .{ .integer = sig.scalars[index].integer },
                 .writable = sig.writable_children.isSet(index),
+                .alignment = sig.child_alignments[index],
                 .optional = sig.optional_descriptors.isSet(index),
                 .sentinel = if (sig.sentinel_slices.isSet(index)) sig.aggregate_info[index].sentinel else null,
             } },

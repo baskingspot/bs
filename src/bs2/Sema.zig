@@ -33786,7 +33786,7 @@ const SliceAddress = struct {
                     if (s.locals.get(a.base)) |local| if (local == .descriptor) {
                         const slice = local.descriptor.child;
                         if (slice.child != .integer) return error.UnsupportedSignature;
-                        break :blk .{ .pointer = try .fromPassing(slice.child.integer, .forMany(!slice.writable, slice.sentinel != null), null) };
+                        break :blk .{ .pointer = try .fromPassing(slice.child.integer, .forMany(!slice.writable, slice.sentinel != null), slice.alignment) };
                     };
                     break :blk .{ .pointer = try (try a.load(s)).slice_ptr.info() };
                 },
@@ -41653,11 +41653,7 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
         try s.poisonElement(try s.fieldPtr(slot.ptr, offset), .{ .slice = child });
         return false;
     }
-    const slice: Program.Result.Slice = .{
-        .elem = child.element(),
-        .passing = .forSlice(!child.writable, child.sentinel != null),
-        .sentinel_bits = child.sentinel,
-    };
+    const slice = child.sequenceType();
     const seq = if (child.optional) try s.optionalSliceValue(slice, operand, depth + 1) else try s.sequenceAs(operand, slice, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
@@ -44252,6 +44248,7 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
     const seq: Sequence = .{
         .elem = child.element(),
         .array = false,
+        .alignment = child.alignment,
         .sentinel = child.sentinel,
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
         .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 8, .numeric_field = true } } }),
@@ -68803,12 +68800,7 @@ fn tupleSlice(s: *Sema, arg: Inst.Ref, fields: []const Local, elem: Program.Elem
             continue;
         }
         if (field != .sequence or field.sequence.array) return error.TypeMismatch;
-        const child = elem.slice;
-        const seq = try s.coerceSequence(arg, field.sequence, .{
-            .elem = child.element(),
-            .passing = .forSlice(!child.writable, child.sentinel != null),
-            .sentinel_bits = child.sentinel,
-        });
+        const seq = try s.coerceSequence(arg, field.sequence, elem.slice.sequenceType());
         try s.storePair(array.ptr, offset, seq.ptr, seq.len);
     }
     return arrayAddress(array);
@@ -71723,7 +71715,7 @@ const CallArguments = struct {
                 .slice => |child| {
                     if (child.optional) if (s.sliceAliasAddress(arg)) |addr| {
                         const cursor = s.cursorAt(addr.base) orelse return error.TypeMismatch;
-                        if (addr.part != .whole or (writable and !addr.writable) or !cursor.optional or !cursor.elem.same(child.element()) or cursor.field_alignment != null or
+                        if (addr.part != .whole or (writable and !addr.writable) or !cursor.optional or !cursor.elem.same(child.element()) or cursor.field_alignment != child.alignment or
                             cursor.passing != pointer.Passing.forSlice(!child.writable, child.sentinel != null) or cursor.sequenceType().sentinel() != child.sentinel) return error.TypeMismatch;
                         a.inputs[slot] = cursor.slot;
                         a.local.data = a.local.data or cursor.local_storage;
@@ -71740,7 +71732,7 @@ const CallArguments = struct {
                         if (s.cursorAt(addr.base)) |cursor| {
                             const slice = cursor.sequenceType();
                             if (cursor.optional != child.optional or !slice.elem.same(child.element()) or slice.passing != pointer.Passing.forSlice(!child.writable, child.sentinel != null) or
-                                slice.sentinel() != child.sentinel or slice.alignment != null) return error.TypeMismatch;
+                                slice.sentinel() != child.sentinel or slice.alignment != child.alignment) return error.TypeMismatch;
                             a.inputs[slot] = cursor.slot;
                         } else {
                             // All aliases of an immutable slice share one descriptor for the call.
@@ -78269,11 +78261,12 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if (src == .record and elem == .record and (!writable or mutable) and src.record.sameType(elem.record)) return;
     if (src == .enumeration and elem == .enumeration and (!writable or mutable) and src.enumeration.sameType(elem.enumeration)) return;
     if ((src == .union_storage or src == .packed_record) and (!writable or mutable) and src.same(elem)) return;
-    // Only a read-only outer view can add const or drop a child sentinel:
+    // Only a read-only outer view can weaken child alignment, add const or drop a sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
         std.meta.eql(src.slice.child, elem.slice.child) and
-        (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel)) return;
+        (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel))
+        return checkAlignment(elem.slice.element(), src.slice.alignment, elem.slice.alignment);
     if (!writable and src == .address and elem == .address and src.address.optional == elem.address.optional and src.address.child == elem.address.child) {
         const from = src.address.passing;
         const to = elem.address.passing;
@@ -80672,11 +80665,7 @@ fn sliceValueName(s: *Sema, obj: Local) !?[]const u8 {
     const slice: Program.Result.Slice = switch (obj) {
         .sequence => |seq| if (!seq.array and !seq.array_ptr) try seq.sliceType(s) else return null,
         .cursor => |c| if (!c.optional and c.passing.isSlice()) c.sequenceType() else return null,
-        .descriptor => |d| if (!d.child.optional) .{
-            .elem = d.child.element(),
-            .passing = .forSlice(!d.child.writable, d.child.sentinel != null),
-            .sentinel_bits = d.child.sentinel,
-        } else return null,
+        .descriptor => |d| if (!d.child.optional) d.child.sequenceType() else return null,
         else => return null,
     };
     if (slice.elem != .scalar or slice.alignment != null) return null;
