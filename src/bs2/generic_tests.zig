@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflected optional union fields forward through nested generic calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const Row = struct { first: ?Part, second: ?Part };
+        \\fn count(value: anytype) usize {
+        \\    switch (@typeInfo(@TypeOf(value))) {
+        \\        .@"struct" => |info| {
+        \\            var n: usize = 0;
+        \\            inline for (info.field_names) |name| n = n * 10 + count(@field(value, name));
+        \\            return n;
+        \\        },
+        \\        .optional => return if (value) |v| count(v) else 0,
+        \\        else => return switch (value) { .raw => |x| x.len, .encoded => |x| x.len + 1 },
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var row = Row{ .first = null, .second = null };
+        \\    row.first = .{ .encoded = "abc" };
+        \\    return count(row);
+        \\}
+    , "start", 40);
+}
+
 test "nested methods capture constants from the right parent specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

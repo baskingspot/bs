@@ -43,6 +43,61 @@ test "while guard starts with an inlined iterator loop" {
     , "start", 9);
 }
 
+test "typed null retains the optional union argument's identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Part = union(enum) { a: []const u8, b: []const u8 };
+        \\fn check(x: ?Part) u8 { return if (x == null) 42 else 1; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    if (check(.{ .a = "" }) != 1) return 2;
+        \\    return check(@as(?Part, null));
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\const Other = union(enum) { a: []const u8, b: []const u8 };
+        \\export fn start() u8 { return check(@as(?Other, null)); }
+    , "start"));
+}
+
+test "generic optional union peers preserve absence and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Part = union(enum) { a: []const u8, b: []const u8 };
+        \\const Item = struct { part: ?Part };
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    switch (@typeInfo(@TypeOf(b))) {
+        \\        .optional => {
+        \\            if (a) |x| return x.a[0];
+        \\            if (b) |y| return y.b[1];
+        \\            return 3;
+        \\        },
+        \\        else => return 1,
+        \\    }
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\fn read(item: Item) u8 { return pair(@as(?Part, null), item.part); }
+        \\export fn start() u8 {
+        \\    if (read(.{ .part = null }) != 3) return 2;
+        \\    var r: Item = .{ .part = null };
+        \\    r.part = .{ .b = "ab" };
+        \\    return read(r);
+        \\}
+    , "start", 'b');
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\const Other = union(enum) { a: []const u8, b: []const u8 };
+        \\export fn start() u8 { return pair(@as(?Other, null), @as(?Part, null)); }
+    , "start"));
+}
+
 test "mutable orelse break bypasses the payload loop on null" {
     var s = Session.init(gpa);
     defer s.deinit();
