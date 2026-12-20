@@ -179,6 +179,28 @@ test "typed switch destructure selects direct tuple stores" {
     try testing.expectError(error.OutOfRange, s.compile(head ++ " 0x100000000" ++ tail, "start"));
 }
 
+test "undefined record payload selects the union arm before a field write" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Record = struct { bytes: [4]u8, port: u16 };
+        \\const Address = union(enum) { other, ip: Record };
+        \\export fn start() u16 {
+        \\    var a: Address = .{ .ip =
+    ;
+    const suffix =
+        \\    };
+        \\    switch (a) {
+        \\        .other => return 1,
+        \\        .ip => a.ip.port = 1234,
+        \\    }
+        \\    return a.ip.port;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "true" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "undefined" ++ suffix, "start", 1234);
+}
+
 test "switch on a reflected error union payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

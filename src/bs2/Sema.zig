@@ -1156,6 +1156,11 @@ const UnionValue = struct {
         return v.payload.* == .sequence and !v.payload.sequence.array and v.payload.sequence.local_storage;
     }
 
+    fn aggregatePayload(v: UnionValue) bool {
+        return v.ty.arrayPayload(v.ty.fields.values()[v.active]) or v.payload.* == .record or
+            (v.payload.* == .undef and v.payload.undef == .tuple_record);
+    }
+
     fn destination(v: UnionValue, s: *Sema, tagged: *const Program.Record.Tagged, ptr: ir.Ref) !UnionSlot {
         const slot = try s.unionSlot(v.ty, ptr);
         try slot.checkTagged(tagged);
@@ -25401,6 +25406,16 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     }
     const factory = try owner.factoryPayload(s, active);
     const aggregate_member: ?Program.Record.FieldType = if (factory) |record| .{ .record = record } else try owner.aggregatePayload(s, ty);
+    if (operand == .undef) {
+        const record = if (aggregate_member) |member| switch (member) {
+            .record => |r| r,
+            else => null,
+        } else if (namespace.structIndex(zir, ty)) |inst| try s.unionRecord(owner.file, owner.owner, inst) else null;
+        if (record) |r| {
+            payload.* = .{ .undef = .tupleRecord(r) };
+            return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+        }
+    }
     if (aggregate_member) |member| {
         if (member == .bare_error) {
             const code = try s.fieldErrorCode(member.bare_error, try s.infer(operand, depth + 1, null));
@@ -25694,7 +25709,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
         .enum_value => |e| if (e.ty.tag.bits() != 0) {
             _ = try s.add(.{ .width = Program.storageWidth(try e.ty.runtimeTag()), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = e.ref } } });
         },
-        .undef => if (!v.ty.arrayPayload(v.ty.fields.values()[v.active])) return error.UnsupportedUnionType,
+        .undef => if (!v.aggregatePayload()) return error.UnsupportedUnionType,
         .field_address => |addr| {
             // A local borrow can populate the callee's argument slot, not an arbitrary destination.
             if ((addr.local or addr.borrows_local) and s.values.items[slot.ptr].kind != .alloc) return error.UnsupportedUnionType;
@@ -39351,7 +39366,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             try s.storeUnion(slot, initial);
             value = .{ .union_slot = slot };
             value.union_slot.writable = true;
-        } else if (s.file.program.addresses.contains(ref) or v.ty.arrayPayload(v.ty.fields.values()[v.active]) or v.payload.* == .record) {
+        } else if (s.file.program.addresses.contains(ref) or v.aggregatePayload()) {
             try value.union_value.borrow(s, true);
             // A named union's address can cross a call. Even the first
             // read on a back edge may see another tag or a local pointer.
