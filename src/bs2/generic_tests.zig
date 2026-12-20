@@ -109,6 +109,29 @@ test "anonymous factory result lays out sibling types with a computed field size
     try tests.checkSource(&s, source, "probe", 52);
 }
 
+test "anonymous method result captures factory records through a nested builder" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type {
+        \\    return struct {
+        \\        const Left = struct { x: T };
+        \\        const Right = struct { y: u8 };
+        \\        pub const Builder = struct {
+        \\            pub fn make(x: T) struct { a: Left, b: Right } {
+        \\                return .{ .a = .{ .x = x }, .b = .{ .y = 7 } };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\export fn probe() u32 {
+        \\    const small = Pair(u8).Builder.make(35);
+        \\    const large = Pair(u32).Builder.make(1000);
+        \\    return large.a.x + small.a.x + large.b.y;
+        \\}
+    , "probe", 1042);
+}
+
 test "reified field arrays freeze optional defaults before the next iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

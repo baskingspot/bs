@@ -6668,11 +6668,17 @@ pub const Factory = struct {
         }
         if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and field.ty == body[0].toRef()) {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
-                const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
+                // A method's result can capture a declaration through its enclosing type.
+                var scope: *const Factory = f;
+                var item = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+                while (item == .nested) {
+                    scope = scope.parent orelse return error.UnsupportedCapture;
+                    item = namespace.captures(&p.zir, scope.owner)[item.nested].unwrap();
+                }
                 if (item == .decl_val) {
                     const name = p.zir.nullTerminatedString(item.decl_val);
-                    if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
-                    if (f.parent) |parent| {
+                    if (scope.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
+                    if (scope.parent) |parent| {
                         if (try resolver.siblingFieldRecord(parent, name)) |record| return .{ .record = record };
                         return parent.aliasField(name, resolver);
                     }
