@@ -30,6 +30,23 @@ test "a named extern union honors reduced alignment inside an imported record" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "sibling factory array dimensions use each call's captured integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Tree = struct { slots: [3]Level(";
+    const tail =
+        \\), single: Level(3),
+        \\    fn Level(comptime n: usize) type {
+        \\        return struct { x: [1 << n]u16 = @splat(1) };
+        \\    }
+        \\};
+        \\fn width(_: *Tree) usize { return @sizeOf(Tree); }
+        \\export fn start() u8 { var v: Tree = undefined; return @intCast(width(&v)); }
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 40);
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 28);
+}
+
 test "reflection queries: reject non-container operands at the type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
