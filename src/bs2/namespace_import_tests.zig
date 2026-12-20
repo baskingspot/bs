@@ -5,6 +5,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested methods read lexical constants across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Outer = struct { const factor = ";
+    const method = "; const Inner = struct { fn scale(x: u8) u8 { return x *% ";
+    const end =
+        \\; } }; };
+        \\export fn start() u8 { return Outer.Inner.scale(7); }
+    ;
+    const tail = method ++ "factor" ++ end;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 21);
+    const alias = head ++ "@This().base; const base = ";
+    try tests.checkSource(&s, alias ++ "5" ++ tail, "start", 35);
+    try tests.checkSource(&s, alias ++ "6" ++ tail, "start", 42);
+    try testing.expectError(error.Lowering, s.begin("const factor = 9; " ++ head ++ "3" ++ tail, "start"));
+    try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.MissingMember, s.begin(head ++ "3" ++ method ++ "@This().factor" ++ end, "start"));
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 21);
+}
+
 const catalog = "pub const formats = struct { pub const fixed = struct { pub const Row = @import(\"rows.zig\").Small; }; };";
 
 fn rowSource(comptime skip: u8) [:0]const u8 {

@@ -12894,7 +12894,17 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
         const bound: Files.ScalarDecl = switch (binding) {
             .sibling => |index| .{ .file = file, .decl = p.zir.getDeclaration(index), .index = null, .owner = walk.owner() },
             .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
-            .missing => return s.pathFailure(error.MissingMember, file, expr, .empty),
+            .missing => outer: {
+                // Only bare names inherit outer declarations. Their initializers
+                // see the declaring container, not the method's @This().
+                const parent = if (!path.explicit_container and path.fields.len == 0 and walk.container != null)
+                    try namespace.lexicalScope(&p.zir, &p.decls, walk.container.?.owner, path)
+                else
+                    null;
+                const scope = parent orelse return s.pathFailure(error.MissingMember, file, expr, .empty);
+                const index = (try namespace.siblingDecl(&p.zir, scope, path)).?;
+                break :outer .{ .file = file, .decl = p.zir.getDeclaration(index), .index = null, .owner = scope.owner };
+            },
         };
         try s.checkDeclAttributes(file, bound.decl);
         try p.checkDecl(bound.decl);
