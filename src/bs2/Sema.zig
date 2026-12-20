@@ -845,6 +845,18 @@ const UnionType = struct {
     }
 
     // Payload instructions belong to the declaration, initializer instructions to the caller.
+    fn factoryPayload(ty: *const UnionType, s: *Sema, index: usize) !?*const Program.Record {
+        if (ty.factory_layouts.len == 0) return null;
+        const layout = ty.factory_layouts[index] orelse return null;
+        const call = ty.fields.values()[index].toIndex().?;
+        if (ty.file.program.tag(call) != .field_call) return error.UnsupportedUnionType;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const record = try s.forwardedFactoryRecord(ty.file, call, &reached) orelse return error.UnsupportedUnionType;
+        try s.visit(reached.items);
+        if (!std.meta.eql(record.layout, layout)) return error.UnsupportedUnionLayout;
+        return record;
+    }
+
     fn aggregatePayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         if (try ty.qualifiedPayload(s, ref)) |member| return if (member == .tag) error.UnsupportedUnionType else member;
         const p = &ty.file.program;
@@ -20360,19 +20372,12 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .{ .packed_value = .{ .ty = record, .ref = try s.packedInput(record, operand, stores, depth + 1, null) } };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
-    if (owner.factory_layouts.len != 0) if (owner.factory_layouts[active]) |layout| {
-        // A layout proves the stride, not the payload's identity or lifetime.
-        const call = ty.toIndex().?;
-        if (owner.file.program.tag(call) != .field_call) return error.UnsupportedUnionType;
-        var reached: std.ArrayList(Files.Namespace) = .empty;
-        const record = try s.forwardedFactoryRecord(owner.file, call, &reached) orelse return error.UnsupportedUnionType;
-        try s.visit(reached.items);
-        if (!std.meta.eql(record.layout, layout)) return error.UnsupportedUnionLayout;
+    if (try owner.factoryPayload(s, active)) |record| {
         const value = try s.recordOperand(operand, record, depth + 1);
         if (value.borrows_local) return error.UnsupportedUnionType;
         payload.* = .{ .record = value };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
-    };
+    }
     if (try owner.aggregatePayload(s, ty)) |member| {
         if (member == .scalar) {
             payload.* = .typed(member.scalar, try s.scalarValue(member.scalar, operand, depth + 1));
@@ -30189,7 +30194,7 @@ const ElementAddress = union(enum) {
 };
 
 // A store can use an unaligned address. A *T borrow promises natural alignment.
-const ElementUse = enum { store, borrow, init_record };
+const ElementUse = enum { store, borrow, init_record, switch_capture };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
@@ -30305,6 +30310,17 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         else => return error.TypeMismatch,
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
+    if (use == .switch_capture) {
+        const elem = if (seq.elem == .incomplete) try s.sliceUnionElement(seq.elem.incomplete) orelse return error.TypeMismatch else seq.elem;
+        if (elem != .union_storage or underaligned(elem, seq.alignment)) return error.TypeMismatch;
+        const tagged = elem.union_storage.tagged orelse return error.UnsupportedUnionType;
+        if (tagged.captured or tagged.factory != null) return error.UnsupportedUnionType;
+        const file = s.files.by_path.get(tagged.file).?;
+        const ptr = try s.indexPtr(seq.ptr, index, elem.layout().size);
+        var slot = try s.taggedSlot(try s.namedUnion(file, elem.union_storage.inst), .{ .ptr = ptr, .ty = tagged, .borrows_local = seq.local_storage });
+        slot.writable = writableElement(seq, target.lhs);
+        return .{ .union_slot = slot };
+    }
     if (seq.elem == .incomplete and use == .borrow) return .{ .field = try s.incompleteElementAddress(seq, target.lhs, index) };
     if (seq.elem == .incomplete and (use == .store or use == .init_record)) {
         if (!writableElement(seq, target.lhs)) return error.TypeMismatch;
@@ -73834,6 +73850,10 @@ fn bindSwitchElement(s: *Sema, block: Inst.Index) !void {
         var value = local;
         if (by_ref and value == .union_value) try value.union_value.borrow(s, false);
         try s.locals.put(s.arena, ref, value);
+    } else if (by_ref) {
+        const address = try s.checkedElement(element, 0, .switch_capture);
+        if (address != .union_slot) return error.UnsupportedUnionType;
+        try s.locals.put(s.arena, ref, .{ .union_slot = address.union_slot });
     } else if (s.locals.get(referenceBase(p, element.lhs))) |base| {
         if (base == .union_array) try s.locals.put(s.arena, ref, .{ .union_slot = try s.unionElement(base.union_array, element.rhs, 0) });
     }
@@ -74905,10 +74925,13 @@ const UnionDispatch = struct {
                     // The branch proves the member active. Only a loop needs
                     // a separate payload carried across continue edges.
                     const name = d.ty.fields.keys()[index];
-                    value = if (sel.capture == .by_ref)
-                        try d.address(s, try s.unionMemberType(d.ty, name), name, s.switchSource(owner))
-                    else
-                        try d.readActive(s, field, name, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
+                    value = if (sel.capture == .by_ref) blk: {
+                        const member: Program.Record.FieldType = if (try d.ty.factoryPayload(s, index)) |record|
+                            .{ .record = record }
+                        else
+                            try s.unionMemberType(d.ty, name);
+                        break :blk try d.address(s, member, name, s.switchSource(owner));
+                    } else try d.readActive(s, field, name, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
                     if (value == .pointer) d.ty.captureAlignment(p, d.storage, d.alignment, &value.pointer, sel);
                 } else if (d.tagged) |tagged| {
                     if (sel.capture == .by_ref) return error.UnsupportedUnionType;

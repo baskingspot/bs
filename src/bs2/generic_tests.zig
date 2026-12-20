@@ -601,6 +601,20 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\    return change(a.pop().?);
         \\}
     , "start", 1);
+    try tests.checkSource(&s, head ++ "A, text: []const u8" ++ aliases ++
+        \\fn change(a: *A, n: anytype) void {
+        \\    switch (a.items[n]) {
+        \\        .array => |*x| x.count += 5,
+        \\        else => {},
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var a = A.init();
+        \\    a.put(Value{ .array = A.init() });
+        \\    change(&a, @as(usize, 0));
+        \\    return words[2];
+        \\}
+    , "start", 47);
 }
 
 test "a generic method takes a writable slice of its captured enum" {
