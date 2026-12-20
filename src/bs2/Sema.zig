@@ -78820,6 +78820,18 @@ fn discardComptimeArgument(s: *Sema, start: usize) !void {
     s.values.shrinkRetainingCapacity(start);
 }
 
+fn comptimeArgumentWord(s: *Sema, input: ir.Ref) !u64 {
+    const value = s.values.items[input];
+    if (value.kind == .constant) return value.kind.constant;
+    if (s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
+    // A direct call with no runtime inputs is closed even when the caller
+    // has an open loop or a hidden result pointer. Keep the original call
+    // in the graph so execution charges its branches exactly once.
+    if (value.kind != .call or value.kind.call.target != null or value.kind.call.len != 0) return error.RuntimeArgument;
+    const index = call_borrow.bindingIndex(s.bindings.items, input) orelse return error.RuntimeArgument;
+    return s.evaluation.closedCallWord(s, value, &s.bindings.items[index]);
+}
+
 fn integerNumber(s: *Sema, arg: Inst.Ref, depth: u32) !Number {
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
@@ -87239,10 +87251,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     continue;
                 }
                 const input = try op.scalar(s, scalar, depth);
-                const kind = s.values.items[input].kind;
-                if (kind != .constant) return s.argumentFailure(i, decl, index, skip, error.RuntimeArgument);
+                const bits = s.comptimeArgumentWord(input) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                 try s.discardComptimeArgument(start);
-                instance[index].value_arg = .{ .ty = scalar, .value = .{ .bits = kind.constant } };
+                instance[index].value_arg = .{ .ty = scalar, .value = .{ .bits = bits } };
                 continue;
             }
         }

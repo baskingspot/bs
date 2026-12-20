@@ -35,6 +35,23 @@ test "array elements follow an imported factory alias in each specialization" {
     try tests.checkFiles(&s, &.{ root, data }, "start", 192);
 }
 
+test "a constant array loop passes an earlier call result to a comptime parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn seed() u32 { return 7; }
+        \\fn add(comptime T: type, comptime a: T, b: T) T { return a + b; }
+        \\fn build() [3]u32 {
+        \\    var arr: [3]u32 = undefined;
+        \\    const a = seed();
+        \\    for (0..3) |i| arr[i] = add(u32, a, @intCast(i));
+        \\    return arr;
+        \\}
+        \\const values = build();
+        \\export fn start() u32 { return values[0] * 100 + values[1] * 10 + values[2]; }
+    , "start", 789);
+}
+
 test "a dependent return type follows a field type parameter across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

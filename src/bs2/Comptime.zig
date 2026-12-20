@@ -708,7 +708,25 @@ pub fn closedPrefix(s: *const Sema) bool {
     return true;
 }
 
+pub fn closedCallWord(ctx: *Comptime, parent: *Sema, value: ir.Value, binding: *const Sema.Binding) anyerror!u64 {
+    if (ctx.depth == ctx.active_receivers.len) return error.DepthExceeded;
+    ctx.active_receivers[ctx.depth] = null;
+    ctx.depth += 1;
+    defer ctx.depth -= 1;
+
+    var probe = Sema.init(parent.arena, parent.symbols, parent.files, parent.caller, ctx);
+    try probe.values.append(parent.arena, value);
+    probe.values.items[0].kind.call.start = 0;
+    try probe.bindings.append(parent.arena, binding.*);
+    probe.bindings.items[0].call_ref = 0;
+    return ctx.probeWord(parent, &probe, 0);
+}
+
 pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
+    return ctx.probeWord(s, s, result);
+}
+
+fn probeWord(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref) anyerror!u64 {
     const values = s.values.items;
     if (values.len > max_values) return error.BudgetExceeded;
     if (!closedPrefix(s)) return error.RuntimeArgument;
@@ -750,7 +768,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
         ctx.snapshots.shrinkRetainingCapacity(snapshots);
     }
     const wrapper = try graph.bind(s, body);
-    const run = try execute(a, &graph, s, wrapper, null);
+    const run = try execute(a, &graph, parent, wrapper, null);
     // Keep the active quota on failure for the diagnostic.
     ctx.budget.restore(branches);
     return run.bits;
