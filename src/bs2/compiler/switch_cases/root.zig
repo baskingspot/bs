@@ -483,7 +483,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .optional and key != .error_union and key != .@"struct" and key != .@"enum" and key != .@"union") or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .optional and key != .error_union and key != .error_set and key != .@"struct" and key != .@"enum" and key != .@"union" and key != .@"opaque") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             // An inline group binds the active field alone, without peer resolution.
@@ -1452,9 +1452,9 @@ const Reader = struct {
                 }
                 if (ptr != source) return error.UnsupportedExpression;
             },
-            .deref, .optional_payload_safe => |tag| if (value != i.toRef()) {
-                // Both can trap. The nested switch must consume this operand.
-                if (tag == .deref and r.suppliesResult(i, body[next], value)) continue;
+            .deref, .optional_payload_safe => if (value != i.toRef()) {
+                // Both can trap. A coercion or nested switch must consume this operand.
+                if (r.suppliesResult(i, body[next], value)) continue;
                 const user = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
                     r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;

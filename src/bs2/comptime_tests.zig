@@ -1346,6 +1346,29 @@ test "comptime array rows survive subsequent calls and preserve name order" {
     try tests.checkSource(&s, body ++ "S.names(B), S.names(A)" ++ end, "start", 'z' + 'a');
 }
 
+test "inline iteration over reflected declaration rows skips private names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn names(comptime T: type) []const [:0]const u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"opaque" => |o| o.decl_names,
+        \\        .@"struct" => |r| r.decl_names,
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = opaque { pub fn ax() void {} };
+        \\    const B = struct { fn hidden() void {} pub fn bx() void {} };
+        \\    const rows = comptime [_][]const [:0]const u8{ names(A), names(B) };
+        \\    inline for (rows) |row| {
+        \\        if (row.len != 1 or row[0][1] != 'x') return 1;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime copy of an inferred root record owns its field stores" {
     var s = Session.init(gpa);
     defer s.deinit();

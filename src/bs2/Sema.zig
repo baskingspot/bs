@@ -16746,6 +16746,11 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 var n: usize = 0;
                 for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
                     .int, .ptr_type, .array_type, .dbg_stmt, .array_init => {},
+                    .decl_val => {
+                        if (n == values.len) return error.UnsupportedBody;
+                        const call = literal.operands[n].toIndex() orelse return error.UnsupportedBody;
+                        if (p.tag(call) != .call or p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee != step.toRef()) return error.UnsupportedBody;
+                    },
                     .field_call, .call => {
                         if (n == values.len or step.toRef() != literal.operands[n]) return error.UnsupportedBody;
                         const item = try s.comptimeResult(step);
@@ -44878,7 +44883,6 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return s.tupleElement(base, try s.tupleIndex(start_ref, depth, tupleLen(base)));
     }
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
-        if (base == .name_rows) return .{ .field_names = base.name_rows[try s.tupleIndex(start_ref, depth, base.name_rows.len)] };
         if (base == .field_names) {
             const fields = base.field_names;
             const operand = try s.expression(start_ref, depth + 1, usize_type);
@@ -77595,6 +77599,7 @@ fn errorNames(s: *Sema, info: Local) !Local {
 // reading a length must not demand the types of unused fields.
 const ReflectedList = union(enum) {
     field_names: Program.StructFields,
+    name_rows: []const Program.StructFields,
     enum_values: *const Enum,
     frozen_enums: @FieldType(Local, "frozen_enums"),
     record_fields: @FieldType(Local, "record_fields"),
@@ -77605,7 +77610,7 @@ const ReflectedList = union(enum) {
 
     fn from(base: Local) ?ReflectedList {
         return switch (base) {
-            inline .field_names, .enum_values, .frozen_enums, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
+            inline .field_names, .name_rows, .enum_values, .frozen_enums, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
             else => null,
         };
     }
@@ -77613,6 +77618,7 @@ const ReflectedList = union(enum) {
     fn len(list: ReflectedList) usize {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
+            .name_rows => |rows| rows.len,
             .enum_values => |e| e.fields.count(),
             .frozen_enums => |e| e.len,
             .record_fields => |r| r.owner.schema().field_names.len,
@@ -77625,6 +77631,7 @@ const ReflectedList = union(enum) {
     fn at(list: ReflectedList, s: *Sema, index: usize) !Local {
         switch (list) {
             .field_names => |fields| return s.fieldNameValue(fields, index),
+            .name_rows => |rows| return .{ .field_names = rows[index] },
             .enum_values => |e| return numberLocal(e.number(index)),
             .frozen_enums => |e| {
                 const stride = (Program.Element{ .enumeration = e.ty }).layout().size;
