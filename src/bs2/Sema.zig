@@ -42267,6 +42267,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const many = base.slice_ptr;
             switch (many.elem) {
                 .address, .record, .slice, .packed_record => {},
+                .row => if (op == .elem_ptr_node) return .{ .sequence = try s.rowElement(try many.indexed(s, lhs, start), lhs, start, i.toRef()) },
                 .scalar, .enumeration => if (op != .elem_ptr_load) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             }

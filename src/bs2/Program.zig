@@ -5693,7 +5693,11 @@ pub const Factory = struct {
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
             const child: Element = switch (arg) {
                 .inline_enum => |e| .{ .enumeration = e },
-                .type_arg => |ty| if (ty == .pointer) .{ .slice = try .fromInfo(ty.pointer) } else .{ .scalar = try ty.scalar() },
+                .type_arg => |ty| switch (ty) {
+                    .pointer => |ptr_ty| .{ .slice = try .fromInfo(ptr_ty) },
+                    .array => |array| array.asRow(),
+                    else => .{ .scalar = try ty.scalar() },
+                },
                 else => return error.UnsupportedSignature,
             };
             return .{ .slice = .{ .elem = child, .passing = ptr.passing } };

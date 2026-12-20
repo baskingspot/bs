@@ -6202,6 +6202,22 @@ test "a factory captures the array element of a slice field" {
     , "start", 42);
 }
 
+test "a factory many-pointer result indexes captured rows by their stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        fn base(rows: []const T) [*]const T { return rows.ptr; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [2][3]u8{ .{ 1, 2, 9 }, .{ 14, 42, 3 } };
+        \\    return View([3]u8).base(&a)[1][1];
+        \\}
+    , "start", 42);
+}
+
 test "a factory passes an optional row address to a captured array pointer parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
