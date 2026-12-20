@@ -5022,15 +5022,16 @@ pub const Option = struct {
             .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
                 std.mem.eql(u8, t.file, b.value.optional_tag.file) and std.mem.eql(u8, t.owner, b.value.optional_tag.owner),
             .bytes => |v| b.value == .bytes and std.mem.eql(u8, v, b.value.bytes),
-            .optional_bytes => |v| blk: {
-                if (b.value != .optional_bytes) return false;
-                const bytes = v orelse return b.value.optional_bytes == null;
-                break :blk std.mem.eql(u8, bytes, b.value.optional_bytes orelse return false);
-            },
+            .optional_bytes => |v| b.value == .optional_bytes and sameBytes(v, b.value.optional_bytes),
             else => std.meta.eql(a.value, b.value),
         };
     }
 };
+
+fn sameBytes(a: ?[]const u8, b: ?[]const u8) bool {
+    const bytes = a orelse return b == null;
+    return std.mem.eql(u8, bytes, b orelse return false);
+}
 
 // Logical fields include void and comptime slots. Types survive @TypeOf's
 // discarded IR, so fixed values must not contain instruction references.
@@ -5502,6 +5503,7 @@ pub const Argument = union(enum) {
     singleton: Singleton,
     function: *const Callback,
     string: String,
+    optional_bytes: ?[]const u8,
     record_slice: RecordSlice,
     // A T or present ?T with T an optional many pointer. The outer null is .singleton.
     many_payload: union(enum) { address: u64, literal: []const u8 },
@@ -5668,6 +5670,7 @@ pub const Argument = union(enum) {
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .explicit_error_record => |r| b == .explicit_error_record and std.mem.eql(u8, r.symbol, b.explicit_error_record.symbol) and r.elem.errors.explicit().eql(b.explicit_error_record.elem.errors.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
+            .optional_bytes => |x| b == .optional_bytes and sameBytes(x, b.optional_bytes),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .many_payload => |ptr| b == .many_payload and switch (ptr) {
                 .literal => |str| b.many_payload == .literal and std.mem.eql(u8, str, b.many_payload.literal),
@@ -5793,6 +5796,9 @@ pub const Argument = union(enum) {
             }
             if (arg.* == .source_location) arg.source_location = try arg.source_location.clone(arena);
             if (arg.* == .string) arg.string.base = try arena.dupe(u8, arg.string.base);
+            if (arg.* == .optional_bytes) if (arg.optional_bytes) |bytes| {
+                arg.optional_bytes = try arena.dupe(u8, bytes);
+            };
             if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .many_payload and arg.many_payload == .literal) arg.many_payload.literal = try arena.dupe(u8, arg.many_payload.literal);
             if (arg.* == .array_arg) arg.array_arg.bytes = try arena.dupe(u8, arg.array_arg.bytes);
@@ -7121,6 +7127,17 @@ fn factoryArrayOperands(p: *const Program, expected: FixedArray, ref: Inst.Ref) 
     return array.init.operands;
 }
 
+pub fn optionalByteArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, outer: ?*const Factory) !?Argument {
+    if (body.len == 1 and ref == .null_value) return .{ .optional_bytes = null };
+    if (body.len != 2 or ref != body[0].toRef()) return null;
+    if (p.tag(body[0]) == .str) return .{ .optional_bytes = p.data(body[0]).str.get(p.zir) };
+    const factory_scope = outer orelse return null;
+    const slot = generic.captureSlot(p.zir, body[0]) orelse return null;
+    const arg = try factory_scope.capture(p, slot);
+    if (arg != .optional_bytes) return error.TypeMismatch;
+    return arg;
+}
+
 pub fn scalarFactory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
     const p = &file.program;
     var site: generic.Site = .declaration;
@@ -7129,13 +7146,17 @@ pub fn scalarFactory(callee: *const Program, index: usize, file: *const Files.Fi
     const result_factory = try callee.returnedStruct(index, args) orelse return null;
     if (call.count != args.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
-        if (!param.is_comptime or param.optional or param.ty != .ref) return error.UnsupportedSignature;
         const expr = call.argument(p.zir, pos);
         const ref = try p.result(expr);
         if (param.isTypeArgument()) {
             arg.* = try files.factoryType(arena, file, expr, ref, reached) orelse return null;
             continue;
         }
+        if (param.optional and param.isStringArgument()) {
+            arg.* = try p.optionalByteArgument(expr, ref, null) orelse return null;
+            continue;
+        }
+        if (!param.is_comptime or param.optional or param.ty != .ref) return error.UnsupportedSignature;
         if (Signature.namedComptime(callee, param)) {
             if (expr.len != 2 or expr[0].toRef() != ref or p.tag(expr[0]) != .decl_val) return null;
             const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return error.UnknownNamespace;
@@ -7179,6 +7200,10 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
     if (call.count != spec.params.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
+        if (param.optional and param.isStringArgument()) {
+            arg.* = try p.optionalByteArgument(expr, try p.result(expr), null) orelse return null;
+            continue;
+        }
         if (param.isEnumLiteralArgument() or Signature.namedComptime(callee, param)) {
             const arm = try p.selectedSwitch(expr, files.platform());
             if (param.optional and arm.len == 1 and try p.result(arm) == .null_value) {
@@ -7336,7 +7361,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         },
         .type_of => |i| switch (args[i]) {
             .record_pointer_type, .inferred_union, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
-            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
@@ -8321,6 +8346,10 @@ pub const Signature = struct {
         }
         if (arg == .type_address) {
             if (param.ty != .any_type) return error.UnsupportedSignature;
+            return;
+        }
+        if (param.optional and param.isStringArgument()) {
+            if (arg != .optional_bytes) return error.UnsupportedSignature;
             return;
         }
         if (arg == .string) {
@@ -9371,7 +9400,7 @@ pub const Signature = struct {
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
-            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 

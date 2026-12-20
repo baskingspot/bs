@@ -289,6 +289,7 @@ pub const Decl = struct {
             }),
             .void_value => try name.writer.writeByte('z'),
             .singleton => |kind| try name.writer.writeByte(if (kind == .null) 'n' else 'u'),
+            .optional_bytes => |v| if (v) |bytes| try name.writer.print("?b{x}:", .{bytes}) else try name.writer.writeAll("?n"),
             .many_payload => |ptr| switch (ptr) {
                 .literal => |str| try name.writer.print("?s{x}:", .{str}),
                 .address => |addr| try name.writer.print("?p{x}:", .{addr}),

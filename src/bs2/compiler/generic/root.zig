@@ -265,9 +265,13 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(body[1])].pl_node.payload_index).data;
                     if (bin.lhs == body[0].toRef() and bin.rhs == .comptime_int_type) break :blk .{ .ref = body[1].toRef() };
                 }
-                if (body.len == 2 and (captureSlot(zir, body[0]) != null or
-                    (tags[@backingInt(body[0])] == .optional_type and (inst.tag == .param or zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand.toIndex() == null))) and
-                    try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };
+                if (body.len == 2 and try operand(zir, param, body[1]) == body[0].toRef()) {
+                    if (captureSlot(zir, body[0]) != null) break :blk .{ .ref = body[0].toRef() };
+                    if (tags[@backingInt(body[0])] == .optional_type) {
+                        const child = zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand;
+                        if (inst.tag == .param or (child.toIndex() == null and child != .slice_const_u8_type)) break :blk .{ .ref = body[0].toRef() };
+                    }
+                }
                 if (inst.tag == .param and body.len == 3 and
                     tags[@backingInt(body[1])] == .optional_type and zir.instructions.items(.data)[@backingInt(body[1])].un_node.operand == body[0].toRef() and
                     try operand(zir, param, body[2]) == body[1].toRef())
@@ -281,7 +285,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
-                    if (ty != .prototype and ty != .callback and ty != .parameter) {
+                    if (ty != .prototype and ty != .callback and ty != .parameter and !(ty == .slice and ty.slice.isString())) {
                         if (ty != .ref) return error.UnsupportedSignature;
                         const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
                         if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;

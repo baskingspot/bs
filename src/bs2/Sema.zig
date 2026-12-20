@@ -4499,6 +4499,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .spill => |v| .{ .spill = v },
             .extended_float => |v| .{ .extended_float = v },
             .type_arg => |ty| .{ .type_value = ty },
+            .optional_bytes => |bytes| .{ .optional_bytes = bytes },
             .string => |str| if (p.tag(binding.param) == .param_comptime)
                 try s.comptimeBytes(str.view())
             else
@@ -5800,6 +5801,14 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 return s.resolve(.decl(r.path[last]), .{ .factory = &e }, reached, origin, null);
             };
             reached.shrinkRetainingCapacity(before);
+            const tag = root.file.program.tag(r.initializer);
+            if (tag == .call or tag == .field_call) {
+                if (try s.initializerTypeCall(root, r.initializer, 0)) |value| {
+                    if (value != .factory) return error.ExpectedNamespace;
+                    origin.* = .empty;
+                    return s.resolve(.decl(r.path[last]), .{ .factory = value.factory }, reached, origin, null);
+                }
+            }
         }
         const local = try s.constantRecord(root, r.initializer, r.path[0..last], reached, origin);
         if (local != .record) return error.TypeMismatch;
@@ -6298,8 +6307,12 @@ fn localTypeCall(s: *Sema, ordinal: usize, decl: Program.Decl, idx: Inst.Index, 
 }
 
 fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, idx: Inst.Index, depth: u32) !?Local {
+    return s.initializerTypeCall(.{ .file = owner, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, idx, depth);
+}
+
+fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) anyerror!?Local {
     if (s.inline_depth >= 16) return error.DepthExceeded;
-    const p = &owner.program;
+    const p = &root.file.program;
     const payload = p.data(idx).pl_node.payload_index;
     var fields: [names.max_fields][]const u8 = undefined;
     const target = if (p.tag(idx) == .call) blk: {
@@ -6310,8 +6323,8 @@ fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, 
         const call = p.zir.extraData(Inst.FieldCall, payload).data;
         break :blk names.readLexical(&p.zir, call.obj_ptr, p.zir.nullTerminatedString(call.field_name_start), &fields) catch return null;
     };
-    var child = init(s.arena, s.symbols, s.files, .{ .file = owner, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
-    child.baseline = decl.src_node;
+    var child = init(s.arena, s.symbols, s.files, root, s.evaluation);
+    child.baseline = root.decl.src_node;
     child.inline_depth = s.inline_depth + 1;
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
@@ -8449,6 +8462,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .undef_arg => |ty| .{ .undef = ty },
             .spill => |v| .{ .spill = v },
             .record_slice => |r| .{ .record_slice = r },
+            .optional_bytes => |bytes| .{ .optional_bytes = bytes },
             .string => |str| if (s.file.program.tag(params[index]) == .param_anytype_comptime)
                 try s.inlineString(.{ .literal = str.view() })
             else
@@ -22446,6 +22460,7 @@ pub const NamedParams = struct {
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             .many_payload => |ptr| try child.locals.put(s.arena, call.params[i].toRef(), try child.manyPayload(call.params[i], ptr)),
             .singleton => |kind| try child.locals.put(s.arena, call.params[i].toRef(), singletonValue(kind)),
+            .optional_bytes => |bytes| try child.locals.put(s.arena, call.params[i].toRef(), .{ .optional_bytes = bytes }),
             .enum_arg, .unnamed_enum, .null_enum => try child.locals.put(s.arena, call.params[i].toRef(), try child.parameterEnum(call.params[i], arg)),
             else => {},
         };
@@ -55762,9 +55777,14 @@ const PointerLayout = struct {
         if (sig.params.len != call.count) return error.ArgumentCount;
         const args = try s.symbols.alloc(Program.Argument, sig.params.len);
         for (sig.params, args, 0..) |param, *arg, pos| {
-            if (!param.is_comptime or param.optional) return error.UnsupportedSignature;
+            if (!param.is_comptime) return error.UnsupportedSignature;
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, call.inst, argument[argument.len - 1]);
+            if (param.optional) {
+                if (!param.isStringArgument()) return error.UnsupportedSignature;
+                arg.* = try p.optionalByteArgument(argument, ref, outer) orelse return error.UnsupportedSignature;
+                continue;
+            }
             if (!param.isTypeArgument()) {
                 if (param.ty != .ref) return error.UnsupportedSignature;
                 const ty = try callee.typeValue(param.ty.ref).scalar();
@@ -71345,6 +71365,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
         if (s.locals.contains(inst.toRef())) continue;
         const value: Local = switch (arg) {
             .string => |str| if (inputs.indices == null and inputs.formals[index].isStringArgument()) try s.comptimeBytes(str.view()) else try s.inlineString(.{ .literal = str.view() }),
+            .optional_bytes => |bytes| .{ .optional_bytes = bytes },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .value_arg => |v| try s.scalarBinding(v),
             .inline_local => switch (inputs.inline_locals[index].*) {
@@ -80758,6 +80779,15 @@ const ArgumentBinding = struct {
             ctx.inline_only.* = true;
             break :blk .{ .inline_tuple = null };
         } else if (param.isStringArgument()) blk: {
+            if (param.optional) {
+                if (arg == .null_value) break :blk .{ .optional_bytes = null };
+                const value = if (op.value) |v| v.* else try s.findLocal(arg);
+                if (value) |local| {
+                    if (local == .null_value) break :blk .{ .optional_bytes = null };
+                    if (local == .optional_bytes) break :blk .{ .optional_bytes = if (local.optional_bytes) |bytes| try s.symbols.dupe(u8, bytes) else null };
+                }
+                break :blk .{ .optional_bytes = try s.symbols.dupe(u8, try s.stringArgument(arg, depth + 1)) };
+            }
             // Computed bytes can live in scratch. The specialization
             // survives a missing file and the caller's analysis arena.
             var str = try s.stringView(arg, depth + 1);
@@ -84197,7 +84227,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         },
         .wide_int => |v| if (!v.ty.isWordPair()) return error.UnsupportedSignature,
         .spill => |v| if (v.ty == null or !v.ty.?.isWordPair()) return error.UnsupportedSignature,
-        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_record => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .optional_bytes, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_record => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .array_pointer, .vector => {},

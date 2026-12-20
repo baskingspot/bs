@@ -15652,6 +15652,31 @@ test "comptime byte slices specialize by content across named edits and replay" 
     }
 }
 
+test "record factories forward optional byte captures across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Empty = Inner(7, "");
+        \\fn Record(comptime name: ?[]const u8) type { return Inner(7, name); }
+        \\fn Inner(comptime fallback: u8, comptime name: ?[]const u8) type {
+        \\    return struct {
+        \\        fn read() u8 {
+        \\            if (name) |bytes| return if (bytes.len == 0) 3 else bytes[0];
+        \\            return fallback;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Record(null).read() != 7 or Empty.read() != 3) return 1;
+        \\    return Current.read();
+        \\}
+    ;
+    try tests.checkSource(&s, "const Current = Record(\"A\");\n" ++ body, "start", 'A');
+    try tests.checkSource(&s, "const Current = Record(\"B\");\n" ++ body, "start", 'B');
+    try tests.checkSource(&s, "const Current = Record(null);\n" ++ body, "start", 7);
+    try tests.checkSource(&s, "const Current = Record(\"\");\n" ++ body, "start", 3);
+}
+
 test "contextual byte literals specialize by ordered content like strings" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
