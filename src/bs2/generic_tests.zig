@@ -2303,6 +2303,55 @@ test "a captured error field lends exactly its own bytes to a writer" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "const" ++ tail ++ " return 0; }", "start"));
 }
 
+test "generic result storage lends a reflected field to an indirect writer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Item = struct { buf: []u8 };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\const Token = opaque {};
+        \\fn Box(T: type) type { return struct {
+        \\    token: ?*Token, result: T,
+        \\    fn wait(b: *@This()) T { return b.result; }
+        \\}; }
+        \\const Handle = struct { ctx: ?*anyopaque, write: *const fn (?*anyopaque, []u8, []const u8) ?*Token };
+        \\fn clear(_: ?*anyopaque, bytes: []u8, args: []const u8) ?*Token {
+        \\    if (args.len != 8) unreachable;
+        \\    if (bytes.len != 2) unreachable;
+    ;
+    const tail =
+        \\    @memset(bytes, 0);
+        \\    return null;
+        \\}
+        \\fn run(h: Handle, f: anytype, args: Args(@TypeOf(f))) Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\    const T = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\    var b: Box(T) = undefined;
+        \\    b.token = h.write(h.ctx, @ptrCast(&b.result), @ptrCast(&args));
+        \\    return b;
+        \\}
+        \\fn work(_: *Item) error{Busy}!void {}
+        \\fn use(h: Handle) u8 {
+        \\    var buf = [_]u8{42};
+        \\    var item = Item{ .buf = &buf };
+        \\    var b = run(h, work, .{&item});
+        \\    b.wait() catch return 1;
+        \\    return buf[0];
+        \\}
+        \\export fn start() u8 { return use(.{ .ctx = null, .write = clear }); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    inline for (.{ "bytes", "args" }) |view| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(" ++ view ++ ".ptr);" ++ tail, "start"));
+        try tests.checkSource(&s, head ++ tail, "start", 42);
+    }
+}
+
 test "an erased writer stores the reflected void error result" {
     const source =
         \\fn run(f: anytype) u16 {
