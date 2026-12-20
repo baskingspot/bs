@@ -12198,6 +12198,26 @@ test "a local slice beside an erased handle survives direct and indirect reads o
     try tests.checkSource(&s, indirect ++ "_ = cb; for (0..2) |i| bytes[i] = read(&bytes, h); return bytes[0];" ++ leaf, "start", 42);
 }
 
+test "an anytype argument borrows an array through a tagged slice literal" {
+    const head =
+        \\const Value = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const Other = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const Wrapper = struct { data: Value };
+        \\fn wrap(v: anytype) Wrapper { return .{ .data = v }; }
+        \\var saved: []const u8 = "";
+        \\export fn start() u8 {
+        \\    var input = "a*".*;
+        \\    return read(.{wrap(@as(
+    ;
+    const tail = ", .{ .encoded = &input }))}); } fn read(args: anytype) u8 { ";
+    const read = "return args[0].data.encoded[1]; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "Value" ++ tail ++ read, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail ++ read, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "Value" ++ tail ++ "saved = args[0].data.encoded; " ++ read, "start"));
+}
+
 test "a tagged payload can publish a count but not a local address in the same word" {
     const head =
         \\const Handle = struct { ptr: *anyopaque };

@@ -74745,6 +74745,11 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 }) {
                     if (use == .argument and try s.lendCallResult(r.ptr)) continue;
                     try s.lendStorage(.{ .descriptor = r.ptr });
+                    // A read-only byte view has no writable context. Follow
+                    // the descriptor and its backing through the resolved
+                    // frame instead of treating the tuple as an erased loan.
+                    if (use == .argument and r.ty.byteView(.read_only) and s.values.items[r.ptr].kind == .alloc)
+                        element.record.borrows_local = false;
                     continue;
                 }
                 // A direct call borrows the address, not a copy of the
@@ -75322,6 +75327,13 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
             .struct_init => {
                 const literal_init = try s.readStruct(p, i);
                 if (inferredLocation(p, call, literal_init.ty)) return s.anonymousFields(i, literal_init.fields, depth);
+                // Like a contextual union argument, an explicitly typed literal
+                // can keep its payload in the caller during expansion.
+                if (call != null and s.evaluation.depth == 0 and s.query_depth == 0 and !s.locals.contains(arg)) {
+                    if (try s.localUnion(literal_init.ty)) |ty| {
+                        if (ty.kind == .tagged and !ty.comptime_payload) return s.unionLiteralValue(ty, literal_init.fields, null, depth);
+                    }
+                }
                 break :literal;
             },
             .array_init => try aggregate.arrayInit(&p.zir, i),
@@ -82724,6 +82736,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 named.inline_locals[index] = local;
                 break :blk .inline_local;
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
+            if (instance[index] == .inline_local) {
+                const value = named.inline_locals[index].*;
+                if (value == .union_value and value.union_value.localSlice()) local_union_slice = true;
+            }
             if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index) switch (instance[index]) {
                 .type_arg => |ty| if (ty.is(.anyopaque_type)) try named.rejectOpaqueResult(decl.decl, .{ .type_value = ty }),
                 .inline_local => switch (named.inline_locals[index].*) {
@@ -84493,6 +84509,12 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             // belongs to the caller. The call frame tracks the result loan.
             if (local == .optional_single and local.optional_single.ty.passing.isMany() and sig.result.hasOptionalSlice())
                 local.optional_single.local_storage = false;
+            if (local == .union_value and local.union_value.localSlice() and sig.result.recordPayload() != null) {
+                const payload = try child.arena.create(Local);
+                payload.* = local.union_value.payload.*;
+                payload.sequence.local_storage = false;
+                local.union_value.payload = payload;
+            }
             // The helper shares its caller's comptime slots even when a
             // selected comptime arm runs in the caller's runtime frame.
             if (local == .comptime_array or local == .comptime_element) child.comptime_argument = named.sema.comptime_argument;
