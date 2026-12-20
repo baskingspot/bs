@@ -3730,6 +3730,14 @@ test "field type follows a factory's captured type through a type argument" {
     try tests.checkSource(&s, head ++ "[]const u8))); }", "start", 16);
     try tests.checkSource(&s, head ++ "u32))); }", "start", 4);
     try tests.checkSource(&s, "const Value = union(enum) { none, n: u64 };" ++ head ++ "Value))); }", "start", 16);
+    try tests.checkSource(&s,
+        \\fn Row(comptime K: type) type { return struct { key: K }; }
+        \\fn width(comptime T: type) usize {
+        \\    const fields = @typeInfo(T).@"struct".field_types;
+        \\    return @sizeOf(fields[0]);
+        \\}
+        \\export fn start() usize { return width(Row(u32)) + width(Row([]const u8)); }
+    , "start", 20);
 }
 
 test "field type resolves an alias in the declaring parent factory" {

@@ -1538,7 +1538,7 @@ const Local = union(enum) {
     reified_attrs: *const Reified.Field,
     empty_struct_attrs,
     default_ptr: TupleField,
-    record_fields: struct { owner: Program.StructFields.Declaration, attrs: bool },
+    record_fields: struct { owner: Program.StructFields.Declaration, factory: ?*const Program.Factory, attrs: bool },
     record_attrs: RecordAttributes,
     optional_literal_string: ?[]const u8,
     numeric_info: NumericInfo,
@@ -9825,25 +9825,15 @@ const LayoutQuery = struct {
             if (query.kind == .field_type) if (s.generatedType(local)) |owner| {
                 const program = &owner.file.program;
                 if (program.data(owner.factory.owner).extended.opcode != .struct_decl) return error.TypeMismatch;
-                const member = try aggregate.member(&program.zir, owner.factory.owner, query.name) orelse return error.MissingMember;
-                const body = member.payload.body orelse return error.UnsupportedExpression;
-                const ref_type = try program.scalarBody(body);
-                const slot = Program.generic.captureSlot(program.zir, ref_type.toIndex() orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
-                const capture = namespace.captures(&program.zir, owner.factory.owner)[slot].unwrap();
-                if (capture == .decl_val) {
-                    const parent = owner.factory.parent orelse return error.UnsupportedCapture;
-                    var resolver: NamedParams = .{ .sema = s, .file = owner.file, .enclosing = null };
-                    return .{ .ty = try resolver.factoryAlias(parent, program.zir.nullTerminatedString(capture.decl_val)) };
+                const decl: Program.StructFields.Declaration = .{ .file = owner.file, .inst = owner.factory.owner };
+                for (decl.schema().field_names, 0..) |name, index| {
+                    if (!std.mem.eql(u8, program.zir.nullTerminatedString(name), query.name)) continue;
+                    const attrs: RecordAttributes = .{ .owner = decl, .index = index, .factory = owner.factory };
+                    const field_type = try attrs.fieldType(s);
+                    if (field_type == .type_value) return .{ .ty = field_type.type_value };
+                    return .{ .nominal = s.nominalIdentity(field_type) orelse return error.UnsupportedCapture };
                 }
-                return switch (try owner.factory.capture(program, slot)) {
-                    .type_arg => |ty| .{ .ty = ty },
-                    .inline_union => |u| blk_union: {
-                        if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedCapture;
-                        try s.visit(&.{});
-                        break :blk_union .{ .nominal = .{ .file = u.file, .index = u.index } };
-                    },
-                    else => error.UnsupportedCapture,
-                };
+                return error.MissingMember;
             };
             // A generated tag shares the union's ZIR index, not its declarations.
             if (local == .enum_type) {
@@ -76015,7 +76005,7 @@ const ReflectedList = union(enum) {
                 return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
             },
             .record_fields => |r| {
-                const attrs: RecordAttributes = .{ .owner = r.owner, .index = index };
+                const attrs: RecordAttributes = .{ .owner = r.owner, .index = index, .factory = r.factory };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
             },
             .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
@@ -76170,6 +76160,7 @@ fn defaultAddress(s: *Sema, field: TupleField) !ir.Ref {
 const RecordAttributes = struct {
     owner: Program.StructFields.Declaration,
     index: usize,
+    factory: ?*const Program.Factory = null,
 
     fn field(a: RecordAttributes) frontend.Zir.UnwrappedStructDecl.FieldIterator.Field {
         var it = a.owner.schema().iterateFields();
@@ -76189,25 +76180,28 @@ const RecordAttributes = struct {
     }
 
     fn capturedType(a: RecordAttributes, s: *Sema) !?Local {
-        const outer = elementOwner(s.caller.enclosing orelse return null, a.owner) orelse return null;
         const file = a.owner.file;
         const p = &file.program;
         const body = a.field().type_body;
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
         const capture = a.owner.schema().captures[slot].unwrap();
-        switch (capture) {
-            .nested => |parent| return switch (try outer.capture(p, parent)) {
-                .type_arg => |ty| .{ .type_value = ty },
-                .record_type => |ty| .{ .record_type = ty },
-                else => error.UnsupportedCapture,
-            },
-            .decl_val => |name| {
-                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-                return .{ .type_value = try params.factoryAlias(outer, p.zir.nullTerminatedString(name)) };
-            },
-            else => return null,
+        const outer = if (a.factory) |f| f.parent else elementOwner(s.caller.enclosing orelse return null, a.owner);
+        if (capture == .decl_val) {
+            var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+            return .{ .type_value = try params.factoryAlias(outer orelse return null, p.zir.nullTerminatedString(capture.decl_val)) };
         }
+        const arg = if (a.factory) |f| try f.capture(p, slot) else if (capture == .nested) try (outer orelse return null).capture(p, capture.nested) else return null;
+        return switch (arg) {
+            .type_arg => |ty| .{ .type_value = ty },
+            .record_type => |ty| .{ .record_type = ty },
+            .inline_union => |u| blk: {
+                if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedCapture;
+                try s.visit(&.{});
+                break :blk .{ .nominal_type = .{ .file = u.file, .index = u.index } };
+            },
+            else => error.UnsupportedCapture,
+        };
     }
 
     fn fieldType(a: RecordAttributes, s: *Sema) !Local {
@@ -76318,7 +76312,7 @@ fn structInfoList(s: *Sema, info: Program.StructFields, name: []const u8) !Local
     }
     const attrs = std.mem.eql(u8, name, "field_attrs");
     if (!attrs and !std.mem.eql(u8, name, "field_types")) return error.UnsupportedExpression;
-    if (info.declaration()) |d| return .{ .record_fields = .{ .owner = d, .attrs = attrs } };
+    if (info.declaration()) |d| return .{ .record_fields = .{ .owner = d, .factory = if (info == .record) info.record.ty.factory else null, .attrs = attrs } };
     if (info == .reified) return .{ .reified_fields = .{ .fields = info.reified.fields, .attrs = attrs } };
     const fields = if (info == .tuple) info.tuple.fields else info.anonymous.fields;
     return .{ .tuple_fields = .{ .fields = fields orelse return error.UnsupportedExpression, .attrs = attrs } };
