@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record copies an array of qualified enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = struct { const Tag = enum(u16) { first = 1, last = 513 }; };
+        \\const Buffer = struct { tags: [3]Token.Tag, len: u8 };
+        \\fn make() Buffer {
+        \\    var result: Buffer = .{ .tags = undefined, .len = 3 };
+        \\    result.tags[2] = .last;
+        \\    return result;
+        \\}
+        \\export fn start() u16 {
+        \\    const result = make();
+        \\    return @backingInt(result.tags[result.len - 1]);
+        \\}
+    , "start", 513);
+}
+
 test "shifted array dimensions preserve nested record width and length" {
     var s = Session.init(gpa);
     defer s.deinit();

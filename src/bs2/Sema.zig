@@ -52999,7 +52999,7 @@ const PointerLayout = struct {
                         const tagged = u.tagged.?;
                         ty.array_storage.copy = if (tagged.read_only_bytes) .byte_views else if (!tagged.has_slice) .plain else .unsupported;
                     },
-                    .packed_record => ty.array_storage.copy = .plain,
+                    .enumeration, .packed_record => ty.array_storage.copy = .plain,
                     else => unreachable,
                 };
             }
