@@ -21230,7 +21230,10 @@ const NamedParams = struct {
         if (child == .named and (p.tag(child.named) == .field_ptr_load or p.tag(child.named) == .decl_val)) {
             var fields: [names.max_fields][]const u8 = undefined;
             const target = names.read(&p.zir, child.named.toRef(), null, &fields) catch return null;
-            if (try params.sema.fileNamedEnum(params.file, target, true)) |ty| return try params.enumElement(index, ty);
+            if (try params.sema.fileNamedEnum(params.file, target, true)) |ty| {
+                const element = try params.enumElement(index, ty);
+                return element;
+            }
         }
         const scope = params.enclosing orelse return null;
         if (p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return null;
@@ -21656,7 +21659,8 @@ const NamedParams = struct {
         const t = binding.nominal_type;
         if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .union_decl) return null;
         const fields = try params.sema.namedUnion(t.file, t.index);
-        return try params.unionParameter(index, fields, false);
+        const element = try params.unionParameter(index, fields, false);
+        return element;
     }
 
     pub fn optionalSliceInfo(params: *NamedParams, slot: usize) !pointer.Info {
