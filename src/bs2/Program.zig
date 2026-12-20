@@ -801,7 +801,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
             if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
             if (f.type_body.len == 2 and ptr.elem.toIndex() == null) return .{ .single = .{
-                .child = if (ptr.elem == .void_type) .void_value else .{ .integer = try intType(ptr.elem) },
+                .child = if (ptr.elem == .void_type) .void_value else try Scalar.fromRef(ptr.elem),
                 .passing = ptr.passing,
             } };
             if (f.type_body.len < 3) return error.UnsupportedSignature;
@@ -9102,7 +9102,7 @@ pub const Signature = struct {
                     var array = Result.arrayPointer(ty.array.ty, if (ptr.writable) .writable else .read_only);
                     array.array_sentinel = ty.array.sentinel;
                     break :blk array;
-                } else Result.Single.scalar(.{ .integer = try ty.integer() }, passing),
+                } else Result.Single.scalar(if (ty.is(.bool_type)) .boolean else .{ .integer = try ty.integer() }, passing),
                 else => return error.UnsupportedSignature,
             };
             if (ptr.aligned) |inst| {

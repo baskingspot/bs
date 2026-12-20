@@ -5,6 +5,63 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflected local fields keep nested captures and factory identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { item: T }; }
+        \\fn first(comptime T: type) type { return @typeInfo(T).@"struct".field_types[0]; }
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    const B = struct { a: A };
+        \\    const C = struct { b: B };
+        \\    if (first(first(C)) != A) return 1;
+        \\    if (first(Box(B)) != B) return 2;
+        \\    if (Box(A) == Box(B)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "local error set member coerces to a record error union by set inclusion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read(x: anytype) u8 {
+        \\    const r = x catch return 42;
+        \\    return r.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = error{
+    ;
+    const tail =
+        \\};
+        \\    const R = struct { n: u8 };
+        \\    const x: error{A}!R = E.A;
+        \\    return read(x);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "A" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "A,B" ++ tail, "start"));
+}
+
+test "local method returns an alias of its own pointer-bearing record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const R = struct {
+        \\        p: *bool,
+        \\        const This = @This();
+        \\        fn make(p: *bool) !This { return This{ .p = p }; }
+        \\    };
+        \\    var flag = true;
+        \\    const r = R.make(&flag) catch return 0;
+        \\    return @intFromBool(r.p.*);
+        \\}
+    , "start", 1);
+}
+
 test "local record defaults compare factory specializations by type" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -648,6 +648,17 @@ const Variable = struct {
                 } else try slot.codes.code(s.arena, name);
                 return s.add(try s.constant(code, v.ty.integer));
             };
+            if (rhs.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                if (try s.errorField(field.lhs, p.zir.nullTerminatedString(field.field_name_start), 0)) |member| {
+                    const value = member.error_literal;
+                    const code = if (slot.ty.errors()) |set| blk: {
+                        if (!value.fits(set.explicit())) return error.TypeMismatch;
+                        break :blk try set.status(value.name);
+                    } else try slot.codes.code(s.arena, value.name);
+                    return s.add(try s.constant(code, v.ty.integer));
+                }
+            };
             if (slot.ty == .error_record or slot.ty == .error_vector or slot.ty == .error_void or v.enum_type != null) {
                 if (try s.unionSource(rhs, slot)) |call| {
                     try checkStoredPayload(slot.ty, v.enum_type, call);
@@ -13145,6 +13156,7 @@ const LayoutQuery = struct {
             };
         };
         const ty = try q.resolveType(operand, depth + 1);
+        if (ty == .tuple_error_set) return error_shape;
         if (ty.extendedFloat()) return .{ .layout = .{ .size = 16, .alignment = 16 }, .bits = (try NumericInfo.init(ty)).bits };
         if (ty == .layout_int) return q.integerShape(ty.layout_int.bits());
         if (ty == .record_array) {
@@ -28800,7 +28812,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         return .{ .pointer = ptr };
                     };
                 }
-                if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
+                if (p.tag(i) == .ref and (base == .error_literal or base == .captured_error or base == .error_identity)) {
+                    const set = (try s.bareSet(base)).?;
+                    const layout = Program.ErrorSet.layout;
+                    const ptr = try s.stackScalar(.{ .integer = error_int }, (try s.intFromError(base)).value.ref, layout.alignment);
+                    return .{ .immutable_ptr = .{ .ptr = ptr, .child = .{ .tuple_error_set = set }, .layout = layout, .local_storage = true } };
+                }
+                if (p.tag(i) == .ref and (base == .pointer or base == .scalar_ptr or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base, referenceBase(p, ref));
                 if (p.tag(i) == .ref and (base == .pointer_word or base == .constant_pointer)) {
                     const child = try s.arena.create(Local);
@@ -29655,6 +29673,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             break :blk opcode == .in_comptime;
         },
         .as_node => blk: {
+            if (s.variables.get(ref)) |v| if (v.error_type != null and v.error_type.?.ty.fallible()) return .{ .fallible = try s.savedUnion(i) };
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast and !s.locals.contains(cast.operand) and p.storeOperands(op).lhs == cast.dest_type) {
                 if (try s.invalidBitCastTarget(cast.dest_type, depth)) |to| return s.bitCastOperand(op, depth + 1, to);
@@ -38308,7 +38327,10 @@ const PointerCast = struct {
                 break :blk .{ v.ptr, elem.layout().size, v.writable, !v.borrowed };
             } else if (source == .record) blk: {
                 const r = source.record;
-                if (r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
+                if (r.borrow == .none) return error.TypeMismatch;
+                // A read-only runtime view observes the stored addresses. A
+                // write could replace them without checking the new borrows.
+                if ((dst.mode == .writable or s.evaluation.depth != 0) and r.ty.hasBorrow(.any)) return error.TypeMismatch;
                 if (dst.alignment != null) try checkAlignment(.{ .record = r.ty }, r.field_alignment, dst.alignment);
                 break :blk .{ r.ptr, r.ty.layout.size, r.borrow == .writable, r.local_projection };
             } else blk: {
@@ -38377,14 +38399,17 @@ const PointerCast = struct {
             } };
             return (FieldAddress{ .elem = elem, .ptr = src.ptr, .writable = writable, .alignment = alignment, .is_volatile = target.single_pointer.is_volatile, .allow_zero = target.single_pointer.allow_zero, .local = src.local }).value();
         }
-        if (target == .single_pointer and (child == .float or (source == .scalar_ptr and source.scalar_ptr.ty == .float))) {
+        const float_view = child == .float or (source == .scalar_ptr and source.scalar_ptr.ty == .float);
+        if (target == .single_pointer and (float_view or (byte_ptr and child == .boolean))) {
             if (target.single_pointer.is_volatile or target.single_pointer.allow_zero) return error.UnsupportedSignature;
-            const addr = try FieldAddress.fromLocal(source);
-            if (addr.elem != .scalar) return error.TypeMismatch;
-            for ([_]Program.Scalar{ addr.elem.scalar, child }) |ty| {
-                if (ty != .float and (ty != .integer or ty.integer.bits() != ty.layout().size * 8)) return error.TypeMismatch;
+            if (float_view) {
+                const addr = try FieldAddress.fromLocal(source);
+                if (addr.elem != .scalar) return error.TypeMismatch;
+                for ([_]Program.Scalar{ addr.elem.scalar, child }) |ty| {
+                    if (ty != .float and (ty != .integer or ty.integer.bits() != ty.layout().size * 8)) return error.TypeMismatch;
+                }
+                if (addr.elem.layout().size < child.layout().size) return error.TypeMismatch;
             }
-            if (addr.elem.layout().size < child.layout().size) return error.TypeMismatch;
             const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
             const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
             return (FieldAddress{ .elem = view.elem, .ptr = view.ptr, .alignment = view.alignment, .writable = view.writable, .local = view.local_storage }).value();
@@ -69280,6 +69305,8 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (try s.functionAddress(ref)) |value| return .{ .function = value };
     // A type comparison needs the declaration identity, not a runtime
     // representation of a record, enum or union.
+    if (namespace.structIndex(&p.zir, ref)) |owner| if (!s.locals.contains(ref) and !isTupleDecl(p, owner))
+        return .{ .nominal_type = .{ .file = s.file, .index = owner } };
     if (peer == .void_type or peer == .noreturn_type or s.fieldTypePeer(peer)) {
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
@@ -71781,6 +71808,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
         }
         if (local == .fallible or local == .undef_union or local == .identity_union) {
             const ty = if (local == .fallible) local.fallible.ty else if (local == .identity_union) local.identity_union.call.ty else local.undef_union;
+            if (args.len == 1 and ty == .error_record and ty.error_record.wrapper == .plain) {
+                const record = ty.error_record.payload;
+                const slot = try s.arena.create(Local);
+                slot.* = .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(record.file).?, .ty = record } } };
+                const set: error_sets.Set = if (ty.errors()) |e| e.explicit() else .all;
+                return .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = slot } };
+            }
             if (local == .fallible) if (local.fallible.payload_enum) |e| {
                 if (ty != .error_scalar or ty.error_scalar.payload != .integer) return error.UnsupportedSignature;
                 if (error_peers.payload_enum) |prev| if (prev != e) return error.TypeMismatch;
@@ -72628,6 +72662,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             break :blk .{ .record_type = named };
         },
         .enum_type => |e| .{ .inline_enum = e },
+        .info_type => s.inlineTypeArgument(ty, saved),
         else => error.TypeMismatch,
     };
 }
@@ -84904,9 +84939,12 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 else => {},
             };
         }
+        if (local == .record_type) {
+            const r = local.record_type;
+            break :blk .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.record.file).?, .ty = r.record, .symbol = r.symbol } } };
+        }
         if (local == .struct_type) switch (local.struct_type) {
-            .tuple, .anonymous, .reified => break :blk .{ .struct_type = local.struct_type },
-            .record => |r| if (r.symbol != null) break :blk .{ .struct_type = local.struct_type },
+            .tuple, .anonymous, .reified, .record => break :blk .{ .struct_type = local.struct_type },
             else => {},
         };
         if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
@@ -88092,6 +88130,10 @@ const RecordAttributes = struct {
         const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
         const capture = a.owner.schema().captures[slot].unwrap();
         if (capture == .instruction) if (namespace.structIndex(&p.zir, capture.instruction.toRef())) |child| {
+            if (a.record) |record| {
+                const ty = record.fields[a.index].ty;
+                if (ty == .record and ty.record.inst == child) return .{ .struct_type = .{ .record = .{ .file = file, .ty = ty.record } } };
+            }
             if (p.zir.getStructDecl(child).captures.len == 0) {
                 try s.visit(&.{});
                 return .{ .nominal_type = .{ .file = file, .index = child } };
@@ -88894,6 +88936,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .pointer_info) {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) {
+                if (ptr.child == .tuple_error_set) return .{ .error_set = ptr.child.tuple_error_set };
                 if (ptr.child == .ref) if (namespace.containerIndex(&p.zir, ptr.child.ref)) |owner|
                     return .{ .nominal_type = .{ .file = s.file, .index = owner } };
                 if (ptr.child == .tuple_record) {
