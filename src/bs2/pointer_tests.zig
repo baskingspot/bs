@@ -111,6 +111,28 @@ test "nested pointer store replaces a defaulted factory record" {
     , "start", 42);
 }
 
+test "indexed many pointer stores give ptrCast its destination type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Data = struct { words: [2]u16 };
+        \\fn read(data: *
+    ;
+    const tail =
+        \\Data) u8 {
+        \\    var slots: [2][*]u8 = undefined;
+        \\    slots[1] = @ptrCast(&data.words);
+        \\    return slots[1][2];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: Data = .{ .words = .{ 13, 0x1234 } };
+        \\    return read(&data);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 0x34);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "nested methods bind enclosing vector aliases by address and by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

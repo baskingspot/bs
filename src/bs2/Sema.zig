@@ -38277,7 +38277,7 @@ const PointerCast = struct {
             .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC() and target.elem != .enumeration) {
                 const dest = try s.resultLocationPtr(cast.dest.toIndex().?);
                 switch (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression)) {
-                    .field_ptr => if (!target.passing.isMany()) return error.UnsupportedExpression,
+                    .field_ptr, .elem_ptr_node => if (!target.passing.isMany()) return error.UnsupportedExpression,
                     .struct_init_field_ptr => if (!target.passing.isSlice()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
                 }
