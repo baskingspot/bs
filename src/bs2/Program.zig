@@ -8311,7 +8311,7 @@ pub const Signature = struct {
             if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
             if (elem.type_arg.is(.void_type)) break :blk Scalar.void_value;
             break :blk try elem.type_arg.scalar();
-        } else try Scalar.fromElementRef(slice.elem);
+        } else if (slice.elem == .void_type) Scalar.void_value else try Scalar.fromElementRef(slice.elem);
         return sig.scalarSlice(slice, child);
     }
 
@@ -8658,7 +8658,7 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
                 slice.alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice or slice.elem == .enumeration) {
+                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice or slice.elem == .enumeration or (slice.elem == .scalar and slice.elem.scalar == .void_value)) {
                     if (size != .slice) return error.UnsupportedSignature;
                 } else {
                     if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;

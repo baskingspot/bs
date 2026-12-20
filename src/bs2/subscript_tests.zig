@@ -3829,6 +3829,53 @@ test "a zero stride slice needs no backing storage" {
     , "start", 13);
 }
 
+test "zero stride slices preserve void through reflected returns and anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return @Pointer(.slice, .{ .@"const" = true }, T, null);
+        \\}
+        \\fn empty(comptime T: type) View(T) { return &[0]T{}; }
+        \\fn count(xs: anytype) usize {
+        \\    if (@typeInfo(@TypeOf(xs)).pointer.child != void) return 1;
+        \\    const bytes: []const u8 = @ptrCast(xs);
+        \\    if (bytes.len != 0) return 2;
+        \\    return xs.len;
+        \\}
+        \\export fn start() usize {
+        \\    var items: [13]void = undefined;
+        \\    const xs: []void = &items;
+        \\    if (count(empty(void)) != 0) return 3;
+        \\    return count(xs);
+        \\}
+    , "start", 13);
+}
+
+test "zero stride aligned slice copies can change length without changing storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(comptime T: type, bytes: [*]align(8) u8, n: usize) []align(8) T {
+        \\    const p: [*]align(8) T = @ptrCast(bytes);
+        \\    return p[0..n];
+        \\}
+        \\fn resize(xs: anytype, n: usize) ?[]align(8) void {
+        \\    var copy = xs;
+        \\    copy.len = n;
+        \\    return copy;
+        \\}
+        \\export fn start() usize {
+        \\    const xs = view(void, @ptrFromInt(16), 13);
+        \\    const ys = resize(xs, 29) orelse return 1;
+        \\    if (xs.len != 13 or @intFromPtr(ys.ptr) != 16) return 2;
+        \\    const bytes: []align(8) u8 = @ptrCast(ys);
+        \\    if (bytes.len != 0) return 3;
+        \\    return ys.len;
+        \\}
+    , "start", 29);
+}
+
 test "zero stride preserves element count, index and value effects, and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();

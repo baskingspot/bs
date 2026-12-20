@@ -21595,6 +21595,7 @@ const NamedParams = struct {
         }
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
+            if (ptr.child.is(.void_type) and ptr.sentinel == null) return .{ .slice = try reflectedSliceType(ptr) };
             if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
                 if (ptr.size == .one and ptr.child == .array and ptr.child.array.sentinel == null and ptr.child.array.ty.elem == .integer) {
                     var single = Program.Result.arrayPointer(ptr.child.array.ty, if (ptr.attrs.is_const) .read_only else .writable);
@@ -28368,6 +28369,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         if (s.locals.get(try p.typeOperand(aligned.child))) |child| {
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
+                                if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
                                     break :aggregate_elem .{ .slice = try .fromInfo(child.type_value.pointer) };
                                 const record = if (child == .namespace_ref) try s.tryImportRecord(child.namespace_ref) else recordIdentity(child);
@@ -35632,7 +35634,7 @@ fn pointerTypeValue(ptr: pointer.Reflection) Local {
 fn reflectedSliceType(ptr: pointer.Reflection) !Program.Result.Slice {
     if (ptr.size != .slice or ptr.attrs.is_volatile) return error.UnsupportedSignature;
     return .{
-        .elem = .{ .scalar = try ptr.child.scalar() },
+        .elem = .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() },
         .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, ptr.sentinel != null).qualified(ptr.attrs.allow_zero),
         .alignment = ptr.attrs.alignment,
         .sentinel_bits = ptr.sentinel,
@@ -76268,7 +76270,8 @@ const ArgumentBinding = struct {
                 return .fixed;
             }
             const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
-            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or (seq.elem == .scalar and seq.elem.scalar == .optional_context))) {
+            const inline_scalar = seq.elem == .scalar and (seq.elem.scalar == .optional_context or seq.elem.scalar == .void_value);
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or inline_scalar)) {
                 try s.includeSequence(frame, arg, seq);
                 return named.inlineLocal(index, value);
             }
