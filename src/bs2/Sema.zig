@@ -36346,7 +36346,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         try view.check(s, ptr, aligned != null);
         // A cursor can change hosts across branches. Once the initialization
         // mask is lost, a recovered parent can expose any bit of the host.
-        if (ptr.initialization) |state| if (!state.contains(0, ptr.carrier.bits())) return error.Uninitialized;
+        if (ptr.initialization) |state| if (!state.contains(0, ptr.carrier.bits(), s.blocks.items.len)) return error.Uninitialized;
         return s.storeCursorAddress(cursor, ptr.ptr, true);
     }
     if (cursor.passing.isArray()) {
@@ -38685,7 +38685,7 @@ const PointerCast = struct {
             .packed_ptr => |v| blk: {
                 if (v.slot.ty != .record or v.slot.in_host or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64) return error.UnsupportedExpression;
                 if (child.integer.bits() > v.carrier.bits() or child.integer.bits() == 0) return error.TypeMismatch;
-                try v.checkInitialized();
+                try v.checkInitialized(s);
                 break :blk .{ .ptr = v.ptr, .ty = v.carrier, .writable = v.writable, .local_storage = !v.borrowed, .field_alignment = v.alignment };
             },
             else => return error.UnsupportedExpression,
@@ -42458,7 +42458,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
         if (declared) |dest| if (try p.typeOperand(dest) != type_ref) return error.TypeMismatch;
         var walk: ScalarWalk = .{};
         const layout = try s.specializedPacked(s.file, parent.*, &walk, depth);
-        return s.packedLocal(layout, literal.fields, stores, &walk, depth, null);
+        return s.packedLiteral(site, layout, literal, stores, &walk, depth);
     };
     if (try s.localUnion(literal.ty)) |ty| {
         if (declared) |dest| if (try s.localUnion(dest) != ty) return error.TypeMismatch;
@@ -42485,27 +42485,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
                 }
             };
             const layout = try s.packedLayout(def, &walk, depth);
-            // A packed value has one carrier. It is wholly undefined only
-            // when no initializer or omitted default contributes bits.
-            if (literal.fields.len != 0 and literal.fields.len == (if (layout.overlay) 1 else layout.fields.len)) {
-                for (literal.fields) |field| {
-                    if (field.operand != .undef) break;
-                } else {
-                    if (layout.overlay) {
-                        _ = try layout.member(literal.fields[0].name);
-                    } else {
-                        _ = try s.packedRecord(layout, .{
-                            .file = s.file,
-                            .fields = literal.fields,
-                            .baseline = s.baseline,
-                            .slots = try s.arena.alloc(PackedInit.Slot, literal.fields.len),
-                        }, &walk, depth);
-                    }
-                    try s.visit(walk.reached.items);
-                    return .{ .undef = .{ .ref = literal.ty } };
-                }
-            }
-            return s.packedLocal(layout, literal.fields, stores, &walk, depth, null);
+            return s.packedLiteral(site, layout, literal, stores, &walk, depth);
         },
         else => return err,
     };
@@ -42967,6 +42947,25 @@ fn packedWords(s: *Sema, ty: PackedParam, bytes: []const u8) !Local {
     return ty.local(ptr);
 }
 
+fn packedLiteral(s: *Sema, site: Inst.Index, record: PackedType, literal: aggregate.StructInit, stores: ?*aggregate.Stores, walk: *ScalarWalk, depth: u32) !Local {
+    var holes: std.ArrayList(PackedInit.Slot) = .empty;
+    const value = try s.packedLocal(record, literal.fields, stores, walk, depth, &holes);
+    if (holes.items.len == 0) return value;
+    if (record.overlay or holes.items.len == record.fields.len) return .{ .undef = .{ .ref = literal.ty } };
+
+    // Only a partial initializer needs per-field tracking after the binding.
+    const p = &s.file.program;
+    if (p.tag(site) != .validate_ptr_struct_init or p.tag(aggregate.Stores.destination(&p.zir, site).toIndex().?) != .alloc_mut) return error.Uninitialized;
+    const ptr: PackedPointer = .{
+        .ptr = if (value == .packed_words) value.packed_words.ptr else (try s.stackInteger(.{ .ty = record.carrier, .ref = value.packed_value.ref }, true)).ptr,
+        .carrier = record.carrier,
+        .slot = .{ .ty = .{ .record = record }, .offset = 0 },
+        .initialization = try PackedInitialization.create(s.arena, record.carrier, s.blocks.items.len),
+    };
+    ptr.markInitialized(s, holes.items);
+    return .{ .packed_ptr = ptr };
+}
+
 fn packedLocal(s: *Sema, record: PackedType, fields: []const aggregate.InitField, stores: ?*aggregate.Stores, walk: *ScalarWalk, depth: u32, holes: ?*std.ArrayList(PackedInit.Slot)) anyerror!Local {
     const slots = try s.arena.alloc(PackedInit.Slot, fields.len);
     const carrier = record.carrier;
@@ -42982,6 +42981,7 @@ fn packedLocal(s: *Sema, record: PackedType, fields: []const aggregate.InitField
             const slot = slots[start];
             if (slot.ty != .integer) break;
             const operand = fields[start].operand;
+            if (operand == .undef) continue;
             if (operand.toIndex()) |idx| switch (s.file.program.tag(idx)) {
                 .int, .int_big => {},
                 else => break,
@@ -42991,6 +42991,7 @@ fn packedLocal(s: *Sema, record: PackedType, fields: []const aggregate.InitField
         }
         const result = try s.packedWords(.{ .record = record }, bytes);
         for (fields[start..], slots[start..]) |field, slot| {
+            if (field.operand == .undef) continue;
             const previous = s.contextual_enum;
             defer s.contextual_enum = previous;
             if (slot.ty == .tag and field.result_location != .none) s.contextual_enum = .{ .target = field.result_location, .ty = slot.ty.tag };
@@ -43004,6 +43005,7 @@ fn packedLocal(s: *Sema, record: PackedType, fields: []const aggregate.InitField
     var runtime: ?Operand = null;
     // Layout uses declaration order, but supplied expressions run in source order.
     for (fields, slots) |field, slot| {
+        if (field.operand == .undef) continue;
         const previous = s.contextual_enum;
         defer s.contextual_enum = previous;
         if (slot.ty == .tag and field.result_location != .none) s.contextual_enum = .{ .target = field.result_location, .ty = slot.ty.tag };
@@ -43169,16 +43171,16 @@ const PackedPointer = struct {
         return .{ .ptr = ptr, .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .writable = false };
     }
 
-    fn checkInitialized(self: PackedPointer) !void {
+    fn checkInitialized(self: PackedPointer, s: *const Sema) !void {
         const state = self.initialization orelse return;
-        if (!state.contains(self.slot.offset, self.slot.ty.carrier().bits())) return error.Uninitialized;
+        if (!state.contains(self.slot.offset, self.slot.ty.carrier().bits(), s.blocks.items.len)) return error.Uninitialized;
     }
 
     fn argument(self: PackedPointer, s: *Sema, expected: PackedParam, passing: pointer.Passing) !ir.Ref {
         if (self.slot.ty != .record or self.carrier != self.slot.ty.record.carrier or !expected.same(.{ .record = self.slot.ty.record })) return error.TypeMismatch;
         if (passing != .read_only and (passing != .writable or !self.writable)) return error.TypeMismatch;
         if (self.alignment) |a| if (a.toByteUnits() < self.carrier.abiAlignment(&backend.target(s.files.abi, s.files.cpu))) return error.TypeMismatch;
-        try self.checkInitialized();
+        try self.checkInitialized(s);
         return self.ptr;
     }
 
@@ -43240,7 +43242,7 @@ const PackedPointer = struct {
     }
 
     fn load(self: PackedPointer, s: *Sema) !Local {
-        try self.checkInitialized();
+        try self.checkInitialized(s);
         if (self.carrier.bits() > 64) return s.packedWordProjection(self.ptr, self.slot);
         const word = try s.loadScalarAt(self.ptr, 0, .{ .integer = self.carrier }, self.is_volatile);
         return s.packedProjection(self.carrier, word.integer.value.ref, self.slot);
@@ -44233,6 +44235,10 @@ fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWa
         const n = if (supplied.fetchRemove(field.name)) |entry| blk: {
             if (input.slots) |slots| {
                 slots[entry.value] = field.slot;
+                if (input.fields[entry.value].operand == .undef) {
+                    const holes = input.holes orelse return error.Uninitialized;
+                    try holes.append(s.arena, field.slot);
+                }
                 continue;
             }
             break :blk try s.packedNumber(ty, input.file, input.fields[entry.value].operand, walk, depth, input.baseline, null);
@@ -52927,7 +52933,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             // destination. Never satisfy that read from a stale carrier.
             if (s.locals.contains(dest)) {
                 const state = target.initialization orelse return error.UnsupportedBody;
-                if (!state.empty()) return error.UnsupportedBody;
+                if (!state.empty(s.blocks.items.len)) return error.UnsupportedBody;
             }
             return target.store(s, inst.toRef(), stores);
         }
@@ -82058,7 +82064,7 @@ const ArgumentBinding = struct {
             }
             if (!ptr.writable) return error.UnsupportedSignature;
             if (ptr.slot.ty != .integer or ptr.carrier.bits() > 64) return error.UnsupportedSignature;
-            try ptr.checkInitialized();
+            try ptr.checkInitialized(s);
             op.inferred = .{ .word = ptr.ptr };
             return .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .in_host = ptr.slot.in_host, .child = ptr.slot.ty.integer, .alignment = ptr.alignment } };
         }

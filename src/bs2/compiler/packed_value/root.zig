@@ -157,42 +157,58 @@ test "word pieces map every field bit once and leave neighbors alone" {
     };
 }
 
-/// Aliases share one proof for the lifetime of the lowering arena. Debug
-/// fill defines no bits. Only real writes in the allocation block dominate
-/// every subsequent use; inspecting an expression's type emits no write.
+/// Aliases share one proof. Writes in the allocation block dominate later
+/// reads. Writes in a branch prove initialization only within that block.
 pub const Initialization = struct {
     block: usize,
-    written: []u64,
+    local_block: ?usize = null,
+    written: []Word,
+
+    const Word = struct { known: u64 = 0, local: u64 = 0 };
 
     pub fn create(arena: Allocator, carrier: Int, block: usize) !*Initialization {
         const state = try arena.create(Initialization);
-        state.* = .{ .block = block, .written = try arena.alloc(u64, @divCeil(@as(u32, carrier.bits()), 64)) };
-        @memset(state.written, 0);
+        state.* = .{ .block = block, .written = try arena.alloc(Word, @divCeil(@as(u32, carrier.bits()), 64)) };
+        @memset(state.written, .{});
         return state;
     }
 
     pub fn write(state: *Initialization, offset: u16, bits: u16, block: usize, query: bool) void {
-        if (state.block != block or query) return;
+        if (query) return;
+        if (block != state.block and state.local_block != block) {
+            state.local_block = block;
+            for (state.written) |*word| word.local = 0;
+        }
         var pieces: Pieces = .init(offset, bits);
-        while (pieces.next()) |piece| state.written[piece.host / 64] |= piece.hostMask();
+        while (pieces.next()) |piece| {
+            const word = &state.written[piece.host / 64];
+            if (block == state.block) word.known |= piece.hostMask() else word.local |= piece.hostMask();
+        }
     }
 
     /// Even a conditional assignment can invalidate a previous proof.
     pub fn forget(state: *Initialization, offset: u16, bits: u16) void {
         var pieces: Pieces = .init(offset, bits);
-        while (pieces.next()) |piece| state.written[piece.host / 64] &= ~piece.hostMask();
+        while (pieces.next()) |piece| {
+            const word = &state.written[piece.host / 64];
+            word.known &= ~piece.hostMask();
+            word.local &= ~piece.hostMask();
+        }
     }
 
-    pub fn contains(state: Initialization, offset: u16, bits: u16) bool {
+    pub fn contains(state: Initialization, offset: u16, bits: u16, block: usize) bool {
         var pieces: Pieces = .init(offset, bits);
         while (pieces.next()) |piece| {
-            if (piece.hostMask() & ~state.written[piece.host / 64] != 0) return false;
+            const word = state.written[piece.host / 64];
+            const mask = if (block == state.local_block) word.known | word.local else word.known;
+            if (piece.hostMask() & ~mask != 0) return false;
         }
         return true;
     }
 
-    pub fn empty(state: Initialization) bool {
-        return std.mem.allEqual(u64, state.written, 0);
+    pub fn empty(state: Initialization, block: usize) bool {
+        for (state.written) |word| if (word.known != 0 or (block == state.local_block and word.local != 0)) return false;
+        return true;
     }
 };
 
@@ -213,18 +229,23 @@ test "overlapping writes prove only the bits written on every path" {
         _ = arena.reset(.retain_capacity);
         const state = try Initialization.create(arena.allocator(), try Int.init(.unsigned, 131), 4);
         var known: [131]bool = @splat(false);
+        var branch: [131]bool = @splat(false);
         for ([_]Event{ a, b, c }) |event| {
             if (event.kind == .forget) {
                 state.forget(event.start, event.end - event.start);
                 @memset(known[event.start..event.end], false);
+                @memset(branch[event.start..event.end], false);
             } else {
                 state.write(event.start, event.end - event.start, if (event.kind == .branch) 5 else 4, event.kind == .query);
                 if (event.kind == .write) @memset(known[event.start..event.end], true);
+                if (event.kind != .query) @memset(branch[event.start..event.end], true);
             }
-            try testing.expectEqual(std.mem.allEqual(bool, &known, false), state.empty());
+            try testing.expectEqual(std.mem.allEqual(bool, &known, false), state.empty(6));
+            try testing.expectEqual(std.mem.allEqual(bool, &branch, false), state.empty(5));
             for (events) |read| {
                 const expected = std.mem.allEqual(bool, known[read.start..read.end], true);
-                try testing.expectEqual(expected, state.contains(read.start, read.end - read.start));
+                try testing.expectEqual(expected, state.contains(read.start, read.end - read.start, 6));
+                try testing.expectEqual(std.mem.allEqual(bool, branch[read.start..read.end], true), state.contains(read.start, read.end - read.start, 5));
             }
         }
     };

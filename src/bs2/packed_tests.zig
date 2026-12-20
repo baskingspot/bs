@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "partial packed initialization preserves source order and omitted defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct(u8) { low: u2, gap: u2 = 3, flag: bool = true, high: u3 };
+        \\fn next(n: *u2) u2 { n.* += 1; return n.*; }
+        \\export fn probe() u8 {
+        \\    var n: u2 = 0;
+        \\    var p: P = .{ .gap = undefined, .high = next(&n), .low = next(&n) };
+        \\
+    ;
+    try tests.checkSource(&s, prefix ++ "p.gap = 1; return @bitCast(p); }", "probe", 0x36);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "p.low = 1; return p.gap; }", "probe"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "p.low = 1; return @bitCast(p); }", "probe"));
+}
+
+test "a packed field initialized in one branch is readable only there" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct(u8) { low: u5 = undefined, high: u3 = 5 };
+        \\fn encode(n: u5) u8 {
+        \\    var p: P = .{ .high = 3 };
+        \\    if (n < 5) { p.low = n; return @bitCast(p); }
+        \\
+    ;
+    const tail = "return @bitCast(p); } export fn probe() u8 { return encode(3) + encode(7); }";
+    try tests.checkSource(&s, prefix ++ "p.low = 12; " ++ tail, "probe", 0xcf);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ tail, "probe"));
+}
+
 test "bitcast to an imported packed specialization keeps its enum captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
