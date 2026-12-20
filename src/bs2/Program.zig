@@ -7905,6 +7905,11 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and resolver.packed_result != null) {
+            if (spec.optional_payload) return error.UnsupportedSignature;
+            sig.result = try resolver.falliblePackedResult(set);
+            return;
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and spec.result == .ref) {
             if (spec.result.ref.toIndex()) |block| if (p.tag(block) == .block) {
                 const slice = try sig.capturedSlice(p, block, spec.params, decl, resolver);

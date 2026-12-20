@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible generic preserves the packed payload through catch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u16) { low: u8, high: u8 };
+        \\inline fn decode(comptime T: type, bits: u16) error{Bad}!T {
+        \\    if (bits == 0) return error.Bad;
+        \\    return @bitCast(bits);
+        \\}
+        \\fn read(bits: u16) u8 {
+        \\    const flags = decode(Flags, bits) catch return 7;
+        \\    return flags.high;
+        \\}
+        \\export fn start() u8 { return read(0x230a) + read(0); }
+    , "start", 42);
+}
+
 test "packed argument declaration literals follow the parameter namespace across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

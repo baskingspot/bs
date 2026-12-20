@@ -18529,11 +18529,7 @@ const NamedParams = struct {
         if (value == .packed_type and (wrapper == .plain or wrapper == .fallible) and value.packed_type.carrier.bits() <= 64) {
             const ty = value.packed_type;
             params.packed_result = .{ .record = ty };
-            if (wrapper == .fallible) return .{ .error_scalar = .{
-                .payload = .{ .integer = ty.carrier },
-                .packed_decl = .{ .file = ty.def.file, .inst = ty.def.ref.toIndex().? },
-                .errors = null,
-            } };
+            if (wrapper == .fallible) return params.falliblePackedResult(null);
             return .{ .scalar = .{ .integer = ty.carrier } };
         }
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
@@ -18551,6 +18547,17 @@ const NamedParams = struct {
             return .{ .wide = int };
         }
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
+    }
+
+    pub fn falliblePackedResult(params: *NamedParams, set: ?Program.ErrorSet) !Program.Result {
+        const packed_param = params.packed_result.?;
+        if (packed_param != .record or packed_param.intType().bits() > 64) return error.UnsupportedSignature;
+        const ty = packed_param.record;
+        return .{ .error_scalar = .{
+            .payload = .{ .integer = ty.carrier },
+            .packed_decl = .{ .file = ty.def.file, .inst = ty.def.ref.toIndex().? },
+            .errors = set,
+        } };
     }
 
     pub fn externEnumResult(params: *NamedParams, ref: Inst.Ref) !Program.Result {
@@ -68914,7 +68921,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
             } else if (g.wrapper == .plain) {
                 sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
-            } else return error.UnsupportedSignature;
+            } else try sig.specializeResult(callee, decl.decl, g, &named, context);
         } else if (g.wrapper == .plain and g.result == .slice and g.result.slice.parameter != null and instance[g.result.slice.parameter.?] == .inline_local) {
             const slice = g.result.slice;
             const child = named.inline_locals[slice.parameter.?].*;
