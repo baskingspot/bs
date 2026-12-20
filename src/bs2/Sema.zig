@@ -16383,6 +16383,18 @@ const NamedParams = struct {
         return .{ .union_storage = u };
     }
 
+    pub fn taggedArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?*const Program.Record.Tagged {
+        if (arg == .inline_union) {
+            const u = arg.inline_union;
+            if (u.storage) |storage| return storage.tagged;
+            return try params.declaredTagged(u.file, "", u.index);
+        }
+        if (arg != .inline_local or params.inline_locals[index].* != .union_type) return null;
+        const u = params.inline_locals[index].union_type;
+        if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+        return try params.declaredTagged(u.file, "", u.owner);
+    }
+
     pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
         return file.program.taggedField(name, inst) catch |err| switch (err) {
             error.UnsupportedSignature => blk: {

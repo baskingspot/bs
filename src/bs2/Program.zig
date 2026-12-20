@@ -7574,6 +7574,13 @@ pub const Signature = struct {
             sig.result = if (spec.wrapper == .fallible) .{ .error_single = .{ .payload = single, .errors = set } } else .{ .single = single };
             return;
         }
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.result == .parameter and spec.wrapper == .fallible) {
+            const slot = spec.result.parameter;
+            if (try resolver.taggedArgument(slot, sig.instance[slot])) |tagged| {
+                sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = spec.optional_payload } };
+                return;
+            }
+        }
         if (spec.result == .parameter and sig.instance[spec.result.parameter] == .record_type) {
             const record = sig.instance[spec.result.parameter].record_type.record;
             sig.result = switch (spec.wrapper) {

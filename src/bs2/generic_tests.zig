@@ -6618,9 +6618,12 @@ test "fallible factory results carry a union argument and a file-level pointer" 
         \\fn Box(comptime T: type) type { return struct { value: T }; }
         \\fn Owned(comptime T: type) type { return struct { owner: *Owner, value: T }; }
         \\fn missing(comptime T: type) error{Bad}!Owned(T) { return error.Bad; }
-        \\fn make(comptime T: type, fail: bool) error{Bad}!Box(T) {
+        \\fn item(comptime T: type, fail: bool) error{Bad}!T {
         \\    if (fail) return error.Bad;
-        \\    return .{ .value = .{ .code = 42 } };
+        \\    return .{ .code = 42 };
+        \\}
+        \\fn make(comptime T: type, fail: bool) error{Bad}!Box(T) {
+        \\    return .{ .value = try item(T, fail) };
         \\}
         \\export fn start() u8 {
         \\    if (missing(Item)) |_| return 4 else |err| if (err != error.Bad) return 5;
