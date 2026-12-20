@@ -53269,12 +53269,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     continue;
                 }
                 if (p.tag(guard) == .switch_block_ref or p.tag(guard) == .switch_block) {
-                    if (try s.unionStatement(guard, node, 0)) |terminated| {
+                    if (p.zir.getSwitchBlock(guard).has_continue) {
+                        if (!try s.switchLoop(guard, 0, null)) continue;
+                    } else if (try s.unionStatement(guard, node, 0)) |terminated| {
                         if (!terminated) continue;
-                        closed = try s.closedRepeat(header);
-                        break;
-                    }
-                    if (try s.typeSwitch(guard)) |sel| {
+                    } else if (try s.typeSwitch(guard)) |sel| {
                         defer s.endSelection(guard, sel);
                         const target = try switch_cases.statement(sel.index, p.tree, node);
                         if (!try s.selectedStatements(guard, target, sel.body, result, 0)) continue;

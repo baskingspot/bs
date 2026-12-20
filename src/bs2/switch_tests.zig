@@ -3622,6 +3622,27 @@ test "a zero-bit union redispatch carries writes on both continue edges" {
     , "start", 535);
 }
 
+test "a labeled switch at the end of a while body redispatches without repeating the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b, c };
+        \\fn run(t: Tag) u32 {
+        \\    var count: u32 = 0;
+        \\    while (count < 1) {
+        \\        count += 1;
+        \\        sw: switch (t) {
+        \\            .a => continue :sw .b,
+        \\            .b => { count += 3; },
+        \\            .c => {},
+        \\        }
+        \\    }
+        \\    return count;
+        \\}
+        \\export fn start() u32 { return run(.a) * 10 + run(.c); }
+    , "start", 41);
+}
+
 test "switch loop evaluates only taken operands and charges only redispatches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
