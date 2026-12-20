@@ -49261,24 +49261,39 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             };
         }
         if (field.ty == .optional_storage and init_field.operand != .null_value) {
-            const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name));
-            if (field.ty.optional_storage.presence == null) {
-                const ty = try info.optionalPointee(s, record);
-                if (try s.storePointerField(ptr, offset + field.offset, record, .{ .optional_single = ty }, init_field.operand, depth)) borrows_local = true;
-                continue;
-            }
-            if (try info.optionalArray(&s.files.by_path.get(record.file).?.program)) |array| {
+            // Use the specialized shape before asking for a shallow layout:
+            // sibling captures belong to the enclosing factory, not this record.
+            const fixed = field.ty.optional_storage.array;
+            const member = if (fixed == null) try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name)) else null;
+            const shape: ?@FieldType(Program.Record.FieldType, "array") = if (fixed) |a|
+                .{ .elem = .{ .scalar = a.elem }, .len = a.len }
+            else
+                try member.?.optionalArray(&s.files.by_path.get(record.file).?.program);
+            if (shape) |array| {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
+                const payload = try array.elem.layout().array(array.len);
+                var present: Edge = .{ .known = true };
                 if (p.tag(rhs) == .validate_ptr_array_init) {
                     const parts = aggregate.Stores.components(&p.zir, rhs);
                     if (parts.len != array.len) return error.ArrayLengthMismatch;
                     if (try s.storeArrayElements(dst, array.elem, parts, stores orelse return error.UnsupportedBody, depth + 1)) borrows_local = true;
+                } else if (fixed != null) {
+                    const src = try s.arrayOperand(null, init_field.operand, array.elem, array.len, null, depth + 1);
+                    if (try src.fixedLen(s) != array.len) return error.ArrayLengthMismatch;
+                    if (src.present) |tag| present = try s.compare(.neq, tag, try s.coerce(.{ .literal = 0 }, byte), byte);
+                    if (present == .runtime or present.known) try s.copyToFreshArray(dst, src.ptr, payload.size);
                 } else if (array.elem == .scalar) {
                     try s.copyArray(dst, array.elem, array.len, null, init_field.operand, depth + 1);
                 } else return error.UnsupportedBody;
-                try s.storeScalar(dst, field.ty.optional_storage.presence.?, .{ .integer = byte }, .one, depth);
+                try s.storePresence(dst, payload, present);
+                continue;
+            }
+            const info = member.?;
+            if (field.ty.optional_storage.presence == null) {
+                const ty = try info.optionalPointee(s, record);
+                if (try s.storePointerField(ptr, offset + field.offset, record, .{ .optional_single = ty }, init_field.operand, depth)) borrows_local = true;
                 continue;
             }
             // A literal initializes fresh storage. It need not support loading

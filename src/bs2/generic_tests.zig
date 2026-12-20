@@ -2725,6 +2725,39 @@ test "reflected nested record and union addresses write through to their parent"
     , "start", 0x3412);
 }
 
+test "nested factory record preserves an optional array beside a captured sibling type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Counter = struct { value: u8 };
+        \\fn Factory(comptime C: type) type {
+        \\    return struct {
+        \\        const Device = C;
+        \\        const width =
+    ;
+    const tail =
+        \\;
+        \\        pub const Port = struct {
+        \\            state: Device,
+        \\            extra: ?[width]u8,
+        \\            fn open(extra: ?[3]u8) Port {
+        \\                return Port{ .state = .{ .value = 7 }, .extra = extra };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Port = Factory(Counter).Port;
+        \\    const empty = Port.open(null);
+        \\    if (empty.extra != null) return 0;
+        \\    const port = Port.open("abc".*);
+        \\    return port.state.value + port.extra.?[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 105);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ "4" ++ tail, "start"));
+}
+
 test "captured type supplies a constant record receiver across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
