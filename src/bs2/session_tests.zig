@@ -14,6 +14,7 @@ test {
     _ = @import("import_tests.zig");
     _ = @import("in_comptime_tests.zig");
     _ = @import("layout_query_tests.zig");
+    _ = @import("linux_calls.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");
     _ = @import("optional_tests.zig");

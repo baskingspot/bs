@@ -18,12 +18,14 @@ pub const Joined = struct {
     entry: u32,
     clone: u32,
     join: u32,
+    alternate_join: ?u32 = null,
     storage: ?ir.Ref = null,
     output: ?Location = null,
 
     // The sole output address must be the first word of the clone packet.
     // Require straight-line publication and a load in the join's own block.
     pub fn initializes(j: Joined, f: ir.Function, bindings: anytype, read: Read) bool {
+        if (j.alternate_join != null) return false;
         const clone = bindings[j.clone].call_ref.?;
         const join = bindings[j.join].call_ref.?;
         if (read.slot >= j.packet or read.load <= join or read.load >= f.values.len) return false;
@@ -59,14 +61,14 @@ pub const Joined = struct {
             if (roots.len == 0 or roots.len > 2) return null;
             const result = roots[roots.len - 1];
             if (result != .expanded_result or result.expanded_result != spawn.slot) return null;
-            const joined = Joined.prove(f, bindings, spawn.slot, spawn.status) orelse return null;
-            if (roots.len == 1) return joined;
+            if (roots.len == 1) return Joined.prove(f, bindings, spawn.slot, spawn.status, null);
 
             // A record passed by address also borrows its storage. It must
             // belong to the caller and go directly into this clone packet.
             if (roots[0] != .storage) return null;
             const storage = roots[0].storage;
             if (storage >= spawn.slot or f.values[storage].kind != .alloc) return null;
+            const joined = Joined.prove(f, bindings, spawn.slot, spawn.status, storage) orelse return null;
             const clone = bindings[joined.clone].call_ref.?;
             for (f.values[joined.packet + 1 .. clone]) |v| {
                 if (v.kind != .store or v.width != .qword) continue;
@@ -80,7 +82,19 @@ pub const Joined = struct {
         }
     };
 
-    fn prove(f: ir.Function, bindings: anytype, slot: ir.Ref, status: ir.Ref) ?Joined {
+    fn cleanup(f: ir.Function, bindings: anytype, block: ir.Ref, receiver: ir.Ref) ?u32 {
+        const start = f.blocks[block - 1].end;
+        for (f.values[start..f.blocks[block].end], start..) |v, i| {
+            if (v.kind == .constant) continue;
+            const ref: ir.Ref = @intCast(i);
+            const args = arguments(f, ref, 1) orelse return null;
+            if (args[0] != receiver) return null;
+            return call_borrow.bindingIndex(bindings, ref);
+        }
+        return null;
+    }
+
+    fn prove(f: ir.Function, bindings: anytype, slot: ir.Ref, status: ir.Ref, storage: ?ir.Ref) ?Joined {
         if (slot >= status or status >= f.values.len) return null;
         var block: usize = 0;
         while (f.blocks[block].end <= status) block += 1;
@@ -101,6 +115,7 @@ pub const Joined = struct {
         const start = f.blocks[success - 1].end;
         var receiver = slot;
         var initialized = start;
+        var alternate: ?u32 = null;
         const join = for (f.values[start..f.blocks[success].end], start..) |v, i| switch (v.kind) {
             .alloc, .constant, .data, .tls_address, .load, .binary, .copy => {},
             .store => |st| {
@@ -113,18 +128,27 @@ pub const Joined = struct {
             .call => {
                 const ref: ir.Ref = @intCast(i);
                 const args = arguments(f, ref, 1) orelse return null;
+                // A call on the borrowed context cannot receive the private
+                // handle. Frame still checks what happens to the context.
+                if (args[0] == storage) continue;
                 if (args[0] != receiver) return null;
                 break call_borrow.bindingIndex(bindings, ref) orelse return null;
             },
             else => return null,
-        } else return null;
+        } else blk: {
+            // A try after defer duplicates the cleanup on both exits.
+            const exit = f.blocks[success].exit;
+            if (exit != .branch) return null;
+            alternate = cleanup(f, bindings, exit.branch.yes, receiver) orelse return null;
+            break :blk cleanup(f, bindings, exit.branch.no, receiver) orelse return null;
+        };
         for (bindings, 0..) |binding, index| {
             const ref = binding.call_ref orelse continue;
             if (ref <= slot or ref >= status) continue;
             const args = arguments(f, ref, 7) orelse continue;
             const entry = f.values[args[0]].kind;
             if (entry != .data or args[3] <= slot) continue;
-            return .{ .packet = args[3], .entry = entry.data, .clone = @intCast(index), .join = join };
+            return .{ .packet = args[3], .entry = entry.data, .clone = @intCast(index), .join = join, .alternate_join = alternate };
         }
         return null;
     }
@@ -180,18 +204,18 @@ test "thread join follows the success edge and private handle copy" {
     try std.testing.expectError(error.InvalidRef, f.validate());
     blocks[0].exit.branch.no = 2;
     blocks[0].exit.branch.op = .eq;
-    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{root}) == null);
     blocks[0].exit.branch.op = .neq;
     args[7] = 2;
-    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{root}) == null);
     args[7] = 6;
     values[7].kind.load.ptr = 2;
-    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{root}) == null);
     values[7].kind.load.ptr = 0;
     values[8] = values[9];
     values[9].kind.store.value = 5;
     try f.validate();
-    try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{root}) == null);
 }
 
 test "thread join covers the record stored in the packet, not a sibling loan" {
@@ -206,22 +230,38 @@ test "thread join covers the record stored in the packet, not a sibling loan" {
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
         .{ .width = .qword, .kind = .{ .copy = 6 } },
         .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 8, .len = 1 } } }, // try ctx.input()
         .{ .width = .byte, .kind = .{ .call = .{ .start = 7, .len = 1 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 9, .len = 1 } } },
     };
-    var args = [_]ir.Ref{ 3, 4, 4, 4, 4, 4, 4, 2 };
-    const blocks = [_]ir.Block{
+    var args = [_]ir.Ref{ 3, 4, 4, 4, 4, 4, 4, 2, 0, 2 };
+    var blocks = [_]ir.Block{
         .{ .end = 9, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 7, .rhs = 8, .yes = 2, .no = 1 } } },
         .{ .end = 9, .exit = .{ .ret = 7 } },
-        .{ .end = 10, .exit = .{ .ret = 8 } },
+        .{ .end = 10, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 9, .rhs = 8, .yes = 3, .no = 4 } } },
+        .{ .end = 11, .exit = .{ .ret = 9 } },
+        .{ .end = 12, .exit = .{ .ret = 8 } },
     };
     const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &blocks, .result = .qword };
-    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 6 }, .{ .call_ref = 9 } };
+    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 6 }, .{ .call_ref = 9 }, .{ .call_ref = 10 }, .{ .call_ref = 11 } };
     const spawn: Joined.Spawn = .{ .slot = 2, .status = 7 };
     const result: call_borrow.Frame.Loan = .{ .expanded_result = 2 };
     const context: call_borrow.Frame.Loan = .{ .storage = 0 };
     try f.validate();
-    try std.testing.expectEqual(0, spawn.prove(f, &bindings, &.{ context, result }).?.storage.?);
+    const proof = spawn.prove(f, &bindings, &.{ context, result }).?;
+    try std.testing.expectEqual(0, proof.storage.?);
+    try std.testing.expectEqual(2, proof.alternate_join.?);
+    try std.testing.expectEqual(3, proof.join);
+    blocks[3].end = 10; // error return bypasses cleanup
+    try f.validate();
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result }) == null);
+    blocks[3].end = 11;
+    args[9] = 1; // success joins a different handle
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result }) == null);
+    args[9] = 2;
+    args[8] = 1; // call and loan agree, but the packet still holds context
     try std.testing.expect(spawn.prove(f, &bindings, &.{ .{ .storage = 1 }, result }) == null);
+    args[8] = 0;
     try std.testing.expect(spawn.prove(f, &bindings, &.{ .{ .descriptor = 0 }, result }) == null);
     try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result, result }) == null);
     args[3] = 3;

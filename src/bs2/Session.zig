@@ -1930,6 +1930,10 @@ const Snapshot = struct {
         const entry = u.relocations[proof.entry];
         if (clone.kind != .call or !std.mem.eql(u8, clone.target, "std:os/linux.zig:clone") or
             join.kind != .call or !std.mem.eql(u8, join.target, "std:Thread.zig:join") or entry.kind != .code_address) return false;
+        if (proof.alternate_join) |binding| {
+            const alternate = u.relocations[binding];
+            if (alternate.kind != .call or !std.mem.eql(u8, alternate.target, join.target)) return false;
+        }
         const target = s.units.getIndex(entry.target) orelse return false;
         if (!frames[target].consumesPacket()) return false;
         if (proof.output == null) return true;
