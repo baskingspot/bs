@@ -38,6 +38,33 @@ test "inline for captures qualified packed array constants" {
     , "start"));
 }
 
+test "a packed receiver forwards an incoming field address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = struct { context: ?*anyopaque, table: *const Table };
+        \\const Table = struct { visit: *const fn (?*anyopaque, *u32) void };
+        \\fn advance(_: ?*anyopaque, ptr: *u32) void { ptr.* += 1; }
+        \\const Bits = packed struct(u32) {
+        \\    count: u32,
+        \\    fn update(p: *Bits, h: Handle) error{Empty}!void {
+        \\        if (p.count == 0) return error.Empty;
+        \\        h.table.visit(h.context, @ptrCast(p));
+        \\    }
+        \\};
+        \\const State = struct { marker: u32, bits: Bits };
+        \\fn run(s: *State, h: Handle) error{Empty}!void {
+        \\    while (s.bits.count < 42) try s.bits.update(h);
+        \\}
+        \\var state: State = .{ .marker = 7, .bits = .{ .count = 41 } };
+        \\const table: Table = .{ .visit = advance };
+        \\export fn start() u32 {
+        \\    run(&state, .{ .context = null, .table = &table }) catch return 1;
+        \\    return state.bits.count;
+        \\}
+    , "start", 42);
+}
+
 test "generic aligned pointer to a packed record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

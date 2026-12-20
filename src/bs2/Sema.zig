@@ -86428,7 +86428,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const expected = named.records[0] orelse return error.TypeMismatch;
             const span = try sig.place(&frame.layout, 0);
             frame.inputs[span.start] = try obj.packed_ptr.argument(s, expected.*, sig.passing[0]);
-            frame.local.data = true;
+            if (!obj.packed_ptr.borrowed) frame.local.data = true;
         } else if (obj == .incomplete_pointer and scope == .factory and spec != null) {
             receiver = try s.factoryBorrow(obj.incomplete_pointer, scope.factory);
             receiver_writable = obj.incomplete_pointer.writable;
