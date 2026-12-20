@@ -1080,6 +1080,16 @@ test "imported record declaration literals recheck value, visibility and nominal
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = prefix ++ "pub const zero: @This() = .{ .n = 53 }; };";
     try tests.checkFiles(&s, &files, "start", 53);
+
+    files[0].bytes =
+        \\const Stamp = @import("stamp.zig").Stamp;
+        \\export fn start() u8 {
+        \\    var value: Stamp = .zero;
+        \\    value.n += 1;
+        \\    return value.n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 54);
 }
 
 test "file declaration literals resolve qualified annotations in the defining file" {

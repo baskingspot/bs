@@ -40961,7 +40961,7 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
     const target = ref.toIndex() orelse return null;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const name = p.zir.nullTerminatedString(field.field_name_start);
-    if (try s.literalOwner(ref)) |owner| {
+    if (try s.literalOwner(ref) orelse try s.tryImportRecord(ref)) |owner| {
         const value = try s.recordLiteral(p, owner, name);
         if (p.tag(target) == .optional_type) {
             if (value == .optional_record) return value;
