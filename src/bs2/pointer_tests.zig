@@ -1993,6 +1993,30 @@ test "aggregate pointer fields keep initialization and lifetime checks" {
     , "start"));
 }
 
+test "erasing a borrowed context to bytes keeps the view local across a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct { n: usize, consume: *const fn ([]const u8) usize };
+        \\var saved: []const u8 = "";
+        \\export fn start() usize {
+        \\    var state = State{ .n = 34, .consume = consume };
+        \\    return run(&state);
+        \\}
+        \\fn run(state: *State) usize {
+        \\    const Context = struct { state: *State };
+        \\    const context: Context = .{ .state = state };
+        \\    return state.n + state.consume(@ptrCast(&context));
+        \\}
+        \\fn consume(bytes: []const u8) usize {
+    ;
+    const safe = head ++ "saved = \"static\"; return bytes.len; }";
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = bytes; return bytes.len; }", "start"));
+    try testing.expectEqual(10, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, safe, "start", 42);
+}
+
 test "erasing a local record address to optional userdata preserves its identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

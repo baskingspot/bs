@@ -38189,9 +38189,12 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             const addr = try FieldAddress.fromLocal(source);
             if (addr.is_volatile and !flags.volatile_cast) return error.TypeMismatch;
             if (addr.elem == .record and addr.elem.record.hasBorrow(.any)) {
-                // A byte slice bounds the same external storage as a many
-                // pointer. Neither may hide a local record or its descriptors.
-                if (source != .record or addr.local or addr.borrows_local or s.evaluation.depth != 0 or !elem.same(.byte)) return error.TypeMismatch;
+                if (source != .record or s.evaluation.depth != 0 or !elem.same(.byte)) return error.TypeMismatch;
+                // Only a bounded read-only view may erase a local context.
+                if (addr.local or addr.borrows_local) {
+                    if (mode != .slice) return error.TypeMismatch;
+                    if (s.query_depth == 0) try s.lendStorage(.{ .storage = addr.ptr });
+                }
             }
             if (addr.elem == .union_storage or addr.elem == .enumeration) {
                 if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.UnsupportedExpression;
@@ -38205,7 +38208,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
                 .alignment = addr.alignment,
                 .writable = addr.writable,
                 .allow_zero = addr.allow_zero,
-                .local_storage = addr.local,
+                .local_storage = addr.local or addr.borrows_local,
             };
         },
         .descriptor => |slot| blk: {
