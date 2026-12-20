@@ -1070,9 +1070,11 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior))
-                        try g.mem.input(literal.bytes, literal.alignment)
-                    else blk: {
+                    .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior)) blk: {
+                        const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                        if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
+                        break :blk ptr;
+                    } else blk: {
                         // Opaque like globals: never read zero relocation placeholders.
                         const index = g.tables.items.len;
                         const address = table_base + (@as(u64, index) << 32);

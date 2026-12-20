@@ -71,7 +71,7 @@ test "comptime range uses the final mutable bound" {
 test "comptime block returns a sealed array pointer including its sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\fn count(n: usize) usize { return n; }
         \\inline fn name(comptime n: usize) *const [count(n):0]u8 {
         \\    comptime {
@@ -83,8 +83,16 @@ test "comptime block returns a sealed array pointer including its sentinel" {
         \\        return &final;
         \\    }
         \\}
-        \\export fn start() u8 { const p = name(2); return p[1] - p[0] + p[2]; }
-    , "start", 1);
+    ;
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "export fn start() u8 { @compileError(name(2)); }", "start"));
+    try testing.expectEqualStrings("xy", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    const p = name(2);
+        \\    const q = comptime name(2);
+        \\    return p[1] - p[0] + p[2] + q[1] + q[2];
+        \\}
+    , "start", 122);
 }
 
 test "discarded catch unreachable in a comptime block performs the call once" {
@@ -2329,6 +2337,28 @@ test "file receiver follows a replaced imported constructor across rollback" {
         try tests.checkFiles(&s, &files, "start", expected);
         try testing.expectEqual(@as(usize, reused), s.committed.?.reused);
     }
+}
+
+test "selected compile errors concatenate a comptime slice after tuple reflection" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn verify(comptime label: []const u8, args: anytype) void {
+        \\    const info = @typeInfo(@TypeOf(args));
+        \\    switch (info.@"struct".field_names.len) {
+        \\        1 => {},
+        \\        2 => @compileError("pair '" ++ label ++ "'"),
+        \\        else => @compileError("many '" ++ label ++ "'"),
+        \\    }
+        \\}
+        \\export fn start() u8 { verify("xy", .{
+    ;
+    const tail = "}); return 42; }";
+    inline for (.{ "1,2", "1,2,3" }, .{ "pair 'xy'", "many 'xy'" }) |args, message| {
+        try testing.expectError(error.ComptimeError, s.begin(head ++ args ++ tail, "start"));
+        try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
+    }
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
 }
 
 test "comptime diagnostics read the caught error or byte only on the failing path" {

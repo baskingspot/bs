@@ -7784,6 +7784,14 @@ test "fallible tagged returns separate status from the active field" {
     const main = "export fn main() usize { return probe(0) + probe(1) + probe(2) + probe(3); }";
     try tests.checkSource(&s, source ++ main, "main", 631);
     try tests.checkSource(&s, reordered ++ main, "main", 631);
+    try tests.checkSource(&s, source ++
+        \\fn saved(n: u8) usize {
+        \\    const result = choose(n, "abc");
+        \\    const v = result catch return 11;
+        \\    return v.number;
+        \\}
+        \\export fn main() usize { return saved(0) + saved(1); }
+    , "main", 524);
     try tests.checkSource(&s, source ++ "export fn main() usize { return probe(4); }", "main", error.ReachedUnreachable);
     const bad = source ++ "export fn main() usize { const v = bad() catch return 0; return v.number; }";
     try testing.expectError(error.TypeMismatch, s.begin(bad ++ "fn bad() error{Other}!U { return decode(1, \"a\"); }", "main"));
@@ -7792,6 +7800,24 @@ test "fallible tagged returns separate status from the active field" {
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return .{ .named = &a }; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return choose(2, &a); }", "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const v = try choose(2, &a); return v; }", "main"));
+}
+
+test "a saved tagged result keeps inferred error names through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { none, number: usize, named: []const u8 };
+        \\fn read(n: usize) !U {
+        \\    if (n == 0) return error.Z;
+        \\    if (n == 1) return error.A;
+        \\    return .{ .number = n };
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| return @intCast(v.number) else |e| return if (e == error.Z) 5 else 12;
+        \\}
+        \\fn probe(n: usize) u8 { const result = read(n); return check(result); }
+        \\export fn start() u8 { return 2 * probe(0) + probe(1) + probe(20); }
+    , "start", 42);
 }
 
 test "comptime fallible receiver calls copy independent tagged results into fields" {

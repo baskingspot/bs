@@ -2132,6 +2132,7 @@ pub const Binding = struct {
     recovered_view: ?ir.Ref = null,
     local_table: ?ir.Ref = null,
     local_scalars: ?ir.Ref = null,
+    sealed_array: ?u32 = null,
     frozen_record: ?*const Comptime.RecordOutput = null,
 };
 
@@ -2728,7 +2729,17 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
             if (ty == .slice and ty.slice.elem == .enumeration and ty.slice.passing == .slice) {
                 const len = try s.coerce(.{ .literal = array.ty.array.len }, usize_type);
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
-            } else if (ty != .single or ty.single.array_len == null or ty.single.writable) return error.UnsupportedBody;
+            } else {
+                if (ty != .single or ty.single.array_len == null or ty.single.writable) return error.UnsupportedBody;
+                // Preserve the seal on the outer graph's read-only input.
+                // Folding a type can still read the bytes without executing IR.
+                if (s.evaluation.depth != 0 and value.result.array.bytes.len != 0) {
+                    const a = array.ty.array;
+                    const types = &s.evaluation.snapshots;
+                    s.bindings.items[s.values.items[array.value].kind.data].sealed_array = @intCast(types.items.len);
+                    try types.append(s.arena, .{ .array = .{ .elem = a.elem, .len = a.len } });
+                }
+            }
             try s.endReturn(array.value);
         } else try s.endReturn((try s.materializeWord(value)).value);
         return true;
@@ -2809,18 +2820,28 @@ fn compileErrorDiagnostic(file: *const Files.File, baseline: Ast.Node.Index, i: 
     return sourceDiagnostic(file, p.tree.nodeToSpan(data.src_node.toAbsolute(baseline)), .{ .lowering = p.data(message).str.get(p.zir) });
 }
 
-fn compileError(s: *Sema, i: Inst.Index) error{ UnsupportedBody, ComptimeError } {
+fn compileError(s: *Sema, i: Inst.Index) anyerror {
     const p = &s.file.program;
     const data = p.data(i).un_node;
     if (data.operand.toIndex()) |msg| if (p.tag(msg) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
         const body = p.zir.bodySlice(block.end, block.data.body_len);
-        if (body.len == 2 and s.undefinedSliceLength(p.result(body) catch return error.UnsupportedBody)) {
+        const result = try p.result(body);
+        if (body.len == 2 and s.undefinedSliceLength(result)) {
             var buf: [2]Ast.Node.Index = undefined;
             const arg = p.tree.builtinCallParams(&buf, data.src_node.toAbsolute(s.baseline)).?[0];
             s.report(s.file, p.tree.nodeToSpan(arg), .{ .lowering = "use of slice with undefined length here causes illegal behavior" });
             return error.ComptimeError;
         }
+        if (result.toIndex()) |root| if (p.tag(root) == .array_cat or error_flow.isCall(p.tag(root))) {
+            const previous = s.comptime_argument;
+            defer s.comptime_argument = previous;
+            s.comptime_argument = true;
+            const message = try s.stringArgument(result, 0);
+            const owned = try s.evaluation.scratch.dupe(u8, message);
+            s.report(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = owned });
+            return error.ComptimeError;
+        };
     };
     s.diagnostic = try compileErrorDiagnostic(s.file, s.baseline, i);
     return error.ComptimeError;
@@ -62444,7 +62465,11 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
     if (!error_flow.isCall(s.file.program.tag(i)) or s.locals.contains(arg)) return null;
     var value = try s.contextualCall(i, depth, .{ .names = codes, .infer_identity = true });
     if (value != .fallible or codes.open) return value;
-    const call = &value.fallible;
+    try s.finishInferredCall(&value.fallible, codes);
+    return value;
+}
+
+fn finishInferredCall(s: *Sema, call: *Emitted, codes: *ErrorNames) !void {
     const set = call.ty.errors() orelse Program.ErrorSet{ .members = codes.names.keys(), .owners = &.{} };
     switch (call.ty) {
         .error_void => call.ty.error_void = set,
@@ -62458,7 +62483,6 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
         else => return error.UnsupportedSignature,
     }
     if (s.query_depth == 0) call.value = try s.convertCodes(.{ .names = codes, .ref = try s.errorStatus(call.*) }, call.value, set, null, .implicit);
-    return value;
 }
 
 fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
@@ -64847,7 +64871,9 @@ fn wideResult(s: *Sema, call: Emitted) !Local {
 
 fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) anyerror!Local {
     if (s.comptime_argument) return s.comptimeValue(i);
-    return s.callLocal(i, context, try s.callResult(i, depth, context));
+    var local = context;
+    local.local_result = true;
+    return s.callLocal(i, context, try s.callResult(i, depth, local));
 }
 
 fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) !Local {
@@ -64892,7 +64918,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (context.names != null and call.ty.fallible()) return .{ .fallible = call };
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.wrapper == .optional_union)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
-    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector or call.ty == .error_wide) return .{ .fallible = call };
+    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector or call.ty == .error_wide or call.ty == .error_tagged) return .{ .fallible = call };
     if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
@@ -66785,6 +66811,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
 }
 
 const CallContext = struct {
+    local_result: bool = false,
     infer_identity: bool = false,
     discard: bool = false,
     propagate: bool = false,
@@ -70059,6 +70086,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     };
     if (expanded == .terminated) return expanded;
     if (expanded == .emitted) {
+        if (call_context.names == null) if (pending.codes) |codes| {
+            if (codes.open) expanded.emitted.argument_codes = codes else try s.finishInferredCall(&expanded.emitted, codes);
+        };
         if (pending.runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
         if (named.packed_result) |ty| if (!sig.result.fallible()) {
             if (sig.result.scalar == .optional) return .{ .inline_packed = .{ .optional_packed = .{
@@ -71930,7 +71960,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
     // An open union carries a caller-local status, never a truncated address.
     const forward_error = call_context.forward_error and spec == null and sig.result == .bare_error and sig.result.bare_error == null;
-    const codes = if (fallible or forward_error) call_context.names else null;
+    var codes = if (fallible or forward_error) call_context.names else null;
+    // A saved result may be captured later. The ordinary inferred ABI
+    // collapses failures to one status, so collect the exits before binding it.
+    if (call_context.local_result and codes == null and spec == null and sig.result == .error_tagged and sig.result.errors() == null) {
+        codes = try s.arena.create(ErrorNames);
+        codes.?.* = .empty;
+    }
     const ordinary = s.evaluation.depth == 0 and !forced and expansion == null;
     const returns_names = if (spec) |g| g.wrapper == .plain and g.result == .slice and g.result.slice.elem == .slice_const_u8_sentinel_0_type else false;
     const returns_vector = if (spec) |g| blk: {
