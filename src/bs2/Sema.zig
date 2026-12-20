@@ -67432,6 +67432,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const node = ungroup(p.tree, statements[count]);
                 if (p.tree.fullFor(node) != null or p.tree.nodeTag(node) == .assign_destructure) continue;
                 if (iteration.assignmentCounter(p.tree, p.zir, s.baseline, node, inst)) continue;
+                if (p.tree.nodeTag(node) == .local_var_decl) {
+                    if (try s.statementsBeforeReturn(&.{node}, parts[0][pos..][0..2], result, 0, null)) return true;
+                    pos += 1;
+                    count += 1;
+                    continue;
+                }
                 const declaration = p.tree.nodeTag(node) == .simple_var_decl;
                 if (declaration and !debug_binding and p.tree.fullFor(p.tree.simpleVarDecl(node).ast.init_node.unwrap().?) != null) continue;
                 count += 1;

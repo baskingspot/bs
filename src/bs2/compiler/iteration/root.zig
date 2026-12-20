@@ -790,6 +790,13 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             if (z.tag(ptr) != expected or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
                 z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
             pos += 2;
+        } else if (tag == .store_node and scope == .runtime_body and tree.nodeTag(stmt) == .local_var_decl) {
+            const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+            if (z.tag(ptr) != .extended or z.data(ptr).extended.opcode != .alloc) return error.UnsupportedBody;
+            const alloc = zir.extraData(Inst.AllocExtended, z.data(ptr).extended.operand).data;
+            if (alloc.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
+            pos += 1;
+            if (pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
         } else if (tag == .store_node and scope != .step and tree.nodeTag(stmt) == .simple_var_decl) {
             const local = tree.simpleVarDecl(stmt);
             if (scope == .runtime_body and tree.fullFor(local.ast.init_node.unwrap() orelse return error.UnsupportedBody) != null) {

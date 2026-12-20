@@ -9757,3 +9757,23 @@ test "record slice initializers check qualified scalar aliases" {
     try tests.checkSource(&s, "const types = struct { const Word = usize; };\n" ++ source, "start", 2);
     try testing.expectError(error.TypeMismatch, s.begin("const types = struct { const Word = isize; };\n" ++ source, "start"));
 }
+
+test "runtime while preserves alignment of a local row buffer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = [3]u8;
+        \\fn total(n: u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        var rows: [2]Row align(16) = undefined;
+        \\        rows[1][2] = 13 + i;
+        \\        if (@intFromPtr(&rows) % 16 != 0) return 1;
+        \\        sum += rows[1][2];
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return total(3); }
+    , "start", 42);
+}
