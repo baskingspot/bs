@@ -59030,7 +59030,11 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     const mark = s.values.items.len;
     defer s.values.shrinkRetainingCapacity(mark);
     const factory = try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
-    const scope = try s.factoryAliasScope(target.file, factory);
+    // mixedArguments and freezeCaptures already own these in symbols. A
+    // query clone would reject the captured types local to this snapshot.
+    try checkFactoryArgs(factory.args);
+    try s.checkFactoryCaptures(target.file, factory);
+    const scope = try s.factoryScope(target.file, factory);
     return scope;
 }
 

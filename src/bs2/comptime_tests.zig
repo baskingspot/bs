@@ -2682,6 +2682,35 @@ test "comptime array arguments retain distinct contents across calls" {
     , "start", 1096);
 }
 
+test "comptime assertion reads a specialized type constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\fn Sheet(comptime size: u16) type {
+        \\    return struct { pub const width = size / 2; };
+        \\}
+        \\fn Paper(comptime size: u16, comptime margin: u16) type {
+        \\    return struct { pub const width = Sheet(size).width - margin; };
+        \\}
+        \\fn Page(comptime size: u16, comptime margin: u16) type {
+        \\    const T = Paper(size, margin * 2);
+        \\    return struct { pub const width = T.width; };
+        \\}
+        \\fn Book(comptime size: u16, comptime margin: u16) type {
+        \\    return struct {
+        \\        const P = Page(size, margin);
+        \\        pub fn read() u16 {
+        \\            comptime assert(P.width % 8 == 0);
+        \\            return P.width;
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u16 { return Book(64, 4).read(); }", "start", 24);
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "export fn start() u16 { return Book(64, 3).read(); }", "start"));
+}
+
 test "comptime knows the array extent without knowing its storage" {
     var s = Session.init(gpa);
     defer s.deinit();
