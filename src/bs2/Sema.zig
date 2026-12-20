@@ -20405,6 +20405,17 @@ const NamedParams = struct {
         return params.runtimeResult(try params.computedType(decl, call, instance));
     }
 
+    pub fn computedElement(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, call: Program.generic.Call) !Program.Element {
+        const ty = try params.computedType(decl, call, &.{});
+        if (ty == .enum_type) return params.enumElement(index, ty.enum_type);
+        return switch (try params.runtimeResult(ty)) {
+            .scalar => |scalar| .{ .scalar = scalar },
+            .extended => |extended| .{ .scalar = sig.extendedParameter(index, extended) },
+            .record => |record| .{ .record = record },
+            else => error.UnsupportedSignature,
+        };
+    }
+
     pub fn computedSlice(params: *NamedParams, decl: Program.Decl, slice: @FieldType(Program.generic.Type, "computed_slice"), instance: []const Program.Argument) !Program.Result.Slice {
         const child = try params.computedType(decl, slice.child, instance);
         const elem: Program.Element = if (child == .enum_type) blk: {

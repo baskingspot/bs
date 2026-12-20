@@ -10819,14 +10819,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 } else if (p.tag(i) != .vector_type) return err;
                 if (!resolver.deferAbi(.{ .parameter = index })) return err;
             }
-            if (!c_abi and p.tag(i) == .call) {
-                const call = try generic.directCall(p.zir, param_body[0 .. param_body.len - 1], ref, &.{});
-                break :blk switch (try resolver.computedResult(decl, call, &.{})) {
-                    .scalar => |scalar| .{ .scalar = scalar },
-                    .extended => |extended| .{ .scalar = sig.extendedParameter(index, extended) },
-                    .record => |record| .{ .record = record },
-                    else => return error.UnsupportedSignature,
-                };
+            if (!c_abi and (p.tag(i) == .call or p.tag(i) == .field_call)) {
+                const call = try generic.factoryCall(p.zir, param_body[0 .. param_body.len - 1], ref);
+                break :blk try resolver.computedElement(&sig, index, decl, call);
             }
             if (p.tag(i) == .vector_type) {
                 const v = try p.literalVector(i);

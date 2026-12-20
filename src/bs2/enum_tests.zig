@@ -133,6 +133,23 @@ test "direct enum array record defaults and overrides follow edits" {
     try tests.checkFiles(&s, &files, "start", 9);
 }
 
+test "a qualified type call in a parameter keeps the union tag's identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const A = union(enum) { first: u32, second: u8 };
+        \\const B = union(enum) { first: u32, second: u8 };
+        \\const Meta = struct {
+        \\    fn Tag(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        \\};
+        \\fn read(tag: Meta.Tag(A)) u8 { return switch (tag) { .first => 17, .second => 42 }; }
+        \\export fn start() u8 { return read(
+    ;
+    try tests.checkSource(&s, head ++ ".second); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "Meta.Tag(B).second); }", "start"));
+    try tests.checkSource(&s, head ++ "Meta.Tag(A).first); }", "start", 17);
+}
+
 test "optional enum stores through pointers check the declaring type after edits" {
     var s = Session.init(gpa);
     defer s.deinit();
