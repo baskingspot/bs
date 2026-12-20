@@ -33,6 +33,24 @@ test "terminal switch breaks snapshot records before block cleanup" {
     try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
 }
 
+test "a boolean guard and terminal switch break to the same label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(skip: bool, k: u8) u8 {
+        \\    const ok = out: {
+        \\        if (skip) break :out false;
+        \\        switch (k) {
+        \\            0 => break :out true,
+        \\            else => break :out k == 7,
+        \\        }
+        \\    };
+        \\    return @intFromBool(ok);
+        \\}
+        \\export fn start() u8 { return pick(true, 0)*8 + pick(false, 0)*4 + pick(false, 7)*2 + pick(false, 3); }
+    , "start", 6);
+}
+
 test "a type switch selects imported function aliases with different signatures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -79605,7 +79605,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, payload_var: ?Inst
     var pointers: PointerPeers = .{};
     const slice = if (first == .sequence and !first.sequence.array) try pointers.arm(s, first) else null;
     const word = if (slice == null) try s.localWord(first) else undefined;
-    if (slice == null and word[0] != .integer) return error.UnsupportedBody;
+    if (slice == null and word[0] != .integer and word[0] != .boolean) return error.UnsupportedBody;
     const width = if (slice != null and s.inline_depth != 0) result.storage().integer() else null;
     const supplied: [4]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slice.?.ptr, slice.?.len.? } else undefined;
     const yes = try s.endArm(if (slice) |a| a.ptr else word[1]);
@@ -79622,6 +79622,15 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, payload_var: ?Inst
         defer s.restoreLocals(locals);
         s.variables = try incoming.clone(s.arena);
         if (payload_var) |binding| if (try s.inferVariable(binding.lhs, binding.rhs)) |variable| try s.bindVariable(binding.lhs, variable);
+        const p = &s.file.program;
+        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null) {
+            for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == tail[0]) {
+                const value = try s.breakSwitch(inst, .{ .break_value = s.value_block.? }, depth + 1, word[0], null);
+                const ty, const bits = try s.localWord(value);
+                if (!std.meta.eql(ty, word[0])) return error.TypeMismatch;
+                break :blk bits;
+            };
+        }
         if (try s.statementsBeforeReturn(tail, body, result, depth + 1, null)) return error.UnsupportedBody;
         if (s.deferred.items.len != s.value_base) return error.UnsupportedBody;
         const fallback = try s.file.program.result(body);
