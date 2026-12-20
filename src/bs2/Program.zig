@@ -92,7 +92,8 @@ pub const Diagnostics = struct {
 /// retained there: larger allocations still return to the GPA as parsing goes.
 pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: Diagnostics) !Program {
     const backing = try arena.create(std.heap.BufferFirstAllocator);
-    backing.* = .init(try arena.alloc(u8, 4096), gpa);
+    const capacity = std.math.clamp(source.len *| 32, 2048, 8192);
+    backing.* = .init(try arena.alloc(u8, capacity), gpa);
     const syntax = backing.allocator();
     var tree = try Ast.parse(syntax, source, .{ .language = .newest });
     errdefer tree.deinit(syntax);
