@@ -484,6 +484,7 @@ const ErrorLocal = struct {
 const Variable = struct {
     ty: Program.Scalar,
     ref: ?ir.Ref,
+    partial: ?assignment_join.Partial = null,
     // All arms share this address. Once written, ref tracks definite
     // assignment only: an alias may already have changed the stored bits.
     uninitialized_slot: ?ir.Ref = null,
@@ -496,6 +497,20 @@ const Variable = struct {
 
     fn plainInteger(v: Variable) bool {
         return v.ty == .integer and v.enum_type == null and v.packed_type == null and v.error_type == null;
+    }
+
+    fn assignment(v: Variable, start: ir.Ref) assignment_join.State {
+        if (v.ref != null) return .defined;
+        const guard = (v.partial orelse return .missing).guard orelse return .missing;
+        // Keep the proof local to the join block, never across a back edge.
+        return if (guard.tag >= start) .{ .conditional = guard } else .missing;
+    }
+
+    fn skippedValue(v: Variable, s: *const Sema, split: ir.Ref) ?ir.Ref {
+        if (split == 0 or v.partial == null) return null;
+        const state = v.assignment(s.blocks.items[split - 1].end);
+        if (state != .conditional or !state.conditional.onFalse(s.blocks.items[split].exit.branch, s.values.items)) return null;
+        return v.partial.?.value;
     }
 
     // A type query needs a runtime index to be unknown even before its first store.
@@ -29915,6 +29930,9 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
         if (v.ref != null or (s.evaluation.depth != 0 and v.ty == .integer)) return s.borrowVariable(ref, v);
         if (v.plainInteger())
             v.uninitialized_slot = try s.stackScalar(v.ty, null, v.ty.layout().alignment);
+    } else if (v.ty == .float and v.ref == null and v.comptime_depth == null and s.evaluation.depth == 0) {
+        // An unreadable edge still needs a dominating, correctly sized transfer.
+        v.partial = .{ .value = try s.undefinedLane(v.ty) };
     }
     try s.variables.put(s.arena, ref, v);
 }
@@ -47970,6 +47988,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             current.byte_view_passed = false;
             current.copy_call = null;
             current.ref = null;
+            current.partial = null;
             return;
         }
     else
@@ -47987,7 +48006,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         else if (current.uninitialized_slot != null and current.ref != null)
             (try s.loadVariable(lhs)).integer.value.ref
         else
-            current.ref orelse return error.UnsupportedBody;
+            current.ref orelse current.skippedValue(s, cond.split) orelse return error.UnsupportedBody;
         const no = try s.endArm(other);
         current.ref = try s.merge(cond.split, yes, no, current.ty.storage());
     } else current.ref = updated;
@@ -49559,6 +49578,7 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
     if (edge == .known) return true;
     try s.joinReturns(pending);
     try s.afterGuard(edge.runtime);
+    s.refineSkipped(edge.runtime, null);
     return false;
 }
 
@@ -52634,14 +52654,40 @@ fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Varia
         _ = try s.merge(split, yes, no, s.values.items[operand].width);
         return;
     }
-    try s.mergeDefinitions(split, yes, no, &plan, &.{});
+    try s.mergeSlots(split, yes, no, &plan);
+    const definite = plan.len;
+    for (s.variables.keys(), s.variables.values()) |key, *v| {
+        if (plan.len == ir.max_join_values) break;
+        if (v.ref != null or v.partial == null) continue;
+        const a = left.get(key).?;
+        const b = right.get(key).?;
+        const lhs = a.ref orelse (a.partial orelse continue).value;
+        const rhs = b.ref orelse (b.partial orelse continue).value;
+        if (lhs == rhs) continue;
+        const arms = [2]assignment_join.State{ a.assignment(s.blocks.items[yes - 1].end), b.assignment(s.blocks.items[no - 1].end) };
+        for (plan.slots[0..definite], 0..) |slot, i| {
+            const tag = s.variables.values()[slot];
+            if (!tag.plainInteger()) continue;
+            const zero = assignment_join.guardedBy(s.values.items, .{ plan.lhs[i], plan.rhs[i] }, arms) orelse continue;
+            plan.lhs[plan.len] = lhs;
+            plan.rhs[plan.len] = rhs;
+            plan.len += 1;
+            v.partial = .{ .value = try s.merge(split, yes, no, v.ty.storage()), .guard = .{ .tag = tag.ref.?, .zero = zero } };
+            break;
+        }
+    }
+    try s.joinOperands(yes, no, plan.lhs[0..plan.len], plan.rhs[0..plan.len]);
 }
 
-fn mergeDefinitions(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, plan: *assignment_join.Plan, values: []const [2]ir.Ref) !void {
+fn mergeSlots(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, plan: *const assignment_join.Plan) !void {
     for (plan.slots[0..plan.len]) |slot| {
         const current = &s.variables.values()[slot];
         current.ref = try s.merge(split, yes, no, current.ty.storage());
     }
+}
+
+fn mergeDefinitions(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, plan: *assignment_join.Plan, values: []const [2]ir.Ref) !void {
+    try s.mergeSlots(split, yes, no, plan);
     for (values) |refs| {
         if (plan.len == ir.max_join_values) return error.UnsupportedBody;
         plan.lhs[plan.len] = refs[0];
@@ -53040,6 +53086,17 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     return false;
 }
 
+fn refineSkipped(s: *Sema, split: ir.Ref, taken: ?Variables) void {
+    const test_edge = s.blocks.items[split].exit.branch;
+    if (s.values.items[test_edge.lhs].kind != .merge and s.values.items[test_edge.rhs].kind != .merge) return;
+    for (s.variables.keys(), s.variables.values()) |key, *v| {
+        const value = v.skippedValue(s, split) orelse continue;
+        // If the taken arm continues it must supply its own definition.
+        if (taken) |arm| if ((arm.get(key) orelse continue).ref == null) continue;
+        v.ref = value;
+    }
+}
+
 // A statement catch and an if without an else both keep the incoming
 // definitions on the skipped edge. Only a live handler can change them.
 fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSource, body: []const Inst.Index, ty: Program.Result, depth: u32) !bool {
@@ -53073,6 +53130,7 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
         const operand = s.blocks.items[split].exit.branch.lhs;
         const yes = try s.endArm(operand);
         try s.beginElse(split);
+        s.refineSkipped(split, left);
         try s.joinAssignments(split, yes, try s.endArm(operand), left, s.variables);
     } else {
         if (s.catch_label) |label| if (label.crosses(split)) {
@@ -53093,6 +53151,7 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
             return false;
         };
         try s.afterGuard(split);
+        s.refineSkipped(split, null);
     }
     return false;
 }

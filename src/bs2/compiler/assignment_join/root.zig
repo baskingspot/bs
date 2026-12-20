@@ -6,6 +6,72 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+/// An edge can carry bits without making them readable. Only the same SSA
+/// discriminator can discharge a proof; a later store has a different ref.
+pub const Partial = struct {
+    value: ir.Ref,
+    guard: ?Guard = null,
+};
+
+pub const Guard = struct {
+    tag: ir.Ref,
+    zero: bool,
+
+    pub fn onFalse(g: Guard, branch: ir.Branch, values: []const ir.Value) bool {
+        if (branch.op != (if (g.zero) std.math.CompareOperator.neq else .eq)) return false;
+        const other = if (branch.lhs == g.tag) branch.rhs else if (branch.rhs == g.tag) branch.lhs else return false;
+        return values[other].kind == .constant and values[other].kind.constant == 0;
+    }
+};
+
+pub const State = union(enum) { defined, missing, conditional: Guard };
+
+/// Prove a zero test sufficient on both incoming edges. A missing value
+/// needs a tag that excludes that edge; a nested join needs the same test.
+pub fn guardedBy(values: []const ir.Value, tags: [2]ir.Ref, arms: [2]State) ?bool {
+    if (arms[0] == .missing and arms[1] == .missing) return null;
+    var zero: ?bool = null;
+    for (tags, arms) |tag, arm| {
+        const required = switch (arm) {
+            .defined => continue,
+            .missing => if (values[tag].kind == .constant) values[tag].kind.constant != 0 else return null,
+            .conditional => |g| if (g.tag == tag) g.zero else return null,
+        };
+        if (zero != null and zero.? != required) return null;
+        zero = required;
+    }
+    return zero;
+}
+
+test "a guard never selects a path without a definition" {
+    const values = [_]ir.Value{
+        .{ .width = .dword, .kind = .{ .constant = 0 } },
+        .{ .width = .dword, .kind = .{ .constant = 7 } },
+        .{ .width = .dword, .kind = .{ .parameter = 0 } },
+    };
+    // Bits identify concrete tag outcomes (zero, nonzero) on which the
+    // payload can be missing. Union the two edges independently of lowering.
+    const Edge = struct { tag: ir.Ref, state: State, missing: u2 };
+    const edges = [_]Edge{
+        .{ .tag = 0, .state = .missing, .missing = 1 },
+        .{ .tag = 1, .state = .missing, .missing = 2 },
+        .{ .tag = 2, .state = .missing, .missing = 3 },
+        .{ .tag = 2, .state = .defined, .missing = 0 },
+        .{ .tag = 2, .state = .{ .conditional = .{ .tag = 2, .zero = true } }, .missing = 2 },
+        .{ .tag = 2, .state = .{ .conditional = .{ .tag = 2, .zero = false } }, .missing = 1 },
+        .{ .tag = 2, .state = .{ .conditional = .{ .tag = 3, .zero = false } }, .missing = 3 },
+    };
+    for (edges) |a| for (edges) |b| {
+        const actual = guardedBy(&values, .{ a.tag, b.tag }, .{ a.state, b.state });
+        const expected: ?bool = if (a.state == .missing and b.state == .missing) null else switch (a.missing | b.missing) {
+            0, 3 => null,
+            1 => false,
+            2 => true,
+        };
+        try testing.expectEqual(expected, actual);
+    };
+}
+
 pub const Plan = struct {
     slots: [ir.max_join_values]usize,
     lhs: [ir.max_join_values]ir.Ref,

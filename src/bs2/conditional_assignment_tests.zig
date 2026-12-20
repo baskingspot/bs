@@ -7,6 +7,55 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a merged integer guards a partial float definition" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(n: u8) u8 {
+        \\    var k: i32 = 3;
+        \\    var x: f64 = undefined;
+        \\    if (n < 4) {
+        \\        if (n == 2) { k = 0; x = 11; }
+        \\    }
+        \\    if (k != 0) { k = 0; x = 17; }
+        \\    return @intFromFloat(x);
+        \\}
+        \\fn skip(n: i32) u8 {
+        \\    var k: i32 = undefined;
+        \\    var x: f32 = undefined;
+        \\    if (n < 3) { k = n; x = 23; } else { k = 0; }
+        \\    if (k == 0) return 5;
+        \\    return @intFromFloat(x);
+        \\}
+        \\fn single(n: i32) u8 {
+        \\    var k: i32 = 0;
+        \\    var x: f32 = undefined;
+        \\    if (n > 0) { k = n; x = 13; }
+        \\    if (0 == k) x = 19;
+        \\    return @intFromFloat(x);
+        \\}
+        \\export fn probe() u8 {
+        \\    return fill(1) + fill(2) + fill(4) + skip(-1) + skip(0) + skip(3) + single(1) + single(0);
+        \\}
+    , "probe", 110);
+    const prefix =
+        \\export fn probe(n: i32) u8 {
+        \\    var k: i32 = 0;
+        \\    var x: f32 = undefined;
+        \\    if (n > 0) { k = n; x = 23; }
+    ;
+    inline for (.{
+        "if (k != 0) return 5;",
+        "if (k == 1) return 5;",
+        "k = n; if (k == 0) return 5;",
+        "x = undefined; if (k == 0) return 5;",
+        "if (k == 0) x += 2;",
+    }) |guard| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.Uninitialized, s.supply(prefix ++ guard ++ "return @intFromFloat(x); }"));
+    }
+}
+
 test "guarded block writes join with an inferred integer break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
