@@ -4697,7 +4697,7 @@ pub const Result = union(enum) {
             .array => |a| a,
             .error_array => |a| a.payload,
             // Private vector snapshots contain logical lanes, not ABI padding.
-            .error_vector => |v| .{ .elem = .{ .scalar = v.payload.storageLane() catch unreachable }, .len = v.payload.len },
+            .error_vector => |v| .{ .elem = v.payload.snapshotElement() catch unreachable, .len = v.payload.len },
             else => null,
         };
     }
@@ -4799,7 +4799,7 @@ pub const Result = union(enum) {
     }
 
     pub fn errorVector(payload: Vector, set: ?ErrorSet) !Result {
-        _ = try payload.storageLane();
+        _ = try payload.snapshotElement();
         return .{ .error_vector = .{ .payload = payload, .errors = set } };
     }
 
@@ -4876,6 +4876,14 @@ pub const Vector = struct {
 
     pub fn layout(v: Vector) !Layout {
         return Layout.vector(v.len, if (v.lane.child().is(.bool_type)) .boolean else .{ .numeric = try v.lane.bits() });
+    }
+
+    pub fn snapshotElement(v: Vector) !Element {
+        if (v.len > max_lanes) return error.UnsupportedSignature;
+        if (v.lane == .single_pointer) return .{ .address = try v.lane.single_pointer.addressElement() };
+        if (v.lane.child().is(.bool_type)) return .{ .scalar = .boolean };
+        if (v.len == 0) return .{ .scalar = try v.lane.child().scalar() };
+        return .{ .scalar = try v.storageLane() };
     }
 
     // Parameters and array elements need addressable lanes. Bool vectors pack bits.

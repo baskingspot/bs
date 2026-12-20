@@ -5387,6 +5387,56 @@ test "a local result record captures the inline iteration's slice type" {
     , "start", 42);
 }
 
+test "fallible vectors retain empty lane types and neighboring nonempty lanes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    if (@typeInfo(T).vector.len == 0) return T{};
+        \\    if (@typeInfo(T).vector.child == bool) return .{ true, false, true };
+        \\    return .{ 5, 42, 9 };
+        \\}
+        \\export fn start() u8 {
+        \\    const e = read(@Vector(0, bool), false) catch return 1;
+        \\    if (@TypeOf(e) != @Vector(0, bool)) return 2;
+        \\    const b = read(@Vector(3, bool), false) catch return 3;
+        \\    if (!b[0] or b[1] or !b[2]) return 4;
+        \\    const a = read(@Vector(3, u8), false) catch return 5;
+        \\    _ = read(@Vector(0, u8), true) catch return a[1];
+        \\    return 6;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn fill(T: type, out: *T) void { out.* = T{}; }
+        \\export fn start() u8 {
+        \\    var a: @Vector(0, u8) = undefined;
+        \\    fill(@Vector(0, bool), &a);
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "fallible vectors reject pointers into the returning frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read(T: type, n: u8) error{Bad}!T {
+        \\    if (n == 0) return error.Bad;
+        \\    return T{
+    ;
+    const tail =
+        \\ };
+        \\}
+        \\export fn start() u8 {
+        \\    const v = read(@Vector(1, *const u8), 7) catch return 1;
+        \\    return v[0].*;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "&42" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&n" ++ tail, "start"));
+}
+
 test "generic fallible results use the specialized slice, array and vector layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
