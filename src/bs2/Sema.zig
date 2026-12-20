@@ -54254,7 +54254,14 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                         .sentinel = spec.sentinel,
                     } } };
                 } else null;
-                const tagged = if (array == null) try s.localUnion(target) else null;
+                const tagged = if (array != null) null else try s.localUnion(target) orelse qualified: {
+                    if (p.tag(target.toIndex() orelse break :qualified null) != .field_ptr_load) break :qualified null;
+                    var walk: ScalarWalk = .lexical(s);
+                    const t = try s.nominalType(s.file, target, &walk) orelse break :qualified null;
+                    if (!t.isTaggedUnion()) break :qualified null;
+                    try s.visit(walk.reached.items);
+                    break :qualified try s.namedUnion(t.file, t.index);
+                };
                 const elem = if (array == null and tagged == null) try s.recordElement(ty) else null;
                 if (elem) |e| if (e != .record) return error.UnsupportedExpression;
                 const nodes = [_]Ast.Node.Index{ branch_node.ast.then_expr, branch_node.ast.else_expr.unwrap() orelse return error.UnsupportedExpression };
@@ -84122,6 +84129,10 @@ const ArgumentBinding = struct {
                 .status = if (ordinary) try s.runtimeValue(capture.ref) else capture.ref,
                 .names = capture.names,
             } };
+        }
+        if (value == .optional_error) {
+            if (ordinary) value.optional_error.ref = try s.runtimeValue(value.optional_error.ref);
+            return named.inlineLocal(index, value);
         }
         if (PackedType.of(value)) |ty| {
             // The carrier alone cannot identify the declaration on replay.

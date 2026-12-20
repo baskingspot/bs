@@ -6048,6 +6048,25 @@ test "optional error set peers with void in a generic argument" {
     }
 }
 
+test "optional error fields preserve null and names through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Failure = error{ Busy, Closed };
+        \\const Item = struct { problem: ?Failure };
+        \\fn classify(value: anytype) u8 {
+        \\    if (value) |err| return if (err == error.Busy) 3 else 8;
+        \\    return 1;
+        \\}
+        \\fn inspect(item: Item) u8 {
+        \\    return classify(@field(item, "problem"));
+        \\}
+        \\export fn start() u8 {
+        \\    return inspect(.{ .problem = error.Busy }) * 10 + inspect(.{ .problem = error.Closed }) + inspect(.{ .problem = null });
+        \\}
+    , "start", 39);
+}
+
 test "optional errors preserve null and names across private calls" {
     var s = Session.init(gpa);
     defer s.deinit();

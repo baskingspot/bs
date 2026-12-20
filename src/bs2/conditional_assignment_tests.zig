@@ -605,6 +605,23 @@ test "conditional union initializer selects a literal or copies a field" {
     , "start", 41);
 }
 
+test "conditional union initializer resolves a namespace-qualified type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    pub const Choice = union(enum) { first: u8, second: u8 };
+        \\};
+        \\fn choose(n: ?u8) u8 {
+        \\    const choice: Box.Choice = if (n) |x| .{ .first = x } else .{ .second = 6 };
+        \\    return switch (choice) { .first => |x| x, .second => |y| y * 5 };
+        \\}
+        \\export fn start() u8 {
+        \\    return choose(12) + choose(null);
+        \\}
+    , "start", 42);
+}
+
 test "nested conditional union initializer captures pointers or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
