@@ -7263,6 +7263,33 @@ test "union pointer capture preserves constness and rejects widening or escaping
     , "start"));
 }
 
+test "a union field distinguishes a void variant from a namespace constant across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Mode = union(enum) {
+        \\    off, level: u8,
+        \\    pub const normal: Mode = .{ .level =
+    ;
+    const body =
+        \\    };
+        \\    pub const wrong: u8 = 5;
+        \\};
+        \\const Lamp = struct { mode: Mode };
+        \\fn read(lamp: *const Lamp) u8 {
+        \\    return switch (lamp.mode) { .off => 1, .level => |n| n };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Lamp{ .mode = .off };
+        \\    const b = Lamp{ .mode =
+    ;
+    const tail = " }; return read(&a) + read(&b); }";
+    try tests.checkSource(&s, head ++ "41" ++ body ++ ".normal" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "16" ++ body ++ ".normal" ++ tail, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "16" ++ body ++ ".wrong" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "16" ++ body ++ ".level" ++ tail, "start"));
+}
+
 test "tagged union construction leaves namespace members cold until lookup" {
     var session = Session.init(gpa);
     defer session.deinit();

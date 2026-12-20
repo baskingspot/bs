@@ -48607,7 +48607,15 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     var fields: [1]aggregate.InitField = undefined;
     const items = if (p.tag(i) == .decl_literal or p.tag(i) == .enum_literal) blk: {
         const name = try literalName(p, operand);
-        _ = try tagged.literalIndex(name);
+        _ = tagged.literalIndex(name) catch |err| {
+            if (err != error.MissingMember or p.tag(i) != .decl_literal or tagged.bare or tagged.factory != null or tagged.safety_only) return err;
+            const ty = try s.namedUnion(s.files.by_path.get(tagged.file).?, tagged.inst);
+            const value = try s.unionMemberValue(ty, name, depth, null);
+            const slot = try s.unionSlot(ty, try s.fieldPtr(ptr, offset));
+            try slot.checkTagged(tagged);
+            try s.storeUnion(slot, value);
+            return false;
+        };
         fields[0] = .{ .name = name, .operand = .void_value, .result_location = .none };
         break :blk &fields;
     } else if (p.tag(i) == .validate_ptr_struct_init)
