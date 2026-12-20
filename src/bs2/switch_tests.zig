@@ -4815,6 +4815,29 @@ test "bare switch prongs lower control flow and require void on live edges" {
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "if (x == 1) return 9 else x" ++ suffix, "start"));
 }
 
+test "a bare switch prong dispatches a fallible condition's errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: u8) error{Skip, Stop}!u8 {
+        \\    if (x == 1) return error.Skip;
+        \\    if (x == 2) return error.Stop;
+        \\    return x + 7;
+        \\}
+        \\fn run(x: u8) u8 {
+        \\    switch (x) {
+        \\        0 => return 1,
+        \\        else => if (read(x)) |v| return v else |err| switch (err) {
+        \\            error.Skip => {},
+        \\            error.Stop => return 20,
+        \\        },
+        \\    }
+        \\    return 4;
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) + run(2) + run(3); }
+    , "start", 35);
+}
+
 test "a terminating success arm joins live error handlers in an inline call" {
     const head =
         \\fn read(key: u8) error{Left, Right, Stop}!void {

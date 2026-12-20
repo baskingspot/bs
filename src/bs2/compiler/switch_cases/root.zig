@@ -1103,7 +1103,7 @@ const Reader = struct {
             }
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and (tag == .switch_block or tag == .switch_block_ref))) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
-                .block, .block_comptime, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},
+                .block, .block_comptime, .switch_block, .switch_block_err_union, .loop, .@"try", .call, .field_call, .builtin_call => {},
                 else => return error.UnsupportedBody,
             }
         }
