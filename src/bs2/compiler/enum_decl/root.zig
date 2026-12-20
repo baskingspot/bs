@@ -7,6 +7,41 @@ const testing = std.testing;
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const Ast = frontend.Ast;
+
+pub const Backing = enum { integer, noreturn_type, other };
+pub const Problem = enum { expected_integer, empty, nonempty };
+
+pub fn checkBacking(empty: bool, backing: Backing) ?Problem {
+    return switch (backing) {
+        .integer => if (empty) .empty else null,
+        .noreturn_type => if (empty) null else .nonempty,
+        .other => .expected_integer,
+    };
+}
+
+test "only empty exhaustive enums can use noreturn" {
+    try testing.expectEqual(null, checkBacking(true, .noreturn_type));
+    try testing.expectEqual(null, checkBacking(false, .integer));
+    try testing.expectEqual(Problem.empty, checkBacking(true, .integer).?);
+    try testing.expectEqual(Problem.nonempty, checkBacking(false, .noreturn_type).?);
+    try testing.expectEqual(Problem.expected_integer, checkBacking(false, .other).?);
+}
+
+/// Generated union tags share the container syntax of standalone enums.
+pub fn fieldSpan(tree: *const Ast, node: Ast.Node.Index, index: usize, part: enum { name, value }) Ast.Span {
+    var buf: [2]Ast.Node.Index = undefined;
+    var n: usize = 0;
+    for (tree.fullContainerDecl(&buf, node).?.ast.members) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        if (n == index) {
+            if (part == .value) if (field.ast.value_expr.unwrap()) |value| return tree.nodeToSpan(value);
+            return tree.tokenToSpan(field.ast.main_token);
+        }
+        n += 1;
+    }
+    unreachable;
+}
 
 pub const Declaration = struct {
     node: frontend.Ast.Node.Index,
@@ -14,17 +49,6 @@ pub const Declaration = struct {
     has_checks: bool,
     tag_body: ?[]const Inst.Index,
     fields: Zir.UnwrappedEnumDecl.FieldIterator,
-
-    pub fn fieldSpan(decl: Declaration, tree: *const frontend.Ast, index: usize) frontend.Ast.Span {
-        var buf: [2]frontend.Ast.Node.Index = undefined;
-        var n: usize = 0;
-        for (tree.fullContainerDecl(&buf, decl.node).?.ast.members) |member| {
-            const field = tree.fullContainerField(member) orelse continue;
-            if (n == index) return tree.nodeToSpan(field.ast.value_expr.unwrap() orelse member);
-            n += 1;
-        }
-        unreachable;
-    }
 };
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {

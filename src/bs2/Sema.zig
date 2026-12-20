@@ -712,34 +712,23 @@ const UnionType = struct {
             switch (problem) {
                 .extra => |index| {
                     const name = try s.containerName(file, e.key.index);
-                    s.report(ty.file, fieldNameSpan(&p.tree, node, index), .{ .lowering = try arena.print("no field named '{s}' in enum '{s}'", .{ ty.fields.keys()[index], name }) });
+                    s.report(ty.file, enum_decl.fieldSpan(&p.tree, node, index, .name), .{ .lowering = try arena.print("no field named '{s}' in enum '{s}'", .{ ty.fields.keys()[index], name }) });
                     try s.enumDeclarationNote(e, "enum declared here");
                 },
                 .missing => |index| {
                     s.report(ty.file, p.tree.nodeToSpan(node), .{ .lowering = try arena.print("enum field '{s}' missing from union", .{e.fields.keys()[index]}) });
-                    try s.addNote(&s.diagnostic.?, file, fieldNameSpan(&file.program.tree, tag_node, index), "enum field here");
+                    try s.addNote(&s.diagnostic.?, file, enum_decl.fieldSpan(&file.program.tree, tag_node, index, .name), "enum field here");
                 },
                 .order => |order| {
                     const name = e.fields.keys()[order.tag];
                     s.report(ty.file, p.tree.nodeToSpan(node), .{ .lowering = "union field order does not match tag enum field order" });
-                    try s.addNote(&s.diagnostic.?, ty.file, fieldNameSpan(&p.tree, node, order.field), try arena.print("union field '{s}' is index {d}", .{ name, order.field }));
-                    try s.addNote(&s.diagnostic.?, file, fieldNameSpan(&file.program.tree, tag_node, order.tag), try arena.print("enum field '{s}' is index {d}", .{ name, order.tag }));
+                    try s.addNote(&s.diagnostic.?, ty.file, enum_decl.fieldSpan(&p.tree, node, order.field, .name), try arena.print("union field '{s}' is index {d}", .{ name, order.field }));
+                    try s.addNote(&s.diagnostic.?, file, enum_decl.fieldSpan(&file.program.tree, tag_node, order.tag, .name), try arena.print("enum field '{s}' is index {d}", .{ name, order.tag }));
                 },
             }
             return error.TypeMismatch;
         }
         ty.tag = e;
-    }
-
-    fn fieldNameSpan(tree: *const Ast, node: Ast.Node.Index, index: usize) Ast.Span {
-        var buf: [2]Ast.Node.Index = undefined;
-        var n: usize = 0;
-        for (tree.fullContainerDecl(&buf, node).?.ast.members) |member| {
-            const field = tree.fullContainerField(member) orelse continue;
-            if (n == index) return tree.tokenToSpan(field.ast.main_token);
-            n += 1;
-        }
-        unreachable;
     }
 
     fn info(ty: *const UnionType) Program.UnionInfo {
@@ -18369,6 +18358,21 @@ fn resultEnum(parent: *Sema, ty: *const Enum) !*const Enum {
     return parent.fileEnum(ty.key.file, ty.key.index, name);
 }
 
+fn enumBacking(s: *Sema, file: *const Files.File, node: Ast.Node.Index, t: Program.TypeValue, empty: bool) !Int {
+    const integer = if (t == .layout_int) t.layout_int else t.integer() catch null;
+    const kind: enum_decl.Backing = if (integer != null) .integer else if (t.is(.noreturn_type)) .noreturn_type else .other;
+    const problem = enum_decl.checkBacking(empty, kind) orelse return integer orelse Program.zero_bit;
+    const tree = &file.program.tree;
+    var buf: [2]Ast.Node.Index = undefined;
+    const arg = tree.fullContainerDecl(&buf, node).?.ast.arg.unwrap().?;
+    switch (problem) {
+        .expected_integer => try s.invalidEnumBacking(file, arg, t),
+        .empty => s.report(file, tree.nodeToSpan(arg), .{ .lowering = "empty exhaustive enums must be backed by 'noreturn'" }),
+        .nonempty => s.report(file, tree.nodeToSpan(arg), .{ .lowering = "non-empty enums cannot be backed by 'noreturn'" }),
+    }
+    return error.UnsupportedEnum;
+}
+
 fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8) !*const Enum {
     const p = &file.program;
     if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedEnum;
@@ -18403,18 +18407,7 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
             if (value.result != .type_value) return error.TypeMismatch;
             break :blk value.result.type_value;
         };
-        const empty = count == 0 and !decl.nonexhaustive;
-        if (empty and t.is(.noreturn_type)) break :tag Program.zero_bit;
-        const integer = if (t == .layout_int) t.layout_int else t.integer() catch null;
-        if (!empty and integer != null) break :tag integer;
-        var buf: [2]Ast.Node.Index = undefined;
-        const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
-        if (integer == null and !t.is(.noreturn_type)) {
-            try s.invalidEnumBacking(file, arg, t);
-        } else {
-            s.report(file, p.tree.nodeToSpan(arg), .{ .lowering = if (empty) "empty exhaustive enums must be backed by 'noreturn'" else "non-empty enums cannot be backed by 'noreturn'" });
-        }
-        return error.UnsupportedEnum;
+        break :tag try s.enumBacking(file, decl.node, t, count == 0 and !decl.nonexhaustive);
     } else null;
     var tags = enum_tags.Assignment.init(backing, count);
     const ty = try s.arena.create(Enum);
@@ -18439,34 +18432,45 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
             continue;
         }
         const explicit = if (number) |n| if (n == .small) n.small else return error.OutOfRange else null;
-        const n = tags.assign(explicit) catch |err| {
-            if (err == error.UnsupportedEnum) return err;
-            s.report(file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = explicit.?, .bits = ty.tag.bits(), .signed = ty.tag.signedness() == .signed } });
-            return err;
-        };
+        const n = try s.assignTag(ty, decl.node, &tags, explicit);
         // AstGen rejects duplicate decoded member names, including quoted ones.
         ty.fields.putAssumeCapacityNoClobber(p.zir.nullTerminatedString(field.name), n);
     }
+    if (ty.large_values == null) try s.finishTags(ty, decl.node, tags);
+    try s.resolved_enums.put(s.arena, key, ty);
+    return ty;
+}
+
+fn assignTag(s: *Sema, ty: *const Enum, node: Ast.Node.Index, tags: *enum_tags.Assignment, explicit: ?Literal) !Literal {
+    return tags.assign(explicit) catch |err| {
+        if (err == error.UnsupportedEnum) return err;
+        const file = ty.key.file;
+        const span = enum_decl.fieldSpan(&file.program.tree, node, ty.fields.count(), .value);
+        s.report(file, span, .{ .out_of_range = .{ .value = explicit.?, .bits = ty.tag.bits(), .signed = ty.tag.signedness() == .signed, .name = std.enums.tagName(Int, ty.tag) } });
+        return err;
+    };
+}
+
+fn finishTags(s: *Sema, ty: *const Enum, node: Ast.Node.Index, tags: enum_tags.Assignment) !void {
+    const file = ty.key.file;
+    const tree = &file.program.tree;
     const values = ty.fields.values();
-    if (ty.large_values == null) if (try tags.finish(s.arena, values, ty.nonexhaustive)) |problem| switch (problem) {
+    if (try tags.finish(s.arena, values, ty.nonexhaustive)) |problem| switch (problem) {
         .overflow => |index| {
-            var buf: [2]Ast.Node.Index = undefined;
-            const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
-            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.evaluation.scratch.print("enum tag value '{d}' too large for type '{s}'", .{ values[index], p.tree.getNodeSource(arg) }) });
+            const name = std.enums.tagName(Int, ty.tag) orelse try s.typeSpelling(.{ .layout_int = ty.tag });
+            s.report(file, enum_decl.fieldSpan(tree, node, index, .name), .{ .lowering = try s.evaluation.scratch.print("enum tag value '{d}' too large for type '{s}'", .{ values[index], name }) });
             return error.OutOfRange;
         },
         .duplicate => |index| {
             const first = std.mem.findScalar(Literal, values[0..index], values[index]).?;
-            try s.duplicateTag(file, decl.fieldSpan(&p.tree, index), decl.fieldSpan(&p.tree, first), values[index], ty.fields.keys()[index], ty.fields.keys()[first]);
+            try s.duplicateTag(file, enum_decl.fieldSpan(tree, node, index, .value), enum_decl.fieldSpan(tree, node, first, .value), values[index], ty.fields.keys()[index], ty.fields.keys()[first]);
             return error.DuplicateEnumTag;
         },
         .no_holes => {
-            s.report(file, p.tree.nodeToSpan(decl.node), .{ .lowering = "non-exhaustive enum specifies every value" });
+            s.report(file, tree.nodeToSpan(node), .{ .lowering = "non-exhaustive enum specifies every value" });
             return error.InvalidEnumTag;
         },
     };
-    try s.resolved_enums.put(s.arena, key, ty);
-    return ty;
 }
 
 fn capturedContainer(s: *Sema, name: []const u8) !Inst.Index {
@@ -18960,13 +18964,14 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         .ordinary => .ordinary,
         .@"extern" => .@"extern",
     } };
+    const union_decl_info = p.zir.getUnionDecl(i);
     const backing: ?Int = if (decl.tag == .backing) blk: {
         const value = p.typeValue(try s.unionPayloadType(file, i, decl.tag.backing));
-        const int = if (value == .layout_int) value.layout_int else try value.integer();
+        const int = try s.enumBacking(file, union_decl_info.src_node, value, false);
         if (int.bits() > 64) return error.UnsupportedUnionTag;
         break :blk int;
     } else null;
-    const count: u32 = @intCast(p.zir.getUnionDecl(i).field_names.len);
+    const count: u32 = @intCast(union_decl_info.field_names.len);
     ty.tag_only = ty.kind == .tagged and count > 1;
     var tags = enum_tags.Assignment.init(backing, count);
     const generated = if (decl.tag == .inferred or decl.tag == .backing) blk: {
@@ -18976,7 +18981,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         break :blk e;
     } else null;
     try ty.fields.ensureTotalCapacity(s.arena, count);
-    if (p.zir.getUnionDecl(i).field_align_body_lens != null) {
+    if (union_decl_info.field_align_body_lens != null) {
         if (ty.kind == .@"extern") return error.UnsupportedUnionAlignment;
         ty.alignments = try s.arena.alloc(?std.mem.Alignment, count);
         @memset(ty.alignments, null);
@@ -19003,7 +19008,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
             defer s.locals.shrinkRetainingCapacity(saved);
             const baseline = s.baseline;
             defer s.baseline = baseline;
-            s.baseline = p.zir.getUnionDecl(i).fields_baseline_src_node;
+            s.baseline = union_decl_info.fields_baseline_src_node;
             try s.bindPayloadCaptures(i, inst.?, 0);
             const result = try s.lowerCall(inst.?, 0);
             if (result != .type_value) return error.TypeMismatch;
@@ -19020,20 +19025,23 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
                 if (ref.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| break :blk (try s.unionCapture(file, i, slot)).value;
                 break :blk try p.integer(ref);
             } else null;
-            e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(number));
+            e.fields.putAssumeCapacityNoClobber(field.name, try s.assignTag(e, union_decl_info.src_node, &tags, number));
         }
     }
     if (generated) |e| {
-        if (try tags.finish(s.arena, e.fields.values(), false)) |problem| return switch (problem) {
-            .duplicate => error.DuplicateEnumTag,
-            .overflow => error.OutOfRange,
-            .no_holes => unreachable,
-        };
+        try s.finishTags(e, union_decl_info.src_node, tags);
         ty.tag = e;
     } else if (decl.tag == .explicit) {
-        const tag = (try s.unionPayloadType(file, i, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
-        if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
-        try ty.explicitTag(s, try s.fileEnum(file, tag, null));
+        const ref = try s.unionPayloadType(file, i, decl.tag.explicit);
+        const tag = ref.toIndex();
+        if (tag == null or p.tag(tag.?) != .extended or p.data(tag.?).extended.opcode != .enum_decl) {
+            const name = s.typeSpelling(p.typeValue(ref)) catch return error.UnsupportedUnionTag;
+            var buf: [2]Ast.Node.Index = undefined;
+            const arg = p.tree.fullContainerDecl(&buf, union_decl_info.src_node).?.ast.arg.unwrap().?;
+            s.report(file, p.tree.nodeToSpan(arg), .{ .lowering = try s.evaluation.scratch.print("expected enum tag type, found '{s}'", .{name}) });
+            return error.UnsupportedUnionTag;
+        }
+        try ty.explicitTag(s, try s.fileEnum(file, tag.?, null));
     }
     return .{ .union_type = ty };
 }

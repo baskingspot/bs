@@ -2887,6 +2887,22 @@ test "enum declaration diagnostics point at the offending field after rollback" 
     try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[0].message);
 }
 
+test "union tag diagnostics distinguish the field name from its explicit value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "export fn start() usize { return @sizeOf(U); }";
+    const missing = "const E = enum(u8) { a, b = 9 }; const U = union(E) { a: u8 };" ++ body;
+    try testing.expectError(error.TypeMismatch, s.begin(missing, "start"));
+    try testing.expectEqualStrings("enum field 'b' missing from union", s.diagnostic.?.reason.lowering);
+    const note = s.diagnostic.?.notes[0];
+    try testing.expectEqualStrings("b", missing[note.span.start..note.span.end]);
+    const overflow = "const U = union(enum(c_char)) { a: u8 = 127, b: u8 };" ++ body;
+    try testing.expectError(error.OutOfRange, s.begin(overflow, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("b", overflow[d.span.start..d.span.end]);
+    try testing.expectEqualStrings("enum tag value '128' too large for type 'c_char'", d.reason.lowering);
+}
+
 test "enum backing types distinguish empty exhaustive and open enums" {
     var s = Session.init(gpa);
     defer s.deinit();
