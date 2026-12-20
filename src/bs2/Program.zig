@@ -9628,6 +9628,14 @@ fn literalSentinel(p: *const Program, prefix: []const Inst.Index, elem: Inst.Ref
     return std.math.cast(u64, end) orelse error.UnsupportedSignature;
 }
 
+pub fn reflectedUnionTag(p: *const Program, body: []const Inst.Index) !?Inst.Ref {
+    if (body.len != 7 or p.tag(body[5]) != .optional_payload_safe or try p.result(body) != body[5].toRef()) return null;
+    if (p.data(body[5]).un_node.operand != body[4].toRef()) return null;
+    const target = generic.typeInfoMember(p.zir, body[4], "union", "tag_type") orelse return null;
+    if (target != body[0].toRef() or p.tag(body[0]) != .decl_val) return null;
+    return target;
+}
+
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
@@ -9936,6 +9944,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
                 return resolver.queryResult(decl, last, &.{}, &.{});
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) if (try p.reflectedUnionTag(body)) |target| {
+                const ty = try resolver.signatureType(target);
+                if (ty != .union_type) return error.TypeMismatch;
+                return resolver.enumResult(ty.union_type.tag orelse return error.UnsupportedUnionTag, false);
+            };
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len == 2) if (resolver.enclosing) |scope| {
                 if (try p.selfUnionResult(scope.owner, last.toRef())) |ty| return ty;
                 if (try resolver.localTaggedResult(last.toRef())) |tagged| return .{ .tagged = tagged };

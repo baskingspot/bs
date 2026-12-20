@@ -150,6 +150,24 @@ test "a qualified type call in a parameter keeps the union tag's identity" {
     try tests.checkSource(&s, head ++ "Meta.Tag(A).first); }", "start", 17);
 }
 
+test "a reflected union tag result follows the enclosing declaration across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    const Tag = enum { a, b,
+        \\        fn which(t: Tag) @typeInfo(U).@"union".tag_type.? {
+        \\            return switch (t) { .a => .one, .b => .two };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { return @intFromEnum(Outer.Tag.b.which()); }
+    ;
+    const prefix = "const Outer = struct { const U = union";
+    try tests.checkSource(&s, prefix ++ "(enum) { one: u8, two: void };" ++ body, "start", 1);
+    try tests.checkSource(&s, prefix ++ "(enum) { two: void, one: u8 };" ++ body, "start", 0);
+    try testing.expectError(error.UnsupportedUnionTag, s.compile(prefix ++ " { one: u8, two: void };" ++ body, "start"));
+}
+
 test "optional enum stores and loads through pointers check the declaring type after edits" {
     var s = Session.init(gpa);
     defer s.deinit();

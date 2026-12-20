@@ -49818,10 +49818,7 @@ const PointerLayout = struct {
         const decl = bound.decl;
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
         const body = decl.value_body orelse return null;
-        if (body.len != 7 or p.tag(body[5]) != .optional_payload_safe or try p.result(body) != body[5].toRef()) return null;
-        if (p.data(body[5]).un_node.operand != body[4].toRef()) return null;
-        const target = Program.generic.typeInfoMember(p.zir, body[4], "union", "tag_type") orelse return null;
-        if (target != body[0].toRef() or p.tag(body[0]) != .decl_val) return null;
+        const target = try p.reflectedUnionTag(body) orelse return null;
         const name = try p.declName(target);
         if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
         if (namespace.container(&p.zir, p.decls.get(name) orelse return null) != owner) return null;
