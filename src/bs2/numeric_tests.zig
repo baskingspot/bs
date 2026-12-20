@@ -20,6 +20,27 @@ pub fn mapLeaf(job: Session.Job) ![]align(std.heap.page_size_min) u8 {
     return page;
 }
 
+test "a selected type switch block builds both words of a wide result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, lo: u64, hi: u64) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int, .float => full: {
+        \\            var bits: @Int(.unsigned, @bitSizeOf(T)) = lo;
+        \\            bits |= @as(@TypeOf(bits), hi) << 64;
+        \\            break :full @bitCast(bits);
+        \\        },
+        \\        else => @compileError("unexpected type"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (make(u128, 17, 5) != (5 << 64) + 17) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "indirect bitwise results match native Zig across word boundaries" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

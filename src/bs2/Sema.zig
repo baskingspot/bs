@@ -70074,6 +70074,9 @@ fn returnSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection, result:
         },
         else => {},
     }
+    // A labeled prong can build its result through statements before the break.
+    if (try selectedBlock(p, i, sel)) |block|
+        return s.returnExpr(block.toRef(), result, try switch_cases.statement(sel.index, p.tree, node), depth);
     _ = try sel.expression(p.zir, i);
     return s.returnArm(sel.body, result, node, depth);
 }
@@ -70525,8 +70528,6 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
             if (try s.typeSwitch(i)) |sel| {
                 defer s.endSelection(i, sel);
-                if (try selectedBlock(p, i, sel)) |block|
-                    return s.returnExpr(block.toRef(), result, try switch_cases.statement(sel.index, p.tree, node), depth + 1);
                 return s.returnSelection(i, sel, result, node, depth + 1);
             }
             const tag = try s.enumFieldValue(ty, ref, depth);
