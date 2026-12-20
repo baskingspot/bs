@@ -19375,6 +19375,8 @@ const NamedParams = struct {
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
+                if (UnionType.of(value) != null or value == .tagged_field)
+                    return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (value == .sequence) return (try PointerPeer.from(params.sema, value)).typeValue();
                 if (value == .enum_slot) {
                     const slot = value.enum_slot;
@@ -22884,6 +22886,7 @@ fn enumDeclarationNote(s: *Sema, ty: *const Enum, message: []const u8) !void {
 
 fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
     const n = switch (value) {
+        .tagged_field => return s.enumValue(site, ty, try s.fieldDiscriminant(value)),
         .union_slot, .union_value => blk: {
             const tag = knownTag(value) orelse {
                 if (value != .union_slot or value.union_slot.ty.tag != ty) return error.TypeMismatch;
@@ -71653,6 +71656,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 named.vector_result = ty.type_value.vector;
                 if (ordinary) inline_only = true;
                 kind = if (s.evaluation.depth == 0 or ty.type_value.vector.indirect()) .inline_vector else .vector;
+            } else if (ty == .enum_type) {
+                sig.result = try named.enumResult(ty.enum_type, false);
             } else {
                 sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
                 if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;

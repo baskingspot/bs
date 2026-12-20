@@ -5020,6 +5020,29 @@ test "generated union tags have their own namespace" {
     , "start", 42);
 }
 
+test "computed result preserves the tag enum of an inferred union" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("item.zig").U;
+        \\const Box = struct { value: U };
+        \\fn read(x: U) u8 { return @backingInt(@import("tag.zig").active(x)); }
+        \\export fn start() u8 {
+        \\    const box = Box{ .value = .{ .b = 7 } };
+        \\    return read(box.value) + read(.a);
+        \\}
+        },
+        .{ .path = "item.zig", .bytes = "pub const U = union(enum) { a, b: u8 };" },
+        .{ .path = "tag.zig", .bytes = reflect_tag ++
+            \\pub fn active(u: anytype) Tag(@TypeOf(u)) {
+            \\    const T = @TypeOf(u);
+            \\    return @as(Tag(T), u);
+            \\}
+        },
+    }, "start", 1);
+}
+
 test "generic tag queries preserve a union argument's identity during expansion" {
     var session = Session.init(gpa);
     defer session.deinit();
