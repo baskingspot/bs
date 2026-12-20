@@ -3409,6 +3409,19 @@ test "comptime record arrays capture strings and enum tags but reject runtime fi
     , "start"));
 }
 
+test "generic array arguments can borrow literal strings in records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { []const u8, u8 };
+        \\fn read(rows: anytype) u8 { return rows[0].@"1" + rows[1].@"0"[1]; }
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ "x", 7 }, .{ "ab", 3 } };
+        \\    return read(rows);
+        \\}
+    , "start", 105);
+}
+
 test "comptime arrays keep distinct storage across calls and pointer offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

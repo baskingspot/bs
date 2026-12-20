@@ -17940,7 +17940,9 @@ const NamedParams = struct {
             return params.inlineLocal(index, value);
         }
         const elem = value.sequence.elem;
-        if (elem == .record and elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+        // Checked record stores can only borrow immutable string literals.
+        if (elem == .record and elem.record.hasBorrow(.any) and
+            (value.sequence.writer != .none or !try value.sequence.knownArrayStores(s))) return error.UnsupportedBody;
         const snapshot = if (value.sequence.writer == .none) value else try s.arrayCopy(value.sequence);
         if (elem == .address or elem == .slice) try s.includeSequence(frame, arg, snapshot.sequence);
         return params.inlineLocal(index, snapshot);
