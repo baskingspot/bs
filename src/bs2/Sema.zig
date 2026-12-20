@@ -1257,11 +1257,12 @@ const UnionSlot = struct {
             .writable = slot.writable,
             .local_storage = slot.storage_local,
         } };
-        const member: Program.Record.FieldType = if (try slot.ty.factoryPayload(s, slot.ty.fields.getIndex(name).?)) |record|
-            .{ .record = record }
-        else
-            try s.unionMemberType(slot.ty, name);
-        return slot.address(s, member, name, base);
+        return slot.address(s, try slot.activeType(s, name), name, base);
+    }
+
+    fn activeType(slot: UnionSlot, s: *Sema, name: []const u8) !Program.Record.FieldType {
+        if (try slot.ty.factoryPayload(s, slot.ty.fields.getIndex(name).?)) |record| return .{ .record = record };
+        return s.unionMemberType(slot.ty, name);
     }
 
     fn address(slot: UnionSlot, s: *Sema, member: Program.Record.FieldType, name: []const u8, base: Inst.Ref) !Local {
@@ -1312,14 +1313,18 @@ const UnionSlot = struct {
             const ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset);
             return s.unionCopy(try s.unionSlot(nested, ptr));
         };
-        return slot.read(s, try s.unionMemberType(slot.ty, name), name);
+        return slot.read(s, try slot.activeType(s, name), name);
     }
 
     fn read(slot: UnionSlot, s: *Sema, ty: Program.Record.FieldType, name: []const u8) !Local {
         if (ty == .scalar and ty.scalar == .void_value) return .void_value;
         const offset = slot.storage.payload_offset;
         if (ty == .packed_record) return s.loadPackedField(slot.ptr, offset, ty.packed_record);
-        if (ty == .record) return s.recordCopy(.{ .ptr = try s.fieldPtr(slot.ptr, offset), .ty = ty.record });
+        if (ty == .record) return s.recordCopy(.{
+            .ptr = try s.fieldPtr(slot.ptr, offset),
+            .ty = ty.record,
+            .borrows_local = slot.borrows_local and ty.record.hasBorrow(.any),
+        });
         if (ty == .tagged) return s.snapshotVariant(slot.ptr, offset, ty.tagged, false);
         if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty, name));
         if (ty == .slice) return s.loadDescriptor(.{
@@ -79683,7 +79688,10 @@ const ArgumentBinding = struct {
                 }
                 if (seq.elem == .union_storage) {
                     if (seq.elem.union_storage.tagged == null) return error.UnsupportedSignature;
-                    if (seq.local_storage) return error.UnsupportedBody;
+                    if (seq.local_storage) {
+                        if (s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
+                        try s.lendStorage(.{ .storage = seq.ptr });
+                    }
                 }
                 const slice = try s.arena.create(Program.Result.Slice);
                 slice.* = try seq.sliceType(s);
@@ -85353,7 +85361,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     if (ref.toIndex()) |i| if (p.tag(i) == .extended or p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
         var walk: ScalarWalk = .lexical(s);
         if (try s.nominalType(s.file, ref, &walk)) |ty| {
-            if (ty.file != s.file and ty.file.program.data(ty.index).extended.opcode == .union_decl) {
+            if ((ty.file != s.file or names.isThis(&p.zir, ref)) and ty.file.program.data(ty.index).extended.opcode == .union_decl) {
                 try s.visit(walk.reached.items);
                 return .{ .union_type = try s.namedUnion(ty.file, ty.index) };
             }

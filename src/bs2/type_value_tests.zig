@@ -11,6 +11,55 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic reader borrows a local slice of tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = union(enum) { empty, number: u8 };
+        \\export fn start() u8 {
+        \\    var values = [_]Item{ .{ .number = 19 }, .empty, .{ .number = 23 } };
+        \\    const items: []Item = &values;
+        \\    return read(items);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn read(items: anytype) u8 {
+        \\    var sum: u8 = 0;
+        \\    for (items) |item| switch (item) {
+        \\        .empty => {},
+        \\        .number => |n| sum += n,
+        \\    };
+        \\    return sum;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\var saved: usize = 0;
+        \\fn read(items: anytype) u8 { saved = @intFromPtr(items.ptr); return 0; }
+    , "start"));
+}
+
+test "reflected method prototype retains the declaring union receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) {
+        \\    empty, number: u8,
+        \\    pub fn emit(_: @This(), _: anytype) !void {}
+        \\};
+        \\inline fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\export fn start() u8 {
+        \\    if (!hasFn(Item, "emit")) return 1;
+        \\    const info = @typeInfo(@TypeOf(Item.emit)).@"fn";
+        \\    if (info.param_types[0].? != Item) return 2;
+        \\    if (info.param_types[1] != null) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "reflected dispatch finds a generic method on an anonymous declaration" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5699,7 +5748,7 @@ test "a checked union factory keeps its scalar argument" {
 test "a union element lends its factory payload to a method" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\fn Box(comptime T: type) type { return Storage(T, u8); }
         \\fn Storage(comptime T: type, comptime N: type) type {
         \\    return struct {
@@ -5710,10 +5759,18 @@ test "a union element lends its factory payload to a method" {
         \\}
         \\const Byte = Box(Value);
         \\const Value = union(enum) { item: Byte, empty };
-        \\fn read(v: *const Value) u8 { return v.item.read(); }
         \\export fn start() u8 {
         \\    const v = Value{ .item = .{ .n = 42 } };
         \\    return read(&v);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn read(v: *const Value) u8 { return v.item.read(); }", "start", 42);
+    try tests.checkSource(&s, source ++
+        \\fn read(v: *const Value) u8 {
+        \\    switch (v.*) {
+        \\        .empty => return 0,
+        \\        .item => |item| return item.read(),
+        \\    }
         \\}
     , "start", 42);
 }
