@@ -2147,6 +2147,7 @@ pub const Record = struct {
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
         implicit_tag: bool = false, // A single inferred tag has type u0.
+        safety_only: bool = false,
         layout: Layout,
 
         pub fn mayBorrowPointer(t: *const Tagged) bool {

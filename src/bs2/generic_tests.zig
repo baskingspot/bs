@@ -1196,6 +1196,34 @@ test "imported dependent label takes its length from a factory type" {
     }
 }
 
+test "generic fallible untagged union results preserve the active member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Index = enum { first, last };
+        \\fn fill(out: anytype, n: u8) void {
+        \\    if (@TypeOf(out.*) == Index) unreachable;
+        \\    const info = @typeInfo(@TypeOf(out.*)).@"union";
+        \\    if (info.tag_type != null) unreachable;
+        \\    out.* = @unionInit(@TypeOf(out.*), info.field_names[1], undefined);
+        \\    out.small = n;
+        \\}
+        \\fn forward(comptime T: type, out: *T, n: u8) void { fill(out, n); }
+        \\fn make(comptime T: type, n: u8) error{Empty}!T {
+        \\    if (n == 0) return error.Empty;
+        \\    var result: T = undefined;
+        \\    forward(T, &result, n);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union { wide: u32, small: u8 };
+        \\    const value = make(U, 42) catch return 1;
+    ;
+    try tests.checkSource(&s, head ++ "return value.small; }", "start", 42);
+    try tests.checkSource(&s, head ++ "return @intCast(value.wide); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "const empty = make(U, 0) catch return value.small; return empty.small; }", "start", 42);
+}
+
 test "generic arguments borrow tagged union array addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
