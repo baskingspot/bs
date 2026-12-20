@@ -2506,6 +2506,21 @@ test "untagged union tuple layout follows nested enum edits locally and across i
     }
 }
 
+test "destructuring a union tuple preserves packed fields and enum identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { item = 12, _ };
+        \\const Count = packed struct(u32) { len: u31, present: bool };
+        \\const Data = union { pair: struct { Index, Count }, raw: u64 };
+        \\export fn start() u32 {
+        \\    const data = Data{ .pair = .{ .item, Count{ .len = 30, .present = true } } };
+        \\    const first, const second = data.pair;
+        \\    return if (second.present) @backingInt(first) + second.len else 0;
+        \\}
+    , "start", 42);
+}
+
 test "destructuring an imported union tuple preserves sibling enum identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

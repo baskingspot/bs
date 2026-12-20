@@ -43939,7 +43939,7 @@ fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldSt
             .int_vector, .byte_vector => .typed(.{ .integer = vectorInt(base) }, try s.vectorLane(base, @intCast(index))),
             else => unreachable,
         };
-        if (!destructurable(value) and value != .record and value != .incomplete_pointer) return error.UnsupportedBody;
+        if (!destructurable(value) and value != .record and value != .packed_value and value != .incomplete_pointer) return error.UnsupportedBody;
         try s.locals.put(s.arena, field.rhs, value);
     }
 }
@@ -43961,7 +43961,7 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
             if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
                 if (literalNumber(value)) |n| return s.bindComptimeInteger(ref, n);
             }
-            if (p.tag(alloc) == .alloc_inferred and (value == .record or value == .incomplete_pointer)) return s.bindConst(ref, value);
+            if (p.tag(alloc) == .alloc_inferred and (value == .record or value == .packed_value or value == .incomplete_pointer)) return s.bindConst(ref, value);
             if (!destructurable(value)) return error.UnsupportedBody;
             if (scope == .function and p.tag(alloc) != .alloc_inferred and try s.tupleConstant(value) == null) return error.RuntimeArgument;
             if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
