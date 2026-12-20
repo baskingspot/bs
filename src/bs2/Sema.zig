@@ -61370,30 +61370,40 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     });
     const indirect = if (call.result_ptr) |slot| try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } }) else null;
     const ptr = if (call.ty.fallible()) indirect.? else call.value;
-    if (call.ty == .optional_single) {
+    const ty = if (call.ty == .optional_single) blk: {
+        const one = call.ty.optional_single;
+        if (one.child == .row and one.passing.isSingle()) {
+            var array = Program.Result.Single.init(one.child.row.element(), one.passing);
+            array.array_len = one.child.row.len();
+            array.array_sentinel = one.child.row.sentinel;
+            array.alignment = one.alignment;
+            break :blk array;
+        }
         return .{ .optional_single = .{
-            .ty = call.ty.optional_single,
+            .ty = one,
             .ptr = ptr,
             .present = indirect,
             .local_storage = call.borrows_local,
         } };
-    }
-    const ty = call.ty.singlePayload().?;
+    } else call.ty.singlePayload().?;
     if (ty.child == .record_address) return .{ .record_slot_ptr = .{
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
         .writable = ty.writable,
     } };
-    if (ty.array_len) |len| return .{ .sequence = .{
-        .elem = ty.child,
-        .array = false,
-        .array_ptr = true,
-        .ptr = ptr,
-        .len = try s.coerce(.{ .literal = len }, usize_type),
-        .writer = if (ty.writable) call.array_writer orelse ref else .none,
-        .alignment = ty.alignment,
-        .sentinel = ty.array_sentinel,
-        .local_storage = call.borrows_local,
-    } };
+    if (ty.array_len) |len| {
+        const seq: Sequence = .{
+            .elem = ty.child,
+            .array = false,
+            .array_ptr = true,
+            .ptr = ptr,
+            .len = try s.coerce(.{ .literal = len }, usize_type),
+            .writer = if (ty.writable) call.array_writer orelse ref else .none,
+            .alignment = ty.alignment,
+            .sentinel = ty.array_sentinel,
+            .local_storage = call.borrows_local,
+        };
+        return if (call.ty == .optional_single) .{ .optional_slice = seq } else .{ .sequence = seq };
+    }
     if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);
     if (ty.child.scalar != .integer) return .{ .scalar_ptr = .{ .ty = ty.child.scalar, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
     return .{ .pointer = .{

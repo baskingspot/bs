@@ -6202,6 +6202,28 @@ test "a factory captures the array element of a slice field" {
     , "start", 42);
 }
 
+test "a factory passes an optional row address to a captured array pointer parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        fn read(x: *const T) u8 { return x[2]; }
+        \\        fn first(rows: []const T) ?*const T {
+        \\            if (rows.len == 0) return null;
+        \\            return &rows[0];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [1][3]u8{.{ 1, 2, 42 }};
+        \\    const V = View([3]u8);
+        \\    if (V.first(&.{}) != null) return 0;
+        \\    return V.read(V.first(&a).?);
+        \\}
+    , "start", 42);
+}
+
 test "a generic slice of rows uses the row stride and runtime length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

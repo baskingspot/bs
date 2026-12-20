@@ -5679,6 +5679,13 @@ pub const Factory = struct {
         return arg.type_arg;
     }
 
+    fn capturedArray(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Element {
+        const slot = generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
+        const arg = try f.capture(p, slot);
+        if (arg != .type_arg or arg.type_arg != .array or arg.type_arg.array.sentinel != null) return null;
+        return arg.type_arg.array.asRow();
+    }
+
     fn capturedPointer(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref, resolver: anytype) !Result {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
@@ -7457,11 +7464,8 @@ pub const Signature = struct {
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
                 }
                 if (ty == .type_arg and ty.type_arg == .array and param.ty.slice.sentinel == null) {
-                    const shape: NestedArray = .{ .len = 0, .elem = ty.type_arg.array.asRow() };
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    sig.nested_arrays.set(index);
-                    sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
-                    return;
+                    return sig.rowSlice(index, p, ty.type_arg.array.asRow());
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -8174,6 +8178,12 @@ pub const Signature = struct {
             sig.sentinel_slices.set(index);
             sig.aggregate_info[index] = .{ .sentinel = bits };
         }
+    }
+
+    fn rowSlice(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
+        const shape: NestedArray = .{ .len = 0, .elem = elem };
+        sig.nested_arrays.set(index);
+        sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
     }
 
     pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
@@ -9160,6 +9170,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     };
     if (context) |c| if (body.len == 4 and generic.captureSlot(p.zir, body[0]) != null and p.tag(body[2]) == .optional_type and try p.result(body) == body[2].toRef()) {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
+        if (try pointer.decode(&p.zir, body[1].toRef())) |one| {
+            if (one.elem == body[0].toRef() and (one.passing == .writable or one.passing == .read_only)) {
+                if (try c.factory.capturedArray(p, one.elem)) |row|
+                    return .{ .optional_single = .{ .child = row, .passing = one.passing, .nested = false } };
+            }
+        }
         const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), null);
         return switch (ptr) {
             .slice => |slice| if (slice.passing.isSlice()) .{ .optional_slice = slice } else error.UnsupportedSignature,
@@ -10249,6 +10265,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (!child.isOpaque()) return error.UnsupportedSignature;
             break :blk child;
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            if (context) |c| if (try c.factory.capturedArray(p, ref)) |row| break :blk row;
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
                     var elem = try Element.sliceType(ptr);
@@ -10330,7 +10347,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         } else if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
-        sig.setElement(index, elem);
+        if (passing.isSlice() and elem == .row) try sig.rowSlice(index, p, elem) else sig.setElement(index, elem);
         _ = try sig.place(&layout, index);
     }
     if (sig.result.indirectLayout() != null) {
