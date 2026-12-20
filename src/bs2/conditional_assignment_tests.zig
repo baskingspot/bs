@@ -32,6 +32,36 @@ test "a labeled block conditionally writes before breaking with a bound enum" {
     , "start", 26);
 }
 
+test "a conditional loop store can leave a returned integer field undefined" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn find(skip: bool, limit: u16) struct { value: u16, count: u16 } {
+        \\    var value: u16 = undefined;
+        \\    var count: u16 = 0;
+        \\    search: {
+        \\        if (skip) break :search;
+        \\        while (true) {
+        \\            if (count < limit) {
+        \\                value = count + 37;
+        \\                count += 1;
+        \\            }
+        \\            if (count >= limit) break;
+        \\        }
+        \\    }
+    ;
+    const source = head ++
+        \\    return .{ .value = value, .count = count };
+        \\}
+        \\export fn start() u16 { return
+    ;
+    try tests.checkSource(&s, source ++ " find(false, 6).value; }", "start", 42);
+    try tests.checkSource(&s, source ++ " find(true, 6).count + find(false, 0).count; }", "start", 0);
+    try tests.checkSource(&s, source ++ " find(true, 6).value; }", "start", error.Uninitialized);
+    try tests.checkSource(&s, source ++ " find(false, 0).value; }", "start", error.Uninitialized);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "return .{ .value = value + 1, .count = count }; } export fn start() u16 { return find(true, 1).count; }", "start"));
+}
+
 test "a flag written under an error capture guards later iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

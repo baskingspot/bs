@@ -614,6 +614,8 @@ const Variable = struct {
     // All arms share this address. Once written, ref tracks definite
     // assignment only: an alias may already have changed the stored bits.
     uninitialized_slot: ?ir.Ref = null,
+    // A return can copy bytes from paths that do not define a readable value.
+    return_storage: ?ir.Ref = null,
     loop_scratch: ?ir.Ref = null,
     byte_view_passed: bool = false,
     copy_call: ?ir.Ref = null,
@@ -624,6 +626,12 @@ const Variable = struct {
 
     fn plainInteger(v: Variable) bool {
         return v.ty == .integer and v.enum_type == null and v.packed_type == null and v.error_type == null;
+    }
+
+    fn syncReturnStorage(v: Variable, s: *Sema) !void {
+        const slot = v.return_storage orelse return;
+        const value = v.ref orelse return s.poisonElement(slot, .{ .scalar = v.ty });
+        _ = try s.add(.{ .width = v.ty.storage(), .kind = .{ .store = .{ .ptr = slot, .offset = 0, .value = value } } });
     }
 
     fn assignment(v: Variable, start: ir.Ref) assignment_join.State {
@@ -10616,6 +10624,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 else => return unsupported,
             };
             try s.bindVariable(ref, initial);
+            if (result == .record and initial.ref == null and initial.plainInteger() and !initial.ty.zeroBit() and
+                initial.comptime_depth == null and s.evaluation.depth == 0 and !p.addresses.contains(ref) and
+                returnedFieldSource(p, ref, body[index + 1 ..]))
+            {
+                s.variables.getPtr(ref).?.return_storage = try s.stackScalar(initial.ty, null, initial.ty.layout().alignment);
+            }
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
@@ -37390,6 +37404,22 @@ fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
     return s.add(.{ .width = .qword, .kind = .{ .alloc = .{ .size = layout.size, .alignment = layout.alignment } } });
 }
 
+fn returnedFieldSource(p: *const Program, ref: Inst.Ref, body: []const Inst.Index) bool {
+    for (body) |inst| {
+        if (p.tag(inst) != .store_node) continue;
+        const store = p.storeOperands(inst);
+        const load = store.rhs.toIndex() orelse continue;
+        if (p.tag(load) != .load or p.data(load).un_node.operand != ref) continue;
+        const dest = store.lhs.toIndex() orelse continue;
+        if (p.tag(dest) != .struct_init_field_ptr) continue;
+        const field = p.zir.extraData(Inst.Field, p.data(dest).pl_node.payload_index).data;
+        const base = field.lhs.toIndex() orelse continue;
+        if (p.tag(base) != .opt_eu_base_ptr_init) continue;
+        if (p.tag(p.data(base).un_node.operand.toIndex() orelse continue) == .ret_ptr) return true;
+    }
+    return false;
+}
+
 fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
     var v = initial;
     if (v.comptime_depth == null and s.file.program.addresses.contains(ref)) {
@@ -48489,6 +48519,14 @@ fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: 
     }
     // Copying a field of the same type transports undefined bytes. Only a
     // later use of the copied value needs them to be initialized.
+    if (ptr == s.return_ptr and ty == .integer) copy: {
+        const i = operand.toIndex() orelse break :copy;
+        const p = &s.file.program;
+        if (p.tag(i) != .load or s.locals.contains(operand)) break :copy;
+        const v = s.variables.get(p.data(i).un_node.operand) orelse break :copy;
+        if (v.ref != null or v.return_storage == null or v.ty.integer != ty.integer) break :copy;
+        return s.copyToFreshArray(try s.fieldPtr(ptr, offset), v.return_storage.?, ty.layout().size);
+    }
     if (s.evaluation.depth != 0 and !ty.zeroBit() and ty != .optional_context and ty != .optional) copy: {
         const i = operand.toIndex() orelse break :copy;
         if (s.file.program.tag(i) != .field_ptr_load or s.locals.contains(operand)) break :copy;
@@ -60896,7 +60934,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             current.copy_call = null;
             current.ref = null;
             current.partial = null;
-            return;
+            return current.syncReturnStorage(s);
         }
     else
         try current.operand(s, store.rhs);
@@ -60918,6 +60956,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         current.ref = try s.merge(cond.split, yes, no, current.ty.storage());
     } else current.ref = updated;
     if (current.loop_scratch) |slot| try s.writeScratch(slot, current.ty, current.ref);
+    try current.syncReturnStorage(s);
     // After a definite first store, all reads go through the address.
     if (current.comptime_depth == null and current.error_type == null and s.file.program.addresses.contains(lhs)) {
         try s.borrowVariable(lhs, current.*);
@@ -92532,6 +92571,7 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.
         for (outputs, slots.outputs) |output, reg| {
             const v = s.variables.getPtr(output).?;
             v.ref = first + @as(ir.Ref, @intCast(reg));
+            try v.syncReturnStorage(s);
             if (v.loop_scratch) |slot| try s.writeScratch(slot, v.ty, v.ref);
             if (v.uninitialized_slot) |slot| _ = try s.add(.{ .width = .dword, .kind = .{ .store = .{ .ptr = slot, .offset = 0, .value = v.ref.? } } });
         }
@@ -92602,7 +92642,9 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.
         try target.storeCarrier(s, value);
         return target.markInitialized(s, &.{});
     }
-    s.variables.getPtr(dest).?.ref = value;
+    const v = s.variables.getPtr(dest).?;
+    v.ref = value;
+    try v.syncReturnStorage(s);
 }
 
 fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Local {
