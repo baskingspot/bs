@@ -69,7 +69,7 @@ state: union(enum) {
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
 /// Object drivers may request up to 16 distinct sites in analysis order.
-collect_export_errors: bool = false,
+collect_object_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Optional caller storage for the declaration under analysis when no
 /// precise span exists. An empty or short buffer leaves failed_decl null.
@@ -565,14 +565,7 @@ const Snapshot = struct {
             ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, f.quota);
             var sema = Sema.init(scratch, a, &s.files, f.decl, &evaluation);
             _ = sema.analyze(null) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                if (err == error.MissingFile) {
-                    s.files.missing = null;
-                    continue;
-                }
-                const d = sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse continue);
-                try session.appendDiagnostic(d);
-                if (1 + session.extra_diagnostics.items.len == 16) break;
+                if (try session.collectFailure(&sema, err)) break;
                 continue;
             };
         }
@@ -581,6 +574,7 @@ const Snapshot = struct {
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator, emission: Emission) !?Files.Need {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
+        const collect_errors = session.collect_object_errors and s.output == .object and queue.selection == null;
         // Reuse storage for a wrapper and its nested evaluation. Deeper
         // calls free their graphs instead of retaining every high-water mark.
         var graphs: [2]std.heap.ArenaAllocator = @splat(.init(session.gpa));
@@ -621,16 +615,14 @@ const Snapshot = struct {
                 evaluation.function_exports = .empty;
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
-                    if (err == error.OutOfMemory) return err;
                     if (failed_check != null) {
-                        if (err == error.MissingFile) s.files.missing = null;
-                        if (sema.failureDiagnostic(err)) |d| try session.appendDiagnostic(d);
-                        if (1 + session.extra_diagnostics.items.len == 16) break;
+                        if (try session.collectFailure(&sema, err)) break;
                         continue;
                     }
+                    if (err == error.OutOfMemory) return err;
                     if (err == error.MissingFile) return s.files.missing.?;
                     try session.saveFailure(&sema, err);
-                    if (!session.collect_export_errors or s.output != .object or queue.selection != null or session.diagnostic == null) return err;
+                    if (!collect_errors or session.diagnostic == null) return err;
                     failed_check = err;
                     continue;
                 };
@@ -768,7 +760,7 @@ const Snapshot = struct {
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
                     if (err == error.OutOfMemory) return err;
                     try session.saveFailure(&sema, err);
-                    if (session.collect_export_errors and s.output == .object and queue.selection == null and session.diagnostic != null)
+                    if (collect_errors and session.diagnostic != null)
                         try s.remainingFunctions(session, queue.work.values()[i + 1 ..], temporary);
                     return err;
                 };
@@ -2041,14 +2033,23 @@ pub fn diagnosticAt(s: *const Session, i: usize) ?Diagnostic {
     return s.extra_diagnostics.items[i - 1];
 }
 
-fn appendDiagnostic(s: *Session, d: Diagnostic) !void {
-    // Several exports can fail at the same site in a shared dependency.
+/// After a failure, only report sites we can check with the files in hand.
+/// Return true when the diagnostic budget is full.
+fn collectFailure(s: *Session, sema: *const Sema, err: anyerror) !bool {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (err == error.MissingFile) {
+        sema.files.missing = null;
+        return false;
+    }
+    const d = sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
+    // Several declarations can fail at the same site in a shared dependency.
     var i: usize = 0;
     while (s.diagnosticAt(i)) |previous| : (i += 1) {
-        if (std.meta.eql(previous.location, d.location) and std.mem.eql(u8, previous.file, d.file)) return;
+        if (std.meta.eql(previous.location, d.location) and std.mem.eql(u8, previous.file, d.file)) return false;
     }
     try s.extra_diagnostics.ensureUnusedCapacity(s.gpa, 1);
     s.extra_diagnostics.appendAssumeCapacity(try d.clone(s.gpa));
+    return 1 + s.extra_diagnostics.items.len == 16;
 }
 
 fn clearDiagnostic(s: *Session) void {

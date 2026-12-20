@@ -1891,7 +1891,7 @@ pub const Dependency = struct {
     packed_receiver_shift: ?u8 = null,
     kind: Kind,
 
-    const Kind = union(enum) {
+    pub const Kind = union(enum) {
         call: Program.Signature,
         extern_address: struct { name: []const u8, weak: bool = false },
         math: []const u8,
@@ -17326,7 +17326,7 @@ const NamedParams = struct {
         return ty;
     }
 
-    const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref };
+    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref };
 
     pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
         if (@backingInt(ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ref };

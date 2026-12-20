@@ -322,7 +322,7 @@ const Revision = struct {
     fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
         if (r.root.len == 0) return host.linkInputs(r, &command.build_lib);
         const basename = Dir.path.basename(r.root);
-        session.collect_export_errors = command == .build_obj;
+        session.collect_object_errors = command == .build_obj;
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| tests: {
                 if (std.mem.eql(u8, basename, "std.zig")) {

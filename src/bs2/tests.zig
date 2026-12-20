@@ -2606,7 +2606,7 @@ test "object diagnostics follow export order across a failed edit and revert" {
     var s = Session.init(gpa);
     defer s.deinit();
     const good = "export fn keep() u8 { return 7; }\n";
-    s.collect_export_errors = true;
+    s.collect_object_errors = true;
     _ = try s.request("obj.zig", null);
     try testing.expectEqual(null, try s.supplyAndGenerate(good));
     const before = try s.finish();
@@ -2617,7 +2617,7 @@ test "object diagnostics follow export order across a failed edit and revert" {
     try source.writer.writeAll(good);
     for (0..17) |i| try source.writer.print("export fn bad{d}() void {{ @compileError(\"bad{d}\"); }}\n", .{ i, i });
     for ([_]usize{ 1, 16 }, [_]bool{ false, true }) |count, collect| {
-        s.collect_export_errors = collect;
+        s.collect_object_errors = collect;
         _ = try s.request("obj.zig", null);
         try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
         {
@@ -2643,12 +2643,31 @@ test "object diagnostics follow export order across a failed edit and revert" {
     try testing.expectEqualSlices(u8, before, after);
 }
 
+test "failed object checks skip unavailable files without losing later diagnostics" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\comptime { @compileError("first"); }
+        \\comptime { _ = @embedFile("data").len; }
+        \\comptime { @compileError("last"); }
+    ));
+    try testing.expectEqualStrings("first", s.diagnosticAt(0).?.reason.lowering);
+    try testing.expectEqual(3, s.diagnosticAt(1).?.location.line);
+    try testing.expectEqualStrings("last", s.diagnosticAt(1).?.reason.lowering);
+    try testing.expect(s.diagnosticAt(2) == null);
+    _ = try s.request("obj.zig", null);
+    try testing.expectEqualStrings("data", (try s.supply("comptime { _ = @embedFile(\"data\").len; }")).?);
+    try testing.expect(s.diagnosticAt(0) == null);
+}
+
 test "object diagnostics skip unavailable embeds and survive allocation failure atomically" {
     const Scenario = struct {
         fn run(a: Allocator) !void {
             var s = Session.init(a);
             defer s.deinit();
-            s.collect_export_errors = true;
+            s.collect_object_errors = true;
             _ = try s.request("obj.zig", null);
             _ = s.supply(
                 \\export fn first() void { @compileError("first"); }

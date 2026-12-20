@@ -5505,7 +5505,7 @@ test "type switches partition aliases by identity even after selecting a primiti
 test "object diagnostics retain independent switch failures in demand order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    s.collect_export_errors = true;
+    s.collect_object_errors = true;
     _ = try s.request("obj.zig", null);
     try testing.expectError(error.MissingSwitchCase, s.supply(
         \\comptime { const x = switch (true) { true => false }; _ = x; }
