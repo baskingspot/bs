@@ -76882,11 +76882,15 @@ const CallArguments = struct {
                 if (sig.runtime(i) and sig.passing[i] == .value and sig.parameter(i).elem == .scalar) accounted += 1;
             }
         } else if (a.local.data) {
-            // Expanded bodies share the caller's frame. Count both slice
-            // words only when the backing bytes belong to this frame.
+            // A helper can return a view of local bytes. Its resolved frame
+            // tracks the backing allocation even when the pointer is a call.
             var bytes = a.local_bytes.iterator(.{});
             while (bytes.next()) |slot| {
-                if (s.values.items[a.inputs[slot]].kind != .alloc) return false;
+                const ptr = s.values.items[a.inputs[slot]].kind;
+                if (ptr != .alloc) {
+                    if (ptr != .call or ptr.call.target != null) return false;
+                    if (!a.read_only_bytes.isSet(slot) or sig.result.recordPayload() == null) return false;
+                }
                 accounted += 2;
                 storage = true;
             }
@@ -78599,7 +78603,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 checked_storage = scalar or for (frame.records.items) |arg| {
                     if (arg.local) break false;
                 } else true;
-                if (scalar or !checked_storage) s.retention.lent_inputs = .full;
+                // A helper's view may also select an incoming address.
+                var bytes = frame.local_bytes.iterator(.{});
+                const projected = while (bytes.next()) |slot| {
+                    if (s.values.items[frame.inputs[slot]].kind == .call) break true;
+                } else false;
+                if (scalar or !checked_storage or projected) s.retention.lent_inputs = .full;
                 // With no separate byte arguments, the records cover every
                 // local loan. A scalar result cannot return a borrowed record.
                 if (scalar and !frame.local.data) {
