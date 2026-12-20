@@ -32938,12 +32938,18 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
         const ty = try s.typeQuery(i, .{});
         return ty;
     };
-    // A typed sibling enum constant is a receiver, not a namespace alias.
     const scope = s.caller.enclosing orelse return null;
     const i = ref.toIndex() orelse return null;
-    if (scope.factory == null or p.tag(i) != .decl_ref) return null;
-    const found = try s.caller.lookup(try p.declName(ref));
+    const factory = scope.factory orelse return null;
+    if (p.tag(i) != .decl_ref) return null;
+    const name = try p.declName(ref);
+    const found = try s.caller.lookup(name);
     if (found != .sibling) return null;
+    // Field layout already specialized the sibling alias with this factory's captures.
+    if (factory.members.get(name)) |record| if (record.factory) |child| {
+        if (child.parent == null) return .{ .factory = (try s.constantMethodScope(record)).factory };
+    };
+    // A typed sibling enum constant is a receiver, not a namespace alias.
     const decl = p.zir.getDeclaration(found.sibling);
     if (decl.kind != .@"const" or decl.type_body == null) return null;
     var fields: [names.max_fields][]const u8 = undefined;

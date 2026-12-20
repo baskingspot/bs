@@ -2486,6 +2486,33 @@ test "factory aliases supply the namespace for declaration literals and initiali
     , "start", 50);
 }
 
+test "nested factory alias calls its specialized field constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Counter(comptime T: type, comptime step: T) type {
+        \\    return struct {
+        \\        value: T,
+        \\        fn init(n: T) @This() { return .{ .value = n + step }; }
+        \\    };
+        \\}
+        \\fn Box(comptime T: type, comptime step: T) type {
+        \\    return struct {
+        \\        const Item = Counter(T, step);
+        \\        item: Item,
+        \\        fn init(n: T) @This() { return .{ .item = Item.init(n) }; }
+        \\    };
+        \\}
+        \\const A = Box(u8, 3);
+        \\const B = Box(u8, 9);
+        \\export fn start() u8 {
+        \\    const a = A.init(10);
+        \\    const b = B.init(7);
+        \\    return 2 * a.item.value + b.item.value;
+        \\}
+    , "start", 42);
+}
+
 test "a forwarded factory alias binds its static constructor without a receiver" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
