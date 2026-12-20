@@ -1106,23 +1106,26 @@ test "an immediate tuple lends a captured record with many and optional pointers
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].data); return 40; } var saved: usize = 0;", "start"));
 }
 
-test "an immediate tuple lends a captured record with a required record pointer" {
+test "an immediate tuple lends a captured record with a required pointer and inline array" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
         \\const Node = struct { n: u8 };
-        \\const View = struct { node: *Node };
-        \\fn get(p: *Node) error{Empty}!View { return .{ .node = p }; }
+        \\const View = struct { node: *Node, data: [2]u8 };
+        \\fn get(p: *Node, ok: bool) error{Empty}!View {
+        \\    if (!ok) return error.Empty;
+        \\    return .{ .node = p, .data = .{ 1, 7 } };
+        \\}
         \\fn check(result: anytype) u8 {
-        \\    if (result) |v| return read(.{v}) else |_| return 0;
+        \\    if (result) |v| return read(.{v}) else |err| return if (err == error.Empty) 2 else 0;
         \\}
         \\export fn start() u8 {
-        \\    var node = Node{ .n = 42 };
-        \\    return check(get(&node));
+        \\    var node: Node = .{ .n = 33 };
+        \\    return check(get(&node, true)) + check(get(&node, false));
         \\}
         \\fn read(args: anytype) u8 {
     ;
-    try tests.checkSource(&s, head ++ "return args[0].node.n; }", "start", 42);
+    try tests.checkSource(&s, head ++ "return args[0].node.n + args[0].data[1]; }", "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].node); return 0; } var saved: usize = 0;", "start"));
 }
 

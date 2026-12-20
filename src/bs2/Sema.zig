@@ -70476,9 +70476,9 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
         .single, .many, .descriptor_ptr => if (!direct) return false,
         .record_pointer => |ptr| {
             if (!direct) return false;
-            if (ptr.array_len == null) continue;
-            if (ptr.array_scalar == null or ptr.writable) return false;
+            if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;
         },
+        .array => |a| if (!direct or a.elem != .scalar) return false,
         .slice => |view| if (view.elem != .scalar) return false,
         .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
         .record => |child| if (!try s.tupleRecordAllowed(child, direct)) return false,
