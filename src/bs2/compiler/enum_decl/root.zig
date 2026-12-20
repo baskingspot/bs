@@ -29,7 +29,6 @@ pub const Declaration = struct {
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getEnumDecl(owner);
-    if (decl.field_names.len == 0 and !decl.nonexhaustive and decl.tag_type_body != null) return error.UnsupportedEnum;
     var has_checks = false;
     for (decl.decls) |i| {
         const member = zir.getDeclaration(i);

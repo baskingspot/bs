@@ -2874,11 +2874,45 @@ test "enum declaration diagnostics point at the offending field after rollback" 
     const d = s.diagnostic.?;
     try testing.expectEqualStrings("0", dup[d.span.start..d.span.end]);
     try testing.expectEqualStrings("enum tag value '0' for field 'b' already taken", d.reason.lowering);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("previous occurrence in field 'a'", d.notes[0].message);
+    try testing.expectEqualStrings("a", dup[d.notes[0].span.start..d.notes[0].span.end]);
     try testing.expectError(error.OutOfRange, s.compile("const E = enum(i2) { a = -3 };" ++ body, "start"));
     const range = s.diagnostic.?.reason.out_of_range;
     try testing.expect(range.signed and range.bits == 2 and range.value == -3);
-    try testing.expectError(error.MissingMember, s.compile("const E = enum { b };" ++ body, "start"));
-    try testing.expectEqualStrings("enum has no member named 'a'", s.diagnostic.?.reason.lowering);
+    const missing = "const E = enum { b };" ++ body;
+    try testing.expectError(error.MissingMember, s.compile(missing, "start"));
+    try testing.expectEqualStrings("a", missing[s.diagnostic.?.span.start..s.diagnostic.?.span.end]);
+    try testing.expectEqualStrings("enum 'root.E' has no member named 'a'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[0].message);
+}
+
+test "enum backing types distinguish empty exhaustive and open enums" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "export fn start() u8 { return @sizeOf(E); }";
+    try testing.expectError(error.UnsupportedEnum, s.begin("const E = enum(comptime_int){ a };" ++ body, "start"));
+    try testing.expectEqualStrings("expected integer tag type, found 'comptime_int'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedEnum, s.begin("const E = enum(u8){};" ++ body, "start"));
+    try testing.expectEqualStrings("empty exhaustive enums must be backed by 'noreturn'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedEnum, s.begin("const E = enum(noreturn){ a };" ++ body, "start"));
+    try testing.expectEqualStrings("non-empty enums cannot be backed by 'noreturn'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, "const E = enum(noreturn){};" ++ body, "start", 0);
+    try tests.checkSource(&s, "const E = enum(u8){ _ };" ++ body, "start", 1);
+}
+
+test "enumFromInt uses tag values rather than field indices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body = "export fn start() u8 { const x: E = @enumFromInt(1); return @backingInt(x); }";
+    try testing.expectError(error.InvalidEnumTag, s.begin("const E = enum(u8){ a = 2, b = 3 };" ++ body, "start"));
+    try testing.expectEqualStrings("enum 'root.E' has no tag with value '1'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, "const E = enum(u8){ a = 1, b = 3 };" ++ body, "start", 1);
+    try tests.checkSource(&s, "const E = enum(u8){ a = 2, b = 3, _ };" ++ body, "start", 1);
+    const lookup = "export fn start() u8 { const x: E = @enumFromInt(5); return @tagName(x).len; }";
+    try testing.expectError(error.InvalidEnumTag, s.begin("const E = enum(u8){ a, _ };" ++ lookup, "start"));
+    try testing.expectEqualStrings("no field with value '@fromBackingInt(5)' in enum 'root.E'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, "const E = enum(u8){ ok = 5, _ };" ++ lookup, "start", 2);
 }
 
 test "user enum members do not shadow builtin and signedness comparison paths" {
@@ -3191,7 +3225,8 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
     const sparse = "const E = enum(u8) { a = 2, b = 17, c = 255 }; ";
     const fold = "export fn start() u8 { const v: E = @fromBackingInt(3); return @backingInt(v); }";
     try testing.expectError(error.InvalidEnumTag, s.compile(sparse ++ fold, "start"));
-    try testing.expectEqualStrings("enum has no tag with value '3'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum 'root.E' has no tag with value '3'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[0].message);
     try tests.checkSource(&s, "const E = enum(u8) { a = 3 }; " ++ fold, "start", 3);
     try testing.expectError(error.InvalidEnumTag, s.compile(sparse ++ fold, "start"));
     inline for (.{

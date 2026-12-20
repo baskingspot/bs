@@ -17793,12 +17793,27 @@ fn reifiedNames(s: *Sema, refs: []const Inst.Ref) ![]const []const u8 {
     return labels;
 }
 
+fn invalidEnumBacking(s: *Sema, file: *const Files.File, node: Ast.Node.Index, ty: Program.TypeValue) !void {
+    const name = s.typeSpelling(ty) catch return;
+    s.report(file, file.program.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("expected integer tag type, found '{s}'", .{name}) });
+}
+
+fn duplicateTag(s: *Sema, file: *const Files.File, span: Ast.Span, previous: Ast.Span, value: Literal, name: []const u8, first: []const u8) !void {
+    const arena = s.evaluation.scratch;
+    s.report(file, span, .{ .lowering = try arena.print("enum tag value '{d}' for field '{s}' already taken", .{ value, name }) });
+    try s.addNote(&s.diagnostic.?, file, previous, try arena.print("previous occurrence in field '{s}'", .{first}));
+}
+
 fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data;
     const backing = try s.boundType(args.tag_ty);
     const empty = backing.is(.noreturn_type);
-    const tag = if (empty) Program.zero_bit else if (backing == .layout_int) backing.layout_int else try backing.integer();
+    const tag = if (empty) Program.zero_bit else if (backing == .layout_int) backing.layout_int else backing.integer() catch |err| {
+        var buf: [2]Ast.Node.Index = undefined;
+        try s.invalidEnumBacking(s.file, p.tree.builtinCallParams(&buf, args.node).?[0], backing);
+        return err;
+    };
     if (tag.bits() > 64) return error.UnsupportedEnum;
     const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
     const labels = try s.reifiedLabels(args.field_names);
@@ -17810,15 +17825,27 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     if (pool.get(input)) |ty| return ty;
     const arena = s.evaluation.scratch;
     const ty = try arena.create(Enum);
+    var duplicate: usize = undefined;
     ty.* = .{
         .key = key,
         .name = null,
         .tag = tag,
         .nonexhaustive = input.nonexhaustive,
-        .fields = if (empty) .empty else enum_tags.reify(arena, tag, input.nonexhaustive, labels, values) catch |err| {
-            if (err == error.OutOfRange) {
-                var buf: [2]Ast.Node.Index = undefined;
-                const operand = p.tree.builtinCallParams(&buf, args.node).?[3];
+        .fields = if (empty) .empty else enum_tags.reify(arena, tag, input.nonexhaustive, labels, values, &duplicate) catch |err| {
+            var buf: [2]Ast.Node.Index = undefined;
+            const operand = p.tree.builtinCallParams(&buf, args.node).?[if (err == error.DuplicateName) 2 else 3];
+            const span = p.tree.nodeToSpan(operand);
+            if (err == error.DuplicateEnumTag) {
+                const first = std.mem.findScalar(Literal, values[0..duplicate], values[duplicate]).?;
+                try s.duplicateTag(s.file, span, span, values[duplicate], labels[duplicate], labels[first]);
+            } else if (err == error.DuplicateName) {
+                const name = labels[duplicate];
+                const first = for (labels[0..duplicate], 0..) |label, index| {
+                    if (std.mem.eql(u8, name, label)) break index;
+                } else unreachable;
+                s.report(s.file, span, .{ .lowering = try arena.print("duplicate enum field '{s}' at index '{d}'", .{ name, duplicate }) });
+                try s.addNote(&s.diagnostic.?, s.file, span, try arena.print("previous field at index '{d}'", .{first}));
+            } else if (err == error.OutOfRange) {
                 const list = if (p.tree.nodeTag(operand) == .address_of) p.tree.nodeData(operand).node else operand;
                 const array = p.tree.fullArrayInit(&buf, list);
                 for (values, 0..) |value, index| {
@@ -17889,7 +17916,18 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
             if (value.result != .type_value) return error.TypeMismatch;
             break :blk value.result.type_value;
         };
-        break :tag if (t == .layout_int) t.layout_int else t.integer() catch return error.UnsupportedEnum;
+        const empty = count == 0 and !decl.nonexhaustive;
+        if (empty and t.is(.noreturn_type)) break :tag Program.zero_bit;
+        const integer = if (t == .layout_int) t.layout_int else t.integer() catch null;
+        if (!empty and integer != null) break :tag integer;
+        var buf: [2]Ast.Node.Index = undefined;
+        const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
+        if (integer == null and !t.is(.noreturn_type)) {
+            try s.invalidEnumBacking(file, arg, t);
+        } else {
+            s.report(file, p.tree.nodeToSpan(arg), .{ .lowering = if (empty) "empty exhaustive enums must be backed by 'noreturn'" else "non-empty enums cannot be backed by 'noreturn'" });
+        }
+        return error.UnsupportedEnum;
     } else null;
     var tags = enum_tags.Assignment.init(backing, count);
     const ty = try s.arena.create(Enum);
@@ -17927,11 +17965,12 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
         .overflow => |index| {
             var buf: [2]Ast.Node.Index = undefined;
             const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
-            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' too large for type '{s}'", .{ values[index], p.tree.getNodeSource(arg) }) });
+            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.evaluation.scratch.print("enum tag value '{d}' too large for type '{s}'", .{ values[index], p.tree.getNodeSource(arg) }) });
             return error.OutOfRange;
         },
         .duplicate => |index| {
-            s.report(file, decl.fieldSpan(&p.tree, index), .{ .lowering = try s.arena.print("enum tag value '{d}' for field '{s}' already taken", .{ values[index], ty.fields.keys()[index] }) });
+            const first = std.mem.findScalar(Literal, values[0..index], values[index]).?;
+            try s.duplicateTag(file, decl.fieldSpan(&p.tree, index), decl.fieldSpan(&p.tree, first), values[index], ty.fields.keys()[index], ty.fields.keys()[first]);
             return error.DuplicateEnumTag;
         },
         .no_holes => {
@@ -19654,7 +19693,7 @@ fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
             for (tags, 0..) |candidate, index| if (candidate.order(n) == .eq)
                 return .{ .indexed_enum = .{ .ty = ty, .ref = try s.add(try s.constant(index, usize_type)) } };
             if (ty.nonexhaustive) return error.UnsupportedEnum;
-            if (n == .small) try s.enumDiagnostic(i, "enum has no tag with value '{d}'", .{n.small});
+            if (n == .small) try s.missingEnumValue(i, ty, "tag with value '{d}'", .{n.small});
             return error.InvalidEnumTag;
         }
         // An index can only represent named tags. Check every limb before
@@ -19703,7 +19742,7 @@ fn checkNamedTag(s: *Sema, i: Inst.Index, depth: u32, ty: *const Enum, value: Lo
     const ranges: []const switch_cases.Range = switch (enum_tags.validity(tag, ty.fields.values(), false, known)) {
         .accept => return,
         .reject => {
-            try s.enumDiagnostic(i, "enum has no tag with value '{d}'", .{known.?});
+            try s.missingEnumValue(i, ty, "tag with value '{d}'", .{known.?});
             return error.InvalidEnumTag;
         },
         .interval => |r| &.{.{ .first = r.first, .last = r.last }},
@@ -19737,10 +19776,31 @@ fn enumDiagnostic(s: *Sema, site: anytype, comptime fmt: []const u8, args: anyty
     const p = &s.file.program;
     const span = if (@TypeOf(site) == Ast.Node.Index) p.tree.nodeToSpan(site) else switch (p.tag(site)) {
         .decl_val, .decl_ref => p.tree.tokenToSpan(p.data(site).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))),
-        else => p.tree.nodeToSpan(p.data(site).pl_node.src_node.toAbsolute(s.baseline)),
+        else => blk: {
+            const node = p.data(site).pl_node.src_node.toAbsolute(s.baseline);
+            if (p.tree.nodeTag(node) == .field_access) break :blk p.tree.tokenToSpan(p.tree.nodeData(node).node_and_token[1]);
+            break :blk p.tree.nodeToSpan(node);
+        },
     };
     // A comptime call releases its frame before the session saves the error.
     s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print(fmt, args) });
+}
+
+fn missingEnumValue(s: *Sema, site: anytype, ty: *const Enum, comptime fmt: []const u8, args: anytype) !void {
+    const file = ty.key.file;
+    const index = ty.key.index;
+    const name = s.containerName(file, index) catch return s.enumDiagnostic(site, "enum has no " ++ fmt, args);
+    try s.enumDiagnostic(site, "enum '{s}' has no " ++ fmt, .{name} ++ args);
+    try s.enumDeclarationNote(ty, "enum declared here");
+}
+
+fn enumDeclarationNote(s: *Sema, ty: *const Enum, message: []const u8) !void {
+    const file = ty.key.file;
+    const index = ty.key.index;
+    if (file.program.data(index).extended.opcode == .enum_decl) {
+        const node = file.program.zir.getEnumDecl(index).src_node;
+        try s.addNote(&s.diagnostic.?, file, file.program.tree.nodeToSpan(node), message);
+    }
 }
 
 fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
@@ -19755,7 +19815,7 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             break :blk tag.number();
         },
         .enum_literal => |name| try s.tagMember(s.file, ty, name) orelse {
-            try s.enumDiagnostic(site, "enum has no member named '{s}'", .{name});
+            try s.missingEnumValue(site, ty, "member named '{s}'", .{name});
             return error.MissingMember;
         },
         inline .enum_value, .wide_enum, .indexed_enum => |v| {
@@ -21466,6 +21526,36 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (try s.optionalEnumTarget(field.lhs)) |ty| return s.optionalEnum(i, ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) });
             const ty = try s.enumTarget(field.lhs) orelse return error.UnsupportedExpression;
             return s.enumValue(i, ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) });
+        },
+        .enum_from_int => {
+            const cast = p.storeOperands(i);
+            const ty = try s.enumTarget(cast.lhs) orelse return error.UnsupportedEnum;
+            const input = try s.infer(cast.rhs, depth + 1, null);
+            if (input != .integer) {
+                const found: Program.TypeValue = switch (input) {
+                    .float => |r| .{ .ref = floatRef(s.values.items[r].width) },
+                    .float_literal => .{ .ref = .comptime_float_type },
+                    .boolean => .{ .ref = .bool_type },
+                    else => return error.TypeMismatch,
+                };
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                var buf: [2]Ast.Node.Index = undefined;
+                try s.enumDiagnostic(p.tree.builtinCallParams(&buf, node).?[0], "expected integer type, found '{s}'", .{try s.typeSpelling(found)});
+                return error.TypeMismatch;
+            }
+            const n = s.knownInt(input.integer) orelse return error.UnsupportedExpression;
+            if (ty.large_values != null) return error.UnsupportedEnum;
+            if (!ty.nonexhaustive and std.mem.findScalar(Literal, ty.fields.values(), n) == null) {
+                try s.missingEnumValue(i, ty, "tag with value '{d}'", .{n});
+                return error.InvalidEnumTag;
+            }
+            if (!ty.tag.fits(n)) {
+                const name = s.containerName(ty.key.file, ty.key.index) catch return error.OutOfRange;
+                try s.enumDiagnostic(i, "int value '{d}' out of range of non-exhaustive enum '{s}'", .{ n, name });
+                try s.enumDeclarationNote(ty, "enum declared here");
+                return error.OutOfRange;
+            }
+            return s.enumConstantValue(ty, n);
         },
         .from_backing_int => return s.fromBackingInt(i, depth),
         .backing_int => return s.backingInt(i, depth),
@@ -24688,11 +24778,17 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const ty = enumOfValue(value) orelse return error.TypeMismatch;
     const fields = ty.fields;
     const tag = ty.tag;
-    if (fields.count() == 0) return error.InvalidEnumTag;
     if (s.knownEnumTag(value)) |n| {
-        const index = std.mem.findScalar(Literal, fields.values(), n) orelse return error.InvalidEnumTag;
+        const index = std.mem.findScalar(Literal, fields.values(), n) orelse {
+            const name = s.containerName(ty.key.file, ty.key.index) catch return error.InvalidEnumTag;
+            const node = s.file.program.data(i).un_node.src_node.toAbsolute(s.baseline);
+            try s.enumDiagnostic(node, "no field with value '@fromBackingInt({d})' in enum '{s}'", .{ n, name });
+            try s.enumDeclarationNote(ty, "declared here");
+            return error.InvalidEnumTag;
+        };
         return s.inlineString(.{ .literal = fields.keys()[index] });
     }
+    if (fields.count() == 0) return error.InvalidEnumTag;
     // A name always has a non-null sentinel address. Carry a null miss
     // through selection instead of building a second, recursive tag check.
     const checked = ty.nonexhaustive and value != .indexed_enum;
@@ -32298,7 +32394,7 @@ fn literalName(p: *const Program, ref: Inst.Ref) ![]const u8 {
 fn enumField(s: *Sema, site: Inst.Index, ty: *const Enum, name: []const u8) !Local {
     if (ty.fields.get(name)) |n| return s.enumConstantValue(ty, n);
     const index = try enumDeclaration(ty, name) orelse {
-        try s.enumDiagnostic(site, "enum has no member named '{s}'", .{name});
+        try s.missingEnumValue(site, ty, "member named '{s}'", .{name});
         return error.MissingMember;
     };
     const owner = ty.key.file;

@@ -10,13 +10,16 @@ const Literal = Int.Literal;
 
 /// Unlike declarations, @Enum's decoded names haven't passed AstGen's
 /// duplicate check. The returned map borrows names in declaration order.
-pub fn reify(gpa: Allocator, tag: Int, nonexhaustive: bool, names: []const []const u8, values: []const Literal) !std.array_hash_map.String(Literal) {
+pub fn reify(gpa: Allocator, tag: Int, nonexhaustive: bool, names: []const []const u8, values: []const Literal, duplicate: *usize) !std.array_hash_map.String(Literal) {
     if (names.len != values.len) return error.ArrayLengthMismatch;
     if (names.len == 0 and !nonexhaustive) return error.UnsupportedEnum;
     const assignment: Assignment = .init(tag, @intCast(names.len));
     if (try assignment.finish(gpa, values, nonexhaustive)) |problem| return switch (problem) {
         .overflow => error.OutOfRange,
-        .duplicate => error.DuplicateEnumTag,
+        .duplicate => |i| {
+            duplicate.* = i;
+            return error.DuplicateEnumTag;
+        },
         .no_holes => error.InvalidEnumTag,
     };
     var fields: std.array_hash_map.String(Literal) = .empty;
@@ -24,7 +27,10 @@ pub fn reify(gpa: Allocator, tag: Int, nonexhaustive: bool, names: []const []con
     try fields.ensureTotalCapacity(gpa, names.len);
     for (names, values) |name, value| {
         const entry = fields.getOrPutAssumeCapacity(name);
-        if (entry.found_existing) return error.DuplicateName;
+        if (entry.found_existing) {
+            duplicate.* = fields.count();
+            return error.DuplicateName;
+        }
         entry.value_ptr.* = value;
     }
     return fields;
@@ -34,17 +40,20 @@ test "reified fields agree with Zig and reject invalid inputs" {
     const gpa = testing.allocator;
     const tag = try Int.init(.signed, 2);
     const E = @Enum(i2, .nonexhaustive, &.{ "z", "a" }, &.{ -2, 1 });
-    var fields = try reify(gpa, tag, true, &.{ "z", "a" }, &.{ -2, 1 });
+    var duplicate: usize = undefined;
+    var fields = try reify(gpa, tag, true, &.{ "z", "a" }, &.{ -2, 1 }, &duplicate);
     defer fields.deinit(gpa);
     inline for (@typeInfo(E).@"enum".field_names, 0..) |name, index| {
         try testing.expectEqualStrings(name, fields.keys()[index]);
         try testing.expectEqual(@backingInt(@field(E, name)), fields.get(name).?);
     }
-    try testing.expectError(error.DuplicateName, reify(gpa, tag, false, &.{ "a", "a" }, &.{ 0, 1 }));
-    try testing.expectError(error.DuplicateEnumTag, reify(gpa, tag, false, &.{ "a", "b" }, &.{ -1, -1 }));
-    try testing.expectError(error.ArrayLengthMismatch, reify(gpa, tag, false, &.{"a"}, &.{}));
-    try testing.expectError(error.OutOfRange, reify(gpa, tag, false, &.{"a"}, &.{2}));
-    try testing.expectError(error.InvalidEnumTag, reify(gpa, tag, true, &.{ "a", "b", "c", "d" }, &.{ -2, -1, 0, 1 }));
+    try testing.expectError(error.DuplicateName, reify(gpa, tag, false, &.{ "a", "a" }, &.{ 0, 1 }, &duplicate));
+    try testing.expectEqual(1, duplicate);
+    try testing.expectError(error.DuplicateEnumTag, reify(gpa, tag, false, &.{ "a", "b", "c" }, &.{ -1, 0, -1 }, &duplicate));
+    try testing.expectEqual(2, duplicate);
+    try testing.expectError(error.ArrayLengthMismatch, reify(gpa, tag, false, &.{"a"}, &.{}, &duplicate));
+    try testing.expectError(error.OutOfRange, reify(gpa, tag, false, &.{"a"}, &.{2}, &duplicate));
+    try testing.expectError(error.InvalidEnumTag, reify(gpa, tag, true, &.{ "a", "b", "c", "d" }, &.{ -2, -1, 0, 1 }, &duplicate));
 }
 
 pub const Assignment = struct {
