@@ -3647,6 +3647,91 @@ test "reflected callback names include nested functions and named pointees" {
     , "start", 42);
 }
 
+test "callback reflection names source types rather than ABI carriers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Mode = enum(u1) { a, b };
+        \\const Empty = void;
+        \\const Handle = i32;
+        \\const Timeout = union(enum) { none, time: u64 };
+        \\const Entry = struct { x: u32 };
+        \\const Flags = packed struct { on: bool };
+        \\const Fail = error{Busy};
+        \\const Ops = struct { call: *const fn
+    ;
+    inline for (.{
+        .{ "(Handle, Empty, Mode) Mode", "(i32, void, root.Mode) root.Mode" },
+        .{ "(Flags, ?Handle) Fail!Mode", "(root.Flags, ?i32) error{Busy}!root.Mode" },
+        .{ "(Entry, []const Entry, []const []u8) Fail!Entry", "(root.Entry, []const root.Entry, []const []u8) error{Busy}!root.Entry" },
+        .{ "(?Timeout) Fail!?Entry", "(?root.Timeout) error{Busy}!?root.Entry" },
+        .{ "(Entry) Fail![2]Entry", "(root.Entry) error{Busy}![2]root.Entry" },
+        .{ "(Timeout) Fail", "(root.Timeout) error{Busy}" },
+    }) |case| {
+        try tests.checkSource(&s, prefix ++ " " ++ case[0] ++ " };\nconst expected = \"fn " ++ case[1] ++ "\";\n" ++
+            \\fn check(ops: Ops) u8 {
+            \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+            \\    const name = @typeName(ptr.child);
+            \\    if (name.len != expected.len) return 1;
+            \\    inline for (expected, 0..) |c, i| if (name[i] != c) return 2;
+            \\    return 42;
+            \\}
+            \\export fn start() u8 { return check(undefined); }
+        , "start", 42);
+    }
+}
+
+test "callback reflection compares record slices and fallible record results by declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { x: u32 };
+        \\const Other = struct { x: u32 };
+        \\const Fail = error{Busy};
+        \\const Ops = struct { call: *const fn ([]const Entry) Fail!Entry };
+        \\fn check(ops: Ops) u8 {
+        \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const f = @typeInfo(ptr.child).@"fn";
+        \\    if (f.param_types[0].? != []const Entry) return 1;
+        \\    if (f.param_types[0].? == []const Other) return 2;
+        \\    if (f.return_type.? != Fail!Entry) return 3;
+        \\    if (f.return_type.? == Fail!Other) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
+test "callback reflection preserves a computed tagged union result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) {
+        \\    a: u16, b: u64,
+        \\    const Kind = @typeInfo(Input).@"union".tag_type.?;
+        \\    pub const Output = make: {
+        \\        const info = @typeInfo(Input).@"union";
+        \\        break :make @Union(.auto, Kind, info.field_names, info.field_types, &@splat(.{}));
+        \\    };
+        \\};
+        \\const Fail = error{Busy};
+        \\const Ops = struct { call: *const fn (Input) Fail!Input.Output };
+        \\fn check(ops: Ops) u8 {
+        \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const f = @typeInfo(ptr.child).@"fn";
+        \\    if (f.param_types[0].? != Input) return 1;
+        \\    const u = @typeInfo(f.return_type.?).error_union;
+        \\    if (u.error_set != Fail) return 2;
+        \\    if (@typeInfo(u.payload).@"union".field_names.len != 2) return 3;
+        \\    const name = @typeName(ptr.child);
+        \\    const prefix = "fn (root.Input) error{Busy}!root.Input.Output__union_";
+        \\    inline for (prefix, 0..) |c, i| if (name[i] != c) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
 test "callback reflection preserves error sets with pointer and void payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

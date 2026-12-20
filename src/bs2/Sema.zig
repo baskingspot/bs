@@ -870,6 +870,7 @@ const UnionType = struct {
     payload_scopes: []const ?names.Container = &.{},
     payload_context: ?*Sema = null,
     overlay: ?*const PackedType = null,
+    reified_decl: ?struct { scope: Inst.Index, name: frontend.Zir.NullTerminatedString, node: Ast.Node.Index } = null,
 
     fn reified(ty: *const UnionType) bool {
         return ty.file.program.data(ty.owner).extended.opcode == .reify_union;
@@ -2672,6 +2673,13 @@ const FunctionType = struct {
 
     fn sameSlot(s: *Sema, cmp: Inst.Index, a: ?*const Local, b: ?*const Local) anyerror!bool {
         if (a == null or b == null) return a == b;
+        if (a.?.* == .nominal_type or b.?.* == .nominal_type) {
+            const named = if (a.?.* == .nominal_type) a.? else b.?;
+            const other = if (a.?.* == .nominal_type) b.? else a.?;
+            if (other.* == .type_value and other.type_value == .ref) {
+                if (try s.nominalLocal(other.type_value.ref)) |ty| return std.meta.eql(named.nominal_type, ty.nominal_type);
+            }
+        }
         if (try typeId(a.?.*) != try typeId(b.?.*)) return false;
         const equal = try s.scalarComparison(cmp, .eq, a.?.*, b.?.*);
         return if (equal == .known) equal.known else error.RuntimeArgument;
@@ -23185,6 +23193,7 @@ pub const NamedParams = struct {
             const local = try s.computedContainer(owner, def.ref.toIndex().?) orelse return null;
             if (local != .union_type) return null;
             const u = local.union_type;
+            if (u.reified()) try s.resolved_unions.put(s.arena, .{ .file = u.file, .index = u.owner }, u);
             const tag = u.tag orelse return error.UnsupportedSignature;
             if (u.fields.count() < 2 or u.fields.count() > 256 or tag.tag.bits() > 8) return error.UnsupportedSignature;
             const variants = try s.symbols.alloc(Program.Record.Tagged.Variant, u.fields.count());
@@ -26065,6 +26074,15 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         .payload_scopes = scopes,
         .alignments = alignments,
     };
+    // Reifying a union in a local function need not resolve the function's
+    // name. Only a declaration initializer supplies a name for reflection.
+    if (s.type_result and s.caller.file == s.file and p.tree.fullVarDecl(s.caller.decl.src_node) != null) {
+        ty.reified_decl = .{
+            .scope = if (s.caller.enclosing) |e| e.owner else .main_struct_inst,
+            .name = s.caller.decl.name,
+            .node = s.caller.decl.src_node,
+        };
+    }
     try ty.fields.ensureTotalCapacity(s.arena, labels.len);
     for (labels, types, 0..) |label, ref, index| {
         if (scopes.len != 0 and scopes[index] != null) {
@@ -34061,15 +34079,46 @@ fn functionName(s: *Sema, f: *const FunctionType) anyerror![]const u8 {
     return (try s.functionSpelling(f)).spell(s.arena);
 }
 
+fn functionSlotName(s: *Sema, slot: Local) ![]const u8 {
+    return switch (slot) {
+        .type_value => |t| s.typeSpelling(t),
+        .function_pointer_type => |ptr| s.functionPointerName(ptr),
+        .enum_type => |e| s.containerName(e.key.file, e.key.index) catch |err| blk: {
+            if (err != error.UnsupportedExpression) return err;
+            const name = e.name orelse return err;
+            const file = e.key.file;
+            const decl = file.program.decls.get(name) orelse return err;
+            if (file.program.data(e.key.index).extended.opcode != .enum_decl) return err;
+            const info = file.program.zir.getEnumDecl(e.key.index);
+            if (info.name_strategy != .anon) return err;
+            break :blk s.arena.print("{s}.{s}__enum_{d}", .{ try file.typePrefix(s.arena), name, @abs(@backingInt(decl.src_node.toOffset(info.src_node))) });
+        },
+        .union_type => |u| if (u.reified_decl) |decl| blk: {
+            const p = &u.file.program;
+            const scope = try s.containerName(u.file, decl.scope);
+            const name = p.zir.nullTerminatedString(decl.name);
+            if (p.data(u.owner).extended.small != @backingInt(Inst.NameStrategy.anon)) break :blk s.arena.print("{s}.{s}", .{ scope, name });
+            const node = u.info().origin.reified.node;
+            break :blk s.arena.print("{s}.{s}__union_{d}", .{ scope, name, @abs(@backingInt(decl.node.toOffset(node))) });
+        } else s.containerName(u.file, u.owner),
+        .struct_type => |t| if (t.declaration()) |d| s.containerName(d.file, d.inst) else error.UnsupportedExpression,
+        .optional_tagged_type => |u| s.arena.print("?{s}", .{try s.containerName(u.file, u.owner)}),
+        .optional_record_type => |r| s.arena.print("?{s}", .{try s.elementSpelling(.{ .record = r })}),
+        .error_set => |set| s.errorSetName(set),
+        .nominal_type => |t| if (t.pointer_mutable == null) s.containerName(t.file, t.index) else error.UnsupportedExpression,
+        .optional_pointer_type => |ptr| s.arena.print("?{s}", .{try s.typeSpelling(ptr.runtimeType() orelse return error.UnsupportedExpression)}),
+        .reflected_pointer => |ptr| if (ptr.size == .slice and ptr.sentinel == null and ptr.attrs.alignment == null and !ptr.attrs.is_volatile and !ptr.attrs.allow_zero)
+            s.arena.print("[]{s}{s}", .{ if (ptr.attrs.is_const) "const " else "", try s.typeSpelling(ptr.child) })
+        else
+            error.UnsupportedExpression,
+        else => error.UnsupportedExpression,
+    };
+}
+
 fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
     const params = try s.arena.alloc(names.Function.Param, f.params.len);
     for (f.params, params) |param, *slot| {
-        const name = if (param.ty) |ty| switch (ty.*) {
-            .type_value => |t| try s.typeSpelling(t),
-            .function_pointer_type => |ptr| try s.functionPointerName(ptr),
-            .enum_type => |e| try s.containerName(e.key.file, e.key.index),
-            else => return error.UnsupportedExpression,
-        } else "anytype";
+        const name = if (param.ty) |ty| try s.functionSlotName(ty.*) else "anytype";
         slot.* = .{ .ty = name, .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
     }
     var inferred_from: ?[]const u8 = null;
@@ -34086,11 +34135,7 @@ fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
         }
         result = result.error_union_type.payload;
     }
-    const result_name = switch (result.*) {
-        .type_value => |t| try s.typeSpelling(t),
-        .optional_pointer_type => |ptr| try s.arena.print("?{s}", .{try s.typeSpelling(ptr.runtimeType() orelse return error.UnsupportedExpression)}),
-        else => return error.UnsupportedExpression,
-    };
+    const result_name = try s.functionSlotName(result.*);
     return .{
         .params = params,
         .variadic = f.varargs,
@@ -34137,6 +34182,10 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 
 fn incompleteName(s: *Sema, identity: *const Inst.Data) ![]const u8 {
     if (s.incomplete_types.get(identity)) |ns| return s.containerName(s.files.by_path.values()[ns.file], ns.container);
+    if (s.factory_pointers.get(identity)) |factory| {
+        const scope = try factory.scope(s);
+        return s.factoryName(factory.file, scope.factory.?, try factory.file.typePrefix(s.arena));
+    }
     // A callback decoded before Sema retains only the declaring ZIR instruction.
     for (s.files.by_path.values()) |file| {
         const data = file.program.zir.instructions.items(.data);
@@ -34149,6 +34198,7 @@ fn incompleteName(s: *Sema, identity: *const Inst.Data) ![]const u8 {
 
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
+        .record_array => |a| return s.arena.print("[{d}]{s}", .{ a.len, try s.containerName(s.files.by_path.get(a.file).?, a.inst) }),
         .array => |a| {
             const child = try s.typeSpelling(try scalarTypeValue(a.ty.elem));
             if (a.sentinel) |bits| {
@@ -39109,7 +39159,12 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
         };
         break :child try query.resolveType(operand, 0);
     };
-    if (child == .ref and literalType(p, child.ref) == null) return error.UnsupportedSignature;
+    if (child == .ref and literalType(p, child.ref) == null) {
+        const named = try s.nominalLocal(child.ref) orelse return error.UnsupportedSignature;
+        const t = named.nominal_type;
+        if (t.structDeclaration() == null) return error.UnsupportedSignature;
+        return .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
+    }
     return child;
 }
 
@@ -89962,25 +90017,47 @@ fn coerceExtern(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, i: I
 }
 
 fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionType {
-    if (sig.named_result != null) return error.UnsupportedSignature;
     const resolved = try s.callbackParams(sig);
     const params = try s.arena.alloc(FunctionType.Param, sig.count);
     for (params, 0..) |*param, index| {
-        if (!sig.runtime(index)) return error.UnsupportedSignature;
         const slot = try s.arena.create(Local);
         param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = false };
+        // A void alias still occupies a source parameter, but has no ABI slot.
+        if (resolved.signature.void_params.isSet(index)) {
+            slot.* = .{ .type_value = .{ .ref = .void_type } };
+            continue;
+        }
+        if (!resolved.signature.runtime(index)) return error.UnsupportedSignature;
         if (sig.callbacks.isSet(index)) {
             slot.* = .{ .function_pointer_type = .{ .callback = sig.aggregate_info[index].callback } };
             continue;
         }
-        if (sig.named_params.isSet(index) and !sig.passing[index].isSingle()) {
-            const e = resolved.enums[index] orelse return error.UnsupportedSignature;
+        var arg = resolved.signature.parameter(index);
+        if (resolved.enums[index]) |e| {
             // Optional enums share the same declaration but not the parameter type.
             if (try resolved.signature.callbackScalarParameter(index) != .integer) return error.UnsupportedSignature;
             slot.* = .{ .enum_type = e };
             continue;
         }
-        var arg = resolved.signature.parameter(index);
+        if (resolved.unions[index]) |u| {
+            slot.* = if (u.optional) .{ .optional_tagged_type = u.fields } else .{ .union_type = u.fields };
+            continue;
+        }
+        if (resolved.records[index]) |packed_param| {
+            if (packed_param.* != .record or packed_param.record.specialization != null) return error.UnsupportedSignature;
+            slot.* = try packed_param.record.shape(s);
+            continue;
+        }
+        if (arg.elem == .record and !arg.passing.isSingle()) {
+            const t = s.recordOwner(arg.elem.record) orelse return error.UnsupportedSignature;
+            if (arg.elem.record.factory != null or sig.optional_records.isSet(index)) return error.UnsupportedSignature;
+            if (arg.passing == .value) {
+                slot.* = .{ .nominal_type = t };
+            } else if (arg.passing.isSlice() and arg.sentinel_bits == null) {
+                slot.* = .{ .reflected_pointer = try .init(.{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } }, .slice, .{ .is_const = arg.passing == .slice, .is_volatile = arg.volatile_slice, .allow_zero = false, .alignment = arg.alignment }, null) };
+            } else return error.UnsupportedSignature;
+            continue;
+        }
         if (arg.passing.isSingle() and arg.elem == .record) {
             // Reflection needs the same declaration identity even when the layout is known.
             const record = arg.elem.record;
@@ -89994,27 +90071,47 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
             var ptr = Program.Result.Single.init(arg.elem, arg.passing);
             ptr.alignment = arg.alignment;
             slot.* = .{ .type_value = ptr.typeValue() };
-        } else if (arg.passing.isSlice() and arg.elem == .scalar and arg.elem.scalar == .integer and arg.sentinel_bits == null) {
+        } else if (arg.passing.isSlice() and (arg.elem == .slice or (arg.elem == .scalar and arg.elem.scalar == .integer)) and arg.sentinel_bits == null) {
             slot.* = try (PointerPeer{ .elem = arg.elem, .facts = viewFacts(arg.sequenceType(), null) }).typeValue();
-        } else slot.* = .{ .type_value = try scalarTypeValue(try sig.callbackScalarParameter(index)) };
+        } else slot.* = .{ .type_value = try scalarTypeValue(try resolved.signature.callbackScalarParameter(index)) };
     }
-    const result = try s.arena.create(Local);
-    result.* = switch (sig.result) {
-        .plain_void => .{ .type_value = .{ .ref = .void_type } },
+    const ret = resolved.signature.result;
+    var result = try s.arena.create(Local);
+    result.* = if (resolved.result_enum) |e| .{ .enum_type = e } else switch (ret) {
+        .plain_void, .error_void => .{ .type_value = .{ .ref = .void_type } },
+        .bare_error => |set| .{ .error_set = if (set) |errors| errors.explicit() else .{ .members = null } },
         .never => .{ .type_value = .{ .ref = .noreturn_type } },
         .scalar => |ty| .{ .type_value = try scalarTypeValue(ty) },
         .optional_single => |ty| try optionalPointerShape(ty) orelse return error.UnsupportedSignature,
-        .error_void, .error_single => blk: {
-            const set = sig.result.errors() orelse return error.UnsupportedSignature;
-            const payload = try s.arena.create(Local);
-            if (sig.result == .error_void) {
-                payload.* = .{ .type_value = .{ .ref = .void_type } };
-            } else {
-                const single = sig.result.error_single.payload;
-                if (single.child != .scalar and single.child != .incomplete) return error.UnsupportedSignature;
-                payload.* = .{ .type_value = single.typeValue() };
-            }
-            break :blk .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = payload } };
+        .error_scalar => |ty| if (ty.packed_decl == null) .{ .type_value = try scalarTypeValue(ty.payload) } else return error.UnsupportedSignature,
+        .error_single => |ty| blk: {
+            const single = ty.payload;
+            if (single.child != .scalar and single.child != .incomplete) return error.UnsupportedSignature;
+            break :blk .{ .type_value = single.typeValue() };
+        },
+        .record, .error_record => blk: {
+            const r = ret.recordPayload().?;
+            if (r.factory != null) return error.UnsupportedSignature;
+            if (ret == .error_record) switch (ret.error_record.wrapper) {
+                .optional => break :blk .{ .optional_record_type = r },
+                .optional_union, .nested => return error.UnsupportedSignature,
+                .plain => {},
+            };
+            break :blk .{ .nominal_type = s.recordOwner(r) orelse return error.UnsupportedSignature };
+        },
+        .error_array => |a| blk: {
+            if (a.wrapper != .plain or a.payload.elem != .record or a.payload.sentinel != null) return error.UnsupportedSignature;
+            const r = a.payload.elem.record;
+            if (r.factory != null or r.reified != null) return error.UnsupportedSignature;
+            break :blk .{ .type_value = .{ .record_array = .{ .file = r.file, .inst = r.inst, .len = a.payload.len } } };
+        },
+        .error_tagged => |ty| blk: {
+            if (ty.optional or ty.payload.captured) return error.UnsupportedSignature;
+            const file = s.files.by_path.get(ty.payload.file).?;
+            const inst = ty.payload.inst;
+            if (file.program.data(inst).extended.opcode == .reify_union)
+                break :blk .{ .union_type = s.resolved_unions.get(.{ .file = file, .index = inst }) orelse return error.UnsupportedSignature };
+            break :blk .{ .nominal_type = .{ .file = file, .index = inst } };
         },
         .slice => |slice| if (slice.elem == .scalar and slice.elem.scalar == .integer and slice.sentinel_bits == null)
             try (PointerPeer{ .elem = slice.elem, .facts = viewFacts(slice, null) }).typeValue()
@@ -90022,6 +90119,12 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
             return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,
     };
+    if (ret.fallible()) {
+        const set = ret.errors() orelse return error.UnsupportedSignature;
+        const payload = result;
+        result = try s.arena.create(Local);
+        result.* = .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = payload } };
+    }
     const f = try s.arena.create(FunctionType);
     f.* = .{ .params = params, .result = result, .convention = if (sig.naked) .naked else if (sig.c_abi) .c else .auto };
     return f;
