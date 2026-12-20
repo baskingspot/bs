@@ -4632,6 +4632,48 @@ test "volatile scalar accesses retain order and discarded reads through x86" {
     }
 }
 
+test "volatile array and slice casts retain reflected attributes across generic returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bytes(comptime T: type) type {
+        \\    return @Pointer(.one, @typeInfo(T).pointer.attrs, [4]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(p); }
+        \\fn Words(comptime T: type) type {
+        \\    return @Pointer(.slice, @typeInfo(T).pointer.attrs, u16, null);
+        \\}
+        \\fn words(p: anytype) Words(@TypeOf(p)) {
+        \\    const M = @Pointer(.many, @typeInfo(@TypeOf(p)).pointer.attrs, u16, null);
+        \\    return @as(M, @ptrCast(p))[0..2];
+        \\}
+        \\export fn start() u8 {
+        \\    const x: u32 align(16) = 0x002a0011;
+        \\    const p = @as(*align(16) const volatile u32, @ptrCast(&x));
+        \\    const b = bytes(p);
+        \\    const w = words(b[0..]);
+        \\    const a = @typeInfo(@TypeOf(w)).pointer.attrs;
+        \\    if (!a.@"const" or !a.@"volatile" or a.@"allowzero" or a.@"align".? != 16) return 1;
+        \\    if (w.len != 2 or b[0] != 17) return 2;
+        \\    return @intCast(w[1]);
+        \\}
+    , "start", 42);
+}
+
+test "volatile array casts reject lost qualifiers and unproved alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const x align(8) = [4]u8{ 1, 2, 3, 4 };
+        \\    const p = @as(*align(8) const volatile [4]u8, @ptrCast(&x));
+        \\    const q = @as(
+    ;
+    inline for (.{ "[*]const u16", "[*]volatile u16", "[*]align(16) const volatile u16" }) |dest| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ dest ++ ", @ptrCast(p)); _ = q; return 0; }", "start"));
+    }
+}
+
 test "volatile scalar borrows preserve const and reject implicit qualifier loss" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

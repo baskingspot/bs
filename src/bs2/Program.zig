@@ -4203,6 +4203,7 @@ pub const Result = union(enum) {
     pub const Slice = struct {
         elem: Element,
         passing: pointer.Passing,
+        is_volatile: bool = false,
         alignment: ?std.mem.Alignment = null,
         sentinel_bits: ?u64 = null,
 

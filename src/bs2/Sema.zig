@@ -1655,9 +1655,9 @@ const Local = union(enum) {
     optional_error_slot: OptionalErrorSlot,
     integer_slot: IntegerSlot,
     slice_ptr: Many,
-    // Neither Sequence nor the ABI passing modes can express volatile array
-    // and many pointers. Keep them out of ordinary loads and stores.
-    qualified_address: struct { ptr: ir.Ref, peer: PointerPeer },
+    // Keep volatile views out of ordinary loads and stores. Array lengths
+    // belong to the type; only a slice carries a runtime length.
+    qualified_address: struct { ptr: ir.Ref, peer: PointerPeer, slice_len: ?ir.Ref = null },
     boolean: ir.Ref,
     overflow: struct { wrapped: union(enum) { scalar: Typed, wide: Wide, words: IntegerSlot }, flag: ir.Ref },
     mutable_overflow: [2]Pointer,
@@ -10829,7 +10829,10 @@ const LayoutQuery = struct {
         if (ptr.size != .one) return null;
         var alignment: ?std.mem.Alignment = null;
         const operand = if (ptr.flags.has_align) blk: {
-            const aligned = try pointer.aligned(&p.zir, ptr);
+            // Decode just the layout here. Single retains the original flags.
+            var layout_ptr = ptr;
+            layout_ptr.flags.is_volatile = false;
+            const aligned = try pointer.aligned(&p.zir, layout_ptr);
             alignment = try pointer.byteAlignment(try q.length(aligned.alignment, depth + 1));
             break :blk aligned.child;
         } else (try pointer.decode(&p.zir, ref)).?.elem;
@@ -20725,7 +20728,7 @@ const NamedParams = struct {
                 const value = params.inline_locals[index].*;
                 if (UnionType.of(value) != null or value == .tagged_field)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
-                if (value == .sequence) return (try PointerPeer.from(params.sema, value)).typeValue();
+                if (value == .sequence or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
                 if (value == .enum_slot) {
                     const slot = value.enum_slot;
                     const key = slot.ty.key;
@@ -21028,6 +21031,21 @@ const NamedParams = struct {
         }
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
+            if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
+                if (ptr.size == .one and ptr.child == .array and ptr.child.array.sentinel == null and ptr.child.array.ty.elem == .integer) {
+                    var single = Program.Result.arrayPointer(ptr.child.array.ty, if (ptr.attrs.is_const) .read_only else .writable);
+                    single.is_volatile = true;
+                    single.alignment = ptr.attrs.alignment;
+                    single.allow_zero = ptr.attrs.allow_zero;
+                    return .{ .single = single };
+                }
+                if (ptr.size == .slice) return .{ .slice = .{
+                    .elem = .{ .scalar = .{ .integer = try ptr.child.integer() } },
+                    .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, false).qualified(ptr.attrs.allow_zero),
+                    .alignment = ptr.attrs.alignment,
+                    .is_volatile = true,
+                } };
+            }
             if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
             if (ptr.child == .tuple_record and ptr.sentinel == null) {
                 for (params.record_slices) |entry| {
@@ -27604,11 +27622,21 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const info = payload.pointer_info;
                     const addr = source.qualified_address;
                     var peer = addr.peer;
-                    if (peer.facts.size() != .many or info.size != .many or info.sentinel != peer.facts.sentinel or
+                    if (info.size != .many or info.bit_range != null) return error.UnsupportedExpression;
+                    const retained = alignmentBytes(peer.elem, peer.facts.alignment);
+                    if (peer.facts.kind == .array) {
+                        if (info.sentinel != null) return error.UnsupportedExpression;
+                        const child = try info.child.integer();
+                        if (child.bits() == 0 or child.bits() > 64) return error.UnsupportedExpression;
+                        peer.elem = .{ .scalar = .{ .integer = child } };
+                        peer.facts.kind = .many;
+                        peer.facts.len = null;
+                        peer.facts.sentinel = null;
+                    } else if (peer.facts.kind != .many or info.sentinel != peer.facts.sentinel or
                         !std.meta.eql(info.child, try scalarTypeValue(peer.elem.scalar))) return error.UnsupportedExpression;
                     if (peer.facts.is_volatile and !info.attrs.is_volatile and !ptr.flags.volatile_cast) return error.TypeMismatch;
                     if (!peer.facts.writable and !info.attrs.is_const and !ptr.flags.const_cast) return error.TypeMismatch;
-                    try checkAlignment(peer.elem, peer.facts.alignment, info.attrs.alignment);
+                    try s.checkParentAlignment(addr.ptr, retained, alignmentBytes(peer.elem, info.attrs.alignment), ptr.flags.align_cast);
                     if (peer.facts.allow_zero and !info.attrs.allow_zero) try s.rejectAddress(.eq, addr.ptr);
                     peer.facts.allow_zero = info.attrs.allow_zero;
                     peer.facts.alignment = info.attrs.alignment;
@@ -27661,7 +27689,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         return .{ .sequence = try ptr.recordArray(s, ref, source, elem, len, one.writable, one.alignment) };
                     };
                     if (try ptr.record(types, one, source)) |view| return view;
-                    return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
+                    const dest = try types.singleReflection(one, depth);
+                    if (one.is_volatile and dest.child == .array) return ptr.volatileArray(s, source, dest);
+                    return ptr.single(s, ref, source, dest.runtimeType() orelse return error.UnsupportedSignature);
                 }
                 if (try pointer.terminated(&p.zir, ptr.dest)) |ty|
                     return s.pointerCast(ref, try types.terminated(ty, depth + 1), source, ptr.flags);
@@ -34344,10 +34374,10 @@ fn laneAddress(s: *Sema, seq: Sequence, access: Inst.Ref, target: Inst.Bin, dept
 
 fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !Pointer {
     const peer = addr.peer;
-    const len = peer.facts.len orelse return error.UnsupportedExpression;
+    const len = addr.slice_len orelse try s.coerce(.{ .literal = peer.facts.len orelse return error.UnsupportedExpression }, usize_type);
     if (!peer.facts.is_volatile or peer.facts.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
     const index = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
-    try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, try s.coerce(.{ .literal = len }, usize_type));
+    try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, len);
     return .{
         .ty = peer.elem.scalar.integer,
         .ptr = try s.indexPtr(addr.ptr, index, peer.elem.layout().size),
@@ -35429,6 +35459,24 @@ const PointerCast = struct {
         var seq = view.slice_ptr.view(owner, try s.coerce(.{ .literal = len }, usize_type));
         seq.array_ptr = true;
         return seq;
+    }
+
+    fn volatileArray(cast: PointerCast, s: *Sema, source: Local, dest: pointer.Reflection) !Local {
+        if (source != .pointer and source != .sequence) return error.UnsupportedExpression;
+        const array = dest.child.array;
+        if (array.sentinel != null or array.ty.elem != .integer) return error.UnsupportedExpression;
+        if (array.ty.elem.integer.bits() == 0 or array.ty.elem.integer.bits() > 64) return error.UnsupportedExpression;
+        const peer = try PointerPeer.from(s, source);
+        if (peer.facts.kind != .array and peer.facts.kind != .single) return error.UnsupportedExpression;
+        if (peer.elem != .scalar or peer.elem.scalar != .integer or peer.storage.undefined_bytes != 0) return error.UnsupportedExpression;
+        const elem: Program.Element = .{ .scalar = array.ty.elem };
+        const count = try Program.Array.storageCount(peer.facts.len orelse 1, peer.facts.sentinel);
+        if (@as(u64, array.ty.len) * elem.layout().size > @as(u64, count) * peer.elem.layout().size) return error.TypeMismatch;
+        if (!dest.attrs.is_const and !peer.facts.writable and !cast.flags.const_cast) return error.TypeMismatch;
+        const ptr = if (source == .sequence) source.sequence.ptr else source.pointer.ptr;
+        try s.checkParentAlignment(ptr, alignmentBytes(peer.elem, peer.facts.alignment), alignmentBytes(elem, dest.attrs.alignment), cast.flags.align_cast);
+        if (peer.facts.allow_zero and !dest.attrs.allow_zero) try s.rejectAddress(.eq, ptr);
+        return PointerPeer.volatileView(ptr, elem, array.ty.len, null, dest.attrs, peer.facts.local_storage);
     }
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
@@ -46118,10 +46166,14 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (base == .qualified_address and op == .elem_ptr_load)
         return s.loadPointer(try s.volatileElement(base.qualified_address, start_ref, depth));
+    if (base == .qualified_address and op == .slice_start and base.qualified_address.peer.facts.kind == .array) {
+        if (s.knownInt(try s.expression(start_ref, depth + 1, usize_type)) != 0) return error.UnsupportedExpression;
+        return base;
+    }
     if (base == .qualified_address and op == .slice_end) {
         var addr = base.qualified_address;
         const peer = &addr.peer;
-        if (!peer.facts.is_volatile or peer.facts.size() != .many or peer.facts.sentinel != null or !peer.elem.same(.byte)) return error.UnsupportedExpression;
+        if (!peer.facts.is_volatile or peer.facts.size() != .many or peer.facts.sentinel != null or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
         const start = try s.expression(start_ref, depth + 1, usize_type);
         const end = try s.expression(op.slice_end.end, depth + 1, usize_type);
         if (s.knownInt(start) != 0) return error.UnsupportedExpression;
@@ -62415,6 +62467,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result.singlePayload()) |single| {
         if (s.discard_result and ref == .undef) return s.returnUndefinedPointer(null);
         const address = if (single.array_len) |len| blk: {
+            if (single.is_volatile) {
+                const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
+                const view = try cast.volatileArray(s, try cast.operand(s, depth), .{
+                    .size = .one,
+                    .child = .{ .array = .{ .ty = .{ .elem = single.child.scalar, .len = len }, .sentinel = null } },
+                    .attrs = .{ .is_const = !single.writable, .is_volatile = true, .allow_zero = single.allow_zero, .alignment = single.alignment },
+                });
+                if (view.qualified_address.peer.facts.local_storage) return error.UnsupportedBody;
+                break :blk view.qualified_address.ptr;
+            }
             const dst: Program.Result.Slice = .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment, .sentinel_bits = single.array_sentinel };
             const seq = if (PointerCast.read(p, ref)) |cast| casted: {
                 const source = try cast.operand(s, depth);
@@ -62516,6 +62578,18 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(ptr.ptr);
     }
     if (result.slicePayload()) |slice| {
+        if (slice.is_volatile) {
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .qualified_address or result != .slice) return error.UnsupportedBody;
+            const addr = value.qualified_address;
+            const facts = addr.peer.facts;
+            if (facts.kind != .array or facts.local_storage) return error.UnsupportedBody;
+            if (!slice.elem.same(addr.peer.elem) or (!facts.writable and slice.passing.isMutableSlice()) or (facts.allow_zero and !slice.passing.allowZero())) return error.TypeMismatch;
+            try checkAlignment(slice.elem, facts.alignment, slice.alignment);
+            const len = try s.coerce(.{ .literal = facts.len.? }, usize_type);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
+            return s.endReturn(addr.ptr);
+        }
         if (result == .slice and slice.elem == .scalar and slice.elem.scalar == .integer) {
             if (ref.toIndex()) |i| if (p.tag(i) == .bitcast and !s.locals.contains(ref)) {
                 const dest = try pointer.Info.fromPassing(slice.elem.scalar.integer, slice.passing, slice.alignment);
@@ -65028,6 +65102,20 @@ const PointerPeer = struct {
         };
     }
 
+    fn volatileView(ptr: ir.Ref, elem: Program.Element, array_len: ?u32, slice_len: ?ir.Ref, attrs: pointer.Attributes, local: bool) Local {
+        assert(attrs.is_volatile and (array_len == null) != (slice_len == null));
+        const peer: PointerPeer = .{ .elem = elem, .facts = .{
+            .kind = if (array_len != null) .array else .slice,
+            .len = array_len,
+            .writable = !attrs.is_const,
+            .is_volatile = true,
+            .allow_zero = attrs.allow_zero,
+            .alignment = attrs.alignment,
+            .local_storage = local,
+        } };
+        return .{ .qualified_address = .{ .ptr = ptr, .peer = peer, .slice_len = slice_len } };
+    }
+
     fn addressValue(peer: PointerPeer, ptr: ir.Ref) Local {
         if (peer.facts.kind == .single and peer.elem == .enumeration) return .{ .enum_slot = .{
             .ptr = ptr,
@@ -66976,6 +67064,12 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .writable = ty.writable,
     } };
     if (ty.array_len) |len| {
+        if (ty.is_volatile) return PointerPeer.volatileView(ptr, ty.child, len, null, .{
+            .is_const = !ty.writable,
+            .is_volatile = true,
+            .allow_zero = ty.allow_zero,
+            .alignment = ty.alignment,
+        }, call.borrows_local);
         const seq: Sequence = .{
             .elem = ty.child,
             .array = false,
@@ -67089,6 +67183,12 @@ fn sliceResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     const ptr = if (call.ty == .error_slice) try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } }) else call.value;
     if (slice.passing.isMany()) return .{ .slice_ptr = .{ .elem = slice.elem, .ptr = ptr, .writable = slice.passing.isMutableMany(), .is_c = slice.passing.isC(), .allow_zero = slice.passing.allowZero(), .sentinel = slice.sentinel(), .alignment = slice.alignment, .local_storage = call.borrows_local } };
     const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = if (call.ty == .error_slice) 8 else 0 } } });
+    if (slice.is_volatile) return PointerPeer.volatileView(ptr, slice.elem, null, len, .{
+        .is_const = !slice.passing.isMutableSlice(),
+        .is_volatile = true,
+        .allow_zero = slice.passing.allowZero(),
+        .alignment = slice.alignment,
+    }, call.borrows_local);
     var seq: Sequence = .sliceValue(slice, ref, ptr, len);
     seq.local_storage = call.borrows_local;
     if (call.ty == .error_slice and seq.local_storage and s.query_depth == 0 and s.evaluation.depth == 0) {
@@ -73972,6 +74072,8 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         };
         if (!param.is_comptime and value == .error_identity) return named.inlineLocal(index, value);
+        if (!param.is_comptime and value == .pointer_alignment)
+            return named.inlineLocal(index, try s.optionalConstant(.{ .ty = usize_type, .bits = if (value.pointer_alignment) |a| a.toByteUnits() else null }));
         // A full-width payload leaves no room for the presence bit in a scalar argument.
         if (!param.is_comptime and value == .optional and value.optional.status != null) return named.inlineLocal(index, value);
         if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
@@ -74218,6 +74320,13 @@ const ArgumentBinding = struct {
         if (!param.is_comptime and value == .field_address) if (value.field_address.voidPointer()) |ptr| {
             value = .{ .scalar_ptr = ptr };
         };
+        if (value == .qualified_address) {
+            if (value.qualified_address.peer.facts.local_storage) {
+                frame.local.data = true;
+                value.qualified_address.peer.facts.local_storage = false;
+            }
+            return named.inlineLocal(index, value);
+        }
         if (value == .scalar_ptr or value == .wide_constant_ptr) {
             var borrowed = value;
             if (value == .scalar_ptr and value.scalar_ptr.local_storage) {
@@ -80829,6 +80938,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .enum_type) return s.enumField(i, obj.enum_type, name);
+    if (obj == .qualified_address and std.mem.eql(u8, name, "len")) {
+        const addr = obj.qualified_address;
+        const len = addr.slice_len orelse try s.coerce(.{ .literal = addr.peer.facts.len orelse return error.TypeMismatch }, usize_type);
+        return .{ .integer = .typed(usize_type, len) };
+    }
     if (obj == .sequence or (obj == .descriptor and !obj.descriptor.child.optional)) {
         const seq = if (obj == .descriptor) (try s.loadDescriptor(obj.descriptor, lhs)).sequence else obj.sequence;
         if (std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, seq.len) };
