@@ -1184,6 +1184,7 @@ pub const Function = struct {
         // Collapse nested diamonds, loops and guards. A checked unwrap
         // traps and a failed try returns; only the other edge can continue.
         var arm = last;
+        var skipped_else: ?usize = null;
         while (arm > first) {
             if (f.split(arm)) |branch| {
                 arm = branch;
@@ -1200,22 +1201,29 @@ pub const Function = struct {
                     continue;
                 }
             }
-            // A guarded return can itself branch and rejoin before an
-            // unwrap. Forward branches and jumps confined to this region
-            // leave only the guard's false edge reaching the continuation.
-            // An inline return can also leave this arm by repeating an
-            // enclosing loop. validateTransfer already checked its arguments.
             const predecessor = try f.parent(arm);
-            // A break may jump over a terminating else arm. Check that
-            // region just like a terminating then arm of a normal guard.
-            const skips_else = f.blocks[predecessor].exit == .jump;
-            const split_at = if (skips_else) try f.parent(predecessor) else predecessor;
-            const guard = f.blocks[split_at].exit;
-            if (guard != .branch or guard.branch.yes != split_at + 1) return error.InvalidRef;
-            const start_skip = split_at + 1 + @as(usize, @intFromBool(skips_else));
-            if (skips_else) {
-                if (guard.branch.yes != predecessor or guard.branch.no != start_skip or start_skip >= arm) return error.InvalidRef;
-            } else if (guard.branch.no != arm) return error.InvalidRef;
+            const start_skip = predecessor + 1;
+            switch (f.blocks[predecessor].exit) {
+                .jump => {
+                    // The live arm may contain merges and early returns.
+                    // Walk it back to the branch that owns the skipped else.
+                    if (skipped_else != null or start_skip >= arm) return error.InvalidRef;
+                    skipped_else = start_skip;
+                },
+                .branch => |guard| {
+                    if (guard.yes != start_skip) return error.InvalidRef;
+                    if (guard.yes == arm) {
+                        if (skipped_else != guard.no) return error.InvalidRef;
+                        skipped_else = null;
+                        arm = predecessor;
+                        continue;
+                    }
+                    if (guard.no != arm) return error.InvalidRef;
+                },
+                else => return error.InvalidRef,
+            }
+            // The skipped arm must terminate. Its forward edges stay inside
+            // the region, but an inline return can repeat an enclosing loop.
             for (f.blocks[start_skip..arm]) |block| switch (block.exit) {
                 .trap, .ret => {},
                 // An inner loop (e.g. a copy before break) must fit entirely
@@ -1225,16 +1233,16 @@ pub const Function = struct {
                 },
                 .repeat => |back| {
                     const loop = f.values[f.start(back.target)].kind.loop_param;
-                    if (loop.entry > split_at and loop.back < arm) continue;
+                    if (loop.entry >= start_skip and loop.back < arm) continue;
                     // A failed try can leave the current loop before the join.
                     if (loop.guard >= first or loop.back < last) return error.InvalidRef;
                 },
                 .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
                 .jump => |j| if (j.target >= arm) return error.InvalidRef,
             };
-            arm = split_at;
+            arm = predecessor;
         }
-        if (arm != first) return error.InvalidRef;
+        if (arm != first or skipped_else != null) return error.InvalidRef;
     }
 
     fn validateArm(f: Function, chain: Chain, first: Ref, last: Ref, join: usize, params: []const Value) !void {
@@ -3571,6 +3579,9 @@ test "a sole forward jump carries only its own reaching definitions" {
     var scratch: [values.len]u64 = undefined;
     try testing.expectEqual(13, try f.execute(&.{0}, &.{}, &scratch, blocks.len));
     try testing.expectEqual(29, try f.execute(&.{1}, &.{}, &scratch, blocks.len));
+    // The jump alone cannot prove the skipped return belongs to this path.
+    try f.validatePath(0, 3);
+    try testing.expectError(error.InvalidRef, f.validatePath(1, 3));
     blocks[3].exit.ret = 3;
     try testing.expectError(error.InvalidRef, f.validate());
     blocks[3].exit.ret = 2;

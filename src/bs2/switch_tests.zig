@@ -11,11 +11,15 @@ test "a terminal conditional fallback joins only the live switch arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\fn choose(n: u8) u8 {
+        \\fn choose(n: u8, x: u8) u8 {
         \\    var value: u8 = 0;
         \\    switch (n) {
         \\        1 => value = 3,
-        \\        2 => value = 7,
+        \\        2 => switch (x) {
+        \\            0 => return 19,
+        \\            1 => value = 7,
+        \\            else => value = 13,
+        \\        },
         \\        else => {
         \\            if (n == 0) return 11 else return 17;
         \\        },
@@ -23,8 +27,9 @@ test "a terminal conditional fallback joins only the live switch arms" {
         \\    return value + 2;
         \\}
         \\export fn start() u8 {
-        \\    if (choose(0) != 11 or choose(1) != 5) return 1;
-        \\    if (choose(2) != 9 or choose(3) != 17) return 2;
+        \\    if (choose(0, 0) != 11 or choose(1, 0) != 5) return 1;
+        \\    if (choose(2, 1) != 9 or choose(3, 0) != 17) return 2;
+        \\    if (choose(2, 0) != 19 or choose(2, 2) != 15) return 3;
         \\    return 42;
         \\}
     , "start", 42);
