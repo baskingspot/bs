@@ -29913,7 +29913,17 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .call, .field_call, .builtin_call => return s.lowerCall(i, depth),
         .shl, .shr, .shl_exact, .shr_exact, .shl_sat => return s.inferShift(i, depth),
-        .as_node, .extended => return s.inferCastOrExtended(i, depth, expected),
+        .as_node => {
+            // AstGen wraps calls in boolean switch arms in @as(bool, ...).
+            // Keep the general cast frame out of each recursive expansion.
+            const cast = breakCast(p, ref).?;
+            if (cast.dest_type == .bool_type) if (cast.operand.toIndex()) |op| {
+                if (error_flow.isCall(p.tag(op)) and !s.variables.contains(ref))
+                    return .{ .boolean = try s.boolValue(ref, depth) };
+            };
+            return s.inferCastOrExtended(i, depth, expected);
+        },
+        .extended => return s.inferCastOrExtended(i, depth, expected),
         .@"try", .try_ptr => return s.nestedTry(i, depth),
         else => {},
     };
