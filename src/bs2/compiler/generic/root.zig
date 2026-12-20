@@ -59,6 +59,7 @@ pub const Slice = struct {
     sentinel: ?Sentinel = null,
     elem: Inst.Ref,
     writable: bool,
+    is_volatile: bool = false,
     aligned: ?Inst.Index = null,
 
     fn childParameter(child: Type) Error!?usize {
@@ -70,7 +71,7 @@ pub const Slice = struct {
     }
 
     fn isString(slice: Slice) bool {
-        return slice.parameter == null and slice.sentinel == null and slice.elem == .u8_type and !slice.writable;
+        return slice.parameter == null and slice.sentinel == null and slice.elem == .u8_type and !slice.writable and !slice.is_volatile;
     }
 
     pub fn namedChild(slice: Slice) bool {
@@ -1089,6 +1090,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             var flags = ptr.flags;
             flags.is_mutable = false;
             flags.has_align = false;
+            if (ptr.size == .slice and body.len == 1 and !ptr.flags.has_align) flags.is_volatile = false;
             if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
             const alignment = if (ptr.flags.has_align) zir.refSlice(extra.end, 1)[0] else null;
             if (alignment) |a| {
@@ -1165,7 +1167,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
             const parameter = try Slice.childParameter(try direct(elem, params));
-            return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable, .aligned = if (alignment != null) last else null } };
+            return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable, .is_volatile = ptr.flags.is_volatile, .aligned = if (alignment != null) last else null } };
         },
         .typeof_builtin => {
             // A bare parameter or singleton literal needs no computation.

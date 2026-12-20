@@ -8,6 +8,74 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic volatile slices write through array borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn write(comptime T: type, s: []volatile T) void {
+        \\    @memset(s, 13);
+        \\    _ = s[0];
+        \\    s[1] = 29;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [3]u16{ 1, 2, 3 };
+        \\    write(u16, &a);
+        \\    return @intCast(a[0] + a[1] + a[2]);
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var trace: std.ArrayList(u8) = .empty;
+    while (try s.next(arena.allocator())) |job| {
+        for (job.input.values) |v| switch (v.kind) {
+            .store => |store| if (store.is_volatile) try trace.append(arena.allocator(), 'W'),
+            .load => |load| if (load.is_volatile) try trace.append(arena.allocator(), 'R'),
+            else => {},
+        };
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expectEqualStrings("WRW", trace.items);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 55 });
+}
+
+test "generic volatile slices retain qualifiers and caller lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const view = "fn view(comptime T: type, s: []volatile T) []const volatile T { s.ptr[1] = 42; return s; } ";
+    try tests.checkSource(&s, view ++
+        \\fn read(s: []const volatile u8) u8 {
+        \\    if (@TypeOf(s) != []const volatile u8 or @TypeOf(&s[0]) != *const volatile u8) return 1;
+        \\    return s[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [2]u8{ 1, 2 };
+        \\    const v: []volatile u8 = &a;
+        \\    return read(view(u8, v));
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(view ++ "export fn start() u8 { const a = [2]u8{ 1, 2 }; return view(u8, &a)[1]; }", "start"));
+    const start = "export fn start() u8 { var a = [2]u8{ 1, 2 }; const v = view(u8, &a); ";
+    try testing.expectError(error.TypeMismatch, s.begin(view ++ start ++ "v[1] = 3; return v[1]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(view ++ start ++ "const p = @volatileCast(v); p[1] = 3; return v[1]; }", "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(view ++ "fn plain(s: []const u8) u8 { return s[1]; } " ++ start ++ "return plain(v); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(view ++ "fn leak() []const volatile u8 { var a = [2]u8{ 1, 2 }; return view(u8, &a); } export fn start() u8 { return leak()[1]; }", "start"));
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type, s: []volatile T) void {
+        \\    @memset(s[1..], 20);
+        \\    @memset(s[s.len..], 99);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [3]u8{ 2, 3, 4 };
+        \\    const s: []u8 = &a;
+        \\    fill(u8, s);
+        \\    return a[0] + a[1] + a[2];
+        \\}
+    , "start", 42);
+}
+
 test "assigning undefined poisons the entire array until each element is written" {
     var s = Session.init(gpa);
     defer s.deinit();

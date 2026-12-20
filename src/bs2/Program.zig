@@ -4041,13 +4041,14 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
 pub const Parameter = struct {
     elem: Element,
     passing: pointer.Passing,
+    volatile_slice: bool = false,
     alignment: ?std.mem.Alignment = null,
     array_len: u32,
     sentinel_bits: ?u64 = null,
     tagged_optional: bool,
 
     pub fn sequenceType(param: Parameter) Result.Slice {
-        return .{ .elem = param.elem, .passing = param.passing, .alignment = param.alignment, .sentinel_bits = param.sentinel_bits };
+        return .{ .elem = param.elem, .passing = param.passing, .is_volatile = param.volatile_slice, .alignment = param.alignment, .sentinel_bits = param.sentinel_bits };
     }
 
     pub fn singleType(param: Parameter) Result.OptionalSingle {
@@ -4491,6 +4492,11 @@ pub const Result = union(enum) {
         alignment: ?std.mem.Alignment = null,
         sentinel_bits: ?u64 = null,
 
+        pub fn volatileInteger(int: Int, writable: bool) !Slice {
+            if (int.isWordPair() or int.bits() == 0) return error.UnsupportedSignature;
+            return .{ .elem = .{ .scalar = .{ .integer = int } }, .passing = .forSlice(!writable, false), .is_volatile = true };
+        }
+
         pub fn optionalMany(ptr: pointer.Info, is_const: bool, end: ?u64) !Slice {
             if (ptr.attrs.alignment != null or (ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
             return .{
@@ -4673,7 +4679,7 @@ pub const Result = union(enum) {
         if (a.slicePayload()) |x| {
             const y = b.slicePayload().?;
             if (a.hasOptionalSlice() != b.hasOptionalSlice()) return false;
-            if (x.passing != y.passing or x.alignment != y.alignment or x.sentinel() != y.sentinel() or !x.elem.same(y.elem)) return false;
+            if (x.passing != y.passing or x.is_volatile != y.is_volatile or x.alignment != y.alignment or x.sentinel() != y.sentinel() or !x.elem.same(y.elem)) return false;
         }
         if (a == .error_scalar and !a.error_scalar.samePayload(b.error_scalar)) return false;
         if (a == .optional_union and !a.optional_union.samePayload(b.optional_union)) return false;
@@ -7488,6 +7494,7 @@ pub const Signature = struct {
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
+    volatile_slices: std.bit_set.Static(max_parameters) = .empty,
     incomplete: std.bit_set.Static(max_parameters),
     address_params: std.bit_set.Static(max_parameters),
     indirect_records: std.bit_set.Static(max_parameters),
@@ -8366,6 +8373,10 @@ pub const Signature = struct {
             return sig.setElement(index, slice.elem);
         }
         if (param.ty == .slice) {
+            if (param.ty.slice.is_volatile) {
+                if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
+                return sig.scalarSliceParameter(index, try sig.resolveSlice(param.ty.slice));
+            }
             if (param.ty.slice.namedChild()) {
                 const elem = if (try pointer.decode(&p.zir, param.ty.slice.elem)) |inner|
                     try sig.sliceChild(p, decl, index, inner)
@@ -8780,8 +8791,9 @@ pub const Signature = struct {
     }
 
     fn scalarSliceParameter(sig: *Signature, index: usize, slice: Result.Slice) void {
-        sig.scalars[index] = slice.elem.scalar;
         sig.passing[index] = slice.passing;
+        sig.setElement(index, slice.elem);
+        if (slice.is_volatile) sig.volatile_slices.set(index);
         if (slice.sentinel_bits) |bits| {
             sig.sentinel_slices.set(index);
             sig.aggregate_info[index] = .{ .sentinel = bits };
@@ -8856,6 +8868,13 @@ pub const Signature = struct {
     }
 
     fn resolveSlice(sig: *const Signature, slice: generic.Slice) !Result.Slice {
+        if (slice.is_volatile) {
+            const int = if (slice.parameter) |i| switch (sig.instance[i]) {
+                .type_arg => |ty| try ty.integer(),
+                else => return error.UnsupportedSignature,
+            } else try intType(slice.elem);
+            return .volatileInteger(int, slice.writable);
+        }
         const child = if (slice.parameter) |i| blk: {
             const elem = sig.instance[i];
             if (elem == .type_arg and slice.sentinel == null) {
@@ -9202,6 +9221,10 @@ pub const Signature = struct {
                 break :blk try resolver.computedSlice(decl, spec.result.computed_slice, sig.instance);
             } else blk: {
                 const child = spec.result.slice;
+                if (child.is_volatile) {
+                    if (spec.wrapper != .plain) return error.UnsupportedSignature;
+                    break :blk try sig.resolveSlice(child);
+                }
                 if (@TypeOf(resolver) != @TypeOf(null) and child.namedChild() and child.sentinel != null) {
                     const slot = generic.captureSlot(p.zir, child.elem.toIndex().?) orelse return error.UnsupportedSignature;
                     const elem = try resolver.capturedSliceElement(slot);
@@ -9536,6 +9559,7 @@ pub const Signature = struct {
         return .{
             .elem = if (sig.error_params.isSet(index)) .{ .scalar = sig.scalars[index] } else if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
+            .volatile_slice = sig.volatile_slices.isSet(index),
             .tagged_optional = sig.nested_optional_pointers.isSet(index) or (sig.optional_pointers.isSet(index) and sig.passing[index].acceptsZero()),
             .alignment = sig.alignments[index],
             .array_len = 0,
@@ -9594,6 +9618,7 @@ pub const Signature = struct {
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
         if (!a.va_lists.eql(b.va_lists)) return false;
+        if (!a.volatile_slices.eql(b.volatile_slices)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
         if (!a.optional_pointer_slots.eql(b.optional_pointer_slots) or !a.writable_children.eql(b.writable_children)) return false;
         if (!a.nested_optional_pointers.eql(b.nested_optional_pointers)) return false;
@@ -10391,12 +10416,26 @@ pub fn reflectedUnionTag(p: *const Program, body: []const Inst.Index) !?Inst.Ref
     return target;
 }
 
+fn volatileSlice(p: *const Program, i: Inst.Index) !?Result.Slice {
+    if (p.tag(i) != .ptr_type) return null;
+    const ptr = p.data(i).ptr_type;
+    if (ptr.size != .slice or !ptr.flags.is_volatile) return null;
+    var flags = ptr.flags;
+    flags.is_volatile = false;
+    flags.is_mutable = false;
+    if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    const child = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+    const slice = try Result.Slice.volatileInteger(try intType(child), ptr.flags.is_mutable);
+    return slice;
+}
+
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
         try p.result(info.ret_ty_body) == info.ret_ty_body[0].toRef())
     {
         const i = info.ret_ty_body[0];
+        if (!c_abi) if (try p.volatileSlice(i)) |slice| return .{ .slice = slice };
         if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.parentSelf(i.toRef())) |r| return .{ .record = r };
             const arg = blk: {
@@ -11324,6 +11363,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const param_body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
         var ref = try p.result(param_body);
+        if (!c_abi and decl.linkage == .normal and param_body.len == 2 and ref == param_body[0].toRef()) {
+            if (try p.volatileSlice(param_body[0])) |slice| {
+                sig.scalarSliceParameter(index, slice);
+                if (ty.data.name == .empty) sig.discarded.set(index);
+                _ = try sig.place(&layout, index);
+                continue;
+            }
+        }
         if (variadic) {
             if (try pointer.decode(&p.zir, ref)) |ptr| {
                 if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;

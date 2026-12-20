@@ -2121,6 +2121,12 @@ const Local = union(enum) {
 
     fn sequenceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref, shared: bool) Local {
         if (ty.passing == .slice_string) return .strings(ptr, len, false);
+        if (ty.volatile_slice) return PointerPeer.volatileView(ptr, ty.elem, null, len, .{
+            .is_const = !ty.passing.isMutableSlice(),
+            .is_volatile = true,
+            .allow_zero = false,
+            .alignment = ty.alignment,
+        }, false);
         return .{ .sequence = .{
             .elem = ty.elem,
             .ptr = ptr,
@@ -4830,7 +4836,10 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         return .{ .slice_ptr = ptr };
     }
     if (s.query_depth != 0 and local == .qualified_address) {
-        return .{ .qualified_address = .{ .peer = local.qualified_address.peer, .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }) } };
+        var addr = local.qualified_address;
+        addr.ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
+        if (addr.slice_len != null) addr.slice_len = try s.add(.{ .width = .qword, .kind = .{ .parameter = 1 } });
+        return .{ .qualified_address = addr };
     }
     if (s.query_depth == 0 and local.arrayValue() and local.sequence.writer == .none) {
         const seq = local.sequence;
@@ -29470,6 +29479,11 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return value;
                 }
                 if (value == .qualified_address) {
+                    if (value.qualified_address.slice_len != null) {
+                        if (flags.const_cast) value.qualified_address.peer.facts.writable = true;
+                        if (flags.volatile_cast) return .{ .sequence = try s.volatileSequence(value.qualified_address, operand) };
+                        return value;
+                    }
                     var peer = value.qualified_address.peer;
                     if (peer.facts.size() != .many and peer.facts.size() != .c) return error.UnsupportedExpression;
                     if (flags.volatile_cast) peer.facts.is_volatile = false;
@@ -29949,6 +29963,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         }, a.ty.len, depth + 1);
                         return s.volatileArray(value);
                     }
+                }
+                if (ty.size == .slice and ty.flags.is_volatile) {
+                    const info = try s.pointerReflection(ty);
+                    if (info.sentinel != null or info.attrs.allow_zero) return error.UnsupportedSignature;
+                    var target = try Program.Result.Slice.volatileInteger(try info.child.integer(), !info.attrs.is_const);
+                    target.alignment = info.attrs.alignment;
+                    const seq = try s.sequenceAs(cast.operand, target, depth + 1);
+                    return PointerPeer.volatileView(seq.ptr, seq.elem, null, seq.len, info.attrs, seq.local_storage);
                 }
                 if (ty.size == .many and ty.flags.is_volatile) {
                     const info = try s.pointerReflection(ty);
@@ -34364,6 +34386,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 return if (p.tag(inst) == .field_ptr) .{ .packed_ptr = ptr } else try ptr.load(s);
             }
             if (obj == .packed_value or obj == .packed_words) return try s.packedMember(obj, name);
+            if (obj == .qualified_address and obj.qualified_address.slice_len != null and std.mem.eql(u8, name, "ptr")) return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .sequence and !obj.sequence.array and std.mem.eql(u8, name, "ptr")) break :blk .{ .slice_ptr = obj.sequence.many(s) };
             if (p.tag(inst) == .field_ptr and (obj == .union_value or obj == .union_slot)) {
                 const address = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, inst, name);
@@ -36835,10 +36858,12 @@ fn laneAddress(s: *Sema, seq: Sequence, access: Inst.Ref, target: Inst.Bin, dept
 
 fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !Pointer {
     const peer = addr.peer;
-    const len = addr.slice_len orelse try s.coerce(.{ .literal = peer.facts.len orelse return error.UnsupportedExpression }, usize_type);
     if (!peer.facts.is_volatile or peer.facts.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
     const index = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
-    try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, len);
+    if (peer.facts.kind != .many) {
+        const len = addr.slice_len orelse try s.coerce(.{ .literal = peer.facts.len orelse return error.UnsupportedExpression }, usize_type);
+        try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, len);
+    }
     return .{
         .ty = peer.elem.scalar.integer,
         .ptr = try s.indexPtr(addr.ptr, index, peer.elem.layout().size),
@@ -37604,7 +37629,7 @@ fn viewFacts(dst: Program.Result.Slice, len: ?u32) pointer_type.Peers.Peer {
     return .{
         .kind = if (mode.isSingle()) .single else if (mode.isSlice()) .slice else if (mode.isC()) .c else if (mode.isMany()) .many else .array,
         .writable = if (mode.isSingle()) mode.writableSingle() else mode.isWritableSequence() or mode.isMutableMany(),
-        .is_volatile = mode.isVolatile(),
+        .is_volatile = dst.is_volatile or mode.isVolatile(),
         .allow_zero = mode.allowZero(),
         .alignment = dst.alignment,
         .len = len,
@@ -49677,7 +49702,9 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const single = storage == .pointer or storage == .incomplete_pointer or (storage == .record and storage.record.borrow != .none);
     if (single and op == .slice_start) return s.typeDiagnostic(node, "slice of single-item pointer must be bounded", .{}, &.{});
+    const volatile_slice = storage == .qualified_address and storage.qualified_address.slice_len != null and (op == .slice_start or op == .slice_end or (op == .slice_length and op.slice_length.sentinel == .none));
     const base = switch (storage) {
+        .qualified_address => |addr| if (volatile_slice) Local{ .sequence = try s.volatileSequence(addr, lhs) } else storage,
         .comptime_vector => |v| Local{ .vector_arg = .{ .ty = v.ty, .lanes = v.lanes } },
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
         .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .ref_deref) word.load() else try s.projectionBase(lhs, storage),
@@ -50163,6 +50190,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     view.array = false;
     view.array_ptr = (!open or try seq.knownExtent(s)) and (s.knownInt(len) != null or (s.evaluation.depth != 0 and s.query_depth == 0));
     view.sentinel = sentinel;
+    if (volatile_slice) return PointerPeer.volatileView(view.ptr, elem, if (view.array_ptr) try view.fixedLen(s) else null, if (view.array_ptr) null else view.len, .{
+        .is_volatile = true,
+        .is_const = view.writer == .none,
+        .alignment = view.alignment,
+        .allow_zero = view.allow_zero,
+    }, view.local_storage);
     return .{ .sequence = view };
 }
 
@@ -50296,7 +50329,7 @@ fn checkCopy(s: *Sema, dst: Sequence, src: Sequence, allow_overlap: bool) !void 
     }
 }
 
-const MemoryInput = union(enum) { fill: ir.Ref, copy: Sequence };
+const MemoryInput = union(enum) { fill: ir.Ref, volatile_fill: ir.Ref, copy: Sequence };
 
 fn poison(s: *Sema, dst: ir.Ref, bytes: ir.Ref) !void {
     _ = try s.add(.{ .width = .qword, .kind = .{ .poison = .{ .dst = dst, .bytes = bytes } } });
@@ -51483,6 +51516,12 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         .field_ptr, .field_ptr_load => try s.infer(bin.lhs, 0, null),
         else => try s.localAt(bin.lhs, 0) orelse return error.UnsupportedBody,
     };
+    if (dest == .qualified_address and p.tag(inst) == .memset) {
+        const seq = try s.volatileSequence(dest.qualified_address, bin.lhs);
+        if (seq.writer == .none) return error.TypeMismatch;
+        const fill = try s.scalarValue(seq.elem.scalar, bin.rhs, 0);
+        return s.memoryLoop(seq, .{ .volatile_fill = fill }, false);
+    }
     if (dest == .array_snapshot and (p.tag(inst) == .memcpy or p.tag(inst) == .memset)) {
         const cell = dest.array_snapshot.cell;
         if (cell.contents != .types and !cell.spec.elem.same(.byte)) return error.UnsupportedBody;
@@ -51710,10 +51749,10 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
     } else {
         const width = seq.elem.scalar.storage();
         const value = switch (input) {
-            .fill => |fill| fill,
+            .fill, .volatile_fill => |fill| fill,
             .copy => |src| try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = try s.elementPtr(src, at), .offset = 0 } } }),
         };
-        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value, .is_volatile = input == .volatile_fill } } });
     }
     var next = at;
     const back = try s.repeatLoop(header, &.{&next}, &.{}, if (reverse) null else seq.len, .advance, .plain_void);
@@ -68185,16 +68224,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.slicePayload()) |slice| {
         if (slice.is_volatile) {
-            const value = try s.infer(ref, depth + 1, null);
-            if (value != .qualified_address or result != .slice) return error.UnsupportedBody;
-            const addr = value.qualified_address;
-            const facts = addr.peer.facts;
-            if (facts.kind != .array or facts.local_storage) return error.UnsupportedBody;
-            if (!slice.elem.same(addr.peer.elem) or (!facts.writable and slice.passing.isMutableSlice()) or (facts.allow_zero and !slice.passing.allowZero())) return error.TypeMismatch;
-            try checkAlignment(slice.elem, facts.alignment, slice.alignment);
-            const len = try s.coerce(.{ .literal = facts.len.? }, usize_type);
-            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
-            return s.endReturn(addr.ptr);
+            if (result != .slice) return error.UnsupportedBody;
+            const seq = try s.sequenceAs(ref, slice, depth + 1);
+            if (seq.local_storage) return error.UnsupportedBody;
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = seq.len } } });
+            return s.endReturn(seq.ptr);
         }
         if (result == .slice and slice.elem == .scalar and slice.elem.scalar == .integer) {
             if (ref.toIndex()) |i| if (p.tag(i) == .bitcast and !s.locals.contains(ref)) {
@@ -85024,6 +85058,23 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
     return .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true, .sentinel = a.sentinel };
 }
 
+// Keep the borrow when projecting a descriptor, including for @volatileCast.
+fn volatileSequence(s: *Sema, addr: @FieldType(Local, "qualified_address"), ref: Inst.Ref) !Sequence {
+    const facts = addr.peer.facts;
+    if (addr.peer.elem != .scalar or addr.peer.elem.scalar != .integer) return error.UnsupportedExpression;
+    return .{
+        .elem = addr.peer.elem,
+        .ptr = addr.ptr,
+        .len = addr.slice_len orelse try s.coerce(.{ .literal = facts.len orelse return error.TypeMismatch }, usize_type),
+        .array = false,
+        .array_ptr = facts.kind == .array,
+        .writer = if (facts.writable) ref else .none,
+        .alignment = facts.alignment,
+        .allow_zero = facts.allow_zero,
+        .local_storage = facts.local_storage,
+    };
+}
+
 fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
@@ -85126,6 +85177,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             break :blk try s.infer(base, depth + 1, null);
         };
     if (target.passing.isSlice()) {
+        if (value == .qualified_address and target.is_volatile) return .{ .sequence = try s.volatileSequence(value.qualified_address, arg) };
         if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
         if (value == .enum_array and address) return arrayAddress(value.enum_array.sequence());
 
@@ -86158,7 +86210,7 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
             ptr.alignment = arg.alignment;
             slot.* = .{ .type_value = ptr.typeValue() };
         } else if (arg.passing.isSlice() and arg.elem == .scalar and arg.elem.scalar == .integer and arg.sentinel_bits == null and !sig.optional_pointers.isSet(index)) {
-            slot.* = .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(arg.elem.scalar.integer, arg.passing, arg.alignment) } };
+            slot.* = try (PointerPeer{ .elem = arg.elem, .facts = viewFacts(arg.sequenceType(), null) }).typeValue();
         } else slot.* = .{ .type_value = try scalarTypeValue(try sig.callbackScalarParameter(index)) };
     }
     const result = try s.arena.create(Local);
@@ -86168,7 +86220,7 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
         .scalar => |ty| .{ .type_value = try scalarTypeValue(ty) },
         .optional_single => |ty| try optionalPointerShape(ty) orelse return error.UnsupportedSignature,
         .slice => |slice| if (slice.elem == .scalar and slice.elem.scalar == .integer and slice.sentinel_bits == null)
-            .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, slice.passing, slice.alignment) } }
+            try (PointerPeer{ .elem = slice.elem, .facts = viewFacts(slice, null) }).typeValue()
         else
             return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,
@@ -88917,6 +88969,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .enum_type) return s.enumField(i, obj.enum_type, name);
+    if (obj == .qualified_address and obj.qualified_address.slice_len != null and std.mem.eql(u8, name, "ptr")) {
+        var peer = obj.qualified_address.peer;
+        peer.facts.kind = .many;
+        return peer.addressValue(obj.qualified_address.ptr);
+    }
     if (obj == .qualified_address and std.mem.eql(u8, name, "len")) {
         const addr = obj.qualified_address;
         const len = addr.slice_len orelse try s.coerce(.{ .literal = addr.peer.facts.len orelse return error.TypeMismatch }, usize_type);
