@@ -22698,6 +22698,10 @@ pub const NamedParams = struct {
                 const record = try params.projectedMemberRecord(outer, result.toRef()) orelse break :factory;
                 return .{ .record = record };
             };
+            if (e.factory != null and p.tag(result) == .field_call) {
+                const value = try params.sema.memberTypeCall(params.file, e, decl) orelse break :factory;
+                if (value == .factory) return .{ .record = try params.sema.factoryLayout(value.factory) };
+            }
             if (try params.generatedResult(decl)) |record| return .{ .record = record };
         }
         if (e.source == null and e.factory == null) {

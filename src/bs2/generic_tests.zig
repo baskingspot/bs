@@ -8044,6 +8044,44 @@ test "a convention switch reads the current constant before laying out an anonym
     try testing.expectError(error.UnsupportedSignature, s.compile("const choice = 3;" ++ source, "start"));
 }
 
+test "array elements use the sibling alias of an imported factory specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Item(comptime count: comptime_int) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: [2]u8,
+        \\        pub fn make(x: u8) Self { return .{ .data = @splat(x + count) }; }
+        \\        pub fn plus(a: Self, b: Self) Self { return make(a.data[0] + b.data[0]); }
+        \\    };
+        \\}
+    };
+    const head =
+        \\const lib = @import("lib.zig");
+        \\fn Group(comptime size: u7) type {
+        \\    return struct {
+        \\        const Row = lib.Item(size);
+        \\        rows: [3]Row,
+        \\        fn init(x: u8) @This() {
+        \\            const a = Row.make(x);
+        \\            const b = Row.make(3);
+        \\            const rows = [3]Row{ a.plus(b), b, lib.Item(
+    ;
+    const tail =
+        \\).make(x) };
+        \\            return .{ .rows = rows };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Group(2).init(5).rows[0].data[1]; }
+    ;
+    var root: Session.Source = .{ .path = "root.zig", .bytes = head ++ "2" ++ tail };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 14);
+    root.bytes = head ++ "3" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
+}
+
 test "an imported factory has the same identity in a return type and a local annotation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
