@@ -58049,12 +58049,18 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     if (unwrap.source == .expression) return error.UnsupportedExpression;
     if (unwrap.capture) {
         var body = branch_data.no;
-        if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
         if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
-        if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
+        if (s.returnGuard(block.toRef()) == null) {
+            if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
+            if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
+        }
         const code = body[0];
         if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedExpression;
-        const call, const codes = try s.callWithErrorNames(unwrap.operand, depth);
+        const call, const codes = switch (unwrap.source) {
+            .call => try s.callWithErrorNames(unwrap.operand, depth),
+            .stored => try s.savedWithErrorNames(unwrap.operand),
+            else => return error.UnsupportedExpression,
+        };
         try s.bindConst(code.toRef(), .{ .captured_error = .{ .names = codes, .ref = try s.errorStatus(call) } });
         return s.catchBranch(unwrap.payload, null, call);
     }
@@ -64374,7 +64380,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth);
                 }
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
+            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);

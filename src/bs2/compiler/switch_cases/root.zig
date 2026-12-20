@@ -1261,13 +1261,20 @@ const Reader = struct {
             };
             // Lower the whole scope on the selected edge so that a binding's
             // initializer or a statement call runs before the break operand.
-            if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
-                const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
-                // A terminal switch or if can supply the value through labeled
-                // breaks, bypassing the block's implicit void break.
-                const terminal = (tag == .switch_block or tag == .ensure_result_used) and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
-                if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
-            };
+            if (r.mode == .inferred or r.mode == .return_expression) {
+                // A terminal switch or if can bypass the implicit void break.
+                // AstGen may coerce that break to the function's return type.
+                var value = try reader.result(nested, .@"break");
+                if (value.toIndex()) |ref| {
+                    const inst_value = r.zir.instructions.get(@backingInt(ref));
+                    if (inst_value.tag == .as_node) value = r.zir.extraData(Inst.As, inst_value.data.pl_node.payload_index).data.operand;
+                }
+                for (nested) |child| {
+                    const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
+                    const terminal = value == .void_value and (tag == .switch_block or tag == .ensure_result_used);
+                    if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                }
+            }
             // A discarded call still runs before the break on this edge.
             if (discard) return .init(body, i.toRef(), index);
             body = nested;

@@ -9,6 +9,66 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured catch return leaves the destination untouched on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u32, neighbor: u8 };
+        \\fn read(mode: u8) error{Denied,Unknown,Invalid}!u32 {
+        \\    switch (mode) {
+        \\        0 => return 23,
+        \\        1 => return error.Denied,
+        \\        2 => return error.Invalid,
+        \\        else => return error.Unknown,
+        \\    }
+        \\}
+        \\fn load(result: *Entry, mode: u8) error{Denied,Unknown}!void {
+        \\    result.n = read(mode) catch |err| return switch (err) {
+        \\        error.Denied => |e| e,
+        \\        else => blk: {
+        \\            result.neighbor += 1;
+        \\            switch (err) {
+        \\                error.Unknown => |e| break :blk e,
+        \\                else => break :blk error.Denied,
+        \\            }
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var result: Entry = .{ .n = 7, .neighbor = 17 };
+        \\    if (load(&result, 1)) return 1 else |err| if (err != error.Denied) return 2;
+        \\    if (load(&result, 2)) return 3 else |err| if (err != error.Denied) return 4;
+        \\    if (load(&result, 3)) return 5 else |err| if (err != error.Unknown) return 6;
+        \\    if (result.n != 7) return 7;
+        \\    load(&result, 0) catch return 8;
+        \\    return @intCast(result.n + result.neighbor);
+        \\}
+    , "start", 42);
+}
+
+test "a captured catch return does not repeat a stored call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn read() error{Empty}!u8 {
+        \\    calls += 1;
+        \\    if (calls == 1) return error.Empty;
+        \\    return 40;
+        \\}
+        \\fn load(out: *u8) error{Empty}!void {
+        \\    const saved = read();
+        \\    out.* = saved catch |err| return err;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    if (load(&n)) return 1 else |e| if (e != error.Empty or n != 7) return 2;
+        \\    load(&n) catch return 3;
+        \\    return n + calls;
+        \\}
+    , "start", 42);
+}
+
 test "a labeled catch switch writes the fallback bytes only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();
