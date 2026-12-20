@@ -1132,6 +1132,16 @@ const Graph = struct {
             break :blk g.globals.values()[index];
         };
         const binding = try parent.arena.create(Sema.Binding);
+        if (source.dependency.kind == .literal_aggregate) {
+            const table = source.dependency.kind.literal_aggregate;
+            binding.* = parent.inlineData(.{ .literal_aggregate = .{
+                .bytes = try parent.arena.dupe(u8, table.bytes),
+                .alignment = table.alignment,
+                .slots = &.{},
+                .symbol = try parent.symbols.dupe(u8, table.symbol.?),
+            } });
+            return binding;
+        }
         binding.* = source.*;
         binding.decl.symbol = try parent.symbols.dupe(u8, binding.decl.symbol);
         binding.dependency.target = try binding.dependency.target.?.clone(parent.arena);
@@ -1309,6 +1319,10 @@ const Graph = struct {
                             try g.inputs.put(a, literal.symbol.?, ptr);
                             try g.named_records.put(a, ptr, &sema.bindings.items[cursor]);
                         }
+                        // A named immutable input can escape by its base address.
+                        // Relocations and sealed snapshots have their own owners.
+                        if (literal.symbol != null and literal.slots.len == 0 and binding.dependency.target == null and binding.sealed_array == null)
+                            try g.constants.put(a, ptr, &sema.bindings.items[cursor]);
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
                         for (literal.slots) |slot| {
                             if (slot.target != .interior) return error.UnsupportedBody;

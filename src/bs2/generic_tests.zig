@@ -7263,13 +7263,15 @@ test "factory many-pointer defaults address the sibling array across returns and
     const suffix =
         \\        const empty = [0]u32{};
         \\        fn make() @This() { return .{}; }
+        \\        inline fn frozen() @This() { comptime { const x = @This(){}; return x; } }
         \\        fn read() T {
         \\            const a = make();
         \\            const b: @This() = .{};
+        \\            const c = frozen();
         \\            const source: [*]const u32 = &ids;
         \\            if (a.indexes != b.indexes or a.indexes != source) return 1;
         \\            if (a.indexes[0] != 513) return 2;
-        \\            return @intCast(a.indexes[1]);
+        \\            return @intCast(c.indexes[1]);
         \\        }
         \\    };
         \\}
