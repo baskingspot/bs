@@ -458,11 +458,6 @@ const Many = struct {
 
     fn erase(ptr: Many, s: *Sema, writable: bool, optional: bool, alignment: ?std.mem.Alignment) !RecordAddress {
         if (writable and !ptr.writable) return error.TypeMismatch;
-        // Zig does not implicitly erase a pointer to another pointer.
-        switch (ptr.elem) {
-            .address, .record_address, .optional_address, .slice, .callback => return error.TypeMismatch,
-            else => {},
-        }
         if (alignment) |a| try checkAlignment(ptr.elem, ptr.alignment, a);
         if (!optional and (ptr.allow_zero or ptr.is_c) and s.query_depth == 0) try s.rejectAddress(.eq, ptr.ptr);
         return .{ .ptr = ptr.ptr, .local = ptr.local_storage };
@@ -2577,7 +2572,7 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
         const func = if (decl.decl.linkage == .@"extern") try p.externPrototype(decl.decl) else (try p.result(decl.decl.value_body orelse return err)).toIndex() orelse return err;
         try s.checkConvention(decl.file, proto, func);
     }
-    if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkPointerReturnSpace(decl, proto);
+    if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkPointerSignature(decl, proto);
     const span = switch (site) {
         .declaration => {
             if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkFunctionConvention(decl.file, decl.decl, decl.enclosing);
@@ -27063,6 +27058,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const child = try s.pointerChild(args.elem_ty);
                 const sentinel = try s.pointerSentinel(args.sentinel, child, depth + 1);
                 const ptr = pointer.Reflection.init(child, size.pointer_size, attrs.pointer_attrs, sentinel) catch |err| {
+                    if (child.is(.anyopaque_type) and size.pointer_size != .one)
+                        return s.typeDiagnostic(args.node.toAbsolute(s.baseline), "indexable pointer to opaque type 'anyopaque' not allowed", .{}, &.{});
                     if (err != error.InvalidPointerSentinel) return err;
                     s.report(s.file, s.constructorSpan(args.node.toAbsolute(s.baseline), 3), .{ .lowering = "sentinels are only allowed on slices and unknown-length pointers" });
                     return error.TypeMismatch;
@@ -32343,6 +32340,14 @@ fn erasedFunction(s: *Sema, ref: Inst.Ref, alignment: ?std.mem.Alignment) !?ir.R
     return ptr;
 }
 
+fn pointerElement(elem: Program.Element) bool {
+    return switch (elem) {
+        .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .callback => true,
+        .slice => !elem.slice.optional,
+        else => false,
+    };
+}
+
 fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
@@ -32367,8 +32372,20 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = null, .writable = ty.writable(), .local = addr.local, .base = addr.base } };
     }
     const value = if (cast) |c| try c.operand(s, depth) else try s.infer(ref, depth + 1, null);
-    if (ty.child.incomplete == null and ((cast == null and value == .slice_ptr) or (value == .sequence and value.sequence.array_ptr))) {
+    const flags: Inst.FullPtrCastFlags = if (cast) |c| c.flags else .{};
+    if (ty.child.incomplete == null and (value == .slice_ptr or (value == .sequence and value.sequence.array_ptr))) {
         const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
+        const kind: pointer_type.Peers.Kind = if (value == .sequence) .array else .many;
+        if (!flags.ptr_cast and Conversion.implicitErasure(kind, pointerElement(ptr.elem)) != null) {
+            const node = expression_site.instruction(p.zir, s.baseline, ref) orelse return error.TypeMismatch;
+            const peer = try PointerPeer.from(s, value);
+            const c: Conversion = .{
+                .from = s.conversionType(ptr.elem, peer.facts) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch,
+                .to = .{ .ptr = .{ .kind = .single, .writable = ty.writable(), .alignment = ty.alignment }, .natural = 1, .elem = "anyopaque" },
+            };
+            const msg = try c.explainErasure(s.evaluation.scratch) orelse return error.TypeMismatch;
+            return s.typeDiagnostic(node, "{s}", .{msg.text}, &.{msg.note.?});
+        }
         const erased = try ptr.erase(s, ty.writable(), false, ty.alignment);
         return .{ .incomplete_pointer = .{ .ptr = erased.ptr, .identity = null, .writable = ty.writable(), .local = erased.local, .alignment = ty.alignment } };
     }
@@ -32376,8 +32393,7 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         return .{ .incomplete_pointer = .{ .ptr = value.tuple_storage.ptr, .identity = null, .writable = false, .local = true } };
     }
     var addr = try FieldAddress.fromLocal(value);
-    const flags: Inst.FullPtrCastFlags = if (cast) |c| c.flags else .{};
-    if (addr.elem == .address and !flags.ptr_cast) return error.TypeMismatch;
+    if (pointerElement(addr.elem) and !flags.ptr_cast) return error.TypeMismatch;
     if (addr.is_volatile or (ty.writable() and !addr.writable and !flags.const_cast)) return error.TypeMismatch;
     if (!flags.ptr_cast and ty.child.incomplete != null and !addr.matches(ty.child)) return error.TypeMismatch;
     if (addr.allow_zero and s.query_depth == 0) try s.rejectAddress(.eq, addr.ptr);
@@ -32393,10 +32409,7 @@ fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result
     if (src.nested != dest.nested) return error.TypeMismatch;
     try src.passing.checkOptionalQualifiers(dest.passing, src.nested);
     if (dest.child == .incomplete and dest.child.incomplete == null and dest.passing.isSingle()) {
-        switch (src.child) {
-            .address, .record_address, .const_indirect, .slice, .callback => return error.TypeMismatch,
-            else => {},
-        }
+        if (pointerElement(src.child)) return error.TypeMismatch;
     } else if (src.passing.isMany() != dest.passing.isMany() or !src.child.same(dest.child)) return error.TypeMismatch;
     if (alignmentBytes(src.child, src.alignment) < alignmentBytes(dest.child, dest.alignment)) return error.TypeMismatch;
 }
@@ -34436,14 +34449,16 @@ fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u3
 }
 
 const Conversion = pointer_type.Conversion;
+const PointerMismatch = @import("PointerMismatch.zig");
 
-// Segmented pointers have no runtime representation here. On signature
-// failure we can still prove a mismatch when a return forwards a parameter.
-fn checkPointerReturnSpace(s: *Sema, decl: Files.Decl, proto: Ast.full.FnProto) !void {
+// Nested and segmented pointers can fail signature lowering before the
+// conversion using that parameter is reached.
+fn checkPointerSignature(s: *Sema, decl: Files.Decl, proto: Ast.full.FnProto) !void {
     const p = &decl.file.program;
     const func = (p.result(decl.decl.value_body orelse return) catch return).toIndex() orelse return;
     if (!Program.generic.isRegular(p.zir, func)) return;
     const info = p.zir.getFnInfo(func);
+    if (decl.file == s.file and try PointerMismatch.check(s, proto.ast.proto_node, info.body, null)) return error.TypeMismatch;
     if (info.inferred_error_set or info.ret_ty_body.len == 0 or info.body.len == 0) return;
     const ret = info.body[info.body.len - 1];
     if (p.tag(ret) != .ret_node) return;
@@ -58825,7 +58840,13 @@ fn resolveHandleFactories(s: *Sema, input: ir.Function) void {
 }
 
 fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !ir.Function {
-    try s.emitBody(statements, all, result);
+    s.emitBody(statements, all, result) catch |err| {
+        if (s.reason == null and (err == error.TypeMismatch or err == error.UnsupportedSignature or err == error.ExpectedName)) {
+            const failed = s.failed_expr orelse s.failed_stmt orelse return err;
+            if (failed.file == s.file and try PointerMismatch.check(s, s.baseline, all, failed.node)) return error.TypeMismatch;
+        }
+        return err;
+    };
     return s.finish(s.record_result orelse result.storage());
 }
 
@@ -63762,7 +63783,7 @@ fn constant(s: *Sema, n: Literal, to: Int) !ir.Value {
     };
 }
 
-fn narrowing(from: Int, to: Int) Reason {
+pub fn narrowing(from: Int, to: Int) Reason {
     return .{ .narrowing = .{ .from = diagnosticInt(from), .to = diagnosticInt(to) } };
 }
 
@@ -69696,6 +69717,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
             if (one.is_volatile) return error.TypeMismatch;
             break :blk .{ .elem = one.element(), .ptr = one.ptr, .writable = one.writable, .alignment = one.field_alignment, .allow_zero = one.allow_zero, .local_storage = one.local_storage };
         };
+        if (pointerElement(ptr.elem)) return error.TypeMismatch;
         return ptr.erase(s, writable, optional, alignment);
     }
     if (obj != .record) return error.TypeMismatch;
@@ -71765,12 +71787,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     defer s.call_args = args.parent;
     var resolved: ResolvedCall = undefined;
     if (s.resolveCall(i, depth, call_context, &args, &storage, &resolved) catch |err| {
+        if (err == error.UnsupportedSignature and try PointerMismatch.call(s, i)) return error.TypeMismatch;
         if (err == error.MissingFile) s.argumentProjections(i) catch |failure| {
             if (failure == error.OutOfMemory) return failure;
         };
         return err;
     }) |result| return result;
-    if (try s.prepareCall(i, depth, call_context, &args, &storage, &resolved)) |result| return result;
+    if (s.prepareCall(i, depth, call_context, &args, &storage, &resolved) catch |err| {
+        if ((err == error.TypeMismatch or err == error.UnsupportedSignature) and try PointerMismatch.call(s, i)) return error.TypeMismatch;
+        return err;
+    }) |result| return result;
     const pending = &storage.pending;
     const sig = &pending.sig;
     const named = &pending.named;

@@ -154,6 +154,70 @@ fn sentinelNote(c: Conversion, arena: Allocator, kind: []const u8) ![]const u8 {
     return arena.print("destination {s} requires '{d}' sentinel", .{ kind, c.to.ptr.sentinel.? });
 }
 
+const Erasure = enum { double, slice, optional };
+
+pub fn implicitErasure(kind: @import("Peers.zig").Kind, pointer_element: bool) ?Erasure {
+    if (kind != .array and pointer_element) return .double;
+    return if (kind == .slice) .slice else null;
+}
+
+pub fn erasure(c: Conversion) ?Erasure {
+    if (c.from.ptr.optional and !c.to.ptr.optional) return .optional;
+    return implicitErasure(c.from.ptr.kind, c.from.child_allows_zero != null);
+}
+
+pub fn explainErasure(c: Conversion, arena: Allocator) !?Message {
+    const problem = c.erasure() orelse return null;
+    const src = try c.from.name(arena);
+    const dst = try c.to.name(arena);
+    return .{
+        .text = try arena.print("expected type '{s}', found '{s}'", .{ dst, src }),
+        .note = if (problem == .optional) "cannot convert optional to payload type" else try arena.print("cannot implicitly cast {s} '{s}' to anyopaque pointer '{s}'", .{ if (problem == .slice) "slice" else "double pointer", src, dst }),
+        .hint = switch (problem) {
+            .slice => "consider using '.ptr'",
+            .optional => "consider using '.?', 'orelse', or 'if'",
+            .double => null,
+        },
+    };
+}
+
+const Stored = enum { representation, nullable, sentinel, child };
+
+// A pointer read through a mutable slot must also be safe to write back.
+pub fn stored(c: Conversion, writable: bool) ?Stored {
+    const src = c.from.ptr;
+    const dst = c.to.ptr;
+    if ((src.kind == .slice) != (dst.kind == .slice)) return .representation;
+    if (writable and dst.optional and !src.optional and !src.allow_zero and src.kind != .c) return .nullable;
+    if (src.kind != dst.kind) return null;
+    if (writable and src.kind == .array and src.len == dst.len and src.sentinel != null and dst.sentinel == null) return .sentinel;
+    return if (c.issue(null) == .child) .child else null;
+}
+
+test "erasure checks the immediate child, stored pointers preserve writable invariants" {
+    var c: Conversion = .{
+        .from = .{ .elem = "u8", .natural = 1, .ptr = .{ .kind = .many, .writable = true } },
+        .to = .{ .elem = "anyopaque", .natural = 1, .ptr = .{ .kind = .single, .writable = true } },
+    };
+    try std.testing.expectEqual(null, c.erasure());
+    c.from.ptr.kind = .slice;
+    try std.testing.expectEqual(Erasure.slice, c.erasure().?);
+    c.from.child_allows_zero = true;
+    try std.testing.expectEqual(Erasure.double, c.erasure().?);
+    c.from.ptr.kind = .array;
+    try std.testing.expectEqual(null, c.erasure());
+    c.from.ptr.sentinel = 42;
+    c.from.ptr.len = 1;
+    c.to = c.from;
+    c.to.ptr.sentinel = null;
+    try std.testing.expectEqual(null, c.stored(false));
+    try std.testing.expectEqual(Stored.sentinel, c.stored(true).?);
+    c.to = c.from;
+    c.to.ptr.optional = true;
+    try std.testing.expectEqual(null, c.stored(false));
+    try std.testing.expectEqual(Stored.nullable, c.stored(true).?);
+}
+
 test "implicit and explicit pointer conversions blame different qualifiers first" {
     const expect = std.testing.expectEqual;
     var c: Conversion = .{

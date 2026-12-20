@@ -14153,6 +14153,39 @@ test "C pointer integer coercions check the signed or unsigned address range" {
     try testing.expectEqualStrings("expected type '[*c]u8', found 'comptime_int'", s.diagnostic.?.reason.lowering);
 }
 
+test "pointer coercions erase the array but not an implicit pointer to its pointer elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var x: u8 = 23;
+        \\    var slots = [_]*u8{&x};
+        \\    const erased: *anyopaque =
+    ;
+    const suffix = "; return @intFromBool(@intFromPtr(erased) == @intFromPtr(&slots)); }";
+    try tests.checkSource(&s, prefix ++ " &slots" ++ suffix, "start", 1);
+    try tests.checkSource(&s, prefix ++ " @ptrCast(slots[0..].ptr)" ++ suffix, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " slots[0..].ptr" ++ suffix, "start"));
+    try testing.expectEqualStrings("cannot implicitly cast double pointer '[*]*u8' to anyopaque pointer '*anyopaque'", s.diagnostic.?.notes[0].message);
+}
+
+test "pointer coercions preserve indirection through opaque and nullable destinations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const cases = .{
+        .{ "const x: u16 = 1; _ = @as(*const anyopaque, &(&x));", "cannot implicitly cast double pointer '*const *const u16' to anyopaque pointer '*const anyopaque'" },
+        .{ "const x: []const u8 = \"abc\"; _ = @as(*const anyopaque, x);", "consider using '.ptr'" },
+        .{ "var x: u16 = 1; var p = &x; _ = @as(*?*u16, &p);", "mutable '?*u16' would allow illegal null values stored to type '*u16'" },
+        .{ "const p: **u16 = undefined; _ = @as(**i16, p);", "signed 16-bit int cannot represent all possible unsigned 16-bit values" },
+    };
+    inline for (cases) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { " ++ case[0] ++ " return 0; }", "start"));
+        const notes = s.diagnostic.?.notes;
+        try testing.expect(notes.len != 0);
+        try testing.expectEqualStrings(case[1], notes[notes.len - 1].message);
+    }
+}
+
 test "C pointer tables can read a non-null slot but cannot put null back" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
