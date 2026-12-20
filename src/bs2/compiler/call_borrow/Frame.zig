@@ -482,7 +482,11 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 const allocator = if (method) |op| borrow.Handles.allocatorMethod(f, i, op) else null;
                 const expanded_end = if (expanded) @max(i + 1, repeat_end) else 0;
                 const receiver_method = method: {
-                    if (binding != null or !indirect[cb - 1].record_receiver or c.len == 0) break :method false;
+                    if (binding != null or c.len == 0) break :method false;
+                    // A handle can pass its context instead of the record
+                    // itself. Both loads must come from the same handle.
+                    if (borrow.Handles.methodCall(f, i) != null) break :method true;
+                    if (!indirect[cb - 1].record_receiver) break :method false;
                     const target = f.values[c.target.?].kind;
                     if (target != .load) break :method false;
                     const table = f.values[target.load.ptr].kind;

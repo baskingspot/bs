@@ -13349,6 +13349,38 @@ test "an expanded loan rechecks a typed reader callback on replay" {
     try testing.expectError(error.UnsupportedBody, s.begin(erased, "start"));
 }
 
+test "an expanded loan follows a method loaded beside its erased context" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque, ops: *const Ops };
+        \\const Ops = struct { read: *const fn (?*anyopaque, []const u8) u8 };
+        \\const Reader = struct { bytes: [2]u8 };
+        \\const Result = struct { n: u8 };
+        \\var saved: []const u8 = "";
+        \\export fn start() u8 {
+        \\    var r = Reader{ .bytes = .{ 7, 42 } };
+        \\    const h = Handle{ .ptr = null, .ops = &.{ .read = read } };
+        \\    const result = parse(h, &r) catch return 1;
+        \\    return result.n;
+        \\}
+        \\inline fn parse(h: Handle, r: *Reader) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .n = relay(h, r) };
+        \\}
+        \\fn relay(h: Handle, r: *Reader) u8 { return h.ops.read(h.ptr, &r.bytes); }
+        \\fn read(_: ?*anyopaque, bytes: []const u8) u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return bytes[1]; }", "start", 42);
+    const escape = head ++ "saved = bytes; return bytes[1]; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ "return bytes[0]; }", "start", 7);
+}
+
 test "a fallible inline receiver lends its address alongside a copied handle and scalar" {
     const head =
         \\var saved: usize = 0;
