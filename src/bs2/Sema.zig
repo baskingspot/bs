@@ -13353,7 +13353,7 @@ const LayoutQuery = struct {
         };
         if (q.scalar == null and p.tag(i) == .align_of) {
             if (ref.toIndex()) |idx| {
-                if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
+                if (isTypeQuery(p, idx) or (q.file == q.sema.file and prototypeInst(p, ref) != null)) try q.sema.bindLocal(ref);
                 if (p.tag(idx) == .field_ptr_load) {
                     const field = p.zir.extraData(Inst.Field, p.data(idx).pl_node.payload_index).data;
                     if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child")) {
@@ -71539,7 +71539,8 @@ fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?
         .ptr_type => {
             const ptr = p.data(idx).ptr_type;
             const elem = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
-            if (ptr.size != .c and !names.isThis(&p.zir, elem) and p.tag(elem.toIndex() orelse return null) != .optional_type) return null;
+            if (ptr.size != .c and !names.isThis(&p.zir, elem) and p.tag(elem.toIndex() orelse return null) != .optional_type and
+                !(ptr.size == .one and LayoutQuery.prototypeInst(p, elem) != null)) return null;
         },
         else => return null,
     }
@@ -71549,6 +71550,9 @@ fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?
 fn schemaChild(s: *Sema, schema: @FieldType(Program.TypeValue, "optional_schema")) !Local {
     var walk: ScalarWalk = .{};
     if (schema.owner) |owner| walk.container = .{ .owner = owner, .scope = .file };
+    const p = &schema.file.program;
+    const idx = schema.child.toIndex().?;
+    if (p.tag(idx) == .ptr_type) if (try p.callbackType(idx, null)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
     if (try s.nominalType(schema.file, schema.child, &walk)) |ty| {
         try s.visit(walk.reached.items);
         if (ty.pointer_mutable == null and ty.file.program.data(ty.index).extended.opcode == .union_decl)

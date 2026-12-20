@@ -67,6 +67,32 @@ test "a recursive union dispatches nested values to a generic writer" {
     , "start", 142);
 }
 
+test "reflected pointer alignment survives optional child projection" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const alignment = @import("reflect.zig").alignment;
+        \\export fn start() u8 {
+        \\    if (alignment(?*align(64) const fn () void) != 64) return 1;
+        \\    if (alignment(?*align(16) const fn (u8) u32) != 16) return 2;
+        \\    if (alignment(?*const fn () void) != @alignOf(fn () void)) return 3;
+        \\    return alignment(?*u32);
+        \\}
+        },
+        .{ .path = "reflect.zig", .bytes =
+        \\pub fn alignment(comptime T: type) comptime_int {
+        \\    return switch (@typeInfo(T)) {
+        \\        .optional => |o| alignment(o.child),
+        \\        .pointer => |p| p.attrs.@"align" orelse @alignOf(p.child),
+        \\        else => @alignOf(T),
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+}
+
 test "generic reader borrows a local slice of tagged unions" {
     var s = Session.init(gpa);
     defer s.deinit();
