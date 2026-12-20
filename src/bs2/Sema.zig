@@ -11300,7 +11300,16 @@ const LayoutQuery = struct {
                 const local = try q.sema.typeBinding(ref);
                 if (recordIdentity(local)) |r| return .{ .record = r };
                 if (local == .tagged_type) return .{ .union_storage = local.tagged_type };
-                if (local == .union_type) return q.sema.unionSliceElement(local.union_type);
+                if (local == .union_type) {
+                    const u = local.union_type;
+                    // Use the slice parameter's resolved variants for [N]Elem
+                    // too. A storage-only layout can omit record payload types.
+                    if (u.kind == .tagged and !u.reified() and Program.generic.captureSlot(p.zir, i) != null) {
+                        const key = &u.file.program.zir.instructions.items(.data)[@backingInt(u.owner)];
+                        if (try q.sema.capturedUnionElement(key)) |elem| return elem;
+                    }
+                    return q.sema.unionSliceElement(u);
+                }
                 if (local == .type_value and local.type_value.is(.void_type)) return .{ .scalar = .void_value };
             }
             if (q.scalar == null and q.file == q.sema.file) {

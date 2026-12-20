@@ -135,6 +135,44 @@ test "a mutable slice of a captured tagged union retains its byte extent and ide
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "a factory lends a captured union array with a record variant to a mutable slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Name = struct { bytes: []const u8 };
+        \\const Item = union(enum) { number: u64, name: Name };
+        \\const Other = union(enum) { number: u64, name: Name };
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        mode: u8,
+        \\        fn fill(q: *@This(), items: []Elem) void {
+        \\            const bytes: []u8 = @ptrCast(items);
+        \\            bytes[bytes.len - 1] = q.mode;
+        \\        }
+        \\        fn get(q: *@This()) usize {
+        \\            var buf: [1]Elem = undefined;
+        \\            q.fill(&buf);
+        \\            const bytes: []const u8 = @ptrCast(&buf);
+        \\            return bytes.len + bytes[23];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var q = Queue(Item){ .mode = 18 };
+        \\    return q.get();
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    for ([_][2][]const u8{
+        .{ "[1]Elem", "[1]Other" },
+        .{ "var buf", "const buf" },
+    }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, gpa, source ++ "\x00", edit[0], edit[1]);
+        defer gpa.free(bad);
+        try testing.expectError(error.TypeMismatch, s.begin(bad[0 .. bad.len - 1 :0], "start"));
+    }
+}
+
 test "a factory returns a captured tagged union through an error set" {
     var s = Session.init(gpa);
     defer s.deinit();
