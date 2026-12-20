@@ -7,6 +7,52 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "while switch can continue before a terminal unreachable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) u8 {
+        \\    var i = n;
+        \\    outer: while (true) {
+        \\        switch (i) {
+        \\            0 => return 7,
+        \\            else => { i -= 1; continue :outer; },
+        \\        }
+        \\        unreachable;
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(3); }
+    , "start", 7);
+}
+
+test "returned catch switch retries or forwards the remaining error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = union(enum) { done, data: u8 };
+        \\fn read(n: u8) error{Again, Bad}!T {
+        \\    if (n == 0) return error.Again;
+        \\    if (n == 1) return .done;
+        \\    return error.Bad;
+        \\}
+        \\fn run(n: u8) error{Bad}!T {
+        \\    var i = n;
+        \\    while (true) {
+        \\        return read(i) catch |e| switch (e) {
+        \\            error.Again => { i += 1; continue; },
+        \\            else => |other| return other,
+        \\        };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const t = run(0) catch return 1;
+        \\    if (t != .done) return 2;
+        \\    _ = run(2) catch return 9;
+        \\    return 3;
+        \\}
+    , "start", 9);
+}
+
 test "terminal switch breaks snapshot records before block cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

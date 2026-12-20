@@ -11445,7 +11445,7 @@ pub const LoopUpdates = struct {
     block: Inst.Index,
     continue_block: Inst.Index,
     parts: [2][]const Inst.Index,
-    /// The terminal return owns its result-slot stores, not the loop body.
+    /// Start of the terminal return (including result-slot stores) or unreachable.
     return_start: ?usize = null,
     ends_break: bool,
     outer_target: ?Inst.Index,
@@ -11497,13 +11497,14 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
     const return_start: ?usize = switch (p.tag(last)) {
-        .ret_node => parts[0].len - 1,
+        .ret_node, .@"unreachable" => parts[0].len - 1,
         .ret_load => std.mem.findScalar(Inst.Index, parts[0], p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody) orelse return error.UnsupportedBody,
         else => null,
     };
     const terminates = return_start != null or p.tag(last) == .compile_error;
     if (terminates) {
-        if (stmts.len == 0 or p.data(last).un_node.src_node.toAbsolute(baseline) != iteration.ungroup(p.tree, stmts[stmts.len - 1])) return error.UnsupportedBody;
+        const src = if (p.tag(last) == .@"unreachable") p.data(last).@"unreachable".src_node else p.data(last).un_node.src_node;
+        if (stmts.len == 0 or src.toAbsolute(baseline) != iteration.ungroup(p.tree, stmts[stmts.len - 1])) return error.UnsupportedBody;
     } else if (tail.statements.len == stmts.len) {
         if (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     }

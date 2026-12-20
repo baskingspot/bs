@@ -51105,7 +51105,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         const aggregate_label = if (use == .statement) try s.aggregateSwitchExit(sw) else null;
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
-            .returned, .stored => .catch_return,
+            .returned => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
+            .stored => .catch_return,
             .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
             .attempt => .error_statement,
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
@@ -51295,7 +51296,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             };
             return s.catchBinding(block, &call, status, cases, result, handler, depth);
         }
-        if (escapes) {
+        if (escapes and use == .value_tail) {
             // The catch's success binding and tail run only on paths that
             // didn't break to the label. Close those edges at its final break.
             var value: LoopValue = .{ .depth = depth, .arg_type = null };
