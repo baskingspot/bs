@@ -2375,6 +2375,7 @@ pub const Retention = struct {
     check_indirect: ?Location,
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
+    check_loop_inputs: bool = false,
     check_loans: ?Location,
     loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
@@ -2757,7 +2758,7 @@ runtime_depth: u32,
 runtime_condition: ?Ast.Node.Index = null,
 runtime_loop: ?struct { node: Ast.Node.Index, depth: u32 } = null,
 in_loop: bool,
-loop_address: ?struct { block: usize, cast: Failure } = null,
+loop_address: ?struct { block: usize, site: Location } = null,
 status_read: ?linux_calls.Read,
 spawn_loan: ?linux_calls.Joined.Spawn = null,
 external_fields: std.ArrayList(struct { projection: call_borrow.Projection, site: Location }),
@@ -47698,8 +47699,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             if (local and ptr == s.return_ptr and tag == .block and s.values.items[value.ptr].kind == .loop_param) {
                 // The loop can carry an address read as an integer. Prove no
                 // iteration could feed it a stack address before publishing it.
-                const node = p.data(operand.toIndex().?).pl_node.src_node.toAbsolute(s.baseline);
-                s.loop_address = .{ .block = s.blocks.items.len, .cast = .{ .file = s.file, .node = node } };
+                s.loop_address = .{ .block = s.blocks.items.len, .site = s.debugSite() orelse return error.UnsupportedBody };
                 local = false;
             }
             break :blk value.ptr;
@@ -61612,10 +61612,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (s.in_loop and value.local_storage and !slot.local_storage) {
             // An integer may hide a borrow on a later iteration. Require a
             // proof on the completed IR before accepting this function.
-            const cast = store.rhs.toIndex() orelse return error.UnsupportedBody;
-            if (s.file.program.tag(cast) != .ptr_from_int) return error.UnsupportedBody;
-            const node = s.file.program.data(cast).pl_node.src_node.toAbsolute(s.baseline);
-            s.loop_address = .{ .block = s.blocks.items.len, .cast = .{ .file = s.file, .node = node } };
+            var cast = store.rhs.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(cast) == .as_node) {
+                const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+                cast = as.operand.toIndex() orelse return error.UnsupportedBody;
+            }
+            if (p.tag(cast) != .ptr_from_int) return error.UnsupportedBody;
+            s.loop_address = .{ .block = s.blocks.items.len, .site = s.debugSite() orelse return error.UnsupportedBody };
         } else slot.local_storage = slot.local_storage or value.local_storage;
         return s.storeOptionalSingle(slot.ptr, value);
     };
@@ -68505,6 +68508,12 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
+    // Calls and unrelated stack uses can defeat the prefix proof. Check
+    // actual transfers after resolving callees, including integer inputs.
+    if (s.loop_address) |loop| if (!call_borrow.privateStack(f, loop.block, s.return_ptr)) {
+        if (s.retention.check_frame == null) s.retention.check_frame = loop.site;
+        s.retention.check_loop_inputs = true;
+    };
     // A paired Io lock has a scoped contract, not an arbitrary erased
     // callback. Keep the resolved frame check for every actual transfer.
     if (s.retention.check_frame != null) for (s.bindings.items) |*binding| {
@@ -68543,10 +68552,6 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
         if (guarded or writes == .reader or writes == .forwarding) s.retention.writes = writes;
         if (s.retention.writes == .private) s.retention.stores_descriptor = false;
     }
-    if (s.loop_address) |site| if (!call_borrow.privateStack(f, site.block, s.return_ptr)) {
-        s.failed_expr = site.cast;
-        return error.UnsupportedBody;
-    };
     if (try f.undefinedLoad(s.arena)) |load| {
         const line = s.caller.decl.src_line + 1 + (f.values[load].line orelse 0);
         s.diagnostic = .at(s.file.path, .{ .line = line, .column = 1 }, .{ .lowering = "use of undefined value here causes illegal behavior" });

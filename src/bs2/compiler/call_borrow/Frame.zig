@@ -1042,6 +1042,15 @@ pub const Summary = struct {
         return !s.unknown and s.first_escaped_alloc == std.math.maxInt(Ref);
     }
 
+    // An integer input can carry a caller's stack address. Unlike a typed
+    // borrow, its lifetime isn't propagated through the return value.
+    pub fn publishesInputWord(s: Summary) bool {
+        for (s.effects.items) |e| {
+            if (e.from.base < outside and e.from.via == .direct and !e.from.fragment_only) return true;
+        }
+        return false;
+    }
+
     // The entry point may update the value behind an argument but cannot
     // publish the packet or copy an address to a different owner.
     pub fn consumesPacket(s: Summary) bool {

@@ -1976,7 +1976,12 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + read.line, .column = read.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                     return error.Uninitialized;
                 };
-                const closed = if (u.retention.check_frame != null) frame.containsLoans() or joined else !frame.unknown and !frame.loan_escapes;
+                const closed = if (u.retention.check_loop_inputs)
+                    frame.containsLoans() and !frame.publishesInputWord()
+                else if (u.retention.check_frame != null)
+                    frame.containsLoans() or joined
+                else
+                    !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts).intersectWith(lent);
                 if (!closed or published.count() != 0) {

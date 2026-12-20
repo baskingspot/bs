@@ -4249,6 +4249,58 @@ test "captured optional pointers update only the mutable pointee on the present 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ suffix, "start"));
 }
 
+test "loop assignment coerces an integer address to the optional record pointer target" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Row = extern struct { n: u32 };
+        \\const Other = extern struct { n: u32 };
+        \\fn read(addr: usize, tag: u8) u32 {
+        \\    var row: ?*Row = null;
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        switch (tag) {
+        \\            1 => row =
+    ;
+    const suffix =
+        \\            ,
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    const r = row orelse return 0;
+        \\    return r.n;
+        \\}
+        \\export fn start() u32 {
+        \\    var item = Row{ .n = 42 };
+        \\    if (read(0, 1) != 0) return 1;
+        \\    if (read(@intFromPtr(&item), 0) != 0) return 2;
+        \\    return read(@intFromPtr(&item), 1);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "@ptrFromInt(addr)" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "@as(?*Row, @ptrFromInt(addr))" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@as(?*Other, @ptrFromInt(addr))" ++ suffix, "start"));
+}
+
+test "loop assignment cannot return a caller's stack address hidden in an integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Row = struct { n: u8 };
+        \\fn leak(addr: usize) ?*Row {
+        \\    var row: ?*Row = null;
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) row = @ptrFromInt(addr);
+        \\    return row;
+        \\}
+        \\fn expired() ?*Row {
+        \\    var item = Row{ .n = 42 };
+        \\    return leak(@intFromPtr(&item));
+        \\}
+        \\export fn start() u8 { return expired().?.n; }
+    , "start"));
+}
+
 test "integer addresses stored in optional pointers must stay external across loop back edges" {
     var s = Session.init(gpa);
     defer s.deinit();
