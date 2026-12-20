@@ -31397,7 +31397,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
-            if (ptr.elem != .address and ptr.elem != .row and ptr.elem != .record and ptr.elem != .slice and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            if (ptr.elem != .address and ptr.elem != .row and ptr.elem != .record and ptr.elem != .slice and ptr.elem != .enumeration and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
@@ -40345,6 +40345,7 @@ fn enumElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !@FieldTy
         .ty = seq.elem.enumeration,
         .ptr = try s.elementPtr(seq, index),
         .writable = writableElement(seq, base),
+        .local_storage = seq.local_storage,
         .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
     };
 }

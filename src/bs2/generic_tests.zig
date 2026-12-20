@@ -5115,7 +5115,8 @@ test "an allocation header pointer keeps the factory member's captures" {
         \\        fn keys(self: @This()) [*]T { return self.header().keys; }
         \\        fn read(self: @This()) u32 {
         \\            if (self.items == null) return 42;
-        \\            if (self.keys()[0] == .empty) return 0;
+        \\            const key = &self.keys()[0];
+        \\            if (key.* == .empty) return 0;
         \\            return self.header().capacity;
         \\        }
         \\    };
