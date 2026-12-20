@@ -20800,7 +20800,7 @@ pub const NamedParams = struct {
             try s.includeSequence(frame, arg, value.sequence);
             // The caller tracks the loan on the call result. In the expanded
             // body this pointer is a parameter, not storage owned by the body.
-            if (InlineArrayType.deferred(s, value) != null or value.sequence.elem == .packed_record) {
+            if (InlineArrayType.deferred(s, value) != null or value.sequence.elem == .packed_record or value.sequence.elem == .row) {
                 var input = value;
                 input.sequence.local_storage = false;
                 return params.inlineLocal(index, input);
@@ -73508,7 +73508,8 @@ const PointerPeer = struct {
     }
 
     fn typeValue(peer: PointerPeer) !Local {
-        if (peer.elem == .packed_record and peer.facts.len != null and !peer.facts.optional and peer.facts.sentinel == null and peer.facts.size() == .one)
+        const row = peer.elem == .row and peer.elem.row.rows == null;
+        if ((peer.elem == .packed_record or row) and peer.facts.len != null and !peer.facts.optional and peer.facts.sentinel == null and peer.facts.size() == .one)
             return .{ .inline_array_type = .{ .elem = peer.elem, .len = peer.facts.len, .attrs = .{
                 .is_const = !peer.facts.writable,
                 .is_volatile = peer.facts.is_volatile,
@@ -73525,6 +73526,8 @@ const PointerPeer = struct {
         } else if (peer.elem == .packed_record) blk: {
             if (peer.facts.size() != .many or peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
+        } else if (row and peer.facts.len == null and !peer.facts.optional) blk: {
+            break :blk .{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } };
         } else blk: {
             if (peer.elem != .scalar) return error.UnsupportedSignature;
             if (peer.elem.scalar == .optional and (peer.facts.size() != .slice or peer.facts.sentinel != null)) return error.UnsupportedSignature;
@@ -74092,19 +74095,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
                 .allow_zero = peer.facts.allow_zero,
                 .alignment = peer.facts.alignment,
             } } };
-            if (peer.elem == .row and peer.elem.row.rows == null and !peer.facts.optional) {
-                const attrs: pointer.Attributes = .{
-                    .is_const = !peer.facts.writable,
-                    .is_volatile = peer.facts.is_volatile,
-                    .allow_zero = peer.facts.allow_zero,
-                    .alignment = peer.facts.alignment,
-                };
-                if (peer.facts.len) |len| {
-                    if (peer.facts.sentinel != null or peer.facts.size() != .one) return error.UnsupportedSignature;
-                    return .{ .inline_array_type = .{ .elem = peer.elem, .len = len, .attrs = attrs } };
-                }
-                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.facts.size(), attrs, peer.facts.sentinel));
-            }
             if (aggregateSliceElement(peer.elem) and !peer.facts.optional and peer.facts.sentinel == null) {
                 return aggregatePointerType(peer.elem, peer.facts.size(), peer.facts.len, .{
                     .is_const = !peer.facts.writable,

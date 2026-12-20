@@ -5945,6 +5945,39 @@ test "reified many pointer casts bytes with record stride" {
     }
 }
 
+test "computed slice results preserve row pointer attributes and caller borrows" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const helper =
+        \\fn Bytes(comptime T: type) type {
+        \\    return @Pointer(.slice, @typeInfo(T).pointer.attrs, u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) {
+        \\    const M = @Pointer(.many, @typeInfo(@TypeOf(p)).pointer.attrs, u8, null);
+        \\    return @as(M, @ptrCast(p))[0..p.len * @sizeOf(@TypeOf(p[0]))];
+        \\}
+    ;
+    const head = helper ++
+        \\export fn start() u8 {
+        \\    var rows: [3][5]u8 = undefined;
+        \\    const view = bytes(&rows);
+        \\    const read: *const [3][5]u8 = &rows;
+        \\    const other = bytes(read);
+        \\    if (view.len != 15 or @TypeOf(other) != []const u8) return 1;
+    ;
+    const tail = "[13] = 42; return rows[2][3]; }";
+    try tests.checkSource(&session, head ++ "view" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, session.begin(head ++ "other" ++ tail, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", session.diagnostic.?.reason.lowering);
+    try testing.expectError(error.UnsupportedBody, session.begin(helper ++
+        \\fn escape() []u8 {
+        \\    var rows: [3][5]u8 = undefined;
+        \\    return bytes(&rows);
+        \\}
+        \\export fn start() u8 { return escape()[0]; }
+    , "start"));
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
