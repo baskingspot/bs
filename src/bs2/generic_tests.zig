@@ -3676,6 +3676,32 @@ test "factory captures the selected local struct across edits" {
     try tests.checkSource(&s, head ++ "true); const shelf: S = .{}; return @intFromEnum(shelf.state.mode); }", "start", 1);
 }
 
+test "factory snapshots a mutated comptime array at each call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = [2]u64;
+        \\const initial = Row{ 7, 26 };
+        \\fn Table(comptime row: Row) type {
+        \\    return struct {
+        \\        fn read() u64 { return row[1]; }
+        \\    };
+        \\}
+        \\fn rows() Row {
+        \\    comptime var row = initial;
+        \\    inline for (&row) |*item| item.* += 9;
+        \\    const A = Table(row);
+        \\    row[1] = 7;
+        \\    const B = Table(row);
+        \\    return Row{ A.read(), B.read() };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime rows();
+        \\    return @intCast(a[0] + a[1]);
+        \\}
+    , "start", 42);
+}
+
 test "comptime variable copies a named array initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

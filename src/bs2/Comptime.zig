@@ -614,8 +614,12 @@ pub const RecordOutput = struct {
 
 fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) ![]const u8 {
     const bytes = try arena.alloc(u8, len);
-    for (bytes, 0..) |*b, i| b.* = @intCast(try mem.load(ptr + i, 1));
+    try readInto(mem, ptr, bytes);
     return bytes;
+}
+
+fn readInto(mem: *const memory.Memory, ptr: u64, bytes: []u8) !void {
+    for (bytes, 0..) |*b, i| b.* = @intCast(try mem.load(ptr + i, 1));
 }
 
 pub const Outputs = struct {
@@ -701,8 +705,8 @@ pub fn closedPrefix(s: *const Sema) bool {
         .jump => |j| if (j.target == 0) return false,
         .trap, .enter, .repeat, .ret => {},
     };
-    for (s.values.items) |v| switch (v.kind) {
-        .parameter => return false,
+    for (s.values.items, 0..) |v, i| switch (v.kind) {
+        .parameter => if ((s.retention.hidden_result orelse return false) != i) return false,
         .loop_param => |p| if (p.back == 0) return false,
         else => {},
     };
@@ -720,15 +724,22 @@ pub fn closedCallWord(ctx: *Comptime, parent: *Sema, value: ir.Value, binding: *
     probe.values.items[0].kind.call.start = 0;
     try probe.bindings.append(parent.arena, binding.*);
     probe.bindings.items[0].call_ref = 0;
-    return ctx.probeWord(parent, &probe, 0);
+    return ctx.probePrefix(parent, &probe, 0, null);
 }
 
 pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
-    return ctx.probeWord(s, s, result);
+    return ctx.probePrefix(s, s, result, null);
 }
 
-fn probeWord(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref) anyerror!u64 {
-    const values = s.values.items;
+pub fn prefixBytes(ctx: *Comptime, s: *Sema, ptr: ir.Ref, size: usize) anyerror![]const u8 {
+    if (size > max_values) return error.NoSpaceLeft;
+    const bytes = try s.symbols.alloc(u8, size);
+    _ = try ctx.probePrefix(s, s, ptr, bytes);
+    return bytes;
+}
+
+fn probePrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, bytes: ?[]u8) anyerror!u64 {
+    var values = s.values.items;
     if (values.len > max_values) return error.BudgetExceeded;
     if (!closedPrefix(s)) return error.RuntimeArgument;
     try ctx.budget.chargeLowering();
@@ -736,6 +747,12 @@ fn probeWord(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref) anyerror!u
     const arena = ctx.takeArena(&local);
     defer ctx.returnArena(arena, &local);
     const a = arena.allocator();
+    // An indirect return slot is output storage, not an input to the prefix.
+    if (s.retention.hidden_result) |slot| {
+        const layout = (s.body_result orelse return error.RuntimeArgument).indirectLayout() orelse return error.RuntimeArgument;
+        values = try a.dupe(ir.Value, values);
+        values[slot].kind = .{ .alloc = .{ .size = layout.size, .alignment = layout.alignment } };
+    }
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
     // Only the appended return yields the requested word. An earlier
@@ -770,6 +787,8 @@ fn probeWord(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref) anyerror!u
     }
     const wrapper = try graph.bind(s, body);
     const run = try execute(a, &graph, parent, wrapper, null);
+    // The pointer belongs to this execution. Copy before the arena is released.
+    if (bytes) |out| try readInto(&graph.mem, run.bits, out);
     // Keep the active quota on failure for the diagnostic.
     ctx.budget.restore(branches);
     return run.bits;

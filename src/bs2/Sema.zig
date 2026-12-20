@@ -85512,6 +85512,16 @@ const ArgumentBinding = struct {
             const expected = resolved.value;
             if (!param.optional and expected == .array and g.result == .ref and g.result.ref == .type_type) {
                 const root = arg.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(root) == .load) {
+                    if (s.evaluation.depth == 0 or s.query_depth != 0) return error.RuntimeArgument;
+                    const value = s.locals.get(p.data(root).un_node.operand) orelse return error.RuntimeArgument;
+                    if (!value.arrayValue()) return error.TypeMismatch;
+                    const seq = value.sequence;
+                    const ty = expected.array;
+                    if (seq.sentinel != null or try seq.fixedLen(s) != ty.len or !seq.elem.same(.{ .scalar = ty.elem })) return error.TypeMismatch;
+                    const size = (try seq.elem.layout().array(ty.len)).size;
+                    break :blk .{ .array_arg = .{ .ty = ty, .bytes = try s.evaluation.prefixBytes(s, seq.ptr, size) } };
+                }
                 // Program.factoryArguments handles named array constants directly.
                 if (p.tag(root) != .call and p.tag(root) != .field_call) return error.TypeMismatch;
                 const value = try s.evaluate(s.caller, root, op.node(s));
