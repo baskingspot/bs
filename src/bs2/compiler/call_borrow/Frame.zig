@@ -97,6 +97,11 @@ const Offset = enum(u32) {
         return @backingInt(a) >> 16 == 1;
     }
 
+    fn fieldBit(a: Offset) u8 {
+        const n = @backingInt(a);
+        return if (n < 64 and n % 8 == 0) @as(u8, 1) << @intCast(n / 8) else 0xff;
+    }
+
     // An unknown field covers every offset, but not a different load depth.
     fn covers(a: Offset, b: Offset) bool {
         return a == b or (a == .any and @backingInt(b) < @backingInt(Offset.any));
@@ -508,6 +513,9 @@ const Address = struct {
     via: Offset = .direct,
     offset: Offset = .zero,
     first: Offset = .direct,
+    // Once a path exceeds two loads, repeat only fields seen after the
+    // first hop. Unaligned, indexed or distant fields admit every offset.
+    links: u8 = 0,
     // A callback receiver may be the argument, its field, or a field of
     // that field. Keep the required room on the corresponding object.
     prefix: u16 = 0,
@@ -539,7 +547,7 @@ const Address = struct {
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
-        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
+        return p.base == q.base and p.links == q.links and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
             p.owner == q.owner and p.arena_context == q.arena_context;
@@ -960,6 +968,7 @@ const Scan = struct {
                 .base = p.base,
                 .first = if (p.first == .direct) p.via else p.first,
                 .via = if (p.first == .direct) p.offset else .deeper,
+                .links = if (p.first == .direct) 0 else (if (p.via == .deeper) p.links else p.via.fieldBit()) | p.offset.fieldBit(),
                 .prefix = p.prefix,
                 .field_key = p.field_key,
                 .child_prefix = p.child_prefix,
@@ -1037,11 +1046,17 @@ const Scan = struct {
         }
     }
 
-    fn descendants(s: *Scan, into: *Set, p: Address, numeric_field: bool) !void {
+    fn readLinks(s: *Scan, into: *Set, p: Address, numeric_field: bool, links: u8) !void {
+        if (links == 0xff) return s.read(into, p.shift(.any), numeric_field);
+        var bits = links;
+        while (bits != 0) : (bits &= bits - 1) try s.read(into, p.shift(.from(@as(u32, @ctz(bits)) * 8)), numeric_field);
+    }
+
+    fn descendants(s: *Scan, into: *Set, p: Address, numeric_field: bool, links: u8) !void {
         const first = into.items.len;
-        try s.read(into, p.shift(.any), numeric_field);
+        try s.readLinks(into, p, numeric_field, links);
         var i = first;
-        while (i < into.items.len) : (i += 1) try s.read(into, into.items[i].shift(.any), numeric_field);
+        while (i < into.items.len) : (i += 1) try s.readLinks(into, into.items[i], numeric_field, links);
     }
 
     inline fn effectSlot(s: *Scan, e: Effect) *u16 {
@@ -1059,6 +1074,7 @@ const Scan = struct {
                 (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
                 old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
+                old.to.first.fieldBit() == e.to.first.fieldBit() and old.to.offset.fieldBit() == e.to.offset.fieldBit() and
                 (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
                 old.from.first == e.from.first and
@@ -1142,6 +1158,11 @@ const Scan = struct {
             }
             if (old.to.via != to.via and old.to.via != .deep) {
                 old.to.via = .deep;
+                s.changed = true;
+            }
+            if (old.to.links & to.links != to.links or old.from.links & from.links != from.links) {
+                old.to.links |= to.links;
+                old.from.links |= from.links;
                 s.changed = true;
             }
             s.widenOffset(&old.to.first, to.first);
@@ -1229,8 +1250,8 @@ const Scan = struct {
                 for (s.intermediate.items) |child| {
                     const receiver = child.requirePrefix(p.child_prefix, 0) orelse continue;
                     switch (p.via) {
-                        .deep => try s.descendants(into, receiver, p.numeric_field),
-                        .deeper => try s.read(&s.children, receiver.shift(.any), false),
+                        .deep => try s.descendants(into, receiver, p.numeric_field, 0xff),
+                        .deeper => try s.readLinks(&s.children, receiver, false, p.links),
                         else => try s.read(into, receiver.shift(p.via), p.numeric_field),
                     }
                 }
@@ -1243,11 +1264,11 @@ const Scan = struct {
                         receiver = backing(receiver) orelse {
                             s.intermediate.clearRetainingCapacity();
                             try s.read(&s.intermediate, receiver.shift(.any), false);
-                            for (s.intermediate.items) |buffer| try s.descendants(into, buffer, p.numeric_field);
+                            for (s.intermediate.items) |buffer| try s.descendants(into, buffer, p.numeric_field, 0xff);
                             continue;
                         };
                     }
-                    try s.descendants(into, receiver, p.numeric_field);
+                    try s.descendants(into, receiver, p.numeric_field, p.links);
                 };
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
@@ -1277,7 +1298,7 @@ const Scan = struct {
         s.inputs.clearRetainingCapacity();
         for (args) |arg| for (s.values[arg].items) |p| {
             _ = try insert(s.scratch, &s.inputs, p);
-            try s.descendants(&s.inputs, p, false);
+            try s.descendants(&s.inputs, p, false, 0xff);
         };
         for (s.inputs.items) |p| {
             try s.store(.{ .base = outside }, p);
@@ -1357,7 +1378,7 @@ const Scan = struct {
                                 } else if (targets.len == 0) .none else Owner.identify(s.values[args[0]].items);
                                 try s.add(step.dst, .{ .base = outside, .allocator = .backing, .owner = owner });
                                 s.inputs.clearRetainingCapacity();
-                                for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false);
+                                for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false, 0xff);
                                 for (s.inputs.items) |p| {
                                     var a = backing(p) orelse continue;
                                     a.owner = owner;

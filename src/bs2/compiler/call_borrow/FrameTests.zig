@@ -82,6 +82,32 @@ test "a copied argument closes a publication only for the field with static stor
     }
 }
 
+test "a recursive walk follows link fields without publishing adjacent storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 8, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 16, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{0}, 5);
+    for ([_]u32{ 16, 0, 8 }) |field| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = field } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 5);
+        const solved = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(helper, &.{}) });
+        try testing.expectEqual(field != 16, solved[0].closed());
+    }
+}
+
 test "two indirect reads do not publish a third field's context" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

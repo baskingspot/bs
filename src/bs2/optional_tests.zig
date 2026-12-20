@@ -143,6 +143,10 @@ test "a factory method assigns an optional link to its own record type" {
         \\    L.link(&items[0], &items[1]);
         \\    const key = items[0].next.?.key;
         \\    if (items[0].children[0] != null or items[0].children[1] != null) return 2;
+        \\    var other: Item = undefined;
+        \\    other.key = 17;
+        \\    L.link(&items[0], &other);
+        \\    if (items[0].next.?.key != 17) return 3;
         \\    L.link(&items[0], null);
         \\    if (items[0].next != null) return 1;
         \\    return key;

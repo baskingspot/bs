@@ -34873,11 +34873,12 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
     if (value == .null_value) return s.nullSingle(ty);
     errdefer s.rejected = .{ .ref = ref, .value = value };
     // A local record's address and value share a binding. Check the borrow
-    // against the concrete record before erasing its type.
-    if (value == .record and value.record.borrow == .none and ty.child == .incomplete and ty.child.incomplete == null and
+    // against the concrete record even when erasing its type.
+    if (value == .record and value.record.borrow == .none and (ty.child == .record or (ty.child == .incomplete and ty.child.incomplete == null)) and
         ty.passing.isSingle() and !ty.tagged() and isAddress(p, operand.toIndex() orelse return error.TypeMismatch))
     {
-        const addr = try s.recordAddress(operand, .{ .record = value.record.ty }, ty.writable(), true, ty.alignment, depth);
+        const child = if (ty.child == .record) ty.child else Program.Element{ .record = value.record.ty };
+        const addr = try s.recordAddress(operand, child, ty.writable(), true, ty.alignment, depth);
         return .{ .ty = ty, .ptr = addr.ptr, .local_storage = addr.local };
     }
     if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
