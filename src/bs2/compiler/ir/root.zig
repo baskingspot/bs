@@ -1733,7 +1733,8 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, fold: ?*Machine.Fold, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, machine: ?*const Machine, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+        const fold = if (machine) |m| m.fold else null;
         const folded = fold != null;
         if (f.naked != null) return error.UnsupportedExecution;
         var index = frame.block;
@@ -1839,7 +1840,7 @@ pub const Function = struct {
                                 error.Uninitialized => null,
                                 else => return err,
                             };
-                            try Machine.Fold.checkBytePointer(fold, ptr);
+                            try Machine.checkBytePointer(machine, scratch[r.dst] + offset, ptr);
                         };
                         break :blk scratch[r.dst];
                     },
@@ -1922,7 +1923,7 @@ pub const Function = struct {
                     .store => |s| blk: {
                         errdefer frame.failed_store = @intCast(i);
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
-                        if (s.check_byte_pointer) try Machine.Fold.checkBytePointer(fold, scratch[s.value]);
+                        if (s.check_byte_pointer) try Machine.checkBytePointer(machine, address, scratch[s.value]);
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
                     },
@@ -2190,7 +2191,6 @@ pub const Machine = struct {
     pub const Fold = struct {
         arena: Allocator,
         // Lowering can discover the loan before or after a pointer write.
-        // Only an exact immutable string address is independent of the loan.
         loans: ?struct {
             strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
             guarded: *const bool,
@@ -2205,14 +2205,35 @@ pub const Machine = struct {
             caller: ?*const Value,
             operand: *const Value,
         }) = .empty,
-
-        fn checkBytePointer(fold: ?*Fold, ptr: ?u64) !void {
-            const loans = (fold orelse return error.UnsupportedExecution).loans orelse return error.UnsupportedExecution;
-            if (ptr) |address| if (loans.strings.contains(address)) return;
-            loans.stores_descriptor.* = true;
-            if (loans.guarded.*) return error.UnsupportedBody;
-        }
     };
+
+    fn checkBytePointer(machine: ?*const Machine, dst: u64, ptr: ?u64) !void {
+        const m = machine orelse return error.UnsupportedExecution;
+        const fold = m.fold orelse return error.UnsupportedExecution;
+        const loans = fold.loans orelse return error.UnsupportedExecution;
+        if (ptr) |address| if (loans.strings.contains(address) or m.outlives(address, dst)) return;
+        loans.stores_descriptor.* = true;
+        if (loans.guarded.*) return error.UnsupportedBody;
+    }
+
+    // Only an active caller's allocation outlives a callee's local descriptor.
+    // Allocation order alone cannot distinguish a returned sibling's storage.
+    fn outlives(m: *const Machine, src: u64, dst: u64) bool {
+        var slots = m.scratch;
+        var found = false;
+        for (m.frames[0..m.depth]) |*frame| {
+            const outer = found;
+            for (frame.body.values, 0..) |*v, i| {
+                if (v.kind != .alloc) continue;
+                const base = slots[i];
+                if (base == 0) continue;
+                if (dst -% base < v.kind.alloc.size) return outer;
+                if (src -% base < v.kind.alloc.size) found = true;
+            }
+            slots = slots[frame.body.values.len..];
+        }
+        return false;
+    }
 
     fold: ?*Fold = null,
     /// Even zero-cell replays can propagate errors until a program requests
@@ -2306,7 +2327,7 @@ pub const Machine = struct {
                 const caller = &m.frames[m.depth - 2];
                 break :blk &caller.body.values[caller.next.? - 1];
             };
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending)) |result| {
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m, trace, pending)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;

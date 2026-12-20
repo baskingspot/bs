@@ -1367,6 +1367,40 @@ test "comptime slice pointer stores distinguish literal storage from a loan" {
     try tests.checkSource(&s, head ++ "save(state, \"A\");" ++ tail, "start", 65);
 }
 
+test "comptime slice stores can borrow an outer buffer but not inner scratch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { saved: []const u8 };
+        \\const Sink = struct { ctx: *anyopaque };
+        \\fn put(sink: Sink, bytes: []u8, data: []const u8) void {
+        \\    const state: *State = @ptrCast(@alignCast(sink.ctx));
+        \\    bytes[0] = data[0] + 1;
+    ;
+    const tail =
+        \\}
+        \\fn send(sink: Sink, data: []const u8) void {
+        \\    var scratch: [1]u8 = undefined;
+        \\    put(sink, &scratch, data);
+        \\}
+        \\fn use(data: []const u8) u8 {
+        \\    var state = State{ .saved = "!" };
+        \\    send(.{ .ctx = &state }, data);
+        \\    return state.saved[0];
+        \\}
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        var buf = [_]u8{ 3, 42 };
+        \\        break :blk use(buf[1..]);
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "state.saved.ptr = data.ptr;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved.ptr = bytes.ptr;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "const other = State{ .saved = data }; state.* = other;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const other = State{ .saved = bytes }; state.* = other;" ++ tail, "start"));
+}
+
 test "comptime callbacks may write local bytes but cannot retain them through an erased context" {
     var s = Session.init(gpa);
     defer s.deinit();
