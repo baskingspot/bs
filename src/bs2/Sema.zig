@@ -67310,15 +67310,20 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             try s.bindConst(ref, try s.callLocal(i, context, returned));
         };
         if (try s.initVariant(s.return_ptr.?, 0, tagged, ref, null, depth, null)) {
-            // An unwrapped result can borrow a local argument. Check the final
-            // transfers across all calls and loop edges before allowing it out.
-            if (s.inline_parent == null and s.evaluation.depth == 0 and s.query_depth == 0 and p.tag(ref.toIndex().?) == .optional_payload_unsafe) {
+            // An addressed union can acquire a local payload through a method.
+            // Check what reaches the result slot, as for an unwrapped result.
+            const source = p.tag(ref.toIndex().?);
+            const owned = if (source == .load) blk: {
+                const local = s.locals.get(s.recordSource(ref)) orelse break :blk false;
+                break :blk local == .union_slot and local.union_slot.writable and s.values.items[local.union_slot.ptr].kind == .alloc;
+            } else false;
+            if (s.inline_parent == null and s.evaluation.depth == 0 and s.query_depth == 0 and (source == .optional_payload_unsafe or owned)) {
                 if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
                 return s.endAggregateReturn(result);
             }
             // A by-value argument predates the expansion. The call already
             // carries its borrow onto the result, never past the caller.
-            if (s.inline_parent == null or p.tag(ref.toIndex().?) != .param or s.values.items[s.return_ptr.?].kind != .alloc) return error.UnsupportedBody;
+            if (s.inline_parent == null or source != .param or s.values.items[s.return_ptr.?].kind != .alloc) return error.UnsupportedBody;
             const arg = s.locals.get(ref) orelse return error.UnsupportedBody;
             if (arg != .tagged_field or arg.tagged_field.writable) return error.UnsupportedBody;
         }
@@ -76344,8 +76349,15 @@ const CallArguments = struct {
         const writer = a.records.items[1 - index];
         const slot = handle.value_slot orelse return .none;
         if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return .none;
-        if (!writer.owned or !writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
+        if (!writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
         const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
+        if (!writer.owned) {
+            // A union payload has no record binding. Follow the projection to
+            // its stack allocation and check the entire frame for publication.
+            if (!has_receiver or index != 1 or writer.base != null or s.values.items[a.inputs[slot]].kind != .parameter) return .none;
+            const address = (ir.baseAddress(s.values.items, ptr) catch return .none) orelse return .none;
+            return if (s.values.items[address.base].kind == .alloc) .frame else .none;
+        }
         // If only the receiver's inline storage is local, copying bytes
         // and clearing the receiver cannot lend its address to the handle.
         if (has_receiver and index == 1 and slot == 1 and a.layout.count == 2 and !s.in_loop and

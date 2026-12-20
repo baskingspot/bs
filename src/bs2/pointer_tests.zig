@@ -13174,6 +13174,59 @@ test "a writable local record beside a handle may receive a copy but not escape"
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "returning an addressed union checks the payload lifetime" {
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const Value = union(enum) { ptr: *Item, empty };
+        \\fn touch(v: *Value) void { if (v.* == .empty) unreachable; }
+        \\fn make(input: *Item) Value {
+    ;
+    const tail =
+        \\    touch(&v);
+        \\    return v;
+        \\}
+        \\export fn start() u8 { var item = Item{ .n = 42 }; return make(&item).ptr.n; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "var v = Value{ .ptr = input };" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var item = input.*; var v = Value{ .ptr = &item };" ++ tail, "start"));
+}
+
+test "an expanded union payload method may lend bytes but not publish its receiver" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\fn Box(comptime T: type) type { return Storage(T, u8); }
+        \\fn Storage(comptime T: type, comptime N: type) type {
+        \\    return struct {
+        \\        pub const Element = T;
+        \\        pub const Number = N;
+        \\        bytes: [2]u8,
+        \\        inline fn put(self: *@This(), h: Handle, key: []const u8) void {
+        \\            const saved: *usize = @ptrCast(@alignCast(h.ctx));
+        \\            self.bytes[1] = key[0];
+        \\            saved.* =
+    ;
+    const tail =
+        \\;
+        \\        }
+        \\    };
+        \\}
+        \\const Byte = Box(Value);
+        \\const Value = union(enum) { item: Byte, empty };
+        \\fn run(h: Handle) void {
+        \\    var v = Value{ .item = .{ .bytes = .{ 1, 2 } } };
+        \\    v.item.put(h, "*");
+        \\}
+        \\fn invoke(p: *anyopaque) void { run(.{ .ctx = p }); }
+        \\export fn start() usize { var saved: usize = 0; invoke(&saved); return saved; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "self.bytes[1]" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "@intFromPtr(self)" ++ tail, "start"));
+}
+
 test "an expanded cleanup can copy a receiver's bytes but cannot publish its address" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
