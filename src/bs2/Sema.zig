@@ -64623,6 +64623,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result.singlePayload()) |single| {
         if (s.discard_result and ref == .undef) return s.returnUndefinedPointer(null);
         const address = if (single.array_len) |len| blk: {
+            if (ref.toIndex()) |op| if (p.tag(op) == .ptr_from_int) {
+                const ptr = try s.addressFromInt(op, alignmentBytes(single.child, single.alignment), depth, single.allow_zero);
+                if (s.mayBorrowLocal(ptr)) return error.UnsupportedBody;
+                break :blk ptr;
+            };
             if (single.is_volatile) {
                 const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
                 const view = try cast.volatileArray(s, try cast.operand(s, depth), .{

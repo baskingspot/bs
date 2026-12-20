@@ -5703,6 +5703,43 @@ test "integer address result locations use the qualified pointer type" {
     , "start"));
 }
 
+test "integer address returns preserve the aligned array pointer payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn from(comptime T: type) error{Bad}!*align(@alignOf(T)) T {
+        \\    return @ptrFromInt(
+    ;
+    const tail =
+        \\);
+        \\}
+        \\export fn start() usize {
+        \\    const p = from([0]u64) catch return 1;
+        \\    if (@TypeOf(p) != *align(8) [0]u64) return 2;
+        \\    if (@TypeOf(p) == *[0]u64) return 3;
+        \\    return @intFromPtr(p) + p.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "4088" ++ tail, "start", 4088);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "4092" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "0" ++ tail, "start"));
+    try tests.checkSource(&s,
+        \\fn from() *align(16) const [3]u16 { return @ptrFromInt(32); }
+        \\export fn start() usize {
+        \\    const p = from();
+        \\    if (@TypeOf(p) != *align(16) const [3]u16) return 1;
+        \\    return @intFromPtr(p) + p.len;
+        \\}
+    , "start", 35);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn bad() *[1]u8 {
+        \\    var local: u8 = 0;
+        \\    return @ptrFromInt(@intFromPtr(&local));
+        \\}
+        \\export fn start() usize { return @intFromPtr(bad()); }
+    , "start"));
+}
+
 test "a call cannot assume a nonzero or better aligned element address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
