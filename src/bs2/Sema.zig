@@ -26211,6 +26211,7 @@ fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionS
     var slot = try s.unionSlot(ty, ptr.ptr);
     slot.writable = ptr.writable;
     slot.alignment = ptr.alignment;
+    slot.storage_local = ptr.local or s.values.items[ptr.ptr].kind != .parameter;
     return slot;
 }
 
