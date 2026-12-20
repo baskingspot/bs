@@ -1746,6 +1746,22 @@ test "unsigned ceiling division rounds without overflowing the dividend" {
     }
 }
 
+test "arithmetic diagnostics keep operand types and distinguish operator and operand spans" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "export fn f(x:i16) i16 { return x / 3; }", 35, "division with 'i16' and 'comptime_int': signed integers must use @divTrunc, @divFloor, @divCeil, or @divExact", error.UnsupportedSignedDivision },
+        .{ "export fn f(x:f32) f32 { return x % 3; }", 33, "remainder division with 'f32' and 'comptime_int': signed integers and floats must use @rem or @mod", error.UnsupportedSignedDivision },
+        .{ "export fn f(x:f64) u32 { return @popCount(x); }", 43, "expected integer or vector, found 'f64'", error.TypeMismatch },
+        .{ "const T=struct{}; const n=T{} + T{}; export fn f() usize { return @sizeOf(@TypeOf(n)); }", 31, "invalid operands to binary expression: 'struct' and 'struct'", error.TypeMismatch },
+    }) |case| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(case[3], s.supply(case[0]));
+        try testing.expectEqual(case[1], s.diagnostic.?.location.column);
+        try testing.expectEqualStrings(case[2], s.diagnostic.?.reason.lowering);
+    }
+}
+
 test "signed operators fold known quotients but require exact negative remainders" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

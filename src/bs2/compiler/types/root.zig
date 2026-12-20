@@ -93,10 +93,11 @@ pub const Unary = enum {
     negate,
     negate_wrap,
     bit_not,
+    bit_count,
     bool_not,
 
     pub const Lane = enum { signed, unsigned, comptime_int, float, boolean, other };
-    pub const Issue = enum { negation, wrapping_float, bitwise, boolean, expected_bool };
+    pub const Issue = enum { negation, wrapping_float, bitwise, integer, integer_vector, boolean, expected_bool };
 
     pub fn check(op: Unary, lane: Lane, vector: bool) ?Issue {
         return switch (op) {
@@ -109,6 +110,10 @@ pub const Unary = enum {
             .bit_not => switch (lane) {
                 .signed, .unsigned, .boolean => null,
                 else => .bitwise,
+            },
+            .bit_count => switch (lane) {
+                .signed, .unsigned => null,
+                else => if (vector) .integer_vector else .integer,
             },
             .bool_not => if (lane == .boolean) null else if (vector) .boolean else .expected_bool,
         };
@@ -128,6 +133,9 @@ test "unary operators check lane types; only scalar ! coerces to bool" {
         try testing.expectEqual(null, Unary.bool_not.check(.boolean, vector));
     }
     try testing.expectEqual(.bitwise, Unary.bit_not.check(.comptime_int, false));
+    try testing.expectEqual(.integer, Unary.bit_count.check(.float, false));
+    try testing.expectEqual(.integer_vector, Unary.bit_count.check(.boolean, true));
+    try testing.expectEqual(null, Unary.bit_count.check(.signed, true));
     try testing.expectEqual(.expected_bool, Unary.bool_not.check(.unsigned, false));
     try testing.expectEqual(.boolean, Unary.bool_not.check(.unsigned, true));
 }

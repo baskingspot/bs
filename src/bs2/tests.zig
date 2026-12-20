@@ -17,6 +17,20 @@ const x86 = @import("x86.zig");
 
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+test "compile logs distinguish undefined overflow lanes from the Debug fill byte" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\comptime {
+        \\    const a: @Vector(4, u8) = .{ 170, undefined, 250, 0 };
+        \\    const b: @Vector(4, u8) = .{ 0, 2, 7, undefined };
+        \\    @compileLog(@addWithOverflow(a, b));
+        \\}
+    ));
+    try testing.expectEqualStrings("@as(struct { @Vector(4, u8), @Vector(4, u1) }, .{ .{ 170, undefined, 1, undefined }, .{ 0, undefined, 1, undefined } })\n", s.diagnostic.?.compile_log);
+}
+
 test "compile logs group repeated generic instantiations and preserve iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

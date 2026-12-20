@@ -12571,6 +12571,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .clz, .ctz, .pop_count => |tag| {
             const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+            try s.checkUnary(file, baseline, i, .bit_count, .scalar(value), null);
             if (value != .integer) return error.TypeMismatch;
             const ty = value.integer.ty orelse {
                 s.reason = .expected_fixed_integer;
@@ -12739,14 +12740,27 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                 break :unary try s.negate(null, try s.scalarOperand(value), false);
             } else binop: {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                var peer: ?NominalType = null;
+                for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |ref_op| {
+                    const literal = ref_op.toIndex() orelse break;
+                    if (p.tag(literal) != .struct_init and p.tag(literal) != .struct_init_empty) break;
+                    const ty = try s.nominalType(file, (try s.readStruct(p, literal)).ty, walk) orelse break;
+                    if (ty.structDeclaration() == null) break;
+                    if (peer) |lhs| if (ty.file != lhs.file or ty.index != lhs.index) break;
+                    peer = ty;
+                } else {
+                    const node = p.data(i).pl_node.src_node.toAbsolute(baseline);
+                    s.report(file, p.tree.nodeToSpan(node), .{ .lowering = "invalid operands to binary expression: 'struct' and 'struct'" });
+                    return error.TypeMismatch;
+                }
                 const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
                 const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
                 if (lhs == .boolean and rhs == .boolean) {
                     const op = try booleanOp(tag);
                     return .{ .boolean = try op.eval(.byte, @intFromBool(lhs.boolean), @intFromBool(rhs.boolean)) != 0 };
                 }
-                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag, s) catch |err| return s.divisionFailure(file, baseline, i, err);
-                break :binop s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs)) catch |err| return s.divisionFailure(file, baseline, i, err);
+                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag, s) catch |err| return s.divisionFailure(file, baseline, i, err, lhs, rhs);
+                break :binop s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs)) catch |err| return s.divisionFailure(file, baseline, i, err, lhs, rhs);
             };
             return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
         },
@@ -15089,6 +15103,19 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     try s.bindConst(ref, try s.bindingValue(ref, 0));
 }
 
+fn logVector(s: *Sema, w: *Io.Writer, v: Program.IntVector) !void {
+    try w.writeAll(".{ ");
+    for (v.refs, 0..) |r, n| {
+        if (n != 0) try w.writeAll(", ");
+        if (v.undefined_lanes != null and v.undefined_lanes.?.isSet(n)) {
+            try w.writeAll("undefined");
+        } else if (s.knownInt(.typed(v.lane, r))) |x| {
+            try w.print("{d}", .{x});
+        } else return error.UnsupportedExpression;
+    }
+    try w.writeAll(" }");
+}
+
 fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
@@ -15100,6 +15127,29 @@ fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
         if (bytes) |str| return w.print("@as(*const [{d}:0]u8, \"{f}\")", .{ str.len, std.zig.fmtString(str) });
     }
     switch (try s.bindingValue(ref, 0)) {
+        .int_vector => |v| {
+            try w.print("@as(@Vector({d}, {f}), ", .{ v.refs.len, diagnosticInt(v.lane) });
+            try s.logVector(w, v);
+            try w.writeByte(')');
+        },
+        .tuple => |tuple| {
+            try w.writeAll("@as(struct { ");
+            var all_undefined = true;
+            for (tuple.values, 0..) |field, n| {
+                if (field != .int_vector) return error.UnsupportedExpression;
+                const v = field.int_vector;
+                if (n != 0) try w.writeAll(", ");
+                try w.print("@Vector({d}, {f})", .{ v.refs.len, diagnosticInt(v.lane) });
+                if (v.undefined_lanes == null or v.undefined_lanes.?.count() != v.refs.len) all_undefined = false;
+            }
+            if (all_undefined) return w.writeAll(" }, undefined)");
+            try w.writeAll(" }, .{ ");
+            for (tuple.values, 0..) |field, n| {
+                if (n != 0) try w.writeAll(", ");
+                try s.logVector(w, field.int_vector);
+            }
+            try w.writeAll(" })");
+        },
         .integer => |n| {
             if (n == .literal) return w.print("@as(comptime_int, {d})", .{n.literal});
             try w.print("@as({f}, ", .{diagnosticInt(n.value.ty)});
@@ -22818,14 +22868,25 @@ fn checkUnary(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: In
     const issue = op.check(lane, len != null) orelse return;
     const p = &file.program;
     const node = p.data(i).un_node.src_node.toAbsolute(baseline);
-    const span = p.tree.nodeToSpan(if (op == .negate or op == .negate_wrap) node else p.tree.nodeData(node).node);
+    var buf: [2]Ast.Node.Index = undefined;
+    const span = p.tree.nodeToSpan(switch (op) {
+        .negate, .negate_wrap => node,
+        .bit_count => (p.tree.builtinCallParams(&buf, node) orelse return)[0],
+        .bool_not, .bit_not => p.tree.nodeData(node).node,
+    });
+    if (issue == .integer and lane == .comptime_int) {
+        s.report(file, span, .expected_fixed_integer);
+        return error.UntypedBitCount;
+    }
     if (issue == .bitwise and lane == .comptime_int) {
         s.report(file, span, .untyped_bit_not);
         return error.UntypedBitNot;
     }
     const name = try s.scalarOperandName(ty);
-    const found = if (len) |n| try s.arena.print("@Vector({d}, {s})", .{ n, name }) else name;
+    const found = if (len != null and issue != .integer_vector) try s.arena.print("@Vector({d}, {s})", .{ len.?, name }) else name;
     const prefix: []const u8 = switch (issue) {
+        .integer => "expected integer or vector, found",
+        .integer_vector => "expected vector of integers; found vector of",
         .negation => "negation of type",
         .wrapping_float => {
             const kind: []const u8 = if (len != null) "vector" else if (ty.float == .comptime_float_type) "comptime_float" else "float";
@@ -22840,33 +22901,33 @@ fn checkUnary(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: In
     return error.TypeMismatch;
 }
 
-fn checkUnaryValue(s: *Sema, i: Inst.Index, op: Unary, value: Local) !void {
-    var len: ?u32 = if (value.hasLanes()) vectorLen(value) else null;
-    const ty: UnaryType = switch (value) {
+fn operandLane(s: *Sema, value: Local) ?UnaryType {
+    return switch (value) {
         .integer => |n| .{ .integer = if (n == .value) n.value.ty else null },
         .spill => |x| .{ .integer = x.ty },
         .wide_int => |x| .{ .integer = x.ty },
         .wide => |x| .{ .integer = x.ty },
         .int_vector, .selected_lanes, .byte_vector => .{ .integer = vectorInt(value) },
-        .wide_vector => |v| blk: {
-            len = v.len;
-            break :blk .{ .integer = v.lanes[0].ty };
-        },
-        .boolean, .bool_lanes => .boolean,
-        .bool_vector => |mask| blk: {
-            len = @backingInt(s.values.items[mask].width);
-            break :blk .boolean;
-        },
+        .wide_vector => |v| .{ .integer = v.lanes[0].ty },
+        .boolean, .bool_lanes, .bool_vector => .boolean,
         .float_literal => .{ .float = .comptime_float_type },
         .float => |r| .{ .float = floatRef(s.values.items[r].width) },
         .extended_float, .extended_pair => .{ .float = value.extendedType().? },
-        .float_vector => |refs| if (refs.len != 0) .{ .float = floatRef(s.values.items[refs[0]].width) } else return,
+        .float_vector => |refs| if (refs.len != 0) .{ .float = floatRef(s.values.items[refs[0]].width) } else null,
         .void_value => .{ .other = .void_type },
         .type_value => .{ .other = .type_type },
-        .fallible => |call| if (call.ty == .error_scalar and !call.nominalPayload()) .{ .fallible = call.ty.error_scalar } else return,
-        else => return,
+        .fallible => |call| if (call.ty == .error_scalar and !call.nominalPayload()) .{ .fallible = call.ty.error_scalar } else null,
+        else => null,
     };
-    try s.checkUnary(s.file, s.baseline, i, op, ty, len);
+}
+
+fn checkUnaryValue(s: *Sema, i: Inst.Index, op: Unary, value: Local) !void {
+    const len: ?u32 = switch (value) {
+        .wide_vector => |v| v.len,
+        .bool_vector => |mask| @backingInt(s.values.items[mask].width),
+        else => if (value.hasLanes()) vectorLen(value) else null,
+    };
+    try s.checkUnary(s.file, s.baseline, i, op, s.operandLane(value), len);
 }
 
 fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
@@ -23714,7 +23775,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
             return s.binaryValue(i, tag, lhs, rhs) catch |err| switch (err) {
                 error.TypeMismatch => return s.floatPeerFailure(i, lhs, err),
-                else => return s.divisionFailure(s.file, s.baseline, i, err),
+                else => return s.divisionFailure(s.file, s.baseline, i, err, lhs, rhs),
             };
         },
         else => {},
@@ -23732,7 +23793,29 @@ fn arithmeticOperands(tree: Ast, node: Ast.Node.Index) ?[2]Ast.Node.Index {
     };
 }
 
-fn divisionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, err: anyerror) anyerror {
+fn divisionOperandName(s: *Sema, value: anytype) ![]const u8 {
+    if (@TypeOf(value) == ScalarValue) return s.scalarOperandName(UnaryType.scalar(value).?);
+    if (@TypeOf(value) == Operand) return s.scalarOperandName(.{ .integer = if (value == .value) value.value.ty else null });
+    if (value.hasLanes()) return s.typeSpelling(try vectorTypeValue(vectorLen(value), s.vectorElement(value).scalar));
+    if (value.exactVector()) |v| return s.typeSpelling(.{ .vector = v });
+    if (multiwordType(value)) |ty| return s.scalarOperandName(.{ .integer = ty });
+    return s.scalarOperandName(s.operandLane(value) orelse return error.UnsupportedSignedDivision);
+}
+
+fn divisionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, err: anyerror, lhs: anytype, rhs: @TypeOf(lhs)) anyerror {
+    if (err == error.UnsupportedSignedDivision) {
+        const p = &file.program;
+        const node = p.data(i).pl_node.src_node.toAbsolute(baseline);
+        const rem = p.tag(i) == .mod_rem;
+        const site = if (rem) p.tree.firstToken(node) else p.tree.nodeMainToken(node);
+        const msg = try s.evaluation.scratch.print("{s}division with '{s}' and '{s}': {s}", .{
+            if (rem) "remainder " else "",
+            try s.divisionOperandName(lhs),
+            try s.divisionOperandName(rhs),
+            if (rem) "signed integers and floats must use @rem or @mod" else "signed integers must use @divTrunc, @divFloor, @divCeil, or @divExact",
+        });
+        s.report(file, p.tree.tokenToSpan(site), .{ .lowering = msg });
+    }
     if (err == error.DivisionByZero or err == error.UnexpectedRemainder)
         s.reportDivision(file, file.program.data(i).pl_node.src_node.toAbsolute(baseline), err);
     return err;
@@ -24266,7 +24349,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
-            if (tag == .bit_not) try s.checkUnaryValue(i, .bit_not, value);
+            try s.checkUnaryValue(i, if (tag == .bit_not) .bit_not else .bit_count, value);
             if (value == .vector_arg or value == .indirect_vector) return s.largeVectorUnary(tag, value);
             if (value == .wide_vector) {
                 const v = value.wide_vector;
@@ -26986,8 +27069,23 @@ fn undefinedLane(s: *Sema, lane: Program.Scalar) !ir.Ref {
 
 fn literalLanes(s: *Sema, lane: Program.Scalar, operands: []const Inst.Ref, depth: u32) !Local {
     const refs = try s.arena.alloc(ir.Ref, operands.len);
-    for (operands, refs) |operand, *r| r.* = if (operand == .undef) try s.undefinedLane(lane) else try s.scalarValue(lane, operand, depth + 1);
-    return .lanes(lane, refs);
+    var mask: ?*Program.IntVector.Mask = null;
+    for (operands, refs, 0..) |operand, *r, n| {
+        if (operand != .undef) {
+            r.* = try s.scalarValue(lane, operand, depth + 1);
+            continue;
+        }
+        r.* = try s.undefinedLane(lane);
+        if (lane != .integer or lane.zeroBit()) continue;
+        if (mask == null) {
+            mask = try s.arena.create(Program.IntVector.Mask);
+            mask.?.* = .empty;
+        }
+        mask.?.set(n);
+    }
+    var result: Local = .lanes(lane, refs);
+    if (mask) |m| result.int_vector.undefined_lanes = m;
+    return result;
 }
 
 fn maskWidth(len: u32) !ir.Width {
@@ -41193,8 +41291,15 @@ fn vectorOverflow(s: *Sema, tag: Inst.Tag, lhs: Local, rhs: Local) !Local {
         result.* = (try s.overflowRefs(tag, .{ .ty = lane, .ref = left }, arg, flag)).ref;
     }
     const pair = try s.arena.alloc(Local, 2);
-    pair[0] = .{ .int_vector = .{ .lane = lane, .refs = wrapped } };
-    pair[1] = .{ .int_vector = .{ .lane = s.file.program.countType(.u1_type).?, .refs = flags } };
+    const a = if (lhs == .int_vector) lhs.int_vector.undefined_lanes else null;
+    const b = if (rhs == .int_vector) rhs.int_vector.undefined_lanes else null;
+    const mask = if (a != null and b != null and a != b) blk: {
+        const both = try s.arena.create(Program.IntVector.Mask);
+        both.* = a.?.unionWith(b.?.*);
+        break :blk both;
+    } else a orelse b;
+    pair[0] = .{ .int_vector = .{ .lane = lane, .refs = wrapped, .undefined_lanes = mask } };
+    pair[1] = .{ .int_vector = .{ .lane = s.file.program.countType(.u1_type).?, .refs = flags, .undefined_lanes = mask } };
     return .{ .tuple = .{ .values = pair } };
 }
 
@@ -76287,7 +76392,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
-            return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs) catch |err| return s.divisionFailure(s.file, s.baseline, i, err);
+            return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs) catch |err| return s.divisionFailure(s.file, s.baseline, i, err, lhs, rhs);
         },
         .float_from_int, .float_cast => {
             try s.checkNumericCast(i, try s.boundType(p.storeOperands(i).lhs), null);

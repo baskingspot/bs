@@ -4925,7 +4925,13 @@ pub const Enclosing = struct {
     }
 };
 
-pub const IntVector = struct { lane: Int, refs: []const ir.Ref };
+pub const IntVector = struct {
+    lane: Int,
+    refs: []const ir.Ref,
+    undefined_lanes: ?*const Mask = null,
+
+    pub const Mask = std.StaticBitSet(Vector.max_lanes);
+};
 pub const Wide = struct { ty: Int, lo: ir.Ref, hi: ir.Ref };
 // A splat stores one pair so expanding a call or mapping a unary operation
 // does not emit the same two-word computation once per logical lane.
