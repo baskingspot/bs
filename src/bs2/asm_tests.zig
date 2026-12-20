@@ -6,6 +6,53 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "asm checks operand types before constness and uses the constraint name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const T = extern union { n: u32 }; export fn probe() void { const dst: ";
+    const suffix = " = undefined; asm volatile (\"\" : [result] \"=r\" (dst)); }";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "T" ++ suffix));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("invalid inline assembly output type 'root.T'", d.reason.lowering);
+    try testing.expectEqualStrings("union types cannot be passed to inline assembly", d.notes[0].message);
+    try testing.expectEqualStrings("union declared here", d.notes[1].message);
+    try testing.expectEqual(18, d.notes[1].location.column);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "u32" ++ suffix));
+    try testing.expectEqualStrings("asm cannot output to const 'result'", s.diagnostic.?.reason.lowering);
+}
+
+test "asm checks each operand before clobbers and only on selected paths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn probe() void {
+        \\    comptime var cell: u32 = 1;
+        \\    asm volatile ("" :: [value] "r" (cell), [addr] "r" (&cell) : undefined);
+        \\}
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(prefix));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("assembly input contains reference to comptime var", d.reason.lowering);
+    try testing.expectEqualStrings("'addr' points to comptime var declared here", d.notes[0].message);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqual(14, d.notes[0].location.column);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.Uninitialized, s.supply("export fn probe() void { asm volatile (\"\" ::: undefined); }"));
+    try testing.expectEqualStrings("use of undefined value here causes illegal behavior", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    if (false) asm volatile ("" ::: undefined);
+        \\    comptime var cell: u32 = 1;
+        \\    cell += 1;
+        \\    asm volatile ("" :: [value] "r" (cell));
+        \\    return cell;
+        \\}
+    , "probe", 2);
+}
+
 test "empty volatile asm evaluates float inputs once and retains safety checks" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

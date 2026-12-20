@@ -201,7 +201,7 @@ pub fn build(b: *std.Build) void {
     const function_coercion = domains.add("compiler/function_coercion");
     function_coercion.addImport("names", names);
     bs2.addImport("function_coercion", function_coercion);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "expression_site", "generic", "local_namespace", "backend", "cleanups", "comptime_call", "enum_decl", "union_decl", "syscall_asm" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "expression_site", "generic", "local_namespace", "backend", "cleanups", "comptime_call", "enum_decl", "union_decl", "asm_operand", "syscall_asm" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         if (comptime std.mem.eql(u8, name, "backend") or std.mem.eql(u8, name, "error_flow") or std.mem.eql(u8, name, "generic") or std.mem.eql(u8, name, "local_namespace")) module.addImport("names", names);

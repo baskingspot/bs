@@ -53,6 +53,7 @@ const ScalarPeers = @import("scalar_peers").Peers;
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
+const asm_operand = @import("asm_operand");
 const syscall_asm = @import("syscall_asm");
 const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
@@ -7435,6 +7436,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             .extended => {
                 const ext = p.data(inst).extended;
                 try s.checkTargetBuiltin(ext);
+                if ((ext.opcode == .@"asm" or ext.opcode == .asm_expr) and s.evaluation.depth == 0)
+                    try s.checkAssembly(ext);
                 if (ext.opcode == .breakpoint and s.evaluation.depth != 0) {
                     try s.blockFailure(inst);
                     return true;
@@ -12511,7 +12514,7 @@ fn observeZon(s: *Sema, target: names.Path, order: u32, bytes: []const u8) !void
 
 // Resolve a direct reference to a file or sibling type without forcing its
 // layout. In particular, an empty union can still be a ZON result type.
-fn zonType(s: *Sema, ty: Inst.Ref) !Inst.Ref {
+fn directContainerType(s: *Sema, ty: Inst.Ref) !Inst.Ref {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
     const i = ref.toIndexAllowNone() orelse return ref;
@@ -12530,7 +12533,7 @@ fn zonType(s: *Sema, ty: Inst.Ref) !Inst.Ref {
 fn zonName(s: *Sema, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    const ref = try s.zonType(ty);
+    const ref = try s.directContainerType(ty);
     if (ref == .enum_literal_type) return "@EnumLiteral()";
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .optional_type => return s.arena.print("?{s}", .{try s.zonName(p.data(i).un_node.operand, depth + 1)}),
@@ -12578,7 +12581,7 @@ fn checkZonType(s: *Sema, i: Inst.Index, ty: Inst.Ref, root: Zoir.Node) !void {
     var issue = zon.reject(&p.zir, ty);
     const shape: zon.Shape = for (0..64) |_| {
         if (issue != null) break .unknown;
-        ref = s.zonType(ref) catch break .unknown;
+        ref = s.directContainerType(ref) catch break .unknown;
         if (ref == .enum_literal_type) break .enumeration;
         if (ref == .slice_const_u8_type or ref == .slice_const_u8_sentinel_0_type) break .slice;
         if (ref.toIndex()) |idx| switch (p.tag(idx)) {
@@ -73508,6 +73511,74 @@ fn assemblyMove(s: *Sema, node: Ast.full.Asm, cursor: usize, ty: Int, depth: u32
     };
     // The instruction writes the whole register, not just the packed bits.
     return s.runtimeValue(try s.restorePadding(ty, ref, .low));
+}
+
+fn checkAssembly(s: *Sema, ext: Inst.Extended.InstData) !void {
+    const p = &s.file.program;
+    const extra = p.zir.extraData(Inst.Asm, ext.operand);
+    const node = p.tree.fullAsm(extra.data.src_node.toAbsolute(s.baseline)) orelse return;
+    var cursor = extra.end;
+    for (node.outputs) |item| {
+        const arg = p.zir.extraData(Inst.Asm.Output, cursor);
+        cursor = arg.end;
+        const ref = arg.data.operand;
+        const span = asm_operand.outputSpan(p.tree, item);
+        const name = p.zir.nullTerminatedString(arg.data.name);
+        if (asm_operand.comptimePointer(&p.zir, ref)) |decl| return s.assemblyEscape(span, "output", name, decl);
+        const is_type = p.tree.nodeData(item).opt_node_and_token[0] != .none;
+        switch (asm_operand.output(&p.zir, ref, is_type)) {
+            .unknown => continue,
+            .constant => |ty| if (ty) |t| try s.checkAssemblyType(span, t),
+            .named => |ptr| {
+                if (s.caller.file != s.file) continue;
+                const decl = switch (try s.caller.lookup(try p.declName(ptr))) {
+                    .file => |idx| p.decls.values()[idx],
+                    .sibling => |member| p.zir.getDeclaration(member),
+                    .missing => continue,
+                };
+                if (decl.type_body) |body| try s.checkAssemblyType(span, try p.result(body));
+                if (decl.kind != .@"const") continue;
+            },
+            .typed => |ty| {
+                try s.checkAssemblyType(span, ty);
+                continue;
+            },
+        }
+        s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("asm cannot output to const '{s}'", .{name}) });
+        return error.TypeMismatch;
+    }
+    for (node.inputs) |item| {
+        const arg = p.zir.extraData(Inst.Asm.Input, cursor);
+        cursor = arg.end;
+        const decl = asm_operand.comptimePointer(&p.zir, arg.data.operand) orelse continue;
+        return s.assemblyEscape(p.tree.nodeToSpan(p.tree.nodeData(item).node_and_token[0]), "input", p.zir.nullTerminatedString(arg.data.name), decl);
+    }
+    if (extra.data.clobbers == .undef) {
+        s.report(s.file, p.tree.nodeToSpan(node.ast.clobbers.unwrap().?), .{ .lowering = "use of undefined value here causes illegal behavior" });
+        return error.Uninitialized;
+    }
+}
+
+fn assemblyEscape(s: *Sema, span: Ast.Span, comptime direction: []const u8, name: []const u8, decl: Ast.Node.Offset) !void {
+    s.report(s.file, span, .{ .lowering = "assembly " ++ direction ++ " contains reference to comptime var" });
+    const note = try s.evaluation.scratch.print("'{s}' points to comptime var declared here", .{name});
+    try s.addNote(&s.diagnostic.?, s.file, s.file.program.tree.nodeToSpan(decl.toAbsolute(s.baseline)), note);
+    return error.TypeMismatch;
+}
+
+fn checkAssemblyType(s: *Sema, span: Ast.Span, ty: Inst.Ref) !void {
+    const ref = try s.directContainerType(ty);
+    const note = switch (aggregate.unpackable(&s.file.program.zir, ref) orelse return) {
+        .non_packed_struct => "struct types cannot be passed to inline assembly",
+        .non_packed_union => "union types cannot be passed to inline assembly",
+        else => return,
+    };
+    const owner = ref.toIndex().?;
+    const name = try s.containerName(s.file, owner);
+    s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("invalid inline assembly output type '{s}'", .{name}) });
+    try s.addNote(&s.diagnostic.?, s.file, span, note);
+    try s.containerNote(s.file, owner);
+    return error.TypeMismatch;
 }
 
 fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.full.Asm, depth: u32) !void {
