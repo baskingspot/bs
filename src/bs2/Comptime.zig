@@ -1591,6 +1591,9 @@ const Graph = struct {
         if (body.blocks.len != 1 or body.blocks[0].exit != .ret) return false;
         for (body.values) |v| switch (v.kind) {
             .parameter, .constant, .binary, .shift, .call, .comptime_branch, .narrow, .widen, .copy => {},
+            // Wide arithmetic can write its words through output parameters.
+            // Only the body is shared; each frame executes its own stores.
+            .overflow, .check_overflow, .widen_signed, .store => {},
             else => return false,
         };
         return true;

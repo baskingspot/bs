@@ -5735,6 +5735,30 @@ test "integer helpers share lowering without sharing values or branch charges" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "18000" ++ tail, "start"));
 }
 
+test "file table shares integer helper lowering but executes every output store" {
+    const head = "const table = blk: { @setEvalBranchQuota(";
+    const tail =
+        \\); break :blk build(); };
+        \\fn put(low: *u64, high: *u64, n: u64) void {
+        \\    const total = @as(u128, n) * 0x1_0000_0000_0000_0003 +% 7;
+        \\    low.* = @truncate(total);
+        \\    high.* = @truncate(total >> 64);
+        \\}
+        \\fn build() [16]u64 {
+        \\    var bins: [16]u64 = undefined;
+        \\    for (0..9000) |i| put(&bins[i % 8], &bins[8 + i % 8], i);
+        \\    return bins;
+        \\}
+        \\export fn start() u8 { return if (table[7] == 27004 and table[8] == 8992) 42 else 1; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // One build call, 9000 puts and 9000 loop repeats.
+    try tests.checkSource(&s, head ++ "18001" ++ tail, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "18000" ++ tail, "start"));
+    try testing.expectEqual(18000, s.diagnostic.?.reason.branch_quota);
+}
+
 test "shared calls still specialize on demanded integers and enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();

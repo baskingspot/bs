@@ -8676,7 +8676,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
                 continue;
             }
             const local = s.locals.getPtr(param.toRef()) orelse continue;
-            if (args.keep_integers and local.* == .integer and result == .scalar and result.scalar == .integer) continue;
+            if (args.keep_integers and local.* == .integer and (result == .plain_void or (result == .scalar and result.scalar == .integer))) continue;
             try s.bindKnown(local, args);
         }
     }
