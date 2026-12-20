@@ -1253,9 +1253,11 @@ const Scan = struct {
                 old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
                 // Reserve one path budget for distinguishing link fields.
                 // Beyond it, widen indirect destinations instead of taking
-                // the product of both fields with every source path. Use
+                // the product of all fields with every source path. Use
                 // the entry's index so rebuilding the table agrees on replay.
-                (s.effect_slots[i] > max_paths or (old.to.first.fieldBit() == e.to.first.fieldBit() and old.to.offset.fieldBit() == e.to.offset.fieldBit())) and
+                (s.effect_slots[i] > max_paths or (old.to.first.fieldBit() == e.to.first.fieldBit() and
+                    old.to.second.fieldBit() == e.to.second.fieldBit() and old.to.third.fieldBit() == e.to.third.fieldBit() and
+                    old.to.offset.fieldBit() == e.to.offset.fieldBit())) and
                 (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
                 old.from.first == e.from.first and

@@ -153,14 +153,26 @@ test "a three-load path selects the row before the column" {
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
     }, &.{1}, 13);
     for (matrix, 0..) |row, i| for (row, 0..) |value, j| {
-        const helper = try analyze(a, &.{
+        const path = [_]ir.Value{
             .{ .width = .qword, .kind = .{ .parameter = 0 } },
             .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
             .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = @intCast(i * 8) } } },
             .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = @intCast(j * 8) } } },
-        }, &.{}, 3);
+        };
+        const helper = try analyze(a, &path, &.{}, 3);
         const solved = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(helper, &.{}) });
         try testing.expectEqual(value == .global, solved[0].closed());
+
+        // Two stores to opposite corners do not touch the other diagonal.
+        const stores = try analyze(a, &(path ++ [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = @intCast((1 - i) * 8) } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = @intCast((1 - j) * 8) } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }), &.{}, 8);
+        const written = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(stores, &.{}) });
+        try testing.expectEqual(value == .local and matrix[1 - i][1 - j] == .local, written[0].closed());
     };
 }
 
