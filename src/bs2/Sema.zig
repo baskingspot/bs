@@ -15294,25 +15294,26 @@ fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Pro
 }
 
 fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, selectors: []const []const u8, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Files.ScalarDecl {
-    const fields: Program.StructFields = switch (arg) {
-        .inline_struct => arg.inline_struct,
-        .record_type => |r| .{ .record = .{ .file = s.files.by_path.get(r.record.file).?, .ty = r.record } },
-        .factory_type => |e| .{ .declared = .{ .file = e.factory_file.?, .inst = e.owner } },
+    var owner: NominalType = switch (arg) {
+        .inline_struct => |fields| blk: {
+            const d = fields.declaration() orelse return error.UnsupportedCapture;
+            break :blk .{ .file = d.file, .index = d.inst, .factory = if (fields == .record) fields.record.ty.factory else null };
+        },
+        .record_type => |r| .{ .file = s.files.by_path.get(r.record.file).?, .index = r.record.inst, .factory = r.record.factory },
+        .factory_type => |e| .{ .file = e.factory_file.?, .index = e.owner, .factory = e.factory },
         else => return error.UnsupportedCapture,
     };
-    var owner = fields.declaration() orelse return error.UnsupportedCapture;
-    const factory = if (arg == .factory_type) arg.factory_type.factory else if (fields == .record) fields.record.ty.factory else null;
     for (selectors) |selector| {
-        if (factory != null) return error.UnsupportedCapture;
+        if (owner.factory != null) return error.UnsupportedCapture;
         owner = try s.namespaceMember(file, owner, selector, reached);
     }
     const target = &owner.file.program;
-    const member = try names.findMember(&target.zir, if (factory) |f| f.scope else .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
+    const member = try names.findMember(&target.zir, if (owner.factory) |f| f.scope else .file, target.zir.typeDecls(owner.index), name) orelse return error.MissingMember;
     const decl = target.zir.getDeclaration(member);
     if (owner.file != file and !decl.is_pub) return error.PrivateFunction;
     try target.checkDecl(decl);
-    const root = owner.inst == .main_struct_inst;
-    return .{ .file = owner.file, .decl = decl, .index = if (root) target.decls.getIndex(name) else null, .owner = if (root) null else owner.inst, .factory = factory };
+    const root = owner.index == .main_struct_inst;
+    return .{ .file = owner.file, .decl = decl, .index = if (root) target.decls.getIndex(name) else null, .owner = if (root) null else owner.index, .factory = owner.factory };
 }
 
 fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Factory, decl: Program.Decl, walk: *ScalarWalk, depth: u32) !ScalarValue {
@@ -93791,19 +93792,29 @@ fn nominalMethod(s: *Sema, scope: CallScope, name: []const u8) !Local {
 
 fn nestedNamespace(s: *Sema, caller: *const Files.File, t: NominalType, name: []const u8) !Local {
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const child = try s.namespaceMember(caller, .{ .file = t.file, .inst = t.index }, name, &reached);
+    const child = try s.namespaceMember(caller, t, name, &reached);
     try s.visit(reached.items);
-    return .{ .nominal_type = .{ .file = child.file, .index = child.inst } };
+    return .{ .nominal_type = child };
 }
 
-fn namespaceMember(s: *Sema, caller: *const Files.File, owner: Program.StructFields.Declaration, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Program.StructFields.Declaration {
+fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !NominalType {
     const zir = &owner.file.program.zir;
-    const index = try names.findMember(zir, .file, zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
+    const index = try names.findMember(zir, .file, zir.typeDecls(owner.index), name) orelse return error.MissingMember;
     if (owner.file != caller and !zir.getDeclaration(index).is_pub) return error.PrivateFunction;
     var origin: Files.Origin = .empty;
-    const ty = try s.files.memberType(s.arena, owner.file, .{ .owner = owner.inst, .scope = .file }, .decl(name), reached, &origin);
+    const resolved = try s.files.memberTypeOrCall(s.arena, owner.file, .{ .owner = owner.index, .scope = .file }, .decl(name), reached, &origin);
+    if (resolved == .call) {
+        // A re-exported type can share its declaration and layout with other
+        // instances while its constants still depend on the call arguments.
+        const alias = resolved.call.file.declaration(resolved.call.index);
+        const call = (try alias.file.program.result(alias.decl.value_body.?)).toIndex().?;
+        const value = try s.fileTypeCall(alias, call) orelse return error.ExpectedNamespace;
+        if (value != .factory) return error.ExpectedNamespace;
+        return .{ .file = value.factory.factory_file.?, .index = value.factory.owner, .factory = value.factory.factory };
+    }
+    const ty = resolved.ty;
     const child = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.ExpectedNamespace;
-    return .{ .file = ty.file, .inst = child };
+    return .{ .file = ty.file, .index = child };
 }
 
 fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {

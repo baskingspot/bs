@@ -5213,6 +5213,38 @@ test "a qualified factory alias calls a static method without a receiver" {
     try tests.checkSource(&s, source ++ "19); };", "start", 27);
 }
 
+test "captured nested aliases preserve constants of same-layout specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Small = struct { pub const Item = @import("rows.zig").A; };
+        \\const Large = struct { pub const Item = @import("rows.zig").B; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Plan = T;
+        \\        pub const size = Plan.Item.width;
+        \\    };
+        \\}
+        \\const Left = Box(Small);
+        \\const Right = Box(Large);
+        \\export fn start() u8 {
+        \\    const a: [Left.size]u8 = "abc".*;
+        \\    const b: [Right.size]u8 = "abcde".*;
+        \\    return a.len + b.len;
+        \\}
+    };
+    const rows =
+        \\fn Row(comptime n: usize) type {
+        \\    return struct { x: u8, pub const width = n; };
+        \\}
+        \\
+    ;
+    var lib: Session.Source = .{ .path = "rows.zig", .bytes = rows ++ "pub const A = Row(3); pub const B = Row(5);" };
+    testing.allocator.free(try s.compileFiles(&.{ root, lib }, "start"));
+    lib.bytes = rows ++ "pub const A = Row(5); pub const B = Row(3);";
+    try testing.expectError(error.ArrayLengthMismatch, s.compileFiles(&.{ root, lib }, "start"));
+}
+
 test "a factory reads nested constants in the type argument's namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
