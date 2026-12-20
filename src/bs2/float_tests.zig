@@ -359,6 +359,54 @@ test "linked binary128 division truncates an underflowing quotient without trapp
     try tests.execute(image, .{ .exited = 42 });
 }
 
+test "float conversion diagnostics distinguish fractions, range and precision" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn a() i32 { return @as(i32, 12.34); }
+        \\export fn b() i8 { return @intFromFloat(@as(f32, -129.1)); }
+        \\export fn c() void { const x: f64 = 16777217; const y: f32 = x; _ = y; }
+    ));
+    for ([_][]const u8{
+        "fractional component prevents float value '12.34' from coercion to type 'i32'\n",
+        "float value '-129.10000610351562' cannot be stored in integer type 'i8'\n",
+        "type 'f32' cannot represent float value '16777217'\n",
+    }, 0..) |message, i| {
+        var buf: [160]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try s.diagnosticAt(i).?.writeMessage(&w);
+        try testing.expectEqualStrings(message, w.buffered());
+    }
+}
+
+test "integer precision errors at a generic site retain distinct specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn convert(F: type, T: type) void { var x: T = 0; _ = &x; _ = @as(F, x); }
+        \\export fn entry() void {
+        \\    convert(f16, u11); convert(f16, u12);
+        \\    convert(f80, i65); convert(f80, i66);
+        \\    convert(f128, u113); convert(f128, u114);
+        \\}
+    ));
+    try testing.expect(s.diagnosticAt(2) != null and s.diagnosticAt(3) == null);
+    for ([_][]const u8{
+        "expected type 'f16', found 'u12'\n",
+        "expected type 'f80', found 'i66'\n",
+        "expected type 'f128', found 'u114'\n",
+    }, 0..) |message, i| {
+        var buf: [100]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try s.diagnosticAt(i).?.writeMessage(&w);
+        try testing.expectEqualStrings(message, w.buffered());
+    }
+}
+
 test "mixed comptime division requires zero remainder before result coercion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

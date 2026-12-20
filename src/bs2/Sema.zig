@@ -2292,7 +2292,7 @@ fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
     const tag = file.program.tag(ref.toIndex().?);
     // Only a failing cast blames its operand. An outer coercion can fail
     // even when the cast itself succeeded.
-    if (s.reason) |reason| if (reason == .out_of_range and tag == .int_cast) {
+    if (s.reason) |reason| if ((reason == .out_of_range and tag == .int_cast) or (reason == .float_to_integer and tag == .int_from_float)) {
         var buf: [2]Ast.Node.Index = undefined;
         if (tree.builtinCallParams(&buf, node)) |args| if (args.len == 1)
             return s.report(file, tree.nodeToSpan(args[0]), reason);
@@ -11337,8 +11337,7 @@ fn coerceScalarType(s: *Sema, value: ScalarValue, ty: Program.TypeValue) !Scalar
 }
 
 fn scalarInteger(s: *Sema, x: f128, ty: ?Int, explicit: bool) !ScalarValue {
-    const n = try Number.fromFloat(s.arena, x, explicit);
-    if (ty) |to| if (!n.fits(to)) return error.OutOfRange;
+    const n = try s.floatInteger(x, ty, explicit);
     if (n == .spill) return error.UnsupportedExpression;
     return .{ .integer = .{ .number = n.small, .ty = ty } };
 }
@@ -15248,7 +15247,10 @@ fn knownFloat(s: *const Sema, value: Local) ?f128 {
 }
 
 fn constantFloat(s: *Sema, value: Local, comptime F: type, explicit: bool) !F {
-    if (s.knownFloat(value)) |x| return float_coercion.narrow(F, x, explicit or value == .float_literal);
+    if (s.knownFloat(value)) |x| return float_coercion.narrow(F, x, explicit or value == .float_literal) catch |err| {
+        s.reason = .{ .inexact_float = .{ .value = @floatCast(x), .to = @bitSizeOf(F) } };
+        return err;
+    };
     if (value == .float) return error.RuntimeArgument;
     const n = if (explicit) literalNumber(value) orelse return error.TypeMismatch else try s.comptimeInteger(value);
     return n.toFloat(F, explicit);
@@ -15280,11 +15282,17 @@ fn bindExtended(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !ir.Ref {
     return ptr;
 }
 
+fn checkFloatPrecision(s: *Sema, ty: Int, comptime F: type) !void {
+    if (Number.canCoerceFloat(ty, F)) return;
+    s.reason = .{ .integer_to_float = .{ .from = diagnosticInt(ty), .to = @bitSizeOf(F) } };
+    return error.TypeMismatch;
+}
+
 fn extendedInteger(s: *Sema, target: Inst.Ref, input: Local, ty: Int, explicit: bool) !Local {
     switch (target) {
         inline .f80_type, .c_longdouble_type, .f128_type => |t| {
             const F = if (t == .f128_type) f128 else f80;
-            if (!explicit and !Number.canCoerceFloat(ty, F)) return error.TypeMismatch;
+            if (!explicit) try s.checkFloatPrecision(ty, F);
             var result = try s.runtimeFloat(input, ty, F);
             result.extended_pair.ty = target;
             return result;
@@ -15507,7 +15515,7 @@ fn floatFromInteger(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir
     if (value == .integer and s.knownInt(value.integer) == null) {
         const input = value.integer.value;
         if (!explicit) switch (width) {
-            inline .word, .dword, .qword => |w| if (!Number.canCoerceFloat(input.ty, ir.FloatType(w))) return error.TypeMismatch,
+            inline .word, .dword, .qword => |w| try s.checkFloatPrecision(input.ty, ir.FloatType(w)),
             .byte => unreachable,
         };
         // Every integer in binary16's finite range fits exactly in f32.
@@ -15542,7 +15550,11 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
         const input = s.values.items[value.float];
         if (input.width == width) return value.float;
         if (input.kind == .constant) {
-            return s.add(.{ .width = width, .kind = .{ .constant = try float_coercion.convert(input.width, input.kind.constant, width, explicit) } });
+            const bits = float_coercion.convert(input.width, input.kind.constant, width, explicit) catch |err| {
+                s.reason = .{ .inexact_float = .{ .value = @floatCast(s.knownFloat(value).?), .to = @backingInt(width) } };
+                return err;
+            };
+            return s.add(.{ .width = width, .kind = .{ .constant = bits } });
         }
         if (!explicit and @backingInt(input.width) > @backingInt(width)) {
             s.reason = .{ .float_narrowing = .{ .from = @backingInt(input.width), .to = @backingInt(width) } };
@@ -15550,7 +15562,11 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
         }
         return s.add(.{ .width = width, .kind = .{ .float_cast = value.float } });
     }
-    return s.add(.{ .width = width, .kind = .{ .constant = try literalBits(value, width, explicit) } });
+    const bits = literalBits(value, width, explicit) catch |err| {
+        if (value == .extended_float) s.reason = .{ .inexact_float = .{ .value = @floatCast(value.extended_float.widen()), .to = @backingInt(width) } };
+        return err;
+    };
+    return s.add(.{ .width = width, .kind = .{ .constant = bits } });
 }
 
 fn floatMagnitude(p: *const Program, i: Inst.Index) !f128 {
@@ -20914,7 +20930,7 @@ fn wideOperand(s: *Sema, value: Local, ty: Int) !Wide {
     const operand: Operand = switch (value) {
         .integer => |v| v,
         .wide_int => |v| .{ .literal = v.number },
-        .float_literal, .extended_float, .float => try s.coerceIntegerOperand(value),
+        .float_literal, .extended_float, .float => try s.coerceIntegerOperand(value, ty),
         .spill => return error.OutOfRange,
         else => return error.TypeMismatch,
     };
@@ -21971,11 +21987,37 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (bin.lhs == .undef or bin.rhs == .undef) return s.undefinedArithmetic(i, bin, depth);
             const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 0, err);
             const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
-            return s.binaryValue(i, tag, lhs, rhs);
+            return s.binaryValue(i, tag, lhs, rhs) catch |err| return s.floatPeerFailure(i, lhs, err);
         },
         else => {},
     };
     return s.inferOther(ref, depth, expected);
+}
+
+fn arithmeticOperands(tree: Ast, node: Ast.Node.Index) ?[2]Ast.Node.Index {
+    var buf: [2]Ast.Node.Index = undefined;
+    if (tree.builtinCallParams(&buf, node)) |args| return if (args.len == 2) args[0..2].* else null;
+    return switch (tree.nodeTag(node)) {
+        .add, .sub, .mul, .div, .mod => tree.nodeData(node).node_and_node,
+        else => null,
+    };
+}
+
+fn floatPeerFailure(s: *Sema, i: Inst.Index, lhs: Local, err: anyerror) anyerror {
+    if (err != error.TypeMismatch or s.diagnostic != null or s.reason == null or s.reason.? != .integer_to_float) return err;
+    const mismatch = s.reason.?.integer_to_float;
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const operands = arithmeticOperands(p.tree, node) orelse return err;
+    const scratch = s.evaluation.scratch;
+    const int = try scratch.print("{f}", .{mismatch.from});
+    const float = try scratch.print("f{d}", .{mismatch.to});
+    const peers: [2][]const u8 = if (s.runtimeInteger(lhs) != null) .{ int, float } else .{ float, int };
+    const message = try scratch.print("incompatible types: '{s}' and '{s}'", .{ peers[0], peers[1] });
+    var d = sourceDiagnostic(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
+    for (peers, operands) |name, operand| try s.addNote(&d, s.file, p.tree.nodeToSpan(operand), try scratch.print("type '{s}' here", .{name}));
+    s.diagnostic = d;
+    return err;
 }
 
 fn undefinedArithmetic(s: *Sema, i: Inst.Index, bin: Inst.Bin, depth: u32) anyerror!Local {
@@ -22015,12 +22057,8 @@ fn arithmeticFailure(s: *Sema, i: Inst.Index, comptime side: u1, err: anyerror) 
     const p = &s.file.program;
     if (err != error.Uninitialized or s.failed_expr != null or s.diagnostic != null) return err;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-    var buf: [2]Ast.Node.Index = undefined;
-    const operand = if (p.tree.builtinCallParams(&buf, node)) |args| args[side] else switch (p.tree.nodeTag(node)) {
-        .add, .sub, .mul, .div, .mod => p.tree.nodeData(node).node_and_node[side],
-        else => return err,
-    };
-    s.failed_expr = .{ .file = s.file, .node = operand };
+    const operands = arithmeticOperands(p.tree, node) orelse return err;
+    s.failed_expr = .{ .file = s.file, .node = operands[side] };
     return error.Uninitialized;
 }
 
@@ -22186,6 +22224,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
     return s.inferOperand(ref, depth, expected);
 }
 
+fn numericOperandMismatch(s: *Sema, i: Inst.Index, expected: []const u8, found: Program.TypeValue) anyerror {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    var buf: [2]Ast.Node.Index = undefined;
+    const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
+    return s.typeDiagnostic(args[0], "expected {s} type, found '{s}'", .{ expected, try s.typeSpelling(found) }, &.{});
+}
+
 fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!Local {
     const p = &s.file.program;
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -22336,7 +22382,11 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
-            if (tag == .float_from_int) return .{ .float = try s.floatFromInteger(value, width, true) };
+            if (tag == .float_from_int) return .{ .float = s.floatFromInteger(value, width, true) catch |err| {
+                if (err != error.TypeMismatch) return err;
+                const found = try s.projectionOperand(cast.rhs, value) orelse return err;
+                return s.numericOperandMismatch(i, "integer", found);
+            } };
             if (tag == .bitcast) try BitCastType.checkAt(.{ .float = width }, s, s.file, s.baseline, i, s.bitCastSource(value));
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
         },
@@ -22368,7 +22418,10 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const target = try s.boundType(cast.lhs);
             if (tag == .int_from_float) {
                 const value = try s.infer(cast.rhs, depth + 1, null);
-                return s.intFromFloat(target, arg_type, value, null);
+                return s.intFromFloat(target, arg_type, value, null) catch |err| {
+                    if (err != error.TypeMismatch or value != .integer or value.integer != .value) return err;
+                    return s.numericOperandMismatch(i, "float", try scalarTypeValue(.{ .integer = value.integer.value.ty }));
+                };
             }
             if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
             if (target.is(.comptime_int_type))
@@ -23828,7 +23881,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (target.is(.comptime_int_type) or (target == .layout_int and !target.layout_int.isWordPair())) {
                 const input = try s.infer(cast.operand, depth + 1, null);
                 if (target == .layout_int) if (s.runtimeInteger(input)) |from| return s.coerceWords(input, target.layout_int, from);
-                return s.integerResult(target, arg_type, try s.coercedInteger(input));
+                return s.integerResult(target, arg_type, try s.coercedInteger(input, if (target == .layout_int) target.layout_int else null));
             }
             if (target.wordPair()) |int| {
                 return .{ .wide = try s.wideOperand(try s.infer(cast.operand, depth + 1, null), int) };
@@ -29146,7 +29199,7 @@ fn optionalWideOperand(s: *Sema, child: Program.TypeValue, value: Local) !?Local
     }
     if (child.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
     if (multiwordType(value) == child.layout_int) return value;
-    const result = try s.integerResult(child, null, try s.coercedInteger(value));
+    const result = try s.integerResult(child, null, try s.coercedInteger(value, child.layout_int));
     return result;
 }
 
@@ -59049,7 +59102,7 @@ fn integerNumber(s: *Sema, arg: Inst.Ref, depth: u32) !Number {
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
-    const n = try s.coercedInteger(try s.infer(arg, depth, null));
+    const n = try s.coercedInteger(try s.infer(arg, depth, null), null);
     try s.discardComptimeArgument(start);
     return n;
 }
@@ -71006,8 +71059,22 @@ fn emitSyscall(s: *Sema, offset: usize, slots: []const usize, pair: ?[2]u32, dep
     return s.add(.{ .width = .qword, .kind = .{ .syscall = .{ .start = start, .len = @intCast(slots.len), .pair = pair } } });
 }
 
-fn coercedInteger(s: *Sema, local: Local) !Number {
-    if (s.knownFloat(local)) |x| return Number.fromFloat(s.arena, x, false);
+fn floatInteger(s: *Sema, x: f128, ty: ?Int, explicit: bool) !Number {
+    const n = Number.fromFloat(s.arena, x, explicit) catch |err| {
+        if (err == error.TypeMismatch) if (ty) |to| {
+            s.reason = floatToIntegerFailure(x, to, true);
+        };
+        return err;
+    };
+    if (ty) |to| if (!n.fits(to)) {
+        s.reason = floatToIntegerFailure(x, to, false);
+        return error.OutOfRange;
+    };
+    return n;
+}
+
+fn coercedInteger(s: *Sema, local: Local, to: ?Int) !Number {
+    if (s.knownFloat(local)) |x| return s.floatInteger(x, to, false);
     return s.comptimeInteger(local);
 }
 
@@ -71107,7 +71174,13 @@ fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Loca
     } else s.knownFloat(value);
     if (known) |x| {
         const n = try Number.fromFloat(s.arena, if (round) |op| op.apply(x) else x, true);
-        return s.integerResult(target, expected, n);
+        return s.integerResult(target, expected, n) catch |err| {
+            if (err == error.OutOfRange) {
+                const to = if (target == .layout_int) target.layout_int else try s.castType(target, expected);
+                s.reason = floatToIntegerFailure(x, to, false);
+            }
+            return err;
+        };
     }
     if (value != .float and value != .extended_pair) return error.TypeMismatch;
     if (target.is(.comptime_int_type)) return error.RuntimeArgument;
@@ -71132,9 +71205,15 @@ fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Loca
     return .{ .integer = .typed(to, try s.intCast(.typed(carrier, ref), to, true)) };
 }
 
-fn coerceIntegerOperand(s: *Sema, local: Local) !Operand {
+// Zig prints float values through f64, even for comptime_float. Only round
+// for display, after deciding the conversion at the original precision.
+fn floatToIntegerFailure(x: f128, to: Int, fractional: bool) Reason {
+    return .{ .float_to_integer = .{ .value = @floatCast(x), .to = diagnosticInt(to), .fractional = fractional } };
+}
+
+fn coerceIntegerOperand(s: *Sema, local: Local, to: ?Int) !Operand {
     if (local == .integer) return local.integer;
-    const n = try s.coercedInteger(local);
+    const n = try s.coercedInteger(local, to);
     return if (n == .small) .{ .literal = n.small } else error.OutOfRange;
 }
 
@@ -71154,7 +71233,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| {
         if (local == .undefined_value and arg_type == Program.zero_bit) return .{ .literal = 0 };
-        if (arg_type != null and (local == .wide or local == .wide_int or local == .spill or s.knownFloat(local) != null)) return s.coerceIntegerOperand(local);
+        if (arg_type != null and (local == .wide or local == .wide_int or local == .spill or s.knownFloat(local) != null)) return s.coerceIntegerOperand(local, arg_type);
         return if (local == .integer) local.integer else error.UnsupportedExpression;
     }
     errdefer s.expressionFailure(s.file, s.baseline, ref);
@@ -71167,7 +71246,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     if (FloatBuiltin.read(p, i) != null or p.tag(i) == .mul_add or p.tag(i) == .int_from_float or (arg_type != null and (p.tag(i) == .float or p.tag(i) == .float128))) {
         const value = try s.infer(ref, depth, if (arg_type) |ty| .{ .integer = ty } else null);
-        return if (arg_type != null) s.coerceIntegerOperand(value) else s.integerOperand(ref, value);
+        return if (arg_type != null) s.coerceIntegerOperand(value, arg_type) else s.integerOperand(ref, value);
     }
     if (Extrema.read(p, i)) |op| {
         const value = try s.minMax(op, depth);
@@ -71251,7 +71330,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .import, .decl_val, .field_ptr_load => {
             const local = if (p.tag(i) == .field_ptr_load) try s.fieldLocal(i, depth) else try s.rootLocal(i);
-            if (arg_type != null and s.knownFloat(local) != null) return s.coerceIntegerOperand(local);
+            if (arg_type != null and s.knownFloat(local) != null) return s.coerceIntegerOperand(local, arg_type);
             if (local != .integer) {
                 s.rejected = .{ .ref = ref, .value = local };
                 s.reason = .constant_type_mismatch;
@@ -71365,7 +71444,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (p.tag(i) == .as_node) {
                 const float = dest == .ref and (Program.floatWidth(dest.ref) != null or dest.is(.comptime_float_type) or dest.extendedFloat());
                 if (dest.is(.comptime_int_type) or (arg_type != null and (dest == .layout_int or float)))
-                    return s.coerceIntegerOperand(try s.infer(ref, depth, null));
+                    return s.coerceIntegerOperand(try s.infer(ref, depth, null), arg_type);
             }
             const to = try s.castType(dest, arg_type);
             if (cast.operand == .undef) return error.Uninitialized;

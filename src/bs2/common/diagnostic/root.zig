@@ -23,6 +23,9 @@ pub const Reason = union(enum) {
     loop_limit: u8,
     narrowing: Narrowing,
     float_narrowing: struct { from: u16, to: u16 },
+    integer_to_float: struct { from: Integer, to: u16 },
+    inexact_float: struct { value: f64, to: u16 },
+    float_to_integer: struct { value: f64, to: Integer, fractional: bool },
     expected_bool: ?Integer,
     found_bool: Integer,
     found_type: Integer,
@@ -66,7 +69,7 @@ pub const Reason = union(enum) {
 
     pub fn isTypeMismatch(reason: Reason) bool {
         return switch (reason) {
-            .narrowing, .float_narrowing, .expected_bool, .found_bool, .found_string, .found_type => true,
+            .narrowing, .float_narrowing, .integer_to_float, .expected_bool, .found_bool, .found_string, .found_type => true,
             else => false,
         };
     }
@@ -74,7 +77,7 @@ pub const Reason = union(enum) {
     /// Only these reasons belong to the operand being converted.
     pub fn isConversion(reason: Reason) bool {
         return switch (reason) {
-            .out_of_range, .wide_out_of_range => true,
+            .out_of_range, .wide_out_of_range, .inexact_float, .float_to_integer => true,
             else => reason.isTypeMismatch(),
         };
     }
@@ -235,6 +238,12 @@ pub const Diagnostic = struct {
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
             .narrowing => |r| try w.print("expected type '{f}', found '{f}'\n", .{ r.to, r.from }),
             .float_narrowing => |r| try w.print("expected type 'f{d}', found 'f{d}'\n", .{ r.to, r.from }),
+            .integer_to_float => |r| try w.print("expected type 'f{d}', found '{f}'\n", .{ r.to, r.from }),
+            .inexact_float => |r| try w.print("type 'f{d}' cannot represent float value '{d}'\n", .{ r.to, r.value }),
+            .float_to_integer => |r| if (r.fractional)
+                try w.print("fractional component prevents float value '{d}' from coercion to type '{f}'\n", .{ r.value, r.to })
+            else
+                try w.print("float value '{d}' cannot be stored in integer type '{f}'\n", .{ r.value, r.to }),
             .expected_bool => |ty| if (ty) |t|
                 try w.print("expected type 'bool', found '{f}'\n", .{t})
             else
