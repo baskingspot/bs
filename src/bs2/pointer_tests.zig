@@ -971,6 +971,81 @@ test "an empty list initializer leaves its many pointer undefined without borrow
     , "start", 42);
 }
 
+test "a wrapped allocator lends its buffer but not its handle to a pointer table" {
+    const root_head =
+        \\const mem = @import("std").mem;
+        \\const A = mem.Allocator;
+        \\var bytes: [8]usize = undefined;
+        \\var saved: usize = 0;
+        \\fn take(ctx: *anyopaque, n: usize, a: u8, ra: usize) ?[*]u8 {
+        \\    _ = a; _ = ra;
+    ;
+    const root_tail =
+        \\    const p: [*]u8 = @ptrCast(&bytes);
+        \\    if (n == 16) return p;
+        \\    const q: [*]u8 = @ptrCast(&bytes[5]);
+        \\    return q;
+        \\}
+        \\fn use(base: A) !u8 {
+        \\    var wrapper = mem.wrap(base);
+        \\    const h = wrapper.handle();
+        \\    var items = try h.table();
+        \\    for (items) |*item| {
+        \\        item.* = try h.create();
+        \\        item.*.* = 42;
+        \\    }
+        \\    items = try h.refresh(items);
+        \\    return items[0].*;
+        \\}
+        \\export fn start() u8 {
+        \\    var pool: u8 = 0;
+        \\    return use(.{ .ptr = &pool, .vtable = &.{ .alloc = take } }) catch 0;
+        \\}
+    ;
+    const wrapper =
+        \\pub const Allocator = @import("mem/Allocator.zig");
+        \\pub fn wrap(a: Allocator) Wrapper { return .{ .inner = a }; }
+        \\const Wrapper = struct {
+        \\    inner: Allocator,
+        \\    pub fn handle(self: *Wrapper) Allocator { return .{ .ptr = self, .vtable = &.{ .alloc = take } }; }
+        \\    fn take(ctx: *anyopaque, n: usize, a: u8, ra: usize) ?[*]u8 {
+        \\        const w: *Wrapper = @ptrCast(@alignCast(ctx));
+        \\        return w.inner.vtable.alloc(w.inner.ptr, n, a, ra);
+        \\    }
+        \\};
+    ;
+    const allocator =
+        \\const A = @This();
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\pub const VTable = struct { alloc: *const fn (*anyopaque, usize, u8, usize) ?[*]u8 };
+        \\pub fn table(a: A) error{Full}![]*u8 {
+        \\    const raw = a.vtable.alloc(a.ptr, 16, 3, 0) orelse return error.Full;
+        \\    const p: [*]*u8 = @ptrCast(@alignCast(raw));
+        \\    return p[0..1];
+        \\}
+        \\pub fn create(a: A) error{Full}!*u8 {
+        \\    const p = a.vtable.alloc(a.ptr, 1, 0, 0) orelse return error.Full;
+        \\    return @ptrCast(p);
+        \\}
+        \\pub inline fn refresh(a: A, items: anytype) error{Full}!@TypeOf(items) {
+        \\    if (items.len == 0) return a.table();
+        \\    return items;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root_head ++ "_ = ctx;" ++ root_tail },
+        .{ .path = "std:std.zig", .bytes = "pub const mem = @import(\"mem.zig\");" },
+        .{ .path = "std:mem.zig", .bytes = wrapper },
+        .{ .path = "std:mem/Allocator.zig", .bytes = allocator },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root_head ++ "saved = @intFromPtr(ctx);" ++ root_tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "a local pointer table follows its allocation through a wrapper edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

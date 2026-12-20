@@ -36,7 +36,7 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
@@ -396,6 +396,9 @@ const Address = struct {
     data: bool = false,
     numeric_field: bool = false,
     fragment_only: bool = false,
+    // A handle word describes one store into a local wrapper. A backing
+    // candidate can cross several calls before we see that store.
+    allocator: enum { none, handle, backing } = .none,
 
     // After the first load, any second load and all deeper loads
     // together denote exactly the descendants of that first pointer.
@@ -409,7 +412,7 @@ const Address = struct {
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
-        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and p.field_key == q.field_key and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and p.field_key == q.field_key and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only and p.allocator == q.allocator;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -565,6 +568,7 @@ pub const Loan = union(enum) { descriptor: Ref, storage: Ref };
 
 pub const Node = struct {
     body: ?*const Frame,
+    allocator_wrapper: ?u8 = null,
     library: bool,
     loan_roots: []const Loan = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
@@ -891,6 +895,14 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.from.allocator != .none and old.from.allocator != from.allocator) {
+                old.from.allocator = .none;
+                s.changed = true;
+            }
+            if (old.to.allocator != .none and old.to.allocator != to.allocator) {
+                old.to.allocator = .none;
+                s.changed = true;
+            }
             if (old.from.grandchild_prefix > from.grandchild_prefix or old.to.grandchild_prefix > to.grandchild_prefix) {
                 old.from.grandchild_prefix = @min(old.from.grandchild_prefix, from.grandchild_prefix);
                 old.to.grandchild_prefix = @min(old.to.grandchild_prefix, to.grandchild_prefix);
@@ -942,8 +954,11 @@ const Scan = struct {
         s.changed = true;
     }
 
-    fn store(s: *Scan, to: Address, from: Address) !void {
+    fn store(s: *Scan, to: Address, source: Address) !void {
+        var from = source;
+        if (from.allocator == .handle) from.allocator = .none;
         if (to.base >= local) {
+            if (s.current.refinement == .allocator_handle) from.allocator = .handle;
             if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant)) {
                 s.applied_mask = 0;
                 s.progress = true;
@@ -961,6 +976,18 @@ const Scan = struct {
             // not write the values inside the object to that same slot.
             try s.expose(to, .{ .base = outside });
         }
+    }
+
+    // The allocator can hand out memory reachable through its context,
+    // not the wrapped handle's own context or vtable. Filter only the
+    // inferred result, after traversal. Explicit callback effects and
+    // allocations reachable through either word still participate.
+    fn backing(p: Address) ?Address {
+        if (p.allocator == .handle) return null;
+        if (p.base >= outside) return p;
+        var value = p;
+        value.allocator = .backing;
+        return value;
     }
 
     fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
@@ -994,7 +1021,8 @@ const Scan = struct {
         }
         var kept: usize = 0;
         for (into.items) |actual| {
-            into.items[kept] = actual.transfer(p.offset, p.fragment_only) orelse continue;
+            const value = if (p.allocator == .backing) backing(actual) orelse continue else actual;
+            into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
             kept += 1;
         }
         into.items.len = kept;
@@ -1084,7 +1112,7 @@ const Scan = struct {
                                 try s.add(step.dst, .{ .base = outside });
                                 s.inputs.clearRetainingCapacity();
                                 for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false);
-                                for (s.inputs.items) |p| try s.add(step.dst, p.shift(.any));
+                                for (s.inputs.items) |p| try s.add(step.dst, (backing(p) orelse continue).shift(.any));
                                 if (op == .remap) for (s.values[args[1]].items) |p| try s.add(step.dst, p.shift(.any));
                             }
                         }
@@ -1115,6 +1143,9 @@ const Scan = struct {
                                         s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
+                                    if (nodes[target].allocator_wrapper) |slot| {
+                                        if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
+                                    }
                                     if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);
                                 };
                             }

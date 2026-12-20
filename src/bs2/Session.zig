@@ -1747,6 +1747,7 @@ const Snapshot = struct {
         for (units, nodes) |*u, *node| {
             node.* = .{
                 .body = u.frame,
+                .allocator_wrapper = u.retention.allocator_wrapper,
                 .loan_roots = u.retention.loan_roots.items,
                 .targets = &.{},
                 .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
@@ -1760,7 +1761,7 @@ const Snapshot = struct {
                     const reloc = u.relocations[binding];
                     const target = s.units.getIndex(reloc.target) orelse continue;
                     targets.* = try scratch.dupe(usize, &.{target});
-                } else if (indirect == .resolved and !uncertain and !callbacks.erased(call.shape)) {
+                } else if ((indirect == .resolved or call.allocator != null) and !uncertain and !callbacks.erased(call.shape)) {
                     var choices: std.ArrayList(usize) = .empty;
                     for (taken.keys()) |target| {
                         if (!units[target].retention.auto_callback) continue;
@@ -2032,8 +2033,9 @@ const Snapshot = struct {
             if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                 if (!graph.retains(target)) continue;
                 // A helper can reach a callback without passing it the loan.
-                // Assume every indirect call saves all reachable arguments,
-                // even if today's address-taken bodies only read them.
+                // Assume arbitrary callbacks save all reachable arguments.
+                // A verified Allocator method keeps its contract, including
+                // the effects of every compatible non-library target.
                 if (erased == null) erased = try s.frameProofs(scratch, .unknown);
                 const frame = erased.?[i];
                 if (expanded.receiver_only and !frame.unknown and !frame.loan_escapes) continue;
