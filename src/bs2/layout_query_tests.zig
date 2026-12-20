@@ -5,6 +5,71 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested @This result follows its imported field layout across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("tags.zig");
+        \\const Outer = struct {
+        \\    const Item = struct {
+        \\        tag: api.Tag,
+        \\        id: u32,
+        \\        fn make(id: u32) @This() { return .{ .tag = @enumFromInt(3), .id = id }; }
+        \\    };
+        \\};
+        \\export fn start() u32 { return Outer.Item.make(42).id; }
+        },
+        .{ .path = "tags.zig", .bytes = "pub const Tag = enum(u32) { _ };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Tag = enum(u64) { _ };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "comptime type arguments resolve imported fields of a sibling extern struct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("tags.zig");
+        \\const Outer = struct {
+        \\    const Item = extern struct { tag: api.Tag, id: u32 };
+        \\    comptime { if (width(Item) != 8) @compileError("wrong width"); }
+        \\    fn width(T: type) usize { return @sizeOf(T); }
+        \\    fn run() u8 { return 42; }
+        \\};
+        \\export fn start() u8 { return Outer.run(); }
+        },
+        .{ .path = "tags.zig", .bytes = "pub const Tag = enum(u32) { _ };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Tag = enum(u64) { _ };";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "a slice result uses the sibling extern record's imported layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("tags.zig");
+        \\const Outer = struct {
+        \\    const Item = extern struct { tag: api.Tag, id: u32 };
+        \\    fn view(items: []const Item) []const Item { return items[1..]; }
+        \\};
+        \\export fn start() u8 {
+        \\    var items: [3]Outer.Item = undefined;
+        \\    items[1].id = 40;
+        \\    const tail = Outer.view(&items);
+        \\    return @intCast(tail[0].id + tail.len);
+        \\}
+        },
+        .{ .path = "tags.zig", .bytes = "pub const Tag = enum(u32) { _ };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a named extern union honors reduced alignment inside an imported record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

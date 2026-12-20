@@ -18005,13 +18005,14 @@ const NamedParams = struct {
         const e = params.enclosing orelse return null;
         if (e.source != null or e.factory != null) return null;
         const p = &params.file.program;
-        if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+        const direct = names.isThis(&p.zir, ref);
+        if (!direct and p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const path = e.prefix[params.file.path.len + 1 ..];
         // A sibling lookup can reach the child by its bare name. Confirm
         // its parent lexically even when the lookup had no qualifier.
         const parts = std.mem.cutScalarLast(u8, path, ':') orelse std.mem.cutScalarLast(u8, path, '.');
         const name = if (parts) |pair| pair[1] else path;
-        if (!std.mem.eql(u8, name, try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
+        if ((!direct and !std.mem.eql(u8, name, try p.declName(ref))) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
         if (parts == null and p.decls.contains(name)) return null;
         const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, .decl(name)) orelse return null).owner;
         return .{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .parent = parent, .name = path };
@@ -18133,7 +18134,7 @@ const NamedParams = struct {
                 return record;
             };
             if (e.source != null or e.factory != null or namespace.structIndex(&params.file.program.zir, e.owner.toRef()) == null) return null;
-            const name = namespace.declaringName(&params.file.program.zir, params.file.program.zir.typeDecls(.main_struct_inst), e.owner) orelse return null;
+            const name = namespace.declaringName(&params.file.program.zir, params.file.program.zir.typeDecls(.main_struct_inst), e.owner) orelse return params.nestedRecord(ref);
             break :blk .decl(params.file.program.zir.nullTerminatedString(name));
         } else try names.read(&params.file.program.zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -18529,7 +18530,7 @@ const NamedParams = struct {
         const child = namespace.container(&p.zir, decl) orelse return null;
         if (p.data(child).extended.opcode != .struct_decl) return null;
         const structure = p.zir.getStructDecl(child);
-        if (structure.layout != .auto or structure.captures.len != 0 or (p.local_records.types.get(child) orelse return null) != null) return null;
+        if (structure.captures.len != 0 or (p.local_records.types.get(child) orelse return null) != null) return null;
         const s = params.sema;
         const prefix = e.prefix[params.file.path.len + 1 ..];
         return PointerLayout.valueRecord(s, .{
@@ -63814,7 +63815,10 @@ fn inlineDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     const p = &ty.file.program;
     if (ty.pointer_mutable != null or p.data(ty.index).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(ty.index);
-    if (decl.field_names.len == 0 or (decl.layout != .@"packed" and !comptimeField(p, ty.index.toRef()))) return null;
+    // An extern record can need imports to lay out its fields. A comptime
+    // argument can carry the declaration until the query needs that layout.
+    const extern_query = decl.layout == .@"extern" and decl.captures.len == 0 and walk.named_type and s.caller.decl.kind == .@"comptime";
+    if (decl.field_names.len == 0 or (!extern_query and decl.layout != .@"packed" and !comptimeField(p, ty.index.toRef()))) return null;
     if (walk.named_type) try s.visit(walk.reached.items);
     return .{ .declared = .{ .file = ty.file, .inst = ty.index } };
 }
