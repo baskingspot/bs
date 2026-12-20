@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable locals use the imported switch-selected enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const api = @import(\"api.zig\"); export fn start() u8 { var e: api.E = api.get(); e = .";
+    const tail = "; return @backingInt(e); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "second" ++ tail },
+        .{ .path = "api.zig", .bytes =
+        \\const arch = @import("builtin").cpu.arch;
+        \\pub const E = switch (arch) {
+        \\    .aarch64 => enum(u8) { other },
+        \\    else => enum(u8) { first, second = 17 },
+        \\};
+        \\pub fn get() E { return .first; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = head ++ "other" ++ tail;
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
+}
+
 test "enum method on a union payload in a record" {
     var s = Session.init(gpa);
     defer s.deinit();
