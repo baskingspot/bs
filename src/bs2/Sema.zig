@@ -18453,7 +18453,7 @@ fn enumBacking(s: *Sema, file: *const Files.File, node: Ast.Node.Index, t: Progr
     return error.UnsupportedEnum;
 }
 
-fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8) !*const Enum {
+fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, supplied_name: ?[]const u8) !*const Enum {
     const p = &file.program;
     if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedEnum;
     const captures = p.zir.getEnumDecl(i).captures;
@@ -18478,6 +18478,14 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
     if (s.outer) |outer| if (outer.resolvedEnum(key)) |ty| {
         try s.resolved_enums.put(s.arena, key, ty);
         return ty;
+    };
+    // Layout may reach an imported enum by instruction before any named
+    // reference. Resolve its declaration before caching the shared identity.
+    const name = supplied_name orelse blk: {
+        if (file == s.file) break :blk null;
+        var parts: [64][]const u8 = undefined;
+        const path = namespace.containerPath(&p.zir, i, &parts) catch break :blk null;
+        break :blk try std.mem.join(s.arena, ":", path.names);
     };
     var decl = try enum_decl.read(&p.zir, i);
     const count: u32 = @intCast(decl.fields.names.len);

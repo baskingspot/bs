@@ -2039,6 +2039,32 @@ test "imported untagged union layout follows sibling payload edits" {
     }
 }
 
+test "imported union layout reaches a nested enum before its named value across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("model.zig").Node;
+        \\const base = 1;
+        \\export fn start() u8 { return @alignOf(Node.Data) + @backingInt(Node.Index.none); }
+        },
+        .{ .path = "model.zig", .bytes =
+        \\const base = @import("cfg.zig").base;
+        \\pub const Node = struct {
+        \\    pub const Index = enum(u8) { none = base + 2, _ };
+        \\    pub const Data = union { index: Index, byte: u8 };
+        \\    pub const Unused = enum(u8) { bad = @compileError("unused") };
+        \\};
+        },
+        .{ .path = "cfg.zig", .bytes = "pub const base = 40;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[2].bytes = "pub const base = 254;";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[2].bytes = "pub const base = 17;";
+    try tests.checkFiles(&s, &files, "start", 20);
+}
+
 test "captured unions keep their stride in records with empty union arrays" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
