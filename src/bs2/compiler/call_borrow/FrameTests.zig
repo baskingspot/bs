@@ -567,6 +567,48 @@ test "mutual calls carry returns and publications around the back edge" {
     };
 }
 
+test "a wide switch shares repeated transfers but preserves a last-arm publication" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Every arm writes four words. Only the final arm can store the third
+    // input, and an unknown tag must include that possibility.
+    const save = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 8, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 16, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 24, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 6);
+    const count = 129;
+    var values: [4 + count * 2]ir.Value = undefined;
+    var blocks: [count * 2 + 1]ir.Block = undefined;
+    var bindings: [count]struct { call_ref: ?ir.Ref } = undefined;
+    for (0..3) |i| values[i] = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    values[3] = .{ .width = .byte, .kind = .{ .load = .{ .ptr = 0, .offset = 32 } } };
+    for (0..count) |i| {
+        const tag: ir.Ref = @intCast(4 + 2 * i);
+        const b: ir.Ref = @intCast(2 * i);
+        values[tag] = .{ .width = .byte, .kind = .{ .constant = i } };
+        values[tag + 1] = .{ .width = .qword, .kind = .{ .call = .{ .start = if (i == count - 1) 2 else 0, .len = 2 } } };
+        blocks[b] = .{ .end = tag + 1, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 3, .rhs = tag, .yes = b + 1, .no = b + 2 } } };
+        blocks[b + 1] = .{ .end = tag + 2, .exit = .{ .ret = tag + 1 } };
+        bindings[i] = .{ .call_ref = tag + 1 };
+    }
+    blocks[2 * count] = .{ .end = values.len, .exit = .{ .ret = 0 } };
+    const f: ir.Function = .{ .values = &values, .blocks = &blocks, .arguments = &.{ 0, 1, 0, 2 }, .result = .qword };
+    try f.validate();
+    const body = try Frame.analyze(a, a, f, &bindings, &.{}) orelse return error.MissingFrame;
+    const targets: [count][]const usize = @splat(&.{0});
+    const actual = try Frame.solve(a, testing.allocator, &.{ .init(save, &.{}), .init(body, &targets) });
+    try testing.expect(actual[1].closed());
+    const published = actual[1].published(null);
+    try testing.expectEqual(2, published.count());
+    try testing.expect(published.isSet(1) and published.isSet(2));
+}
+
 test "repeated pointer fields preserve the last local escape and its caller-owned neighbor" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

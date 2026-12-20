@@ -627,6 +627,7 @@ const Scan = struct {
     memory: []Memory,
     allocations: []Allocation,
     summary: *Summary,
+    known_slots: borrow.Inputs,
     guarded: bool = false,
     changed: bool = false,
     progress: bool = false,
@@ -993,7 +994,11 @@ const Scan = struct {
                         const c = f.calls[step.src];
                         s.guarded = c.guarded;
                         defer s.guarded = false;
-                        s.requires = c.requires;
+                        // Without a matching caller fact every arm is possible.
+                        // Share its effects rather than multiplying them by tag.
+                        if (c.requires) |g| if (s.known_slots.isSet(g.slot)) {
+                            s.requires = g;
+                        };
                         defer s.requires = null;
                         const args = f.args[c.start..][0..c.len];
                         // Another call can reload a pointer from the same
@@ -1077,6 +1082,8 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary
     @memset(summaries, .empty);
     const users = try a.alloc(std.ArrayList(usize), nodes.len);
     @memset(users, .empty);
+    const known_slots = try a.alloc(borrow.Inputs, nodes.len);
+    @memset(known_slots, .empty);
     const pending = try a.alloc(bool, nodes.len);
     @memset(pending, false);
     var work: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
@@ -1086,8 +1093,9 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary
             continue;
         };
         if (body.steps.len == 0) continue;
-        for (node.targets) |targets| for (targets) |target| {
+        for (node.targets, body.calls) |targets, call| for (targets) |target| {
             const callee = nodes[target].body orelse continue;
+            if (call.known) |g| known_slots[target].set(g.slot);
             if (callee.steps.len != 0) try users[target].append(a, i);
         };
     }
@@ -1132,6 +1140,7 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary
             .memory = try scratch.alloc(Memory, n),
             .allocations = try scratch.alloc(Scan.Allocation, n),
             .summary = summary,
+            .known_slots = known_slots[i],
         };
         @memset(scan.allocations, .{});
         @memset(scan.values, .empty);
