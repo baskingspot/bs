@@ -1166,6 +1166,39 @@ test "factory slice fields accept reflected array elements from another file" {
     }, "start", 42);
 }
 
+test "factory @TypeOf fields follow sibling defaults across specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Options = struct { track: bool = false };
+        \\fn Counter(comptime options: Options) type {
+        \\    return struct {
+        \\        total: @TypeOf(initial) = initial,
+        \\        marker: u8 = 5,
+        \\        const initial = if (options.track) @as(usize, 37) else {};
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, body ++
+        \\export fn start() u8 {
+        \\    const c = Counter(.{}){};
+        \\    return c.marker + @sizeOf(@TypeOf(c));
+        \\}
+    , "start", 6);
+    try tests.checkSource(&s, body ++
+        \\export fn start() u8 {
+        \\    const c = Counter(.{ .track = true }){};
+        \\    return @intCast(c.total + @sizeOf(@TypeOf(c)));
+        \\}
+    , "start", 53);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn Bad(comptime n: usize) type {
+        \\    return struct { value: @TypeOf(initial) = n, const initial = {}; };
+        \\}
+        \\export fn start() u8 { const b = Bad(3){}; return @sizeOf(@TypeOf(b)); }
+    , "start"));
+}
+
 test "nested factory arrays take their length from the parent specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

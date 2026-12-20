@@ -5859,7 +5859,11 @@ pub const Factory = struct {
             }
             return f.sliceField(p, body[0], field.ty);
         }
-        if (f.origin != .local or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
+        if (body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
+        if (f.origin != .local) {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+            return resolver.factoryQuery(f, field);
+        }
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
             .void_value => .void_value,
             .inferred => |ty| .{ .scalar = ty },

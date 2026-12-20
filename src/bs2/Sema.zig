@@ -17586,6 +17586,19 @@ const NamedParams = struct {
         return resolved;
     }
 
+    pub fn factoryQuery(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
+        var walk: ScalarWalk = undefined;
+        const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
+        const ty = try query.resolveType(field.ty, 0);
+        // Void fields have no store to check the default during initialization.
+        if (ty.is(.void_type)) if (field.default_body) |body| {
+            const value = try params.file.program.scalarBody(body);
+            if (value != .undef) _ = try params.sema.scalarInitializer(params.file, value, .void_value, &walk, 0, query.scalar.?.baseline);
+        };
+        try params.sema.visit(walk.reached.items);
+        return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
+    }
+
     // A field type can refer to runtime locals in its declaring frame. Bind
     // their closure slots only for the duration of the discarded query IR.
     pub fn queriedField(params: *NamedParams, owner: Inst.Index, field: aggregate.Field) !Program.Record.FieldType {
