@@ -77363,10 +77363,12 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (base != arg) return error.TypeMismatch;
         return s.incompleteRecordAddress(obj.incomplete_pointer, elem, writable, optional, alignment);
     }
-    if (obj == .slice_ptr or obj == .pointer) {
-        if (base != arg or elem != .incomplete or elem.incomplete != null) return error.TypeMismatch;
+    if (obj == .slice_ptr or obj == .pointer or obj == .integer) {
+        if (elem != .incomplete or elem.incomplete != null) return error.TypeMismatch;
+        // &n borrows the integer's storage. &ptr adds a pointer level.
+        if (base != arg and obj != .integer) return error.TypeMismatch;
         const ptr: Many = if (obj == .slice_ptr) obj.slice_ptr else blk: {
-            const one = obj.pointer;
+            const one = if (obj == .integer) try s.scalarBorrow(arg, depth) orelse return error.TypeMismatch else obj.pointer;
             if (one.is_volatile) return error.TypeMismatch;
             break :blk .{ .elem = one.element(), .ptr = one.ptr, .writable = one.writable, .alignment = one.field_alignment, .allow_zero = one.allow_zero, .local_storage = one.local_storage };
         };

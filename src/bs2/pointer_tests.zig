@@ -7385,6 +7385,46 @@ test "conditional opaque fields erase the selected pointer without losing const 
     , "start"));
 }
 
+test "an optional opaque field borrows the address of a scalar constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const header = "const H = struct { ctx: ?*const anyopaque = null };";
+    try tests.checkSource(&s, header ++
+        \\fn read(value: usize) usize {
+        \\    var h = H{};
+        \\    h.ctx = &value;
+        \\    const p: *const usize = @ptrCast(@alignCast(h.ctx.?));
+        \\    return p.*;
+        \\}
+        \\export fn start() usize {
+        \\    var h = H{};
+        \\    const n: usize = 42;
+        \\    const addr = @intFromPtr(&n);
+        \\    h.ctx = &n;
+        \\    if (addr != @intFromPtr(h.ctx.?)) return 1;
+        \\    const p: *const usize = @ptrCast(@alignCast(h.ctx.?));
+        \\    return read(p.*);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const H = struct { ctx: ?*anyopaque = null };
+        \\export fn start() usize {
+        \\    var h = H{};
+        \\    const n: usize = 42;
+        \\    h.ctx = &n;
+        \\    return @intFromPtr(h.ctx.?);
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(header ++
+        \\fn leak(n: usize) H {
+        \\    var h = H{};
+        \\    h.ctx = &n;
+        \\    return h;
+        \\}
+        \\export fn start() usize { return @intFromPtr(leak(42).ctx.?); }
+    , "start"));
+}
+
 test "optional opaque context casts check the address and preserve access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
