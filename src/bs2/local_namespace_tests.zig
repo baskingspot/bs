@@ -826,6 +826,27 @@ test "nested record constants bind the self type and observe the outer declarati
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Batch = .{ .head = .none, .tail = .other" ++ tail, "start"));
 }
 
+test "record declaration literals concatenate typed arrays with tuple tails" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    codes: [5]u16,
+        \\    widths: [5]u4,
+        \\    const init: Table = .{
+        \\        .codes = @as([3]u16, undefined) ++ .{ 513, 7 },
+        \\        .widths = @as([4]u4, @splat(3)) ++ .{12},
+        \\    };
+        \\};
+        \\export fn start() u16 {
+        \\    var a: Table = .init;
+        \\    a.codes[0] = 19;
+        \\    if (a.widths[3] != 3 or a.widths[4] != 12) return 1;
+        \\    return a.codes[0] + a.codes[3] - a.codes[4];
+        \\}
+    , "start", 525);
+}
+
 test "record declaration literals preserve ordered array elements across imported edits" {
     var s = Session.init(gpa);
     defer s.deinit();

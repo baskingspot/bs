@@ -39531,7 +39531,17 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .int, .negate, .float, .float128 => {},
         .validate_array_init_result_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat => if (address) return error.UnsupportedExpression,
-        .as_node => if (address or p.splatOperand(inst.toRef()) == inst.toRef()) return error.UnsupportedExpression,
+        .array_cat, .array_type, .int_type, .array_init_anon => {
+            if (address or named == null) return error.UnsupportedExpression;
+            // Concatenation resolves its operand sites relative to the member.
+            needs_scope = true;
+        },
+        .as_node => {
+            if (address) return error.UnsupportedExpression;
+            const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
+            const dest = p.tag(cast.dest_type.toIndex() orelse return error.UnsupportedExpression);
+            if (dest != .splat_op_result_ty and dest != .array_type) return error.UnsupportedExpression;
+        },
         .validate_ref_ty, .struct_init_empty_ref_result, .elem_type, .struct_init_ref => {},
         .decl_val => if (address or owner != .main_struct_inst) return error.UnsupportedExpression,
         .decl_ref => {
@@ -51695,6 +51705,10 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel:
         s.retention.stores_descriptor = true;
         return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
     }
+    // A fresh concatenation cannot overlap the destination. Copy its
+    // storage without loading any undefined elements as scalar values.
+    if (elem == .scalar and !s.locals.contains(operand) and s.file.program.tag(operand.toIndex().?) == .array_cat)
+        return s.copyToFreshArray(dst, src.ptr, (try elem.layout().array(count)).size);
     // Returning a partially initialized array must not read its holes.
     if (dst == s.return_ptr and elem == .scalar) return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
     try s.snapshotElements(dst, src.ptr, elem, count);
