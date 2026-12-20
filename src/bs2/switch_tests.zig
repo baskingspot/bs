@@ -83,6 +83,29 @@ test "type switch distinguishes same layout record parameters" {
     , "start", 42);
 }
 
+test "typed switch destructure selects direct tuple stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const order = @import("builtin").target.cpu.arch.endian();
+        \\fn read(bytes: []const u8) u8 { return bytes[bytes.len - 4]; }
+        \\export fn start() u8 {
+        \\    const x: u32 = 7;
+        \\    const y: u64 = 0x2300000000;
+        \\    const a: u32, const b: u64 = switch (order) {
+        \\        .little => .{
+    ;
+    const tail =
+        \\, y },
+        \\        .big => .{ @byteSwap(x), @byteSwap(y) },
+        \\    };
+        \\    return read(@as([*]const u8, @ptrCast(&a))[0..4]) + read(@as([*]const u8, @ptrCast(&b))[0..8]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " x" ++ tail, "start", 42);
+    try testing.expectError(error.OutOfRange, s.compile(head ++ " 0x100000000" ++ tail, "start"));
+}
+
 test "switch on a reflected error union payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -27653,16 +27653,20 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| {
         if (local == .cursor and local.cursor.passing.isSlice()) return .{ .slice_address = .{ .base = ref, .writable = true } };
-        if (local == .tuple or local == .anonymous or local == .record) if (ref.toIndex()) |i| {
-            if (s.file.program.tag(i) == .make_ptr_const) return if (local == .record) local.record.constAddress() else TupleStorage.address(local);
+        const i = ref.toIndex() orelse return local;
+        if (s.file.program.tag(i) == .make_ptr_const) switch (local) {
+            .integer => return .{ .pointer = try s.scalarBorrow(ref, depth) orelse return error.TypeMismatch },
+            .tuple, .anonymous => return TupleStorage.address(local),
+            .record => return local.record.constAddress(),
+            else => {},
         };
-        if (PackedPointer.constant(local)) |ptr| if (isAddress(&s.file.program, ref.toIndex().?)) return .{ .packed_ptr = ptr };
-        if ((local == .union_value or local == .union_slot) and isAddress(&s.file.program, ref.toIndex().?)) {
+        if (isAddress(&s.file.program, i)) {
+            if (PackedPointer.constant(local)) |ptr| return .{ .packed_ptr = ptr };
             if (local == .union_value) return (local.union_value.address orelse return error.TypeMismatch).parent(s);
             if (local == .union_slot) return local.union_slot.parent(s);
+            if (local == .sequence and local.sequence.array) return arrayAddress(local.sequence);
+            if (local == .literal_view) return local.literal_view.address();
         }
-        if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
-        if (local == .literal_view and isAddress(&s.file.program, ref.toIndex().?)) return local.literal_view.address();
         return local;
     }
     errdefer s.expressionFailure(s.file, s.baseline, ref);
@@ -34002,8 +34006,12 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
 fn referencedInteger(s: *const Sema, ref: Inst.Ref) ?Operand {
     const i = ref.toIndex() orelse return null;
     const p = &s.file.program;
-    if (p.tag(i) != .ref) return null;
-    const local = s.locals.get(p.data(i).un_tok.operand) orelse return null;
+    const base = switch (p.tag(i)) {
+        .ref => p.data(i).un_tok.operand,
+        .make_ptr_const => ref,
+        else => return null,
+    };
+    const local = s.locals.get(base) orelse return null;
     return if (local == .integer) local.integer else null;
 }
 
@@ -48389,9 +48397,16 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     };
     defer s.endSelection(sw, sel);
     const node = try switch_cases.statement(sel.index, p.tree, ds.value_expr);
-    const selected = try selectedBlock(p, sw, sel) orelse return error.UnsupportedBody;
-    if (p.data(selected).pl_node.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
-    const next = start + try s.destructureBlock(stmt, selected, body[start..], result, depth);
+    const consumed = if (try selectedBlock(p, sw, sel)) |selected| blk: {
+        if (p.data(selected).pl_node.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
+        break :blk try s.destructureBlock(stmt, selected, body[start..], result, depth);
+    } else blk: {
+        const stores = try s.tupleStores(sw, sel.body, ds.variables);
+        const suffix = try Destructure.bindings(&p.zir, p.tree, ds.variables, body[start..], stores.fields, .function);
+        try s.applyDestructure(stmt, stores.fields, null, null, depth, .function);
+        break :blk suffix;
+    };
+    const next = start + consumed;
     if (next <= index) return error.UnsupportedBody;
     return next - index - 1;
 }
@@ -49194,7 +49209,13 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
     if (wrapped and consumed != items.len) return error.UnsupportedBody;
     const end = if (wrapped) 1 else consumed + @as(usize, @intFromBool(operand != null));
     const suffix = try Destructure.bindings(&p.zir, p.tree, nodes, body[end..], fields, scope);
+    try s.applyDestructure(stmt, fields, validation, producer, depth, scope);
+    return end + suffix;
+}
 
+fn applyDestructure(s: *Sema, stmt: Ast.Node.Index, fields: []Destructure.FieldStore, validation: ?Inst.Index, producer: ?usize, depth: u32, scope: Destructure.Scope) !void {
+    const p = &s.file.program;
+    const ds = p.tree.assignDestructure(stmt);
     // All lvalues precede the RHS, even when an earlier store changes a
     // later index. A plain variable already has a stable ZIR reference.
     for (fields) |field| {
@@ -49247,7 +49268,6 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
             } else try s.storeThrough(dest.pointer, field.rhs, depth);
         } else try s.assign(.{ .lhs = field.lhs, .rhs = field.rhs }, null);
     }
-    return end + suffix;
 }
 
 fn validateDestructure(s: *Sema, inst: Inst.Index, depth: u32) !Local {
