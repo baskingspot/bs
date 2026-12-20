@@ -125,6 +125,23 @@ test "comptime reference checks global and captured values independently of lowe
     try testing.expectEqual(4, capture.notes[0].location.line);
 }
 
+test "comptime variables retain the extended float type and round on assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    inline for ([_]type{ f80, f128 }) |T| {
+        \\        comptime var x: T = undefined;
+        \\        x = 0x1.0000000000000001p0;
+        \\        if (@TypeOf(x) != T or (x == 1.0) != (T == f80)) return 1;
+        \\        x = -3.5;
+        \\        if (x != -3.5) return 2;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "undefined consumers blame the call, tag operand or explicit discriminant" {
     var s = Session.init(gpa);
     defer s.deinit();

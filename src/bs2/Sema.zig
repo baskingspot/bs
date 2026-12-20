@@ -1621,7 +1621,7 @@ const Local = union(enum) {
     comptime_integer: struct { value: *Number, runtime_depth: u32 },
     comptime_function: struct { ty: *const FunctionType, value: *?Callback, runtime_depth: u32 },
     comptime_pair: *Wide,
-    comptime_float_cell: struct { value: *f128, runtime_depth: u32 },
+    comptime_float_cell: struct { ty: Inst.Ref, bits: *?u128, runtime_depth: u32 },
     comptime_vector: struct { ty: Program.Vector, lanes: []Number, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
     target_pointer,
@@ -30271,11 +30271,18 @@ fn bindComptimeNumber(s: *Sema, ty: Program.TypeValue, store: Inst.Bin) !bool {
         try s.bindComptimeInteger(store.lhs, try s.comptimeInteger(try s.infer(store.rhs, 0, null)));
         return true;
     }
-    if (!ty.is(.comptime_float_type)) return false;
-    const cell = try s.arena.create(f128);
-    cell.* = try s.constantFloat(try s.infer(store.rhs, 0, null), f128, false);
-    try s.locals.put(s.arena, store.lhs, .{ .comptime_float_cell = .{ .value = cell, .runtime_depth = s.runtime_depth } });
+    if (!ty.is(.comptime_float_type) and !ty.extendedFloat()) return false;
+    const bits = try s.arena.create(?u128);
+    bits.* = try s.comptimeFloatBits(ty.ref, store.rhs);
+    try s.locals.put(s.arena, store.lhs, .{ .comptime_float_cell = .{ .ty = ty.ref, .bits = bits, .runtime_depth = s.runtime_depth } });
     return true;
+}
+
+fn comptimeFloatBits(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !?u128 {
+    if (rhs == .undef) return null;
+    const value = try s.infer(rhs, 0, null);
+    if (ty == .comptime_float_type) return @as(u128, @bitCast(try s.constantFloat(value, f128, false)));
+    return (try s.extendedCast(ty, value, false)).bits();
 }
 
 fn typeInitializer(s: *Sema, rhs: Inst.Ref) !?TypeCell.Value {
@@ -45217,6 +45224,7 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
         return null;
     }
     if (binding != .type_value) return error.TypeMismatch;
+    if (try s.bindComptimeNumber(binding.type_value, .{ .lhs = ptr.toRef(), .rhs = rhs })) return null;
     const ty = try s.localScalar(binding.type_value);
     const ref = try s.initialScalar(ty, rhs);
     if (ref) |r| if (s.values.items[r].kind != .constant) return error.UnsupportedBody;
@@ -45234,7 +45242,12 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
             const n = s.outer.?.knownWide(pair) orelse return error.RuntimeArgument;
             return .{ .wide = try s.wideOperand(.{ .integer = .{ .literal = n } }, pair.ty) };
         }
-        if (local == .comptime_float_cell) return .{ .float_literal = local.comptime_float_cell.value.* };
+        if (local == .comptime_float_cell) {
+            const cell = local.comptime_float_cell;
+            const bits = cell.bits.* orelse return error.Uninitialized;
+            if (cell.ty == .comptime_float_type) return .{ .float_literal = @bitCast(bits) };
+            return .{ .extended_float = .fromBits(cell.ty, bits) };
+        }
         if (local == .comptime_vector) {
             const v = local.comptime_vector;
             return .{ .vector_arg = .{ .ty = v.ty, .lanes = try s.arena.dupe(Number, v.lanes) } };
@@ -51678,7 +51691,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             },
             .comptime_float_cell => |cell| {
                 if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.UnsupportedBody;
-                cell.value.* = try s.constantFloat(try s.infer(store.rhs, 0, null), f128, false);
+                cell.bits.* = try s.comptimeFloatBits(cell.ty, store.rhs);
                 return;
             },
             else => {},
@@ -62918,7 +62931,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     .{ .layout_int = ty } };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
-                    .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },
+                    .comptime_float_cell => |cell| return .{ .type_value = .{ .ref = cell.ty } },
                     .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
                         return .{ .type_value = (try s.aggregateLoadType(local)).? },
                     else => {},
