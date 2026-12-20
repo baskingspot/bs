@@ -7941,6 +7941,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
                     .void_value => .void_value,
                     .literal => |n| .{ .integer = .{ .literal = n } },
                     .runtime => |ty| .typed(ty, try s.parameter(slot, ty.storage())),
+                    .captured_error => |set| .{ .captured_error = .{ .names = try set.fieldCodes(s.arena), .ref = try s.parameter(slot, .byte) } },
                     .indirect => .typed(.{ .integer = usize_type }, try s.parameter(slot, .qword)),
                     .array_ptr => |array| .sequenceParameter(.{
                         .elem = .{ .scalar = array.ty.elem },
@@ -74886,7 +74887,11 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 .local_address = r.local_projection,
             });
         },
-        inline .captured_error, .enum_value, .packed_value => |e| {
+        .captured_error => |e| {
+            if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
+            if (e.names.open or s.evaluation.depth != 0) needs_expansion = true;
+        },
+        inline .enum_value, .packed_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
             needs_expansion = true;
         },
@@ -81934,6 +81939,14 @@ const ArgumentBinding = struct {
             }
             const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.values.len);
             for (value.tuple.values, shape, 0..) |element, *field, n| {
+                // The runtime status is a one-based index into this capture's
+                // ordered names. Specialize on the mapping, not the status.
+                if (element == .captured_error) {
+                    const capture = element.captured_error;
+                    field.* = .{ .captured_error = .{ .members = try s.symbols.dupe([]const u8, capture.names.names.keys()), .owners = &.{} } };
+                    frame.inputs[(try frame.layout.field(.captured_error)).start] = capture.ref;
+                    continue;
+                }
                 const field_ty: ?Program.TypeValue = if (value.tuple.fields) |types|
                     types[n].ty
                 else if (element == .indirect_vector)
@@ -84503,6 +84516,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
                 switch (field) {
                     .void_value, .literal => {},
                     .runtime => |ty| element.* = .typed(ty, inputs[slot]),
+                    .captured_error => element.captured_error.ref = inputs[slot],
                     .indirect => |ty| element.* = try child.loadTupleField(ty, inputs[slot]),
                     .array_ptr, .slice => {
                         element.sequence.ptr = inputs[slot];

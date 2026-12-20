@@ -304,12 +304,12 @@ pub const Decl = struct {
             .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
             .inferred_error_void => |u| try name.writer.print("!{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.func) }),
             .explicit_error_void => |set| {
-                try name.writer.print("!e{d}:", .{set.members.len});
-                for (set.members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
+                try name.writer.writeAll("!e");
+                try writeErrors(&name.writer, set);
             },
             .explicit_error_record => |r| {
-                try name.writer.print("!r{d}:{s}{d}:", .{ r.symbol.len, r.symbol, r.elem.errors.members.len });
-                for (r.elem.errors.members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
+                try name.writer.print("!r{d}:{s}", .{ r.symbol.len, r.symbol });
+                try writeErrors(&name.writer, r.elem.errors);
             },
             .union_arg => |u| {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
@@ -356,6 +356,10 @@ pub const Decl = struct {
                     .void_value => try name.writer.writeByte('z'),
                     .literal => |n| try name.writer.print("l{d}", .{n}),
                     .runtime => |ty| try writeScalar(&name.writer, ty),
+                    .captured_error => |set| {
+                        try name.writer.writeByte('E');
+                        try writeErrors(&name.writer, set);
+                    },
                     .indirect => |ty| try writeType(&name.writer, ty),
                     .slice => |slice| try writeType(&name.writer, .{ .pointer = slice }),
                     .array_ptr => |array| try writeArray(&name.writer, array),
@@ -531,6 +535,11 @@ pub const Decl = struct {
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,
         }
+    }
+
+    fn writeErrors(writer: *Io.Writer, set: Program.ErrorSet) !void {
+        try writer.print("{d}:", .{set.members.len});
+        for (set.members) |member| try writer.print("{d}:{s}", .{ member.len, member });
     }
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {

@@ -5307,6 +5307,23 @@ test "comptime branch returns an immutable suffix including an empty one" {
     , "start", 42);
 }
 
+test "tuple calls share a body per ordered error mapping across runtime statuses" {
+    const source =
+        \\fn score(args: anytype) u8 { return if (args[0] == error.A) 3 else 7; }
+        \\fn first(x: bool) error{A,B}!void { if (x) return error.A; return error.B; }
+        \\fn second(x: bool) error{C,A}!void { if (x) return error.A; return error.C; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    first(true) catch |e| { n += score(.{e}); };
+        \\    first(false) catch |e| { n += score(.{e}); };
+        \\    second(false) catch |e| { n += score(.{e}); };
+        \\    return n;
+        \\}
+    ;
+    // start, first, second and two specializations of score.
+    try checkRevisions(&.{.{ source, 17, 5, 0 }});
+}
+
 test "tuple expansion preserves open error identities across generic calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

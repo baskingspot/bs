@@ -14,7 +14,7 @@ pub const CallLayout = struct {
 
     pub const max_parameters = ir.max_arguments;
     pub const Span = struct { start: u8, len: u8 };
-    pub const Field = enum { void_value, literal, runtime, indirect, slice, array_ptr };
+    pub const Field = enum { void_value, literal, runtime, captured_error, indirect, slice, array_ptr };
     pub const Shape = union(enum) {
         erased,
         callback,
@@ -43,7 +43,7 @@ pub const CallLayout = struct {
     pub fn field(layout: *CallLayout, tag: Field) !Span {
         return layout.append(switch (tag) {
             .void_value, .literal => 0,
-            .runtime, .indirect, .array_ptr => 1,
+            .runtime, .captured_error, .indirect, .array_ptr => 1,
             .slice => 2,
         });
     }
@@ -86,7 +86,7 @@ test "every placement from every reachable prefix matches a flat word list" {
             try testing.expectEqual(if (case.shape == .vector and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.vectors.findFirstSet());
             try testing.expectEqual(if (case.shape == .x87 and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.x87.findFirstSet());
         }
-        for ([_]CallLayout.Field{ .void_value, .literal, .runtime, .indirect, .slice, .array_ptr }, [_][]const u8{ "", "", "v", "p", "pn", "p" }) |tag, words| {
+        for ([_]CallLayout.Field{ .void_value, .literal, .runtime, .captured_error, .indirect, .slice, .array_ptr }, [_][]const u8{ "", "", "v", "e", "p", "pn", "p" }) |tag, words| {
             var layout = base;
             const actual = layout.field(tag);
             try check(&layout, prefix, words, actual);

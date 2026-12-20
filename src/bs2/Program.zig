@@ -4126,6 +4126,12 @@ pub const ErrorSet = struct {
 
     pub const layout: Layout = .{ .size = 2, .alignment = 2 };
 
+    fn copyMembers(set: *ErrorSet, arena: Allocator) !void {
+        const members = try arena.dupe([]const u8, set.members);
+        for (members) |*member| member.* = try arena.dupe(u8, member.*);
+        set.members = members;
+    }
+
     // Closed dense codes fit in Zig's two-byte slot, with zero for null.
     pub fn fieldCodes(set: ErrorSet, arena: Allocator) !*error_flow.Capture {
         if (set.members.len > 255) return error.UnsupportedSignature;
@@ -5674,7 +5680,20 @@ pub const Argument = union(enum) {
             return .{ .ty = v.ty, .lanes = lanes };
         }
     };
-    pub const Field = union(CallLayout.Field) { void_value, literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
+    pub const Field = union(CallLayout.Field) {
+        void_value,
+        literal: Int.Literal,
+        runtime: Scalar,
+        captured_error: ErrorSet,
+        indirect: TypeValue,
+        slice: pointer.Info,
+        array_ptr: ArrayInfo,
+
+        fn same(a: Field, b: Field) bool {
+            if (a == .captured_error) return b == .captured_error and a.captured_error.explicit().sameNames(b.captured_error.explicit());
+            return std.meta.eql(a, b);
+        }
+    };
 
     pub fn packedDeclaration(arg: Argument) bool {
         return arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout == .@"packed";
@@ -5862,11 +5881,7 @@ pub const Argument = union(enum) {
                 arg.captured_enum.member = try arena.dupe(u8, arg.captured_enum.member);
             }
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
-            if (arg.* == .explicit_error_void) {
-                const members = try arena.dupe([]const u8, arg.explicit_error_void.members);
-                for (members) |*member| member.* = try arena.dupe(u8, member.*);
-                arg.explicit_error_void.members = members;
-            }
+            if (arg.* == .explicit_error_void) try arg.explicit_error_void.copyMembers(arena);
             if (arg.* == .union_arg) {
                 arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
                 if (arg.union_arg.payload == .string) {
@@ -5897,7 +5912,13 @@ pub const Argument = union(enum) {
                 }
                 arg.options.fields = fields;
             }
-            if (arg.* == .tuple) arg.tuple = try arena.dupe(Field, arg.tuple);
+            if (arg.* == .tuple) {
+                const fields = try arena.dupe(Field, arg.tuple);
+                for (fields) |*field| if (field.* == .captured_error) {
+                    try field.captured_error.copyMembers(arena);
+                };
+                arg.tuple = fields;
+            }
         }
         return copy;
     }
@@ -8395,7 +8416,7 @@ pub const Signature = struct {
             if (param.ty == .type_of) {
                 const peer = sig.instance[param.ty.type_of];
                 if (peer != .tuple or peer.tuple.len != arg.tuple.len) return error.TypeMismatch;
-                for (peer.tuple, arg.tuple) |a, b| if (!std.meta.eql(a, b)) return error.TypeMismatch;
+                for (peer.tuple, arg.tuple) |a, b| if (!a.same(b)) return error.TypeMismatch;
             } else if (param.ty != .any_type) return error.UnsupportedSignature;
             return;
         }
@@ -9743,7 +9764,7 @@ pub const Signature = struct {
                 } else if (a.instance[index] == .tuple) {
                     const fields = a.instance[index].tuple;
                     if (b.instance[index] != .tuple or fields.len != b.instance[index].tuple.len) return false;
-                    for (fields, b.instance[index].tuple) |x, y| if (!std.meta.eql(x, y)) return false;
+                    for (fields, b.instance[index].tuple) |x, y| if (!x.same(y)) return false;
                 } else if (!a.instance[index].sameCapture(b.instance[index])) return false;
                 continue;
             }
