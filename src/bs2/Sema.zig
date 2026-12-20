@@ -39673,6 +39673,19 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
 }
 
 fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
+    if (input.arrayValue() and input.sequence.elem == .scalar and elem == .scalar) {
+        const src = input.sequence;
+        // A byte copy preserves logical bits only when neither array has lane padding.
+        for ([_]Program.Scalar{ src.elem.scalar, elem.scalar }) |scalar| {
+            if (try CastBits.laneBits(scalar) != scalar.layout().size * 8) return error.UnsupportedExpression;
+        }
+        const count = try Program.Array.storageCount(try src.fixedLen(s), src.sentinel);
+        const bytes = (try src.elem.layout().array(count)).size;
+        if (bytes != (try elem.layout().array(len)).size) return error.InvalidBitCast;
+        const dst = try s.arrayStorage(elem, len, null);
+        try s.copyToFreshArray(dst.ptr, src.ptr, bytes);
+        return .{ .sequence = dst };
+    }
     if (elem == .vector or elem == .vector_row) {
         const v = if (elem == .vector) elem.vector else elem.vector_row.vector;
         const lane, const slots = try vectorArraySlots(v);

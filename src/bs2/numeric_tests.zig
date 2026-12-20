@@ -1172,6 +1172,25 @@ test "padded integer bit casts load only the bytes in the array" {
     , "start", 42);
 }
 
+test "array bit casts regroup native bytes into independent storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(bytes: [12]u8) u8 {
+        \\    const words: [3]u32 = @bitCast(bytes);
+        \\    if (words[0] != 0x12345678 or words[1] != 0xabcdef00) return 1;
+        \\    return @truncate(words[2]);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [3]u32{ 0x12345678, 0xabcdef00, 42 };
+        \\    const bytes: [12]u8 = @bitCast(a);
+        \\    a[0] = 0;
+        \\    if (bytes[0] != 0x78 or bytes[7] != 0xab) return 2;
+        \\    return read(bytes);
+        \\}
+    , "start", 42);
+}
+
 test "scalar bit casts initialize independent byte arrays once in native order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

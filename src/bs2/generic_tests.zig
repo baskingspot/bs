@@ -94,6 +94,23 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "comptime callback matches a named record by value and identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\fn apply(comptime f: fn (Item, u8) u8) u8 { return f(Item{ .n = 37 }, 5); }
+        \\fn add(item:
+    ;
+    const tail =
+        \\, x: u8) u8 { return item.n + x; }
+        \\export fn start() u8 { return apply(add); }
+    ;
+    try tests.checkSource(&s, head ++ "Item" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "dependent slice output through a generic pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -7604,6 +7604,7 @@ pub const Signature = struct {
                 continue;
             }
             const record: ?*const Record = switch (ty) {
+                .ref => |ref| try p.resultRecord(ref, resolver, null),
                 .parameter => |n| if (sig.instance[n] == .record_type) sig.instance[n].record_type.record else null,
                 .type_of => |n| if (sig.instance[n] == .inferred_record and sig.instance[n].inferred_record.passing == .value) sig.instance[n].inferred_record.ty.record else null,
                 else => null,
