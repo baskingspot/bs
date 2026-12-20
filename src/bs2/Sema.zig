@@ -20956,6 +20956,16 @@ pub const NamedParams = struct {
         return parent.memberRecord(arena, &params.file.program, name, params);
     }
 
+    fn takesNestedUnion(p: *const Program, factory: *const Program.Factory, inst: Inst.Index) !bool {
+        const call = names.setCall(&p.zir, inst) catch return false;
+        const arg = call.argument;
+        if (arg.len != 2 or p.tag(arg[0]) != .decl_val or try Program.generic.operand(p.zir, inst, arg[1]) != arg[0].toRef()) return false;
+        const name = try p.declName(arg[0].toRef());
+        const id = try names.findMember(&p.zir, factory.scope, p.zir.typeDecls(factory.owner), name) orelse return false;
+        const child = namespace.container(&p.zir, p.zir.getDeclaration(id)) orelse return false;
+        return p.data(child).extended.opcode == .union_decl;
+    }
+
     pub fn factoryRecord(params: *NamedParams, arena: Allocator, owner: Inst.Index, field: aggregate.Field) anyerror!*const Program.Record {
         const p = &params.file.program;
         const body = field.type_body;
@@ -20973,10 +20983,10 @@ pub const NamedParams = struct {
             }
             return error.UnsupportedSignature;
         };
-        // In a field like lib.Box(T), T belongs to the enclosing specialization.
-        // Evaluate the call there before laying out the returned record.
+        // A forwarded nested union needs the outer specialization when its
+        // elements are accessed. Lay out its descriptor before binding that scope.
         if (params.enclosing) |scope| if (scope.factory) |factory| {
-            if (factory.owner == owner and factory.origin == .file) {
+            if (factory.owner == owner and factory.origin == .file and !try takesNestedUnion(p, factory, field.ty.toIndex().?)) {
                 const decl = p.decls.values()[factory.origin.file];
                 return params.generatedRecord(decl, field.ty.toIndex().?, null, null);
             }
@@ -72439,7 +72449,10 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
     defer _ = active.pop();
     const file = scope.factory_file.?;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope.* };
-    return scope.factory.?.resolveLayout(s.symbols, &file.program, &params);
+    const factory = scope.factory.?;
+    const record = try factory.resolveLayout(s.symbols, &file.program, &params);
+    if (factory.origin == .file) try PointerLayout.bindUnionFields(s, file, factory);
+    return record;
 }
 
 fn nestedSymbol(s: *Sema, ns: Files.Namespace) !?[]const u8 {

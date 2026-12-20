@@ -3911,6 +3911,7 @@ test "a list method receives a union specialized by its caller's factory" {
         \\const lib = @import("lib.zig");
         \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
     ;
+    const push = run ++ "return self.list.push(wrap(x)); } }; }";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("machine.zig");
@@ -3918,13 +3919,23 @@ test "a list method receives a union specialized by its caller's factory" {
         \\fn run(state: *State) u64 { return state.machine.run(4294967338); }
         \\export fn start() u64 { var state: State = undefined; return run(&state); }
         },
-        .{ .path = "machine.zig", .bytes = run ++ "return self.list.push(wrap(x)); } }; }" },
+        .{ .path = "machine.zig", .bytes = push },
         .{ .path = "api.zig", .bytes = api },
         .{ .path = "lib.zig", .bytes = list ++ "switch (item) { .data => |x| return x + @sizeOf(T), else => {} }" ++ append },
         .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
         .{ .path = "std:lang.zig", .bytes = "pub const Endian = enum { big, little };" },
     };
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    const original = files[0].bytes;
+    files[0].bytes = push ++
+        \\export fn start() u64 {
+        \\    const options = Options{ .wide = true };
+        \\    var state = Machine(options){ .list = undefined };
+        \\    return state.run(4294967338);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    files[0].bytes = original;
     files[1].bytes = run ++
         \\            _ = self.list.push(wrap(x));
         \\            return self.list.push(self.list.items[self.list.items.len - 1]);
