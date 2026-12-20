@@ -5920,6 +5920,31 @@ test "error switch statements skip labels only for an empty inferred set" {
     try tests.checkSource(&s, caller ++ "fn read() error{Missing,Other}!u8 { return error.Missing; }", "start", 17);
 }
 
+test "record assignment skips the store when a catch switch breaks to the label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Box = struct { item: Item };
+        \\fn read(n: u8) error{Missing, Bad}!Item {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    var box = Box{ .item = .{ .n = 7 } };
+        \\    search: {
+        \\        box.item = read(n) catch |err| switch (err) {
+        \\            error.Missing, error.Bad => break :search,
+        \\        };
+        \\        return box.item.n + 10;
+        \\    }
+        \\    return box.item.n;
+        \\}
+        \\export fn start() u8 { return check(0) + check(1) + check(3); }
+    , "start", 27);
+}
+
 test "error switch binds a slice or leaves the label or function" {
     var s = Session.init(gpa);
     defer s.deinit();

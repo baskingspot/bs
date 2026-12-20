@@ -9503,6 +9503,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     errdefer if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
                     errdefer s.scalarDiagnostic(p.tree.nodeData(stmt).node_and_node[1]);
                     const operands = p.storeOperands(inst);
+                    // Bind the success value before the store so a labeled
+                    // error exit skips both the write and the remaining tail.
+                    if (label) |scope| if (p.tree.nodeTag(stmt) == .assign) {
+                        if (operands.rhs.toIndex()) |rhs| if (p.tag(rhs) == .switch_block_err_union and !s.locals.contains(operands.rhs)) {
+                            const tail: LabelTail = .{ .scope = scope, .statements = statements[count + 1 ..], .body = body[index + 1 ..] };
+                            const node = ungroup(p.tree, p.tree.nodeData(stmt).node_and_node[1]);
+                            if (try s.capturedCatch(node, operands.rhs, result, depth, .{ .binding = tail })) return true;
+                        };
+                    };
                     if (s.assignStatement(stmt, operands, result, depth) catch |err| return s.assignmentFailure(stmt, operands.lhs, err)) return true;
                     count += 1;
                 } else store = p.storeOperands(inst);
@@ -60436,7 +60445,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                     if (fallback) {
                         const remaining = live.pop() orelse {
                             if (labeled_binding) {
-                                if (try p.result(success.body) != ref) return error.UnsupportedBody;
+                                if (s.armOperand(try p.result(success.body)) != ref) return error.UnsupportedBody;
                                 try s.bindPayload(ref, call);
                             }
                             return false;
