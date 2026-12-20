@@ -2844,6 +2844,45 @@ test "a forwarded factory method recognizes the caller's enum declaration" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "factory fields and locals agree on the nested record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Owner = struct {
+        \\    const Item = struct { value: usize };
+        \\    const Other = struct { value: usize };
+        \\    list: lib.List(Item),
+        \\};
+        \\fn make() Owner {
+        \\    const list: lib.List(Owner.
+    ;
+    const tail =
+        \\) = .empty;
+        \\    return .{ .list = list };
+        \\}
+        \\export fn start() usize {
+        \\    const owner = make();
+        \\    return owner.list.capacity;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Item" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        capacity: usize,
+        \\        pub const empty: @This() = .{ .items = &.{}, .capacity = 42 };
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "generic factory methods accept a captured sibling struct beside an inferred argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

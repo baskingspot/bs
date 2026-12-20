@@ -2490,21 +2490,28 @@ pub const Record = struct {
         if (a.reified) |r| return r.sameType(b.reified orelse return false);
         if (a.kind == .tuple) return a.same(b);
         if (a.inst != b.inst) return false;
-        // A value view can leave defaults opaque that a global view resolves.
-        // The file and ZIR declaration identify both in this snapshot.
-        if (a.fileOwned() and b.fileOwned()) return std.mem.eql(u8, a.file, b.file) and std.meta.eql(a.layout, b.layout);
+        // Views of one declaration can leave defaults or slice elements
+        // opaque. Compare the specialization, not those projection details.
+        if (!std.mem.eql(u8, a.file, b.file) or !std.meta.eql(a.layout, b.layout)) return false;
+        if (a.fileOwned() and b.fileOwned()) return true;
         var x: *const Factory = a.factory orelse return false;
         var y: *const Factory = b.factory orelse return false;
+        var mixed_views = false;
         // A nested factory can take its own arguments as well as capturing
         // the enclosing specialization. Equal layouts do not imply equal types.
         while (true) {
-            if (!x.sameNominal(y) or x.args.len != y.args.len) return false;
-            for (x.args, y.args) |left, right| if (!left.sameCapture(right)) return false;
+            if (x.owner != y.owner or !x.sameNominal(y) or x.args.len != y.args.len) return false;
+            for (x.args, y.args) |left, right| {
+                if (left.sameCapture(right)) continue;
+                if (!left.declaresRecord(right) and !right.declaresRecord(left)) return false;
+                mixed_views = true;
+            }
             x = x.parent orelse break;
             y = y.parent orelse return false;
         }
-        if (y.parent != null or !a.same(b)) return false;
+        if (y.parent != null or (!mixed_views and !a.same(b))) return false;
         if (x.origin == .local) {
+            if (mixed_views) return false;
             if (y.origin != .local or !std.mem.eql(u8, x.origin.local.prefix, y.origin.local.prefix)) return false;
             // The prefix identifies the enclosing specialization. Its runtime
             // parameters do not participate in the captured record type.
@@ -5444,6 +5451,15 @@ pub const Argument = union(enum) {
             .record_type, .type_address => a.sameRecordType(b),
             else => std.meta.eql(a, b),
         };
+    }
+
+    // Field layout can capture a declaration before its record exists.
+    // The ZIR index is meaningful only within this snapshot, never in replay.
+    fn declaresRecord(a: Argument, b: Argument) bool {
+        if (a != .inline_struct or a.inline_struct != .declared or b != .record_type) return false;
+        const decl = a.inline_struct.declared;
+        const record = b.record_type.record;
+        return record.factory == null and record.reified == null and record.inst == decl.inst and std.mem.eql(u8, record.file, decl.file.path);
     }
 
     fn sameRecordType(a: Argument, b: Argument) bool {
