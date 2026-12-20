@@ -4291,6 +4291,23 @@ test "aligned many pointer to slices advances by descriptor size" {
     , "start", 49);
 }
 
+test "a tagged array field supplies an indexed slice argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { one: []const u8, many: [2][]const u8 };
+        \\const Row = struct { data: Data, index: usize };
+        \\fn read(bytes: []const u8) usize { return bytes[0] + bytes.len; }
+        \\fn pick(row: *Row) usize { return read(row.data.many[row.index]); }
+        \\export fn start() usize {
+        \\    var row = Row{ .data = .{ .many = .{ "!", "abcd" } }, .index = 0 };
+        \\    const a = pick(&row);
+        \\    row.index = 1;
+        \\    return 2 * a + pick(&row);
+        \\}
+    , "start", 169);
+}
+
 test "nested slice arrays load each descriptor at runtime and comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

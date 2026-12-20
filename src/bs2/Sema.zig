@@ -43922,6 +43922,19 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
         },
         .array => |a| {
             const dst = try s.fieldPtr(ptr, base);
+            if (a.elem == .slice) {
+                const rhs = item.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(rhs) != .array_init) return error.UnsupportedBody;
+                const literal = try aggregate.arrayInit(&p.zir, rhs);
+                if (!isUnionFieldType(p, item, literal.ty)) return error.UnsupportedBody;
+                if (literal.operands.len != a.len) return error.ArrayLengthMismatch;
+                var local = false;
+                for (literal.operands, 0..) |operand, j| {
+                    const pos: u32 = @intCast(j * a.elem.layout().size);
+                    if (try s.storeDescriptor(.{ .ptr = dst, .child = a.elem.slice, .ownership = .owned }, pos, operand, depth + 1)) local = true;
+                }
+                return local;
+            }
             try s.initArrayField(dst, a.elem, a.len, a.sentinel, item.operand, depth + 1);
         },
         .void_value => try s.checkVoidPayload(item.operand, depth),
@@ -52283,7 +52296,12 @@ const PointerLayout = struct {
                     borrows = true;
                     only_byte_views = false;
                     only_const_views = false;
-                    if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                    if (variants) |items| {
+                        const item = &items[seen.count() - 1];
+                        if (ptr.passing.allowZero() or ptr.passing == .slice_string) {
+                            item.layout_only = storage_layout;
+                        } else try item.resolve(arena, .{ .array = .{ .elem = try Program.Element.sliceType(ptr), .len = @intCast(len) } });
+                    }
                     break :blk storage_layout;
                 }
                 if (array.elem_type != .u8_type) return error.UnsupportedSignature;
