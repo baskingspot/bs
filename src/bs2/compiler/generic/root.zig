@@ -455,6 +455,21 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
         if (body.len >= 3 and !info.inferred_error_set) {
             const ref = try operand(zir, func, body[body.len - 1]);
             if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, true)) |array| break :result .{ .array = array };
+            const last = body[body.len - 2];
+            // Sema evaluates the call, so its receiver must account for every
+            // preceding instruction other than the call's debug location.
+            if (body.len >= 4 and tags[@backingInt(last)] == .field_call) {
+                const data = zir.instructions.items(.data);
+                if (ref != last.toRef() or tags[@backingInt(body[body.len - 3])] != .dbg_stmt or tags[@backingInt(body[0])] != .decl_ref) return error.UnsupportedSignature;
+                var receiver = body[0].toRef();
+                for (body[1 .. body.len - 3]) |step| {
+                    if (tags[@backingInt(step)] != .field_ptr or zir.extraData(Inst.Field, data[@backingInt(step)].pl_node.payload_index).data.lhs != receiver) return error.UnsupportedSignature;
+                    receiver = step.toRef();
+                }
+                const call = zir.extraData(Inst.FieldCall, data[@backingInt(last)].pl_node.payload_index);
+                if (call.data.obj_ptr != receiver) return error.UnsupportedSignature;
+                break :result .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params } };
+            }
         }
         break :result try typeBody(zir, func, body, params);
     };
@@ -1174,6 +1189,20 @@ test "a comptime slice retains its anonymous union declaration" {
     const child = zir.instructions.get(@backingInt(param.ty.slice.elem.toIndex().?));
     try testing.expectEqual(.union_decl, child.data.extended.opcode);
     try testing.expectEqual(.u8_type, sig.result.slice.elem);
+}
+
+test "a qualified result call preserves its arguments and rejects a computed receiver" {
+    var buf: [1]Parameter = undefined;
+    var zir = try lower("fn f(comptime T: type) ns.inner.Make(u8, T) { unreachable; } const ns = struct {}; ");
+    defer zir.deinit(testing.allocator);
+    const call = (try decode(zir, function(zir), &buf)).result.type_call;
+    try testing.expectEqualStrings("Make", call.name);
+    try testing.expectEqual(.field_call, zir.instructions.items(.tag)[@backingInt(call.inst)]);
+    try testing.expectEqual(.u8_type, (try call.typeArgument(zir, 0)).ref);
+    try testing.expectEqual(0, (try call.typeArgument(zir, 1)).parameter);
+    var computed = try lower("fn f(comptime T: type) get().Make(u8, T) { unreachable; } fn get() type { unreachable; }");
+    defer computed.deinit(testing.allocator);
+    try testing.expectError(error.UnsupportedSignature, decode(computed, function(computed), &buf));
 }
 
 test "a forwarding helper retains the original argument slots and rejects extra work" {

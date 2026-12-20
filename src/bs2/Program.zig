@@ -5273,7 +5273,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                 signature.result = .{ .ref = ref };
             }
         };
-        if (signature.result == .type_call and signature.wrapper != .optional) {
+        if (signature.result == .type_call and signature.wrapper != .optional and p.tag(signature.result.type_call.inst) == .call) {
             // A local method's siblings are visible to Sema, not to file lookup.
             if (context == null) {
                 const file_decl = p.decls.get(p.zir.nullTerminatedString(decl.name)) orelse return signature;

@@ -1993,6 +1993,58 @@ test "deferred record replacement can forward caller bytes but not the receiver'
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&w.scratch" ++ tail, "start"));
 }
 
+test "deferred record replacement observes the writer on both exits of a mapped error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const ns = struct { const inner = struct { fn Result(comptime T: type, comptime _: bool) type { return T; } }; };
+        \\fn Result(comptime _: type, comptime _: bool) type { return u8; }
+        \\var log: u32 = 0;
+        \\fn mark(n: u32) void { log = log * 10 + n; }
+        \\fn limit(n: usize, comptime flag: bool) ns.inner.Result(usize, flag) { mark(3); return n; }
+        \\const List = struct { items: []u8, capacity: usize };
+        \\const Writer = struct {
+        \\    buffer: []u8, end: usize,
+        \\    fn print(w: *Writer, fail: bool) error{WriteFailed}!void {
+        \\        mark(1);
+        \\        w.end = 1;
+        \\        if (fail) return error.WriteFailed;
+        \\        w.end = 2;
+        \\    }
+        \\};
+        \\const Owner = struct {
+        \\    writer: Writer,
+        \\    fn take(a: *Owner) List {
+        \\        const w = &a.writer;
+        \\        const result: List = .{ .items = w.buffer[0..limit(w.end, true)], .capacity = w.buffer.len };
+        \\        w.buffer = &.{};
+        \\        w.end = 0;
+        \\        return result;
+        \\    }
+        \\};
+        \\fn write(out: *List, fail: bool) error{OutOfMemory}!void {
+        \\    var aw: Owner = .{ .writer = .{ .buffer = out.items, .end = 0 } };
+        \\    defer mark(@intCast(out.items.len + 4));
+        \\    defer out.* = aw.take();
+        \\    defer mark(2);
+        \\    return aw.writer.print(fail) catch |err| switch (err) {
+        \\        error.WriteFailed => return error.OutOfMemory,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 9, 8 };
+        \\    var out: List = .{ .items = &bytes, .capacity = 2 };
+        \\    write(&out, false) catch return 1;
+        \\    if (log != 1236) return 2;
+        \\    write(&out, true) catch {
+        \\        if (log != 12361235) return 3;
+        \\        return out.items[0];
+        \\    };
+        \\    return 4;
+        \\}
+    , "start", 9);
+}
+
 test "a call borrows the indexed record from a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
