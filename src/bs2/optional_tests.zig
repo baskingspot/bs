@@ -9,6 +9,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory entry forwards its optional sibling pointer to the parent method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime Key: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Item = struct { key: Key };
+        \\        const Entry = struct {
+        \\            table: *Self,
+        \\            item: ?*Item,
+        \\            fn replace(self: *Entry, next: ?*Item) void {
+        \\                if (self.item) |old| {
+        \\                    if (next) |new| self.table.copy(old, new);
+        \\                }
+        \\            }
+        \\        };
+        \\        fn copy(_: *Self, old: *Item, new: *Item) void { new.key = old.key; }
+        \\        fn entry(self: *Self, item: ?*Item) Entry { return .{ .table = self, .item = item }; }
+        \\    };
+        \\}
+        \\const T = Table(u8);
+        \\const ItemType = T.Item;
+        \\export fn start() u8 {
+        \\    var table = T{};
+        \\    var items: [2]ItemType = undefined;
+        \\    items[0].key = 42;
+        \\    items[1].key = 9;
+        \\    var empty = table.entry(null);
+        \\    empty.replace(&items[1]);
+        \\    if (items[1].key != 9) return 1;
+        \\    var entry = table.entry(&items[0]);
+        \\    entry.replace(&items[1]);
+        \\    return items[1].key;
+        \\}
+    , "start", 42);
+}
+
 test "optional pointer diagnostics distinguish typed payloads, null addresses and cast operands" {
     var s = Session.init(gpa);
     defer s.deinit();

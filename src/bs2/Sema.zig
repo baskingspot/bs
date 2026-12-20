@@ -43150,6 +43150,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             }
         }
         const p = &s.file.program;
+        if (field.optional) if (try s.factoryRecordLink(record, field)) |ty| {
+            const value = try s.optionalSingleValue(ty, operand, depth);
+            local = value.local_storage;
+            break :blk value.ptr;
+        };
         if (field.optional and field.local_child != null) {
             const owner: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
             const ty = try s.optionalRecordPointerType(owner, field);
@@ -43179,11 +43184,6 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         }
         // Only the return slot transfers the borrow to the caller. A store
         // through an unrelated destination could outlive the input owner.
-        if (field.optional and record.factory != null and field.target == null) {
-            const value = try s.optionalSingleValue(.recordPointer(record, field.writable), operand, depth);
-            local = value.local_storage;
-            break :blk value.ptr;
-        }
         const tag = p.tag(operand.toIndex() orelse return error.TypeMismatch);
         const bound = if (field.optional) s.locals.get(operand) else null;
         const optional = bound != null and bound.? == .optional_single;
@@ -53828,6 +53828,21 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         .writer = if (writable) owner else .none,
         .local_storage = local,
     } };
+}
+
+// A declaration alone cannot identify a sibling of a specialized record.
+// Resolve it on access, so recursive pointers don't demand the pointee layout.
+fn factoryRecordLink(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer")) !?Program.Result.OptionalSingle {
+    const factory = record.factory orelse return null;
+    if (field.target != null) return null;
+    const inst = field.local_child orelse return .recordPointer(record, field.writable);
+    const parent = factory.parent orelse return null;
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
+    const name = namespace.declaringName(&p.zir, p.zir.typeDecls(parent.owner), inst) orelse return null;
+    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+    const child = try parent.childRecord(s.symbols, p, inst, p.zir.nullTerminatedString(name), &params);
+    return .{ .child = .{ .record = child }, .passing = .forSingle(field.writable, false), .alignment = field.alignment, .nested = false };
 }
 
 fn optionalRecordPointerType(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer")) !Program.Result.OptionalSingle {
@@ -84566,8 +84581,8 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 };
                 return if (field.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
             }
-            if (field.optional and record.ty.factory != null and field.target == null and field.local_child == null) return s.loadOptionalSingle(.{
-                .ty = .recordPointer(record.ty, field.writable),
+            if (field.optional) if (try s.factoryRecordLink(record.ty, field)) |ty| return s.loadOptionalSingle(.{
+                .ty = ty,
                 .ptr = try s.fieldPtr(record.ptr, f.offset),
                 .local_storage = record.borrows_local,
             });
