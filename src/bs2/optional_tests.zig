@@ -1457,6 +1457,39 @@ test "optional record peers retain their payload through a generic call" {
     , "start", 20);
 }
 
+test "null peers lift a record on either side without erasing its declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { id: u8 };
+        \\fn read(comptime T: type, x: T, y: T) u8 {
+        \\    if (x) |row| return row.id + 1;
+        \\    return if (y) |row| row.id else 7;
+        \\}
+        \\inline fn pair(x: anytype, y: anytype) u8 {
+        \\    return read(@TypeOf(x, y), x, y);
+        \\}
+        \\export fn start() u8 {
+        \\    const row = Row{ .id =
+    ;
+    const tail =
+        \\    };
+        \\    const opt: ?Row = row;
+        \\    return pair(null, opt) + pair(opt, null) + pair(row, null) + pair(null, row) + pair(null, @as(?Row, null));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 9" ++ tail, "start", 45);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Row = struct { id: u8 };
+        \\const Other = struct { id: u8 };
+        \\export fn start() u8 {
+        \\    const T = @TypeOf(null, @as(?Row, null), Other{ .id = 9 });
+        \\    return @sizeOf(T);
+        \\}
+    , "start"));
+    try tests.checkSource(&s, head ++ " 14" ++ tail, "start", 65);
+}
+
 test "testing an optional anonymous record for null does not read its slice" {
     var s = Session.init(gpa);
     defer s.deinit();
