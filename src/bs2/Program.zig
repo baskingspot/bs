@@ -13306,7 +13306,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
     for (body[0 .. body.len - 1]) |inst| {
         if (inst == selected) continue;
         switch (p.tag(inst)) {
-            .int, .str, .has_decl, .bool_br_and, .bool_br_or => {},
+            .int, .str, .has_decl, .bool_not, .bool_br_and, .bool_br_or => {},
             .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
             .size_of => if (p.tag(selected) != .switch_block or p.zir.getSwitchBlock(selected).main_operand != inst.toRef()) return error.UnsupportedExpression,
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,

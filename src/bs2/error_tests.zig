@@ -7413,6 +7413,39 @@ test "file container method resolves a sibling merged error set" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body, "start"));
 }
 
+test "merged error result selects a nested field type with a negated condition" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const disabled = false;
+        \\const fallback = false;
+        \\const Inner = struct { value: u8 };
+        \\const Other = struct { field: u16 };
+        \\const ParseError = error{Bad};
+        \\const ReadError = error{Busy};
+        \\const Reader = struct {
+        \\    const Selected = switch (@import("builtin").os.tag) {
+        \\        .linux => if (!disabled or fallback) Inner else Other,
+        \\        else => Other,
+        \\    };
+        \\    inner: Selected,
+        \\    const Error = ParseError || ReadError;
+        \\    fn read(ok: bool) Error!Reader {
+        \\        if (!ok) return error.Busy;
+        \\        return .{ .inner = .{ .value = 40 } };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const r = Reader.read(true) catch return 0;
+        \\    _ = Reader.read(false) catch |e| switch (e) {
+        \\        error.Bad => return 1,
+        \\        error.Busy => return r.inner.value + 2,
+        \\    };
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "void success and exhaustive failure arms of a merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();
