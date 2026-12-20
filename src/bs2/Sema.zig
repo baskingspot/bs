@@ -27451,6 +27451,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
+            if (base == .tuple_storage) return base.tuple_storage.snapshot(s);
             if (base == .enum_slot) return base.enum_slot.load(s);
             if (base == .pointer) {
                 // An ordinary indirect load can be runtime-known even at
@@ -49579,7 +49580,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         rows.values[elem.index] = value;
         return;
     };
-    if (p.tag(inst) == .validate_ptr_array_init) if (s.locals.get(dest)) |local| if (local == .tuple_storage or local == .optional_tuple_slot) {
+    if (p.tag(inst) == .validate_ptr_array_init) if (s.locals.get(s.pointerBase(dest))) |local| if (local == .tuple_storage or local == .optional_tuple_slot) {
         const t = if (local == .tuple_storage) local.tuple_storage else local.optional_tuple_slot.payload;
         const ptrs = aggregate.Stores.components(&p.zir, inst);
         if (ptrs.len != t.fields.len) return error.ArrayLengthMismatch;
@@ -54794,7 +54795,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load or error_flow.isCall(s.file.program.tag(rhs)))
             return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
     };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .tuple_storage) {
+    const base_ref = s.pointerBase(store.lhs);
+    if (s.locals.get(base_ref)) |dest| if (dest == .tuple_storage) {
         const t = dest.tuple_storage;
         const input = try s.infer(store.rhs, 0, null);
         const source = s.coerceTuple(t.fields, input) catch |err| {
@@ -54808,7 +54810,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         for (source.tuple.values, 0..) |value, index| try t.write(s, index, value);
         return;
     };
-    const base_ref = s.pointerBase(store.lhs);
     if (s.locals.get(base_ref)) |dest| switch (dest) {
         .union_value => |v| return s.replaceUnion(base_ref, v, try s.unionRhs(v.ty, store.rhs)),
         .union_slot => |slot| {
@@ -76340,7 +76341,7 @@ const ArgumentBinding = struct {
             value.enum_slot.local_storage = false;
             return named.inlineLocal(index, value);
         }
-        if (value == .extended_slot) {
+        if (value == .extended_slot or value == .tuple_storage) {
             frame.local.data = true;
             return named.inlineLocal(index, value);
         }
@@ -77153,7 +77154,21 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
-                const record = InlineArray.recordType(instance[ptr.child.parameter]);
+                const child = instance[ptr.child.parameter];
+                if (child == .inline_struct and child.inline_struct == .tuple) {
+                    if (param.optional or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
+                    const fields = child.inline_struct.tuple.fields orelse return error.UnsupportedSignature;
+                    const value = s.addressLocal(arg) orelse return error.TypeMismatch;
+                    if (value != .tuple_storage or !TupleField.same(value.tuple_storage.fields, fields)) return error.TypeMismatch;
+                    var slots = value.tuple_storage;
+                    if (ptr.writable and slots.read_only) return error.TypeMismatch;
+                    slots.read_only = !ptr.writable;
+                    frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, .{ .tuple_storage = slots });
+                    inline_only = true;
+                    continue;
+                }
+                const record = InlineArray.recordType(child);
                 if (record == null and !sig.comptimeInt(.{ .parameter = ptr.child.parameter })) break :pointer_param;
                 if (param.optional or ptr.aligned != null or ptr.many_sentinel != null or op.value != null) return error.UnsupportedSignature;
                 const elem = s.elementTarget(arg) orelse return error.TypeMismatch;

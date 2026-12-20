@@ -13561,6 +13561,32 @@ test "aligned casts use the captured tuple layout of each expansion" {
     try tests.checkSource(&s, head ++ "4, 1, 2); }", "start", error.ReachedUnreachable);
 }
 
+test "generic tuple pointers forward writes and preserve const sources" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn copy(out: anytype, src: anytype) void { out.* = src.*; }
+        \\fn fill(T: type, out: *T, src: *const T) void {
+        \\    out.* = .{ 1, 2 };
+        \\    if (out[0] != 1 or out[1] != 2) return;
+        \\    copy(out, src);
+        \\    out[1] += 2;
+        \\}
+        \\export fn start() u32 {
+        \\    const Pair = struct { u8, u32 };
+        \\    const src: Pair = .{ 7, 33 };
+        \\    var pair: Pair = undefined;
+    ;
+    const tail =
+        \\    if (src[1] != 33) return 1;
+        \\    return pair[0] + pair[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fill(Pair, &pair, &src);" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fill(Pair, &src, &pair);" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fill(struct { u32, u8 }, &pair, &src);" ++ tail, "start"));
+}
+
 test "captured tuple assignment writes only declared fields and checks the operand" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
