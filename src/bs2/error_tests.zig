@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured catch can continue before initializing a mutable loop local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn get(i: u8) error{Bad}!R { if (i == 1) return error.Bad; return .{ .x = 11 }; }
+        \\export fn start() u8 {
+        \\    var i: u8 = 0;
+        \\    var sum: u8 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        var t = get(i) catch |err| {
+        \\            if (err != error.Bad) return 1;
+        \\            continue;
+        \\        };
+        \\        t.x += i;
+        \\        sum += t.x;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 38);
+}
+
 test "a captured catch return leaves the destination untouched on error" {
     var s = Session.init(gpa);
     defer s.deinit();

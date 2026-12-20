@@ -60397,9 +60397,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 } else try s.checkPrototype(ref);
             },
             .store_to_inferred_ptr => {
+                const initializer = p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?;
                 count += 1;
                 const ref = parts[0][pos + 1].toRef();
-                const variable = try s.inferVariable(ref, p.storeOperands(inst).rhs) orelse continue;
+                const rhs = p.storeOperands(inst).rhs;
+                if (isCapture(p.tree, initializer)) {
+                    if (try s.capturedCatch(initializer, rhs, result, 0, .{ .binding = null })) return error.UnsupportedBody;
+                }
+                const variable = try s.inferVariable(ref, rhs) orelse continue;
                 if (p.addresses.contains(ref))
                     try s.borrowVariable(ref, variable)
                 else
