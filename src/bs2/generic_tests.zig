@@ -1524,6 +1524,32 @@ test "factory enum constants and expanded runtime specializations own their quot
     , "start", 2);
 }
 
+test "an imported factory alias exposes the specialized result namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\pub const Rows = @import("rows.zig").Table(struct { a: u8, b: u32 });
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+    ;
+    const suffix = "const View = struct { len: usize, const Row = T; }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Rows = @import("rows.zig").Rows;
+        \\fn view() Rows.View {
+        \\    var v: Rows.View = .{ .len = 3 };
+        \\    v.len += 4;
+        \\    return v;
+        \\}
+        \\export fn start() usize { return view().len; }
+        },
+        .{ .path = "rows.zig", .bytes = prefix ++ "pub " ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = prefix ++ suffix;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "nested factory record sizes an array from reflected names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

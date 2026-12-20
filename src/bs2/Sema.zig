@@ -41731,7 +41731,11 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
         const ref = try p.typeOperand(ty);
         if (p.tag(ref.toIndex() orelse return err) == .field_ptr_load) {
             const target = try s.importPath(ref) orelse return err;
-            return try PointerLayout.factoryAliasElement(s, s.file, null, target, .sibling) orelse err;
+            const elem = PointerLayout.factoryAliasElement(s, s.file, null, target, .sibling) catch |failure| {
+                if (failure != error.ExpectedNamespace) return failure;
+                return .{ .record = try PointerLayout.factoryMember(s, s.file, target) orelse return failure };
+            };
+            return elem orelse err;
         }
         if (err != error.UnsupportedSignature or s.caller.enclosing == null) return err;
         if (p.tag(ref.toIndex() orelse return err) != .decl_val) return err;
@@ -55009,15 +55013,26 @@ const PointerLayout = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
         const sibling = if (mode == .sibling and target.fields.len == 0) try namespace.siblingDecl(&file.program.zir, scope, target) else null;
-        const bound: Files.ScalarDecl = if (sibling) |idx|
+        var bound: Files.ScalarDecl = if (sibling) |idx|
             .{ .file = file, .decl = file.program.zir.getDeclaration(idx), .index = null, .owner = scope.?.owner }
         else
             try s.files.bindScoped(.scalar, s.arena, file, scope, target, &reached, &origin);
+        // Resolve the factory call in the alias's file, but check the final
+        // member's visibility from the file that selected it.
+        const body, const call = for (0..64) |_| {
+            const alias = bound.decl;
+            if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
+            const owner = &bound.file.program;
+            const steps = alias.value_body orelse return null;
+            const ref = try owner.result(steps);
+            const i = ref.toIndex() orelse return null;
+            if (mode != .member or bound.owner != null or (owner.tag(i) != .decl_val and owner.tag(i) != .field_ptr_load)) break .{ steps, i };
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try SetWalk.path(owner, steps[0 .. steps.len - 1], ref, &fields);
+            bound = try s.files.bind(.scalar, s.arena, bound.file, path, &reached, &origin);
+        } else return error.ExpressionTooDeep;
         const p = &bound.file.program;
         const decl = bound.decl;
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
-        const body = decl.value_body orelse return null;
-        const call = (try p.result(body)).toIndex() orelse return null;
         if (bound.owner == null and mode != .member and (p.tag(call) == .field_ptr_load or p.tag(call) == .decl_val)) {
             const factory = try s.files.bindFactoryAlias(s.arena, bound.file, body, &reached) orelse return null;
             try p.checkDecl(decl);
@@ -55038,7 +55053,7 @@ const PointerLayout = struct {
         const output: Destination = switch (mode) {
             .local => .{ .local = &record },
             .sibling => .{ .sibling = &alias },
-            .member => |name| .{ .member = .{ .name = name, .record = &record } },
+            .member => |name| .{ .member = .{ .name = name, .record = &record, .caller = file } },
         };
         _ = try specializedLayout(s, bound.file, enclosing, decl.src_node, body, call, output, &reached) orelse {
             if (enclosing != null or mode == .member) return null;
@@ -55192,7 +55207,7 @@ const PointerLayout = struct {
         direct: ?*Field,
         sibling: ?*?*const Field.SiblingFactory,
         local: **const Program.Record,
-        member: struct { name: []const u8, record: **const Program.Record },
+        member: struct { name: []const u8, record: **const Program.Record, caller: ?*const Files.File = null },
     };
 
     fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
@@ -55273,7 +55288,7 @@ const PointerLayout = struct {
                 const child = output.member;
                 const parent = enclosing.factory.?;
                 const member = try names.findMember(&callee.zir, parent.scope, callee.zir.typeDecls(parent.owner), child.name) orelse return error.MissingMember;
-                if (target.file != file and !callee.zir.getDeclaration(member).is_pub) return error.PrivateFunction;
+                if (target.file != (child.caller orelse file) and !callee.zir.getDeclaration(member).is_pub) return error.PrivateFunction;
                 var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = enclosing, .call = reached };
                 const record = try parent.memberRecord(s.symbols, callee, child.name, &resolver) orelse return error.UnsupportedSignature;
                 child.record.* = record;
