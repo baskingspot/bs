@@ -720,6 +720,9 @@ fn measureFile(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const [
 }
 
 pub fn main(init: std.process.Init) !void {
+    // Match the compiler's worker stack. Nested Debug expansions can
+    // exhaust the default worker stack before Sema reaches its depth limit.
+    @as(*Io.Threaded, @ptrCast(@alignCast(init.io.userdata.?))).stack_size = 60 << 20;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const first = if (args.len > 1) args[1] else "";

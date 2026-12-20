@@ -804,6 +804,57 @@ test "layout query through local record with recursive union slices" {
     , "start", 48);
 }
 
+test "layout query reflects recursive union slice children and mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = union(enum) { n: i64, children: []const A };
+        \\const B = union(enum) { n: i64, children: []const C };
+        \\const C = union(enum) { flag: bool, children: []B };
+        \\fn List(comptime T: type) type { return struct { items: []T }; }
+        \\fn check(comptime U: type, comptime Child: type, comptime read_only: bool) usize {
+        \\    inline for (@typeInfo(U).@"union".field_types, 0..) |T, i| {
+        \\        if (i == 1) {
+        \\            const ptr = @typeInfo(T).pointer;
+        \\            if (ptr.child != Child) return 1;
+        \\            if (ptr.attrs.@"const" != read_only) return 2;
+        \\            if (@sizeOf(List(ptr.child)) != 16) return 3;
+        \\            return @sizeOf(T);
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() usize {
+        \\    return check(A, A, true) + check(B, C, true) + check(C, B, false);
+        \\}
+    , "start", 48);
+}
+
+test "layout query passes reflected recursive union slice as fallible result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: i64, children: []const U };
+        \\fn read(comptime T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    return &[_]U{};
+        \\}
+        \\fn run(fail: bool) usize {
+        \\    inline for (@typeInfo(U).@"union".field_types, 0..) |T, i| {
+        \\        if (i == 1) {
+        \\            const items = read(T, fail) catch return 42;
+        \\            return items.len;
+        \\        }
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() usize {
+        \\    if (run(false) != 0) return 2;
+        \\    return run(true);
+        \\}
+    , "start", 42);
+}
+
 test "layout query returns empty slice of recursive union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

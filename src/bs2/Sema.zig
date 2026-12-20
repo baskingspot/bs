@@ -12607,6 +12607,10 @@ const LayoutQuery = struct {
                     const result = try Layout.errorUnion((try child.scalar()).layout(), Program.ErrorSet.layout);
                     return .{ .layout = result.layout, .bits = null };
                 }
+                if (local == .reflected_pointer) {
+                    const ptr = local.reflected_pointer;
+                    return pointerShape(ptr.size == .slice, ptr.attrs.allow_zero or ptr.size == .c);
+                }
                 if (local == .optional_pointer_type) {
                     const ptr = local.optional_pointer_type;
                     return (try pointerShape(ptr.size == .slice, ptr.attrs.allow_zero or ptr.size == .c)).optional();
@@ -21427,6 +21431,14 @@ const NamedParams = struct {
         const u = try params.sema.evaluation.symbols.create(Program.Element.UnionStorage);
         u.* = .{ .inst = tagged.inst, .tagged = tagged, .storage = .{ .layout = tagged.layout, .payload_offset = tagged.payloadOffset(), .tag_offset = tagged.tag_offset } };
         return .{ .union_storage = u };
+    }
+
+    pub fn sliceArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?Program.Result.Slice {
+        if (arg != .inline_local) return null;
+        const local = params.inline_locals[index];
+        if (local.* != .reflected_pointer or local.reflected_pointer.size != .slice) return null;
+        const slice = try params.sema.reflectedSliceType(local.reflected_pointer);
+        return slice;
     }
 
     pub fn taggedArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?*const Program.Record.Tagged {
@@ -36630,6 +36642,10 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
     const elem: Program.Element = if (ptr.child == .tuple_record) blk: {
         if (ptr.sentinel != null) return error.UnsupportedSignature;
         const ty = NominalType.fromTuple(s.files, ptr.child).?;
+        if (ty.isTaggedUnion()) {
+            var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
+            break :blk try params.unionElementType(ty.file, ty.index);
+        }
         break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
     } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
     return .{
@@ -81387,6 +81403,10 @@ fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
         };
         return .{ .inferred_error_void = .{ .file = source.origin.file, .func = source.func, .decl = decl } };
     }
+    if (local == .nominal_type and local.nominal_type.isTaggedUnion()) {
+        const t = local.nominal_type;
+        return .{ .inline_union = .{ .file = t.file, .index = t.index } };
+    }
     if (local != .union_type) return error.UnsupportedSignature;
     const u = local.union_type;
     if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
@@ -84964,6 +84984,22 @@ fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
         return pointerTypeValue(ptr);
     }
     if (try pointer.decode(zir, ref)) |ptr| {
+        if (ptr.passing == .slice or ptr.passing == .mutable_slice) if (ptr.elem.toIndex()) |i| {
+            const p = &src.file.program;
+            if (p.tag(i) == .decl_val) if (try declaredContainer(p, walk.container, ptr.elem)) |owner| {
+                const ty: NominalType = .{ .file = src.file, .index = owner };
+                if (ty.isTaggedUnion()) {
+                    // A recursive slice needs only the child's identity until
+                    // an operation requires the element stride.
+                    const child: Program.TypeValue = .{ .tuple_record = .{ .file = src.file.path, .inst = owner, .layout = null } };
+                    return pointerTypeValue(try .init(child, .slice, .{
+                        .is_const = ptr.passing == .slice,
+                        .is_volatile = false,
+                        .allow_zero = false,
+                    }, null));
+                }
+            };
+        };
         const child = try Program.intType(ptr.elem);
         return .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(child, ptr.passing, null) } };
     }

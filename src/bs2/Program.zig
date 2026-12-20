@@ -8797,6 +8797,10 @@ pub const Signature = struct {
         }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.result == .parameter and spec.wrapper == .fallible) {
             const slot = spec.result.parameter;
+            if (try resolver.sliceArgument(slot, sig.instance[slot])) |slice| {
+                sig.result = .{ .error_slice = .{ .payload = slice, .errors = set, .optional = spec.optional_payload } };
+                return;
+            }
             if (try resolver.taggedArgument(slot, sig.instance[slot])) |tagged| {
                 sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = spec.optional_payload } };
                 return;
