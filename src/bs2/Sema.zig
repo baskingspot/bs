@@ -63463,7 +63463,7 @@ fn taggedArms(s: *Sema, i: Inst.Index, obj: Local, depth: u32) !struct { ir.Ref,
     for (field.ty.variants) |v| try fields.put(s.arena, v.name, v.ty);
     const labels: TaggedLabels = .{ .sema = s, .owner = i, .ty = field.ty };
     const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, 63 - depth, labels);
-    for (arms) |arm| if (arm.selection.tag_capture or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
+    for (arms) |arm| if (arm.selection.whole_union and arm.selection.capture != .none) return error.UnsupportedExpression;
     const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
     return .{ tag, arms, fields };
 }
@@ -63483,6 +63483,11 @@ fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, mode
         const number: i128 = if (mode == .enumeration) @intCast(mode.enumeration.fields.values()[arm.field]) else arm.field;
         range.* = .{ .first = number, .last = number };
         var prong = if (mode != .statement) try sel.valueArm(s.file.program.zir, i, loop_exit) else switch_cases.Arm.init(sel.body, .void_value, sel.index);
+        if (sel.tag_capture) {
+            if (mode != .statement) return error.UnsupportedExpression;
+            sw.tag_capture = (block.tag_capture_placeholder.unwrap() orelse i).toRef();
+            prong.union_field = arm.field;
+        }
         if (sel.capture != .none) {
             sw.capture = .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false };
             prong.capture_item = range;
@@ -63546,7 +63551,7 @@ fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Resul
         const sel = arm.selection;
         defer s.endSelection(i, sel);
         const split = if (n + 1 < arms.len) try s.switchRange(.{ .ty = byte, .ref = tag }, .{ .first = arm.field, .last = arm.field }) else null;
-        if (sel.capture == .by_ref) return error.UnsupportedExpression;
+        if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
         if (sel.capture == .by_val) {
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
             try s.locals.put(s.arena, capture.toRef(), try s.variantPayload(obj, arm.field, capture.toRef()));
@@ -86806,6 +86811,7 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
 
 fn endSwitchCapture(s: *Sema, sw: switch_cases.Switch) void {
     if (sw.capture) |capture| _ = s.locals.swapRemove(capture.ref);
+    if (sw.tag_capture) |ref| _ = s.locals.swapRemove(ref);
 }
 
 fn statementSlot(s: *Sema, block: Inst.Index) !?UnionSlot {
@@ -87584,6 +87590,14 @@ const StatementSwitch = struct {
     // Bind it after branching: result storage is undefined on the error edges.
     fn bind(d: StatementSwitch, s: *Sema, block: Inst.Index, arm: switch_cases.Arm) !void {
         if (d.tagged) |obj| {
+            if (arm.union_field) |field| {
+                // The stored ordinal selects the arm. The inline capture is
+                // the declared enum member, even when the payload is ignored.
+                const ty = obj.tagged_field.ty;
+                const labels: TaggedLabels = .{ .sema = s, .owner = block, .ty = ty };
+                const tag = (try labels.tags()).ty.enumeration;
+                try s.locals.put(s.arena, d.cases.tag_capture.?, try s.enumField(block, tag, ty.variants[field].name));
+            }
             const item = arm.capture_item orelse return;
             const index: usize = @intCast(item.first);
             const value = if (arm.capture_by_ref) try s.variantAddress(obj.*, index) else try s.variantPayload(obj.*, index, d.cases.capture.?.ref);

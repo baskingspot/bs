@@ -57,6 +57,7 @@ pub const Switch = struct {
     fallback: Arm,
     ranges: []const Range,
     capture: ?struct { ref: Inst.Ref, boolean: bool } = null,
+    tag_capture: ?Inst.Ref = null,
 
     pub fn select(sw: Switch, known: ?i130) ?Arm {
         if (sw.cases.len == 0) return sw.fallback;

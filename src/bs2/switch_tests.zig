@@ -6121,6 +6121,29 @@ test "generic union peers snapshot writes through either grouped pointer capture
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const V = union(enum) { a: c_int, b: i32 }; return diff(U{ .a = 2 }, V{ .a = 3 }); }", "answer"));
 }
 
+test "inline switch captures the tag of a record field passed to a generic function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const R = struct { x: U };
+        \\fn compare(a: anytype, b: anytype) !void {
+        \\    switch (a) {
+        \\        inline else => |payload, tag| {
+        \\            const other = @field(b, @tagName(tag));
+        \\            if (payload.len != other.len) return error.Payload;
+        \\        },
+        \\    }
+        \\}
+        \\fn run(a: R, b: R) !void { try compare(a.x, b.x); }
+        \\export fn start() u8 {
+        \\    run(.{ .x = .{ .raw = "ab" } }, .{ .x = .{ .raw = "cd" } }) catch return 1;
+        \\    run(.{ .x = .{ .encoded = "x" } }, .{ .x = .{ .encoded = "yz" } }) catch return 42;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "an imported tag comparison can return before the peer payload read" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
