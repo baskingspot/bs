@@ -823,6 +823,7 @@ const UnionType = struct {
         const p = &ty.file.program;
         return .{
             .tag = ty.tag,
+            .backing = if (ty.overlay) |packed_ty| packed_ty.backing else null,
             .names = ty.fields.keys(),
             .alignments = ty.alignments,
             .file = ty.file,
@@ -64906,7 +64907,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             }
         };
         switch (p.tag(i)) {
-            .block_inline, .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block, .optional_payload_safe => try s.bindLocal(ref),
+            .block_inline, .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block, .optional_payload_safe, .optional_payload_unsafe => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
             .call, .field_call, .block => if (ref != target) try s.bindLocal(ref),
             else => if (inline_type or isTypeQuery(p, i) or isTupleDecl(p, i)) try s.bindLocal(ref),
@@ -77709,7 +77710,12 @@ fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {
         .reified => |r| r.layout,
     };
     if (std.mem.eql(u8, name, "layout")) return .{ .container_layout = layout };
-    if (std.mem.eql(u8, name, "backing_integer") and layout != .@"packed") return .{ .reflected_type = null };
+    if (std.mem.eql(u8, name, "backing_integer")) {
+        const backing = ty.backing orelse return .{ .reflected_type = null };
+        const value = try s.arena.create(Local);
+        value.* = try integerTypeValue(backing);
+        return .{ .reflected_type = value };
+    }
     if (std.mem.eql(u8, name, "decl_names")) return s.publicNames(zir, switch (ty.origin) {
         .declared => |owner| zir.getUnionDecl(owner).decls,
         .reified => &.{},

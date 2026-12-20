@@ -5079,6 +5079,7 @@ pub const ExtendedFloat = union(enum) {
 /// Payload refs crossing a folded call still belong to the declaring file.
 pub const UnionInfo = struct {
     tag: ?*const Enum,
+    backing: ?Int,
     names: []const []const u8,
     alignments: []const ?std.mem.Alignment,
     file: *const Files.File,

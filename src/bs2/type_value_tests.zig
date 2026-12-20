@@ -5167,6 +5167,31 @@ test "a non-exhaustive enum still gives its union a closed set of payloads" {
     try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { a, c, _ };" ++ body, "start"));
 }
 
+test "switch captures preserve reflected backing types across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\fn storage(comptime T: type) type {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |s| if (s.backing_integer) |I| return I,
+        \\        .@"union" => |u| switch (u.layout) {
+        \\            .@"packed" => return u.backing_integer.?,
+        \\            .auto => if (u.tag_type) |E| return @typeInfo(E).@"enum".tag_type,
+        \\            else => {},
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return void;
+        \\}
+        \\export fn start() u8 {
+        \\    const S =
+    ;
+    const suffix = "; return if (storage(S) == i16) 42 else if (storage(S) == u16) 7 else 0; }";
+    try tests.checkSource(&session, prefix ++ " packed struct(i16) { x: u16 }" ++ suffix, "start", 42);
+    try tests.checkSource(&session, prefix ++ " packed union(u16) { x: i16, y: u16 }" ++ suffix, "start", 7);
+    try tests.checkSource(&session, prefix ++ " union(enum(i16)) { a, b }" ++ suffix, "start", 42);
+}
+
 test "generic reflection on a local declaration follows edits" {
     var session = Session.init(gpa);
     defer session.deinit();
