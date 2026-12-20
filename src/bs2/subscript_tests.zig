@@ -85,6 +85,24 @@ test "referenced inferred array literals snapshot runtime elements in slice fiel
     }, "start", 42);
 }
 
+test "generic slice parameters resolve imported integer aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Word = @import("types.zig").Word;
+        \\fn write(items: []Word, value: anytype) void { items[1] = value; }
+        \\fn read(items: []const Word, index: anytype) u8 { return @intCast(items[index] >> 8); }
+        \\export fn start() u8 {
+        \\    var data: [2]Word = undefined;
+        \\    write(&data, @as(u16, 0x1234));
+        \\    return read(&data, 1);
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Word = usize;" },
+    }, "start", 18);
+}
+
 test "mutable and const slice parameters resolve imported integer aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

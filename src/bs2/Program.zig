@@ -7508,8 +7508,14 @@ pub const Signature = struct {
                     try Element.sliceType(inner)
                 else if (generic.captureSlot(p.zir, param.ty.slice.elem.toIndex().?)) |slot|
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
+                else if (try p.resultRecord(param.ty.slice.elem, resolver, null)) |record|
+                    Element{ .record = record }
+                else if (@TypeOf(resolver) == @TypeOf(null) or param.is_comptime)
+                    return error.UnsupportedSignature
+                else if (param.ty.slice.writable)
+                    try resolver.mutableSliceElement(param.ty.slice.elem)
                 else
-                    Element{ .record = try p.resultRecord(param.ty.slice.elem, resolver, null) orelse return error.UnsupportedSignature };
+                    try resolver.namedSliceParameter(index, param.ty.slice.elem);
                 if (param.is_comptime) {
                     if (elem != .record or arg != .record_slice or param.ty.slice.writable or !elem.record.sameType(arg.record_slice.ty.record)) return error.TypeMismatch;
                     return;
