@@ -1730,7 +1730,7 @@ const Local = union(enum) {
     // A checked payload address aliases the slot. Only a load snapshots the pointer.
     single_payload: *OptionalSingle,
     field_address: FieldAddress,
-    wide_constant_ptr: struct { ptr: ir.Ref, child: Program.TypeValue },
+    immutable_ptr: struct { ptr: ir.Ref, child: Program.TypeValue, layout: Layout, local_storage: bool },
     optional_array_type: Inst.Ref,
     optional_array: OptionalArray,
     optional_array_slot: OptionalArraySlot,
@@ -17504,7 +17504,7 @@ fn numericAddress(s: *Sema, index: usize) !?Local {
     const symbol = try s.symbols.print(":number:{s}:{x}", .{ @tagName(ref), bits });
     const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{}, .symbol = symbol } }));
     if (width) |w| return .{ .scalar_ptr = .{ .ty = .{ .float = w }, .ptr = ptr, .writable = false, .local_storage = false } };
-    return .{ .wide_constant_ptr = .{ .ptr = ptr, .child = child } };
+    return .{ .immutable_ptr = .{ .ptr = ptr, .child = child, .layout = layout, .local_storage = false } };
 }
 
 fn integerLiteralAddress(s: *Sema, ty: Int, bits: u64) !ir.Ref {
@@ -21406,7 +21406,7 @@ const NamedParams = struct {
                 if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot or value == .pointer_word)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (value == .sequence or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
-                if (value == .wide_constant_ptr) break :blk .{ .reflected_pointer = .{ .child = value.wide_constant_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
+                if (value == .immutable_ptr) break :blk .{ .reflected_pointer = .{ .child = value.immutable_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
                 if (value == .scalar_ptr) {
                     const addr = value.scalar_ptr;
                     var one = Program.Result.Single.scalar(addr.ty, .forSingle(addr.writable, false));
@@ -27493,7 +27493,21 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
                 if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent(s);
                 if (base == .union_slot) return base.union_slot.parent(s);
-                if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr or base == .wide_constant_ptr)) return base;
+                if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr or base == .immutable_ptr)) return base;
+                if (p.tag(i) == .ref and base == .sequence and base.sequence.array_ptr) {
+                    const layout = (Program.Scalar{ .integer = usize_type }).layout();
+                    const ptr = try s.stackScalar(.{ .integer = usize_type }, base.sequence.ptr, layout.alignment);
+                    return .{ .immutable_ptr = .{ .ptr = ptr, .child = .{ .array_pointer = try base.sequence.arrayInfo(s) }, .layout = layout, .local_storage = true } };
+                }
+                if (p.tag(i) == .ref and base.numericVector()) {
+                    const child = try vectorTypeValue(vectorLen(base), s.vectorElement(base).scalar);
+                    const layout = try child.vector.layout();
+                    const lane = try child.vector.storageLane();
+                    if (try child.vector.lane.bits() != lane.layout().size * 8) return error.UnsupportedVectorValue;
+                    const ptr = try s.stackSpace(layout);
+                    try s.storeVector(try s.vectorSlots(ptr, child.vector), base);
+                    return .{ .immutable_ptr = .{ .ptr = ptr, .child = child, .layout = layout, .local_storage = true } };
+                }
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
                 if (literalNumber(base)) |n| {
@@ -36607,7 +36621,7 @@ const PointerCast = struct {
     fn singleView(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         if (target == .single_pointer) if (try cast.constantView(s, source, target.single_pointer)) |view| return view;
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .pointer_word or source == .enum_slot or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .pointer_word or source == .enum_slot or source == .immutable_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
@@ -36622,10 +36636,12 @@ const PointerCast = struct {
                 try checkAlignment(elem, null, dst.alignment);
                 const slot = source.pointer_word.borrowed_slot orelse return error.UnsupportedExpression;
                 break :blk .{ slot, elem.layout().size, false, false };
-            } else if (source == .wide_constant_ptr) blk: {
-                const layout = Program.Record.wide_layout;
+            } else if (source == .immutable_ptr) blk: {
+                const addr = source.immutable_ptr;
+                if (addr.child == .array_pointer and (s.evaluation.depth != 0 or dst.mode == .writable)) return error.UnsupportedExpression;
+                const layout = addr.layout;
                 if (dst.alignment) |a| if (a.toByteUnits() > layout.alignment) return error.TypeMismatch;
-                break :blk .{ source.wide_constant_ptr.ptr, layout.size, false, false };
+                break :blk .{ addr.ptr, layout.size, false, addr.local_storage };
             } else if (source == .enum_slot) blk: {
                 const slot = source.enum_slot;
                 const elem: Program.Element = .{ .enumeration = slot.ty };
@@ -76778,8 +76794,12 @@ const ArgumentBinding = struct {
             }
             return named.inlineLocal(index, value);
         }
-        if (value == .scalar_ptr or value == .wide_constant_ptr) {
+        if (value == .scalar_ptr or value == .immutable_ptr) {
             var borrowed = value;
+            if (value == .immutable_ptr and value.immutable_ptr.local_storage) {
+                frame.local.data = true;
+                borrowed.immutable_ptr.local_storage = false;
+            }
             if (value == .scalar_ptr and value.scalar_ptr.local_storage) {
                 frame.local.data = true;
                 borrowed.scalar_ptr.local_storage = false;

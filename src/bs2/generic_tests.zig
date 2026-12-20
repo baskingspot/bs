@@ -14679,6 +14679,24 @@ test "always_inline passes a pointer word and a padded integer prefix as byte vi
     , "start", 77);
 }
 
+test "generic byte views preserve vector lane order and the array pointer itself" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bytes(comptime P: type) type { return *const [@sizeOf(@typeInfo(P).pointer.child)]u8; }
+        \\fn view(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(p); }
+        \\fn read(key: anytype) usize {
+        \\    const bytes = view(&key);
+        \\    return bytes.len + bytes[0] + 2 * bytes[1] + bytes[bytes.len - 1];
+        \\}
+        \\export fn start() usize {
+        \\    const v: @Vector(4, u32) = .{ 0x0302, 5, 13, 0x07000000 };
+        \\    const p: *const [5]u8 = @ptrFromInt(0x0401);
+        \\    return read(v) + read(p);
+        \\}
+    , "start", 48);
+}
+
 test "always_inline binds generic pointers and callbacks across method edits" {
     const prefix =
         \\fn double(x: u8) u8 { return x * 2; }
