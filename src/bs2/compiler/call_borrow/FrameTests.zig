@@ -74,6 +74,70 @@ test "a published container reaches a loan through a later store only when the p
     }
 }
 
+// Each of four local words points to another word or to external storage.
+// Four visits see every distinct local, even on a cycle. Compare the two
+// walks directly, without propagating escape marks through the frame.
+fn sharesWord(words: [4]ir.Ref, descriptor: ir.Ref, published: ir.Ref) bool {
+    if (published == 4) return false;
+    if (descriptor >= 4 or words[descriptor] == 4) return true;
+    var left = descriptor;
+    for (0..4) |_| {
+        if (left == 4) break;
+        var right = published;
+        for (0..4) |_| {
+            if (right == 4) break;
+            if (left == right) return true;
+            right = words[right];
+        }
+        left = words[left];
+    }
+    return false;
+}
+
+fn checkLoan(words: [4]ir.Ref, published: ir.Ref, second: ?ir.Ref) !void {
+    errdefer print("words={any} published={d} second={?d}\n", .{ words, published, second });
+    var buf: [32768]u8 = undefined;
+    var storage = std.heap.FixedBufferAllocator.init(&buf);
+    const a = storage.allocator();
+    var values: [12]ir.Value = undefined;
+    @memset(values[0..4], .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } });
+    values[4] = .{ .width = .qword, .kind = .{ .data = 0 } };
+    values[5] = .{ .width = .qword, .kind = .{ .constant = 0 } };
+    values[6] = .{ .width = .qword, .kind = .{ .copy = 0 } };
+    values[7] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = published } } };
+    for (words, 0..) |word, i| {
+        values[8 + i] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = @intCast(i), .offset = 0, .value = word } } };
+    }
+    var node = Frame.Node.init(try analyze(a, &values, &.{}, 5), &.{});
+    node.loan_roots = if (second) |root| &.{ 6, root } else &.{6};
+    const summary = (try Frame.solve(a, a, &.{node}))[0];
+    try testing.expect(!summary.unknown);
+    try testing.expectEqual(published != 4, summary.escapes);
+    const expected = sharesWord(words, 0, published) or (second != null and sharesWord(words, second.?, published));
+    try testing.expectEqual(expected, summary.loan_escapes);
+}
+
+test "tuple loans intersect published words after all stores" {
+    for (0..625) |graph| {
+        var n = graph;
+        var words: [4]ir.Ref = undefined;
+        for (&words) |*word| {
+            word.* = @intCast(n % 5);
+            n /= 5;
+        }
+        try checkLoan(words, 3, null);
+        try checkLoan(words, 3, 1);
+    }
+    // Publish the descriptor itself, then try an external, empty or
+    // missing second root with and without an unrelated publication.
+    const disjoint = [4]ir.Ref{ 1, 4, 4, 2 };
+    try checkLoan(disjoint, 0, null);
+    for ([_]ir.Ref{ 4, 5, 12 }) |root| {
+        try checkLoan(disjoint, 3, root);
+        try checkLoan(disjoint, 4, root);
+    }
+}
+
 test "scalar transfers need no retained storage and differ from an unknown call" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
