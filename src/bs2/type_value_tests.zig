@@ -4951,10 +4951,10 @@ test "a union value resolves its method in the declaring file" {
         \\    off, on: u8,
         \\    pub fn score(m:
         ++ " " ++ receiver ++
-        \\, n: u8) u8 {
-        \\        return switch (m) { .off => n, .on => |x| x + n };
-        \\    }
-        \\};
+            \\, n: u8) u8 {
+            \\        return switch (m) { .off => n, .on => |x| x + n };
+            \\    }
+            \\};
         },
     }, "start", 42);
 }

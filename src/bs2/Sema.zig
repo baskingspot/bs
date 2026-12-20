@@ -21583,12 +21583,17 @@ const NamedParams = struct {
             const fields = arg.inline_struct.tuple.fields orelse return error.UnsupportedSignature;
             return .{ .record = try params.parameterTuple(spec.params[slot].inst, baseline, fields) };
         }
-        if (arg == .inline_struct) return try params.runtimeResult(.{ .struct_type = arg.inline_struct });
-        if (arg == .type_arg and arg.type_arg == .single_pointer)
-            return try params.runtimeResult(.{ .type_value = arg.type_arg });
-        if (arg == .inline_local and params.inline_locals[slot].* == .optional_pointer_type)
-            return try params.runtimeResult(.{ .optional_pointer_type = params.inline_locals[slot].optional_pointer_type });
-        return null;
+        const bound: CallResult = switch (arg) {
+            .inline_struct => |record| .{ .struct_type = record },
+            .type_arg => |ty| if (ty == .single_pointer) .{ .type_value = ty } else return null,
+            .inline_local => switch (params.inline_locals[slot].*) {
+                .optional_pointer_type => |ptr| .{ .optional_pointer_type = ptr },
+                else => return null,
+            },
+            else => return null,
+        };
+        const result = try params.runtimeResult(bound);
+        return result;
     }
 
     pub fn computedElement(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, call: Program.generic.Call) !Program.Element {
@@ -53181,7 +53186,8 @@ const PointerLayout = struct {
         if (p.tag(root) != .reify_int) return null;
         const value = try q.sema.resolveScalar(.{ .file = q.file, .owner = walk.owner(), .index = null, .decl = decl }, walk, depth + 1);
         if (value != .type_value) return error.TypeMismatch;
-        return try value.type_value.integer();
+        const int = try value.type_value.integer();
+        return int;
     }
 
     fn compute(s: *Sema, ns: Files.Namespace, depth: u32, factory: ?*Program.Factory) anyerror!PointerLayout {
@@ -74908,8 +74914,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const result = try s.comptimeResult(i);
             return result;
         };
+        if (s.locals.get(referenceBase(p, call.data.obj_ptr))) |obj| if (obj == .type_record) {
+            const result = try s.comptimeResult(i);
+            return result;
+        };
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
-        if (s.locals.get(referenceBase(p, call.data.obj_ptr))) |obj| if (obj == .type_record) return try s.comptimeResult(i);
         if (try s.tagField(call.data.obj_ptr)) |tag| if (p.data(tag.key.index).extended.opcode == .union_decl) {
             try s.missingMethod(i, member, try s.switchEnumName(tag));
             if (s.diagnostic != null) try s.enumDeclarationNote(tag, "enum declared here");
@@ -79469,7 +79478,8 @@ fn immutableArrayCast(s: *Sema, cast: Inst.As) !?Local {
         } else if (p.tag(source.toIndex() orelse return null) != .str) return null;
         const ty = try p.typeOperand(cast.dest_type);
         if (!try s.isArrayType(ty.toIndex() orelse return null)) return null;
-        return try s.checkArrayValue(ty, try s.infer(cast.operand, 0, null));
+        const array = try s.checkArrayValue(ty, try s.infer(cast.operand, 0, null));
+        return array;
     }
     if (p.tag(op) != .splat) return null;
     const lane = p.splatOperand(p.storeOperands(op).rhs);
