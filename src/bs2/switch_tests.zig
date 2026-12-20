@@ -81,6 +81,28 @@ test "comptime enum switch selects runtime minima" {
     , "start", 54);
 }
 
+test "switch joins a slice with the result of a catch switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tail(buf: []u8) error{Short}![]u8 {
+        \\    if (buf.len < 2) return error.Short;
+        \\    return buf[1..];
+        \\}
+        \\fn pick(n: usize) u8 {
+        \\    var buf = [_]u8{ 3, 7, 9 };
+        \\    const s = switch (n) {
+        \\        1 => buf[0..n],
+        \\        else => tail(&buf) catch |err| switch (err) {
+        \\            error.Short => unreachable,
+        \\        },
+        \\    };
+        \\    return s[0] + @as(u8, @intCast(s.len));
+        \\}
+        \\export fn start() u8 { return 10 * pick(1) + pick(2); }
+    , "start", 49);
+}
+
 test "a switch expression lends the surviving enum payload after an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

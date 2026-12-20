@@ -1595,7 +1595,7 @@ const Reader = struct {
                 if (field.container_type != init.union_type or field.field_name != init.field_name) return error.UnsupportedExpression;
             },
             .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
-            .struct_init_anon, .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .struct_init_anon, .switch_block, .switch_block_err_union => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
