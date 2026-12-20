@@ -79427,6 +79427,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 } else if (p.tag(alloc) == .field_ptr) {
                     const dest = try s.fieldTarget(alloc.toRef(), false) orelse return error.UnsupportedExpression;
                     scope = switch (dest.ty) {
+                        .record => |ty| try s.constantMethodScope(ty),
                         .tagged => |ty| if (!ty.captured) .{ .file_namespace = .init(s.files.by_path.getIndex(ty.file).?, ty.inst, ty.name) } else return error.UnsupportedExpression,
                         .packed_record => |ty| blk: {
                             const owner = dest.pointer_owner orelse return error.UnsupportedExpression;

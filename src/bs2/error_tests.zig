@@ -3247,6 +3247,40 @@ test "switch arms inherit the scalar type of each returned tuple element" {
     , "start", 66068);
 }
 
+test "a record field supplies the namespace for a fallible constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Other = struct { n: usize };
+        \\const Handle = struct {
+        \\    n: usize,
+        \\    fn open(n: usize) error{Denied}!Handle {
+        \\        if (n == 0) return error.Denied;
+        \\        return .{ .n = n };
+        \\    }
+        \\};
+        \\const Server = struct { guard: usize, handle: Handle };
+        \\fn install(s: *Server, n: usize) error{Denied}!void {
+        \\    s.handle = try .open(n);
+        \\}
+        \\export fn start() usize {
+        \\    var server = Server{ .guard = 7, .handle = .{ .n = 3 } };
+        \\    install(&server, 35) catch return 1;
+        \\    install(&server, 0) catch return server.guard + server.handle.n;
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    for ([_][2][]const u8{
+        .{ "!Handle", "!Other" },
+        .{ "s: *Server", "s: *const Server" },
+    }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, gpa, source ++ "\x00", edit[0], edit[1]);
+        defer gpa.free(bad);
+        try testing.expectError(error.TypeMismatch, s.begin(bad[0 .. bad.len - 1 :0], "start"));
+    }
+}
+
 test "field result evaluates the fallible input once even when the payload is unused" {
     var s = Session.init(gpa);
     defer s.deinit();
