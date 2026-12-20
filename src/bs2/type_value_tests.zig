@@ -9043,6 +9043,25 @@ test "imported tagged results retain nested payload layouts and borrows" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "imported union literals carry extended floats through mutable storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("api.zig").Value;
+        \\fn check(n: f32) u8 {
+        \\    var v = Value{ .real = 1.5 };
+        \\    if (v.real != 1.5) return 1;
+        \\    v = Value{ .real = n };
+        \\    return if (v.real == -2.5) 42 else 2;
+        \\}
+        \\export fn start() u8 { return check(-2.5); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Value = union(enum) { empty, real: f128 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "extended float union results widen values and preserve array bits" {
     var s = Session.init(gpa);
     defer s.deinit();

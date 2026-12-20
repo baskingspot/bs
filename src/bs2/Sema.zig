@@ -24022,6 +24022,7 @@ fn checkUnionConstant(s: *Sema, value: UnionValue) !void {
         .void_value, .undef, .type_value, .function, .optional_noreturn, .union_slice => true,
         .integer => |n| s.knownInt(n) != null,
         .wide => |n| s.knownWide(n) != null,
+        .extended_pair => |v| s.knownWide(v.bits) != null,
         .boolean, .float => |ref| s.values.items[ref].kind == .constant,
         inline .enum_value, .packed_value, .optional => |v| s.values.items[v.ref].kind == .constant,
         inline .field_address, .incomplete_pointer, .function_pointer, .optional_single => |v| try s.staticAddress(v.ptr) != null,
@@ -24152,6 +24153,8 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         if (payload.* != .type_value) return error.TypeMismatch;
     } else if (value_type == .layout_int and value_type.layout_int.isWordPair()) {
         payload.* = .{ .wide = try s.wideValue(operand, depth + 1, value_type.layout_int) };
+    } else if (value_type.extendedFloat()) {
+        payload.* = try s.floatArm(ty, try s.infer(operand, depth + 1, null));
     } else if (try owner.slicePayload(ty)) |slice| {
         const seq = try s.sequenceArgument(operand, slice.elem, if (slice.writable) .mutable_slice else .slice, depth + 1);
         if (seq.local_storage) return error.UnsupportedUnionType;
@@ -24395,6 +24398,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
         inline .incomplete_pointer, .function_pointer => |ptr| try s.storeWord(try s.fieldPtr(slot.ptr, offset), usize_type, 0, ptr.ptr),
         .tagged_field => |field| try s.copyVariant(try s.fieldPtr(slot.ptr, offset), try s.fieldPtr(field.ptr, field.offset), field.ty.layout),
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
+        .extended_pair => |v_float| try s.storePair(slot.ptr, offset, v_float.bits.lo, v_float.bits.hi),
         .packed_value => |r| _ = try s.add(.{ .width = Program.storageWidth(r.ty.carrier), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = r.ref } } }),
         .sequence => |seq| if (seq.array)
             try s.copyToFreshArray(try s.fieldPtr(slot.ptr, offset), seq.ptr, (try seq.elem.layout().array(try seq.fixedLen(s))).size)
@@ -83961,6 +83965,7 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
         const field = try s.activeMember(slot, name, site);
         const ty = slot.ty.file.program.typeValue(field);
         if (ty == .layout_int and ty.layout_int.isWordPair()) return s.loadWide(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), ty.layout_int);
+        if (ty.extendedFloat()) return s.loadExtended(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), ty.ref);
         if (slot.ty.file.program.alignedSelf(field)) |self| return .{ .incomplete_pointer = .{
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = slot.storage.payload_offset } } }),
             .identity = slot.ty.identity(),
