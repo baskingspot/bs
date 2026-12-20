@@ -7749,8 +7749,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             break :blk try s.unionInit(ty, try components.record(&p.zir, v, &field), &components, depth);
                         }
                         const owner = s.folded_record_owner.?;
-                        const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(owner).field_names.len);
-                        break :blk try s.typeRecord(p, owner, try components.record(&p.zir, v, fields), depth);
+                        const fields = try s.arena.alloc(aggregate.InitField, aggregate.Stores.components(&p.zir, v).len);
+                        const items = try components.record(&p.zir, v, fields);
+                        break :blk s.typeRecord(p, owner, items, depth) catch |err| return s.structFailure(v, .{ .file = s.file, .index = owner }, items, err);
                     };
                     if (components.values.count() != 0) return unsupported;
                     try s.bindConst(inst.toRef(), value);
@@ -8690,7 +8691,7 @@ const FieldResult = union(enum) {
     }
 };
 
-fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk: *ScalarWalk, depth: u32) !FieldResult {
+fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk: *ScalarWalk, site: ?Ast.Node.Index, depth: u32) !FieldResult {
     const p = &def.file.program;
     const owner = namespace.containerIndex(&p.zir, def.ref) orelse {
         if (def.ref == .empty_tuple_type) return .{ .present = try query.tupleIndex(0) != null };
@@ -8711,7 +8712,12 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     if (query.kind == .declaration) return .{ .present = try names.hasDecl(&p.zir, &p.decls, owner, query.name) };
     const member = try aggregate.member(&p.zir, owner, query.name);
     if (query.kind == .field) return .{ .present = member != null };
-    const field = member orelse return error.MissingMember;
+    const field = member orelse {
+        if (site) |node| if (p.data(owner).extended.opcode == .struct_decl) {
+            try s.unknownField(.{ .file = def.file, .index = owner }, s.file.program.tree.nodeToSpan(node), query.name);
+        };
+        return error.MissingMember;
+    };
     if (field == .tag) return error.TypeMismatch;
     const body = field.payload.body orelse return .{ .ty = .{ .ref = .void_type } };
     if (body.len == 2 and try p.result(body) == body[0].toRef()) {
@@ -8790,13 +8796,14 @@ fn nominalLocal(s: *Sema, ref: Inst.Ref) !?Local {
     return .{ .nominal_type = ty };
 }
 
-fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: aggregate.Query, walk: *ScalarWalk, expr: ?Ast.Node.Index, depth: u32) !FieldResult {
+fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: aggregate.Query, walk: *ScalarWalk, params: ?*const [2]Ast.Node.Index, depth: u32) !FieldResult {
+    const expr = if (params) |nodes| nodes[0] else null;
     var origin: Files.Origin = .empty;
     const def: Files.MemberType = if (path) |target| s.files.memberType(s.arena, file, walk.container, target, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     } else .direct(file, (walk.owner() orelse Inst.Index.main_struct_inst).toRef());
-    return s.declaredMember(def, query, walk, depth) catch |err| switch (err) {
+    return s.declaredMember(def, query, walk, if (params) |nodes| nodes[1] else null, depth) catch |err| switch (err) {
         error.ExpectedNamespace => return s.pathFailure(error.ExpectedNamespace, file, expr, origin),
         else => return err,
     };
@@ -9050,13 +9057,15 @@ const LayoutQuery = struct {
             error.ExpectedName => null,
             else => return err,
         };
+        var buf: [2]Ast.Node.Index = undefined;
+        const params: ?*const [2]Ast.Node.Index = if (q.scalar != null or q.file != s.file) null else blk: {
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            const nodes = p.tree.builtinCallParams(&buf, node) orelse break :blk null;
+            break :blk if (nodes.len == 2) nodes[0..2] else null;
+        };
+        const site = if (params) |nodes| nodes[1] else null;
         if (path != null or names.isThis(&p.zir, ref)) {
-            const expr = if (q.scalar != null) null else blk: {
-                var buf: [2]Ast.Node.Index = undefined;
-                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-                break :blk p.tree.builtinCallParams(&buf, node).?[0];
-            };
-            const result = try s.lookupMember(q.file, path, query, walk, expr, depth);
+            const result = try s.lookupMember(q.file, path, query, walk, params, depth);
             if (q.scalar != null) return result;
             if (result == .nominal) {
                 try s.visit(walk.reached.items);
@@ -9068,7 +9077,7 @@ const LayoutQuery = struct {
             return result;
         }
         if (namespace.containerIndex(&p.zir, ref) != null or ref == .empty_tuple_type) {
-            const result = try s.declaredMember(.direct(q.file, ref), query, walk, depth);
+            const result = try s.declaredMember(.direct(q.file, ref), query, walk, site, depth);
             if (q.scalar == null and walk.named_type) try s.visit(walk.reached.items);
             return result;
         }
@@ -9091,7 +9100,7 @@ const LayoutQuery = struct {
                         break;
                     };
                 }
-                const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, depth);
+                const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, site, depth);
                 try s.visit(walk.reached.items);
                 return result;
             }
@@ -9133,6 +9142,9 @@ const LayoutQuery = struct {
         };
         if (ty == .array) return .{ .present = try query.sequence(.array) };
         if (ty == .pointer and ty.pointer.size == .slice) return .{ .present = try query.sequence(.slice) };
+        if (params) |nodes| if (query.kind == .field_type and ty == .ref and @backingInt(ty.ref) <= @backingInt(Inst.Ref.noreturn_type)) {
+            s.report(q.file, p.tree.nodeToSpan(nodes[0]), .{ .lowering = try s.evaluation.scratch.print("expected struct or union; found '{s}'", .{try s.typeSpelling(ty)}) });
+        };
         return if (query.kind == .declaration) error.ExpectedNamespace else error.TypeMismatch;
     }
 
@@ -10675,7 +10687,15 @@ const LayoutQuery = struct {
                 return error.MissingMember;
             } else try p.element(bin.lhs);
             if (elem != .record) return error.UnsupportedExpression;
-            const index = try elem.record.fieldIndex(name);
+            const index = elem.record.fieldIndex(name) catch |err| {
+                if (q.scalar == null) {
+                    const node = p.data(i).pl_node.src_node.toAbsolute(q.sema.baseline);
+                    var buf: [2]Ast.Node.Index = undefined;
+                    const args = p.tree.builtinCallParams(&buf, node) orelse return err;
+                    if (args.len == 2) try q.sema.unknownField(q.sema.recordOwner(elem.record), p.tree.nodeToSpan(args[1]), name);
+                }
+                return err;
+            };
             if (elem.record.fields[index].fixed) return error.TypeMismatch;
             if (self == null) _ = try q.recordLayout(elem.record);
             const bytes: u64 = elem.record.fields[index].offset;
@@ -32696,7 +32716,7 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const node = p.data(site).un_node.src_node.toAbsolute(s.baseline);
     try query.checkInitType(node, ty, 0);
-    if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .named = &.{} }, declared, depth);
+    if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .named = .{ .owner = site, .items = &.{} } }, declared, depth);
     const ref = try s.localTypeOperand(ty);
     if (isPacked(p, ref)) return s.structLiteral(site, .{ .ty = ref, .fields = &.{} }, declared, null, depth);
     // The vector probe binds bare names as values. Resolve a file factory
@@ -33434,10 +33454,10 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
         }
         return .{ .pointer_attrs = attrs };
     };
-    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .named = literal.fields }, declared, depth);
+    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .named = .{ .owner = site, .items = literal.fields } }, declared, depth);
     if (try s.anonymousType(literal.ty)) |a| {
         if (declared) |dest| if (try s.file.program.typeOperand(dest) != try s.file.program.typeOperand(literal.ty)) return error.TypeMismatch;
-        const values = try s.initFields(a.fields.?, a, .{ .named = literal.fields }, depth);
+        const values = try s.initFields(a.fields.?, a, .{ .named = .{ .owner = site, .items = literal.fields } }, depth);
         return .{ .anonymous = .{ .ty = a, .values = values } };
     }
     const type_ref = try p.typeOperand(literal.ty);
@@ -33489,7 +33509,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
         else => return err,
     };
     if (declared) |ty| if (!std.meta.eql(try s.literalElement(ty), elem)) return error.TypeMismatch;
-    return s.recordInit(elem, literal.fields, stores, depth);
+    return s.recordInitAt(site, elem, literal.fields, stores, depth);
 }
 
 const PackedField = union(enum) {
@@ -34915,6 +34935,62 @@ fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWa
     }
     if (supplied.count() != 0) return error.MissingMember;
     return value;
+}
+
+fn recordOwner(s: *Sema, record: *const Program.Record) ?NominalType {
+    if (record.reified != null or record.kind == .tuple) return null;
+    const file = s.files.by_path.get(record.file) orelse return null;
+    return .{ .file = file, .index = namespace.structIndex(&file.program.zir, record.inst.toRef()) orelse return null };
+}
+
+fn structNote(s: *Sema, t: NominalType) !void {
+    const p = &t.file.program;
+    try s.addNote(&s.diagnostic.?, t.file, p.tree.nodeToSpan(p.zir.getStructDecl(t.index).src_node), "struct declared here");
+}
+
+fn unknownField(s: *Sema, owner: ?NominalType, span: Ast.Span, name: []const u8) !void {
+    const t = owner orelse return;
+    const container = s.containerName(t.file, t.index) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+    s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("no field named '{s}' in struct '{s}'", .{ name, container }) });
+    try s.structNote(t);
+}
+
+fn fieldFailure(s: *Sema, ref: Inst.Ref, record: *const Program.Record, name: []const u8, err: anyerror) anyerror {
+    const p = &s.file.program;
+    const node = expression_site.instruction(p.zir, s.baseline, ref) orelse return err;
+    if (p.tree.nodeTag(node) != .field_access) return err;
+    try s.unknownField(s.recordOwner(record), p.tree.tokenToSpan(p.tree.nodeData(node).node_and_token[1]), name);
+    return err;
+}
+
+fn structFailure(s: *Sema, site: Inst.Index, owner: ?NominalType, fields: []const aggregate.InitField, err: anyerror) anyerror {
+    if (err != error.MissingMember or s.diagnostic != null) return err;
+    const t = owner orelse return err;
+    const p = &s.file.program;
+    const node = expression_site.instruction(p.zir, s.baseline, site.toRef()) orelse return err;
+    var buf: [2]Ast.Node.Index = undefined;
+    const literal = p.tree.fullStructInit(&buf, node) orelse return err;
+    if (literal.ast.fields.len != fields.len) return err;
+    const arena = s.evaluation.scratch;
+    switch (try aggregate.structIssue(arena, &t.file.program.zir, t.index, fields) orelse return err) {
+        .unknown => |i| try s.unknownField(t, p.tree.tokenToSpan(p.tree.firstToken(literal.ast.fields[i]) - 2), fields[i].name),
+        .missing => |missing| {
+            const span = p.tree.nodeToSpan(node);
+            const notes = try arena.alloc(Diagnostic.Note, missing.len - 1);
+            for (missing, 0..) |name, i| {
+                const msg = try arena.print("missing struct field: {s}", .{name});
+                if (i == 0) s.report(s.file, span, .{ .lowering = msg }) else notes[i - 1] = sourceNote(&s.diagnostic.?, s.file, span, msg);
+            }
+            s.diagnostic.?.notes = notes;
+            try s.structNote(t);
+        },
+    }
+    return err;
+}
+
+fn recordInitAt(s: *Sema, site: Inst.Index, elem: Program.Element, fields: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !Local {
+    if (elem != .record) return error.UnsupportedExpression;
+    return s.recordInit(elem, fields, stores, depth) catch |err| return s.structFailure(site, s.recordOwner(elem.record), fields, err);
 }
 
 fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !Local {
@@ -41744,7 +41820,7 @@ fn copyArrayField(s: *Sema, ptr: ir.Ref, offset: u32, a: @FieldType(Program.Reco
 
 fn recordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, elem: Program.Element, depth: u32) !RecordValue {
     if (arg == .undef and elem.record.layout.size == 0) return .{ .ty = elem.record, .ptr = try s.stackSpace(elem.record.layout) };
-    if (try s.argumentFields(call, arg)) |fields| return (try s.recordInit(elem, fields, null, depth)).record;
+    if (try s.argumentFields(call, arg)) |fields| return (try s.recordInitAt(arg.toIndex().?, elem, fields, null, depth)).record;
     // A pointer parameter can carry just the declaration identity. The
     // by-value parameter supplies the layout for the argument snapshot.
     const p = &s.file.program;
@@ -45455,10 +45531,11 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
 }
 
 fn initRecordAt(s: *Sema, dest: RecordValue, inst: Inst.Index, components: *aggregate.Stores) !void {
-    const fields = try components.record(&s.file.program.zir, inst, try s.arena.alloc(aggregate.InitField, dest.ty.fields.len));
+    const zir = &s.file.program.zir;
+    const fields = try components.record(zir, inst, try s.arena.alloc(aggregate.InitField, aggregate.Stores.components(zir, inst).len));
     if (dest.borrow != .none and dest.ty.publishesBorrow()) s.retention.stores_descriptor = true;
     // Zig passes the destination through to each field in source order.
-    if (try s.initRecord(dest.ptr, 0, dest.ty, fields, components, 0)) {
+    if (s.initRecord(dest.ptr, 0, dest.ty, fields, components, 0) catch |err| return s.structFailure(inst, s.recordOwner(dest.ty), fields, err)) {
         // A stack array's elements already carry the local borrow on every
         // iteration. A merged slice may also borrow locally, so prove the
         // indexed address starts in this frame before allowing the store.
@@ -45479,7 +45556,7 @@ fn recordProjection(s: *Sema, ptr: Inst.Ref) !?struct { record: RecordValue, fie
     const projection = s.localProjection(ptr) orelse return null;
     if (projection.obj != .record) return null;
     const record = projection.obj.record.ty;
-    const field = record.fields[try record.fieldIndex(projection.name)];
+    const field = record.fields[record.fieldIndex(projection.name) catch |err| return s.fieldFailure(ptr, record, projection.name, err)];
     return .{ .record = projection.obj.record, .field = field, .base = projection.base };
 }
 
@@ -58207,7 +58284,7 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
 
 const TupleInit = union(enum) {
     positional: struct { owner: Inst.Index, items: []const Inst.Ref },
-    named: []const aggregate.InitField,
+    named: struct { owner: Inst.Index, items: []const aggregate.InitField },
 };
 
 // Integer literals carry no source node. Locate the failed conversion by
@@ -58236,9 +58313,14 @@ fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, li
     // Evaluate in source order, including when the names permute the slots.
     switch (literal) {
         inline else => |input, kind| {
-            const items = if (kind == .positional) input.items else input;
-            if (items.len > fields.len) return error.ArrayLengthMismatch;
-            for (items, 0..) |item, n| {
+            if (input.items.len > fields.len) {
+                const p = &s.file.program;
+                if (kind == .positional) if (expression_site.instruction(p.zir, s.baseline, input.owner.toRef())) |node| {
+                    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("expected at most {d} tuple fields; found {d}", .{ fields.len, input.items.len }) });
+                };
+                return error.ArrayLengthMismatch;
+            }
+            for (input.items, 0..) |item, n| {
                 const i = if (kind == .positional) n else if (anon) |a| try a.index(item.name) else try aggregate.Tuple.memberIndex(fields.len, item.name);
                 if (seen[i]) return error.TypeMismatch;
                 seen[i] = true;
@@ -58251,8 +58333,24 @@ fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, li
             }
         },
     }
-    for (fields, values, seen) |field, *value, present| {
+    for (fields, values, seen, 0..) |field, *value, present, i| {
         if (present) continue;
+        if (anon == null and field.fixed == null) {
+            const p = &s.file.program;
+            const owner = switch (literal) {
+                inline else => |input| input.owner,
+            };
+            const node = expression_site.instruction(p.zir, s.baseline, owner.toRef()) orelse return error.ArrayLengthMismatch;
+            const span = p.tree.nodeToSpan(node);
+            var notes: std.ArrayList(Diagnostic.Note) = .empty;
+            for (fields[i..], seen[i..], i..) |slot, supplied, j| {
+                if (supplied or slot.fixed != null) continue;
+                const msg = try s.evaluation.scratch.print("missing tuple field with index {d}", .{j});
+                if (i == j) s.report(s.file, span, .{ .lowering = msg }) else try notes.append(s.evaluation.scratch, sourceNote(&s.diagnostic.?, s.file, span, msg));
+            }
+            s.diagnostic.?.notes = notes.items;
+            return error.ArrayLengthMismatch;
+        }
         value.* = try s.tupleDefault(field);
     }
     return values;
@@ -59948,7 +60046,14 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (elem != .record) return error.TypeMismatch;
         const parent = elem.record;
         _ = try s.observeRecord(parent);
-        const field = parent.fields[try parent.fieldIndex(name)];
+        const field = parent.fields[
+            parent.fieldIndex(name) catch |err| {
+                var buf: [2]Ast.Node.Index = undefined;
+                const params = p.tree.builtinCallParams(&buf, args.src_node.toAbsolute(s.baseline)) orelse return err;
+                if (params.len == 2) try s.unknownField(s.recordOwner(parent), p.tree.nodeToSpan(params[0]), name);
+                return err;
+            }
+        ];
         if (parent.kind == .auto) if (s.localProjection(args.field_ptr)) |source| {
             if (source.obj != .record or !source.obj.record.ty.sameType(parent) or !std.mem.eql(u8, source.name, name)) return error.TypeMismatch;
         };
@@ -62143,6 +62248,26 @@ const CallStorage = struct {
     pending: PendingExpansion,
 };
 
+// An unavailable callee cannot supply parameter types. Direct field loads
+// from already bound records need none. Stay in the argument's own body:
+// branches and lazy declarations have not been selected.
+fn argumentProjections(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    const start, const count = switch (p.tag(i)) {
+        inline .call, .field_call => |tag| blk: {
+            const call = p.zir.extraData(if (tag == .call) Inst.Call else Inst.FieldCall, p.data(i).pl_node.payload_index);
+            break :blk .{ call.end, call.data.flags.args_len };
+        },
+        else => return,
+    };
+    for (0..count) |index| {
+        for (p.argumentBody(start, count, index)) |step| {
+            if (p.tag(step) != .field_ptr_load) continue;
+            _ = try s.recordProjection(step.toRef());
+        }
+    }
+}
+
 fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) anyerror!CallResult {
     errdefer s.expressionFailure(s.file, s.baseline, i.toRef());
     var storage: CallStorage = undefined;
@@ -62150,7 +62275,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     s.call_args = &args;
     defer s.call_args = args.parent;
     var resolved: ResolvedCall = undefined;
-    if (try s.resolveCall(i, depth, call_context, &args, &storage, &resolved)) |result| return result;
+    if (s.resolveCall(i, depth, call_context, &args, &storage, &resolved) catch |err| {
+        if (err == error.MissingFile) s.argumentProjections(i) catch |failure| {
+            if (failure == error.OutOfMemory) return failure;
+        };
+        return err;
+    }) |result| return result;
     if (try s.prepareCall(i, depth, call_context, &args, &storage, &resolved)) |result| return result;
     const pending = &storage.pending;
     const sig = &pending.sig;
@@ -62168,7 +62298,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const indirect_start = s.retention.calls_indirect.items.len;
     s.retention.stores_descriptor = false;
     defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
-    var expanded = try s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result);
+    var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
+        if ((err == error.MissingMember or err == error.ArrayLengthMismatch) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
+            const p = &s.file.program;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");
+        }
+        return err;
+    };
     const dispatch: Dispatch = if (expanded == .emitted) expanded.emitted.dispatch else .none;
     if (dispatch == .checked) s.dispatch = dispatch;
     var checked_storage = false;
@@ -68236,7 +68373,7 @@ const RecordAttributes = struct {
         if (try a.capturedType(s)) |ty| return ty;
         const name = a.owner.fieldName(a.index);
         var walk: ScalarWalk = .{};
-        const result = try s.declaredMember(.direct(a.owner.file, a.owner.inst.toRef()), .{ .kind = .field_type, .name = name }, &walk, 0);
+        const result = try s.declaredMember(.direct(a.owner.file, a.owner.inst.toRef()), .{ .kind = .field_type, .name = name }, &walk, null, 0);
         if (walk.named_type) try s.visit(walk.reached.items);
         return switch (result) {
             .ty => |ty| .{ .type_value = ty },
@@ -68831,7 +68968,14 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.nestedEnum(i.toRef())) |ty| return .{ .enum_type = ty };
     if (try s.enumTarget(field.lhs)) |ty| return s.enumField(i, ty, name);
-    const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse {
+        const base = referenceBase(p, field.lhs);
+        const empty = if (base.toIndex()) |idx| p.tag(idx) == .typeof_builtin and (p.result(p.blockBody(idx)) catch .none) == .empty_tuple else base == .empty_tuple_type;
+        if (!empty) return s.rootLocal(i);
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("struct '@TypeOf(.{{}})' has no member named '{s}'", .{name}) });
+        return error.MissingMember;
+    };
     return s.loadLocalMember(i, field.lhs, storage, name);
 }
 
@@ -69081,7 +69225,7 @@ fn containerField(s: *Sema, base: @FieldType(Local, "container_pointer"), name: 
 
 fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref, owner: Inst.Ref) !Local {
     const ty = record.ty;
-    const member = ty.fields[try ty.fieldIndex(name)];
+    const member = ty.fields[ty.fieldIndex(name) catch |err| return s.fieldFailure(owner, ty, name, err)];
     const value = try s.recordField(record, member, base, owner);
     if (!member.fixed and s.borrowedLoop() and member.ty == .scalar and (value == .boolean or (value == .integer and value.integer == .value))) {
         const scalar, const word = try s.localWord(value);

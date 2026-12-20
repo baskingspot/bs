@@ -642,7 +642,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = call.arguments }) catch |err| {
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
-                    if (err == error.ReachedUnreachable or err == error.ComptimeExtern or err == error.InactiveUnionField)
+                    if (err == error.ReachedUnreachable or err == error.ComptimeExtern or err == error.InactiveUnionField or err == error.MissingMember or err == error.ArrayLengthMismatch)
                         try graph.callNotes(parent, machine.frames[0..machine.depth], null);
                     return err;
                 };

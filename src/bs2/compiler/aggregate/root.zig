@@ -110,6 +110,27 @@ pub const InitField = struct {
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };
 pub const ArrayInit = struct { ty: Inst.Ref, operands: []const Inst.Ref };
 
+pub const StructIssue = union(enum) {
+    unknown: usize,
+    missing: []const []const u8,
+};
+
+/// Explain a failed initialization from declaration metadata alone. An
+/// unknown name wins over omissions, even if it replaced a required field.
+pub fn structIssue(arena: Allocator, zir: *const Zir, owner: Inst.Index, items: []const InitField) !?StructIssue {
+    const decl = zir.getStructDecl(owner);
+    var supplied: std.StringHashMapUnmanaged(void) = .empty;
+    for (items) |item| if ((try supplied.getOrPut(arena, item.name)).found_existing) return null;
+    var missing: std.ArrayList([]const u8) = .empty;
+    var it = decl.iterateFields();
+    while (it.next()) |field| {
+        const name = zir.nullTerminatedString(field.name);
+        if (!supplied.remove(name) and field.default_body == null) try missing.append(arena, name);
+    }
+    for (items, 0..) |item, i| if (supplied.contains(item.name)) return .{ .unknown = i };
+    return if (missing.items.len == 0) null else .{ .missing = missing.items };
+}
+
 /// Only the resolved shape matters. Never inspect or evaluate the elements.
 pub const ArrayTarget = union(enum) {
     array: u64,
@@ -612,6 +633,28 @@ test "field lookup agrees with Zig, including implicit void and namespace-only n
             }
         }
     }
+}
+
+test "initializer issues follow required fields, not declaration count or storage size" {
+    var zir = try lower(
+        \\const S = struct { z: void, opt: u8 = 2, a: u8, const lazy = @compileError("unused"); };
+    );
+    defer zir.deinit(testing.allocator);
+    const owner = value(&zir, zir.getStructDecl(.main_struct_inst).decls[0]);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const items = [_]InitField{
+        .{ .name = "a", .operand = .none, .result_location = .none },
+        .{ .name = "z", .operand = .none, .result_location = .none },
+        .{ .name = "lazy", .operand = .none, .result_location = .none },
+    };
+    try testing.expect(try structIssue(arena, &zir, owner, items[0..2]) == null);
+    try testing.expectEqual(@as(usize, 1), (try structIssue(arena, &zir, owner, items[1..])).?.unknown);
+    const missing = (try structIssue(arena, &zir, owner, &.{})).?.missing;
+    try testing.expectEqual(2, missing.len);
+    try testing.expectEqualStrings("z", missing[0]);
+    try testing.expectEqualStrings("a", missing[1]);
 }
 
 test "only contextual references borrow the destination's array shape" {

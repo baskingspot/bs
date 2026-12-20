@@ -963,6 +963,9 @@ test "partial records preserve explicit call order and signed and boolean defaul
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 33 });
     try testing.expectError(error.MissingMember, s.compile("const R = struct { x: u8, y: u8 = 1 }; export fn main() u8 { const a: R = .{ .y = 2 }; return a.y; }", "main"));
+    try testing.expectEqualStrings("missing struct field: x", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("struct declared here", s.diagnostic.?.notes[0].message);
 }
 
 test "typed locals initialize in place in source order, including mixed record literals" {
@@ -2762,6 +2765,48 @@ test "failed object checks skip unavailable files without losing later diagnosti
     _ = try s.request("obj.zig", null);
     try testing.expectEqualStrings("data", (try s.supply("comptime { _ = @embedFile(\"data\").len; }")).?);
     try testing.expect(s.diagnosticAt(0) == null);
+}
+
+test "failed object checks resolve local field loads without loading the callee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.MissingMember, s.supply(
+        \\const S = struct { a: u8, b: u8 = 3 };
+        \\export fn first() void { var v: S = undefined; v.bad = 3; }
+        \\export fn second() void {
+        \\    const T = struct { fn method() void {} };
+        \\    const v: T = undefined;
+        \\    @import("std").debug.print("{}{}", .{ v.method, v.method });
+        \\}
+        \\fn unused() void { _ = S{ .bad = 1 }; }
+    ));
+    try testing.expectEqualStrings("no field named 'bad' in struct 'obj.S'", s.diagnosticAt(0).?.reason.lowering);
+    const d = s.diagnosticAt(1).?;
+    try testing.expectEqualStrings("no field named 'method' in struct 'obj.second.T'", d.reason.lowering);
+    try testing.expectEqual(6, d.location.line);
+    try testing.expectEqual(4, d.notes[0].location.line);
+    try testing.expect(s.diagnosticAt(2) == null);
+}
+
+test "missing fields preserve declaration and comptime call sites" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][:0]const u8{
+        "const R = struct { a: u8, b: comptime_int,\nfn run() R { return .{ .a = 2 }; } };\ncomptime { _ = R.run(); }",
+        "const R = struct { a: u8, b: u8 = 7 };\nfn run() u8 { const s = R{.a=2}; return s.bad; }\ncomptime { _ = run(); }",
+    }) |source| {
+        _ = try s.requestLibrary("root.zig");
+        try testing.expectError(error.MissingMember, s.supply(source));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(2, d.notes.len);
+        try testing.expectEqualStrings("struct declared here", d.notes[0].message);
+        try testing.expectEqual(1, d.notes[0].location.line);
+        try testing.expectEqualStrings("called at comptime here", d.notes[1].message);
+        try testing.expectEqual(3, d.notes[1].location.line);
+    }
 }
 
 test "object diagnostics skip unavailable embeds and survive allocation failure atomically" {

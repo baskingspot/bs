@@ -2096,7 +2096,7 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (err == error.MissingFile) {
         sema.files.missing = null;
-        return false;
+        if (sema.diagnostic == null) return false;
     }
     try queue.logs.collect(queue.scratch, sema.evaluation.log);
     const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
