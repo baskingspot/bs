@@ -1477,6 +1477,31 @@ test "by-value callback records follow selected enum layout and scalar defaults 
     try tests.checkFiles(&s, &files, "start", 1);
 }
 
+test "optional fields retain the selected enum across backing type edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Options = struct { mode: ?@import("mode.zig").Mode = null };
+        \\fn read(o: Options) u8 {
+        \\    if (o.mode) |m| return @intCast(@backingInt(m));
+        \\    return @sizeOf(@import("mode.zig").Mode);
+        \\}
+        \\export fn start() u8 { return read(.{}) + read(.{ .mode = .on }); }
+        },
+        .{ .path = "mode.zig", .bytes =
+        \\const Config = @import("config.zig");
+        \\pub const Mode = Config.Mode orelse enum(Config.Bits) { on = 38, _ };
+        },
+        .{ .path = "config.zig", .bytes = "pub const Mode: ?type = null; pub const Bits = u32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Mode: ?type = null; pub const Bits = u16;";
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[2].bytes = "pub const Mode: ?type = u16; pub const Bits = u16;";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+}
+
 test "nested options preserve qualified modes and optional protocols across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

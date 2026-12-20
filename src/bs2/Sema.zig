@@ -49726,6 +49726,13 @@ const PointerLayout = struct {
         return integerLayout(s, e.tag);
     }
 
+    fn optionalEnumStorage(s: *Sema, e: *const Enum, name: ?[]const u8, field: ?*Field) !Layout {
+        const layout = integerLayout(s, e.tag);
+        if (field == null or name == null or e.tag.bits() == 0 or e.tag.bits() > 64) return optionalStorage(layout, field);
+        field.?.value = .{ .optional_tag = .{ .file = e.key.file.path, .name = name.?, .ty = e.tag, .inst = e.key.index } };
+        return layout.withPresence(true);
+    }
+
     fn blockAlias(p: *const Program, alias: Program.Decl) !?Inst.Index {
         if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
         const root = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
@@ -50172,7 +50179,12 @@ const PointerLayout = struct {
             error.ExpectedNamespace => null,
             // A selector that needs Sema still needs the same field metadata
             // as a directly named type, including the enum for its default.
-            error.UnsupportedExpression => if (child == ref) null else return err,
+            error.UnsupportedExpression => if (child == ref) null else {
+                const def = try s.typeDefinition(file, path, reached);
+                const index = def.extended() orelse return err;
+                if (def.file.program.data(index).extended.opcode != .enum_decl) return err;
+                return optionalEnumStorage(s, try s.fileEnum(def.file, index, def.enum_name), def.enum_name, field);
+            },
             else => return err,
         };
         if (ns) |n| return recordFieldStorage(s, n, child != ref, field, depth, reached);
@@ -50192,16 +50204,12 @@ const PointerLayout = struct {
                         return optionalUnionStorage(s, member.file, index, field, depth, reached);
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
-                    if (field) |f| if (e.tag.bits() > 0 and e.tag.bits() <= 64) {
-                        // Replay observes the declaring container, not the alias used by the field.
-                        var parts: [64][]const u8 = undefined;
-                        const declaring = namespace.containerPath(&member.file.program.zir, index, &parts) catch
-                            return optionalStorage(integerLayout(s, e.tag), field);
-                        const name = if (declaring.names.len == 1) declaring.names[0] else try std.mem.join(s.symbols, ":", declaring.names);
-                        f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
-                        return integerLayout(s, e.tag).withPresence(true);
-                    };
-                    return optionalStorage(integerLayout(s, e.tag), field);
+                    // Replay observes the declaring container, not the alias used by the field.
+                    var parts: [64][]const u8 = undefined;
+                    const declaring = namespace.containerPath(&member.file.program.zir, index, &parts) catch
+                        return optionalStorage(integerLayout(s, e.tag), field);
+                    const name = if (declaring.names.len == 1) declaring.names[0] else try std.mem.join(s.symbols, ":", declaring.names);
+                    return optionalEnumStorage(s, e, name, field);
                 }
                 if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
                     if (field != null and member.file == file and member.parent == .main_struct_inst) field.?.pointer_alias = ptr;
