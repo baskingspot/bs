@@ -77273,6 +77273,23 @@ fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
     try s.retention.loan_roots.append(s.symbols, root);
 }
 
+// A plain record call returns its hidden result address. Require a fresh
+// slot immediately before the call, not a forwarded destination. This
+// proves ownership of the record alone, never of its fields' referents.
+fn freshRecordResult(s: *const Sema, ptr: ir.Ref) bool {
+    const values = s.values.items;
+    if (values[ptr].kind != .call) return false;
+    const call = values[ptr].kind.call;
+    if (call.target != null or call.len == 0) return false;
+    const slot = s.arguments.items[call.start + call.len - 1];
+    if (values[slot].kind != .alloc or slot + 1 != ptr) return false;
+    const index = call_borrow.bindingIndex(s.bindings.items, ptr) orelse return false;
+    const dep = &s.bindings.items[index].dependency;
+    if (dep.kind != .call) return false;
+    const sig = &dep.kind.call;
+    return !sig.c_abi and !sig.variadic and sig.record_result == null and sig.result == .record and sig.result.indirectLayout() != null;
+}
+
 // A fresh result may point outside the frame even when its producer took
 // a local address. Check the slot and every possible local input together
 // instead of requiring a local pointer in the returned descriptor.
@@ -86732,7 +86749,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 break :loop_loan;
             };
         }
-        if (s.values.items[frame.inputs[owner]].kind != .alloc) return error.UnsupportedBody;
+        const ptr = frame.inputs[owner];
+        if (s.values.items[ptr].kind != .alloc and (namespace_receiver != null or !s.freshRecordResult(ptr))) return error.UnsupportedBody;
         for (frame.words(), 0..) |word, slot| {
             if (slot != owner and word != output.result_ptr) destinations.set(slot);
         }

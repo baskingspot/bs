@@ -7127,6 +7127,33 @@ test "projected receivers and record slices can lend bytes in a loop but cannot 
     }
 }
 
+test "a loop lends an erased record result but cannot publish its bytes" {
+    const head =
+        \\const Sink = struct { saved: ?[]u8 };
+        \\const Buffer = struct { ctx: *anyopaque, bytes: []u8 };
+        \\fn init(ctx: *anyopaque, bytes: []u8) Buffer { return .{ .ctx = ctx, .bytes = bytes }; }
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .saved = null };
+        \\    return fill(&sink);
+        \\}
+        \\fn fill(ctx: *anyopaque) u8 {
+        \\    var bytes = [_]u8{40};
+        \\    var b = init(ctx, &bytes);
+        \\    for (0..2) |_| bump(&b);
+        \\    return bytes[0];
+        \\}
+        \\fn bump(ctx: *anyopaque) void {
+        \\    const b: *Buffer = @ptrCast(@alignCast(ctx));
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const consume = head ++ "b.bytes[0] += 1; }";
+    try tests.checkSource(&s, consume, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const out: *Sink = @ptrCast(@alignCast(b.ctx)); out.saved = b.bytes; }", "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, consume, "start", 42);
+}
+
 test "an owned loop receiver still needs a non-retaining context on every revision" {
     const head =
         \\const Sink = struct { saved: []u8 };
