@@ -2572,7 +2572,10 @@ pub fn failureDiagnostic(s: *const Sema, err: anyerror) !?Diagnostic {
         const tree = expr.file.program.tree;
         const reason: Reason = if (err == error.Uninitialized) .{ .lowering = "use of undefined value here causes illegal behavior" } else .{ .expression_failure = err };
         const node = if (err == error.Uninitialized and tree.nodeTag(expr.node) == .negation) tree.nodeData(expr.node).node else expr.node;
-        return sourceDiagnostic(expr.file, tree.nodeToSpan(node), s.reason orelse reason);
+        const span = tree.nodeToSpan(node);
+        var d = sourceDiagnostic(expr.file, span, s.reason orelse reason);
+        if (d.reason == .pointer_underflow) try s.addNote(&d, expr.file, span, "resulting pointer exceeds bounds of containing value which may trigger overflow");
+        return d;
     }
     const stmt = s.failed_stmt orelse return null;
     return sourceDiagnostic(stmt.file, stmt.file.program.tree.nodeToSpan(stmt.node), .{ .statement_failure = err });
@@ -44689,7 +44692,7 @@ fn foldPtrSubtract(s: *Sema, ptr: ir.Ref, bytes: u64) !?ir.Ref {
     if (addr.offset == bytes) return addr.base;
     if (s.values.items[addr.base].kind != .data) return null;
     if (addr.offset < bytes) {
-        s.reason = .{ .lowering = "pointer computation here causes illegal behavior" };
+        s.reason = .pointer_underflow;
         return error.OutOfBounds;
     }
     return (try s.binary(.add, usize_type, .typed(usize_type, addr.base), .{ .literal = addr.offset - bytes })).value.ref;
@@ -68618,7 +68621,7 @@ pub fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason)
     s.diagnostic = sourceDiagnostic(file, span, reason);
 }
 
-pub fn addNote(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span, message: []const u8) !void {
+pub fn addNote(s: *const Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span, message: []const u8) !void {
     const notes = try s.evaluation.scratch.alloc(Diagnostic.Note, d.notes.len + 1);
     @memcpy(notes[0..d.notes.len], d.notes);
     notes[d.notes.len] = sourceNote(d, file, span, message);

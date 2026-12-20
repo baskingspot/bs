@@ -724,12 +724,25 @@ test "generic borrow of an integer call result evaluates the call once" {
     try tests.checkSource(&s, source, "start", 3077);
 }
 
+fn expectPointerUnderflow(s: *Session, comptime prefix: []const u8, comptime suffix: [:0]const u8) !void {
+    try testing.expectError(error.OutOfBounds, s.begin(prefix ++ suffix, "start"));
+    const d = s.diagnostic.?;
+    try testing.expect(d.reason == .pointer_underflow);
+    try testing.expectEqual(prefix.len + 1, d.location.column);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqual(d.location, d.notes[0].location);
+    try testing.expectEqualStrings("resulting pointer exceeds bounds of containing value which may trigger overflow", d.notes[0].message);
+}
+
 test "constant pointer subtraction cannot precede the containing value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head = "export fn start() u32 { const x: u32 = 123; const p: [*]const u32 = @ptrCast(&x); ";
-    try testing.expectError(error.OutOfBounds, s.begin(head ++ "_ = p - 1; return x; }", "start"));
-    try testing.expectError(error.OutOfBounds, s.begin(head ++ "_ = p + 1 - 2; return x; }", "start"));
+    try expectPointerUnderflow(&s, head ++ "_ = p ", "- 1; return x; }");
+    try expectPointerUnderflow(&s, head ++ "_ = p + 1 ", "- 2; return x; }");
+    try tests.checkSource(&s, head ++ "return @intFromBool(p - 0 == p); }", "start", 1);
+    try tests.checkSource(&s, head ++ "return @intFromBool(p + 1 - 1 == p); }", "start", 1);
+    try tests.checkSource(&s, head ++ "return @intFromBool(p + 2 - 1 == p + 1); }", "start", 1);
     try tests.checkSource(&s, head ++ "return (p + 1 - 1)[0]; }", "start", 123);
     try tests.checkSource(&s,
         \\fn read(p: [*]const u32) u32 { return (p - 1)[0]; }
@@ -741,7 +754,8 @@ test "constant parent recovery cannot precede the containing value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head = "export fn start() u32 { const S = extern struct { x: u32, y: u32 }; ";
-    try testing.expectError(error.OutOfBounds, s.begin(head ++ "const y: u32 = 123; const p: *const S = @fieldParentPtr(\"y\", &y); _ = p; return y; }", "start"));
+    try expectPointerUnderflow(&s, head ++ "const y: u32 = 123; const p: *const S = @fieldParentPtr(\"y\", ", "&y); _ = p; return y; }");
+    try tests.checkSource(&s, head ++ "const y: u32 = 123; const p: *const S = @fieldParentPtr(\"x\", &y); _ = p; return y; }", "start", 123);
     try tests.checkSource(&s, head ++ "const a = S{ .x = 7, .y = 3 }; const p: *const S = @fieldParentPtr(\"y\", &a.y); return p.x; }", "start", 7);
 }
 

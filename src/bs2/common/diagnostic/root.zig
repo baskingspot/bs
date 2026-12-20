@@ -27,6 +27,7 @@ pub const Reason = union(enum) {
     excessive_shift: struct { amount: u16, ty: Integer },
     signed_shift: struct { ty: Integer, len: ?usize = null },
     empty_index,
+    pointer_underflow,
     bounds: struct { left: u64, right: u64, strict: bool },
     loop_limit: u8,
     narrowing: Narrowing,
@@ -318,6 +319,7 @@ pub const Diagnostic = struct {
             else
                 try w.print("shift by signed type '{f}'\n", .{r.ty}),
             .empty_index => try w.writeAll("cannot index into empty array\n"),
+            .pointer_underflow => try w.writeAll("pointer computation here causes illegal behavior\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
             .narrowing => |r| try w.print("expected type '{f}', found '{f}'\n", .{ r.to, r.from }),
