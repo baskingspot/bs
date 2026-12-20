@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested enum method returns a cousin enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    const Entry = struct {
+        \\        const Index = enum(u32) {
+        \\            _,
+        \\            fn convert(i: @This(), table: *const Table) File.Offset {
+        \\                return @fromBackingInt(@backingInt(i) + table.base);
+        \\            }
+        \\        };
+        \\    };
+        \\    const File = extern struct { const Offset = enum(u32) { _ }; };
+        \\    base: u32,
+        \\};
+        \\export fn start() u8 {
+        \\    const i: Table.Entry.Index = @fromBackingInt(11);
+        \\    const table = Table{ .base = 31 };
+        \\    return @intCast(@backingInt(i.convert(&table)));
+        \\}
+    , "start", 42);
+}
+
 test "assignment through a mutable pointer supplies the enum to both branches" {
     var s = Session.init(gpa);
     defer s.deinit();

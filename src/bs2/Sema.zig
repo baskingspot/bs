@@ -20404,7 +20404,9 @@ pub const NamedParams = struct {
                 if (role != .value or target.start != .decl or target.fields.len != 1) return err;
                 const scope = params.enclosing orelse return err;
                 if (scope.source != null or scope.factory != null) return err;
-                const elem = try PointerLayout.factoryAliasElement(s, params.file, scope.container(), .decl(target.start.decl), .sibling) orelse {
+                const p = &params.file.program;
+                const outer = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, target) orelse scope.container();
+                const elem = try PointerLayout.factoryAliasElement(s, params.file, outer, .decl(target.start.decl), .sibling) orelse {
                     const ty = try params.lexicalType(scope, ref) orelse return err;
                     return if (ty == .record) ty.record else null;
                 };
