@@ -1020,6 +1020,7 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
     const external = @TypeOf(resolver) == @TypeOf(null) and decl.tag == .@"extern";
     if ((!external and (decl.tag != .inferred or count < 2)) or count > 256) return error.UnsupportedSignature;
     const variants = try arena.alloc(Record.Tagged.Variant, count);
+    var has_pointer = false;
     for (variants, 0..) |*variant, i| {
         const field = (try decl.next()).?;
         if (field.value != null) return error.UnsupportedSignature;
@@ -1027,8 +1028,17 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
         if (external) _ = try intType(field.payload);
         variant.* = .{ .name = field.name, .ty = field.payload };
         if (@TypeOf(resolver) != @TypeOf(null) and field.payload.toIndex() != null and try pointer.decode(&p.zir, field.payload) == null) {
-            if ((resolver.specialization != null and generic.captureSlot(p.zir, field.payload.toIndex().?) != null) or
-                (p.tag(field.payload.toIndex().?) == .decl_val and try names.findMember(&p.zir, .file, p.zir.typeDecls(inst), try p.declName(field.payload)) != null))
+            const idx = field.payload.toIndex().?;
+            if (resolver.specialization != null and p.tag(idx) == .optional_type) {
+                if (try pointer.decode(&p.zir, p.data(idx).un_node.operand)) |ptr| {
+                    if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+                    variant.layout_only = .{ .size = 8, .alignment = 8 };
+                    has_pointer = true;
+                    continue;
+                }
+            }
+            if ((resolver.specialization != null and generic.captureSlot(p.zir, idx) != null) or
+                (p.tag(idx) == .decl_val and try names.findMember(&p.zir, .file, p.zir.typeDecls(inst), try p.declName(field.payload)) != null))
             {
                 variant.ty = try resolver.siblingPayload(inst, field.payload);
                 continue;
@@ -1039,6 +1049,8 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
         }
     }
     const tagged = try p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
+    tagged.has_pointer = has_pointer;
+    tagged.has_slice = tagged.has_slice or has_pointer;
     if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.specialization) |scope| {
         tagged.factory = scope.parent;
     };
@@ -1996,11 +2008,15 @@ pub const Record = struct {
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {
             if (t.bare != other.bare or t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
-            if (t.factory != other.factory) {
-                const x = t.factory orelse return false;
-                const y = other.factory orelse return false;
-                if (!x.sameNominal(y) or x.args.len != y.args.len) return false;
+            var left = t.factory;
+            var right = other.factory;
+            while (left != right) {
+                const x = left orelse return false;
+                const y = right orelse return false;
+                if (x.owner != y.owner or !x.sameNominal(y) or x.args.len != y.args.len) return false;
                 for (x.args, y.args) |a, b| if (!a.sameCapture(b)) return false;
+                left = x.parent;
+                right = y.parent;
             }
             // The inline union captures exactly its payload type.
             return t.tag_offset != null or t.variants[0].ty == other.variants[0].ty;
@@ -6129,6 +6145,8 @@ pub const Factory = struct {
             if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl and field.ty == body[0].toRef()) {
                 const owner = body[0];
                 const decl = p.zir.getUnionDecl(owner);
+                if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .tagged_enum)
+                    return .{ .tagged = try resolver.specializedTagged("", owner, f) };
                 if (decl.kind != .auto or decl.field_names.len != 1 or decl.decls.len != 0 or decl.captures.len != 1) return error.UnsupportedSignature;
                 var union_fields = try union_decl.read(&p.zir, owner);
                 const variant = (try union_fields.next()).?;
@@ -6329,7 +6347,11 @@ pub const Factory = struct {
     pub fn resolveLayout(f: *Factory, arena: Allocator, p: *const Program, resolver: anytype) !*const Record {
         if (p.data(f.owner).extended.opcode == .opaque_decl) return error.TypeMismatch;
         if (p.data(f.owner).extended.opcode == .union_decl) return error.UnsupportedSignature;
-        if (f.record == null) f.record = try p.makeRecord(arena, "", f.owner, f, resolver) orelse return error.UnsupportedSignature;
+        if (f.record == null) {
+            const member = if (f.parent) |parent| namespace.declaringName(&p.zir, p.zir.typeDecls(parent.owner), f.owner) else null;
+            const name = if (member) |id| p.zir.nullTerminatedString(id) else "";
+            f.record = try p.makeRecord(arena, name, f.owner, f, resolver) orelse return error.UnsupportedSignature;
+        }
         return f.record.?;
     }
 

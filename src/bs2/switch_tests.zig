@@ -8,6 +8,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method returns a nested record with an optional sibling pointer in a tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime Key: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Item = struct { value: Key };
+        \\        const Entry = struct {
+        \\            key: Key,
+        \\            owner: *Self,
+        \\            state: union(enum) { found: ?*Item, removed },
+        \\            fn matches(self: *Entry, item: ?*Item) bool {
+        \\                return switch (self.state) { .found => |p| p == item, .removed => false };
+        \\            }
+        \\        };
+        \\        fn get(self: *Self, key: Key, item: ?*Item) Entry {
+        \\            return Entry{ .key = key, .owner = self, .state = .{ .found = item } };
+        \\        }
+        \\    };
+        \\}
+        \\const B = Box(u8);
+        \\const Other = Box(i8);
+        \\const ItemType =
+    ;
+    const tail =
+        \\.Item;
+        \\export fn start() u8 {
+        \\    var box = B{};
+        \\    var items: [2]ItemType = undefined;
+        \\    var entry = box.get(42, &items[0]);
+        \\    if (!entry.matches(&items[0]) or entry.matches(&items[1])) return 1;
+        \\    var empty = box.get(0, null);
+        \\    if (!empty.matches(null)) return 2;
+        \\    return entry.key;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " B" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
+}
+
 test "a comptime switch takes the address of a field or a conditional record local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

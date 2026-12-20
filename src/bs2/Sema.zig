@@ -21283,6 +21283,9 @@ const NamedParams = struct {
 
     pub fn capturedRecord(params: *NamedParams, slot: u16) !?*const Program.Record {
         const scope = params.enclosing orelse return null;
+        if (scope.factory) |factory| {
+            if (try factory.siblingRecord(params.sema.symbols, &params.file.program, slot, params)) |record| return record;
+        }
         if (scope.factory_parent) |parent| {
             const zir = &params.file.program.zir;
             if (scope.parent == parent.owner and namespace.capturedSelf(zir, zir.typeDecls(parent.owner), scope.owner, slot)) {
@@ -84123,7 +84126,15 @@ fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) 
             .array_len = child.array.ty.len,
         };
     };
-    const child = try s.variantElement(file, tagged.inst, ptr.elem);
+    const captured = if (ptr.elem.toIndex()) |i| Program.generic.captureSlot(file.program.zir, i) else null;
+    const child: Program.Element = if (captured) |slot| blk: {
+        const factory = tagged.factory orelse return error.UnsupportedCapture;
+        const capture = file.program.zir.getUnionDecl(tagged.inst).captures[slot].unwrap();
+        if (capture != .nested) return error.UnsupportedCapture;
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        const record = try factory.siblingRecord(s.evaluation.symbols, &file.program, capture.nested, &params) orelse return error.UnsupportedCapture;
+        break :blk .{ .record = record };
+    } else try s.variantElement(file, tagged.inst, ptr.elem);
     if (child == .scalar and child.scalar != .integer) return error.UnsupportedUnionType;
     if (child == .incomplete and ptr.passing.allowZero()) return error.UnsupportedUnionType;
     return .{ .ty = .{ .child = child, .passing = ptr.passing, .nested = false }, .optional = file.program.tag(v.ty.toIndex().?) == .optional_type };
