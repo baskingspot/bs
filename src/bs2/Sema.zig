@@ -87927,18 +87927,18 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         try s.mergeDefinitions(split, yes, no, &plan, &.{.{ first.boolean, other }});
         return .{ .boolean = try s.merge(split, yes, no, .byte) };
     }
-    if (attempt and first == .integer and first.integer == .value and s.early_returns.items.len != pending) {
-        const a = first.integer.value;
+    const guarded = attempt and s.early_returns.items.len != pending;
+    if (guarded and second.ref == .null_value and first == .enum_value)
+        first = try s.optionalEnum(i, first.enum_value.ty, first);
+    if (guarded and (first == .enum_value or (first == .integer and first.integer == .value))) {
+        const a = if (first == .enum_value) Typed{ .ty = first.enum_value.ty.tag, .ref = first.enum_value.ref } else first.integer.value;
         s.values.items[unused] = try s.constant(0, a.ty);
         const width = s.body_result.?.storage().integer();
         const live = try s.coerce(.{ .literal = 0 }, byte);
         const empty = try s.coerce(.{ .literal = 0 }, width);
         const words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, .{ live, empty, a.ref }, s.variables);
-        return s.joinIntegerPeer(i, split, Operand.typed(a.ty, words[2]), second, depth, arg_type, words);
+        return s.joinIntegerPeer(i, split, first, second, depth, arg_type, words);
     }
-    const guarded = attempt and s.early_returns.items.len != pending;
-    if (guarded and second.ref == .null_value and first == .enum_value)
-        first = try s.optionalEnum(i, first.enum_value.ty, first);
     if (guarded and (first == .optional or (first == .optional_enum and second.ref == .null_value))) {
         // A failed try exits the expanded function. Carry its result past
         // the peer join, separately from a successful null payload.
@@ -88308,13 +88308,6 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const b = try s.wideOptionalValue(a.ty, else_ref, depth + 1);
         return .{ .optional = try s.mergeWideOptional(split, yes, a, b) };
     }
-    if (arm_value == .enum_value) {
-        const ty = arm_value.enum_value.ty;
-        const yes = try s.endArm(arm_value.enum_value.ref);
-        try second.beginElse(s, split);
-        const no = try s.endArm(try s.enumFieldValue(ty, else_ref, depth));
-        return .{ .enum_value = .{ .ty = ty, .ref = try s.merge(split, yes, no, Program.storageWidth(ty.tag)) } };
-    }
     if (arg_type == null and (arm_value == .integer or arm_value == .wide or arm_value == .wide_int or arm_value == .spill)) {
         const peer = s.numericArm(else_ref, depth);
         if (peer == .float) arm_value = try s.floatArm(peer.float, arm_value);
@@ -88334,7 +88327,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const no = try s.endArm(try s.scalarValue(ty, else_ref, depth + 1));
         return .typed(ty, try s.merge(split, yes, no, ty.storage()));
     }
-    if (arm_value != .integer) {
+    if (arm_value != .integer and arm_value != .enum_value) {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         const syntax = p.tree.fullIf(node) orelse return error.UnsupportedExpression;
         const condition = s.runtime_condition orelse syntax.ast.cond_expr;
@@ -88345,14 +88338,18 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         }
         return error.UnsupportedExpression;
     }
-    return s.joinIntegerPeer(i, split, arm_value.integer, second, depth, arg_type, null);
+    return s.joinIntegerPeer(i, split, arm_value, second, depth, arg_type, null);
 }
 
-fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, left: Operand, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, guarded: ?[3]ir.Ref) !Local {
+fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer: Local, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, guarded: ?[3]ir.Ref) !Local {
+    // Enum tags use the same return edges as integers, but the other arm
+    // must resolve against the enum itself, never an unrelated integer.
+    const enumeration = if (peer == .enum_value) peer.enum_value.ty else null;
+    const left = if (enumeration) |e| Operand.typed(e.tag, peer.enum_value.ref) else peer.integer;
     const width = if (s.inline_depth != 0 and s.body_result != null) s.body_result.?.storage().integer() else null;
     // An untyped true arm gets its width from the false arm. Reserve
     // its definition here so it stays inside the correct block.
-    const first = if (left == .value) left.value.ref else try s.add(undefined);
+    const first = if (guarded) |words| words[2] else if (left == .value) left.value.ref else try s.add(undefined);
     const lhs = guarded orelse if (width) |w| [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), first } else undefined;
     const widened = if (width != null and left == .value and Program.storageWidth(left.value.ty) != .qword) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     const yes = try s.endArm(first);
@@ -88361,7 +88358,7 @@ fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, left: Operand, second
     const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     try second.bind(s);
-    const right = try s.expression(if (arg_type == null) s.armOperand(second.ref) else second.ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
+    const right = if (enumeration) |e| Operand.typed(e.tag, try s.enumFieldValue(e, second.ref, depth)) else try s.expression(if (arg_type == null) s.armOperand(second.ref) else second.ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
     const ty = try commonType(left, right) orelse {
         const p = &s.file.program;
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -88383,9 +88380,11 @@ fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, left: Operand, second
         const rhs = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, .{ live, empty, try s.coerce(right, ty) }, s.variables);
         words = try s.mergeWords(split, yes, try s.endArm(rhs[0]), 3, words, rhs);
         try s.resumeGuardedReturn(words[0], words[1]);
+        if (enumeration) |e| return .{ .enum_value = .{ .ty = e, .ref = words[2] } };
         return .{ .integer = Operand.typed(ty, words[2]) };
     }
     const no = try s.endArm(if (right == .value) right.value.ref else try s.coerce(right, ty));
+    if (enumeration) |e| return .{ .enum_value = .{ .ty = e, .ref = try s.merge(split, yes, no, Program.storageWidth(e.tag)) } };
     for ([_]Operand{ left, right }, [_]ir.Ref{ yes, no }) |arm, block| {
         if (arm == .value and Program.storageWidth(arm.value.ty) != Program.storageWidth(ty) and arm.value.ty.signedness() == .signed) s.blocks.items[block].exit.jump.sign_extend = true;
     }

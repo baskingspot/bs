@@ -10314,6 +10314,30 @@ test "try nested in an integer peer returns only from the selected inline arm" {
     , "start", 34);
 }
 
+test "inline try in nested enum peers only exits on the selected failing path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(u32) { none = 17, item = 301 };
+        \\fn read(bad: bool) !u8 { if (bad) return error.Bad; return 9; }
+        \\fn tag(n: u8) Tag { return if (n == 9) .item else .none; }
+        \\inline fn pick(outer: bool, inner: bool, bad: bool) !u32 {
+        \\    const t: Tag = if (outer) blk: {
+        \\        if (!inner) break :blk .none;
+        \\        break :blk tag(try read(bad));
+        \\    } else .none;
+        \\    return @backingInt(t) + 1;
+        \\}
+        \\fn run(a: bool, b: bool, bad: bool) u32 { return pick(a, b, bad) catch 7; }
+        \\export fn start() u32 {
+        \\    if (run(true, true, true) != 7) return 1;
+        \\    if (run(true, true, false) != 302) return 2;
+        \\    if (run(false, true, true) != 18) return 3;
+        \\    return run(true, false, true);
+        \\}
+    , "start", 18);
+}
+
 test "inline try joins inside the taken arm and returns to the calling expression" {
     var s = Session.init(gpa);
     defer s.deinit();
