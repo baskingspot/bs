@@ -56659,6 +56659,21 @@ const PointerLayout = struct {
         return fieldStorage(s, file, enclosing, null, ref, field, depth, reached);
     }
 
+    fn importedFactoryField(s: *Sema, file: *const Files.File, alias: Program.Decl, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+        const p = &file.program;
+        const body = alias.value_body orelse return null;
+        if (p.tag(body[0]) != .import) return null;
+        var parts: [names.max_fields][]const u8 = undefined;
+        const target = try SetWalk.path(p, body[0 .. body.len - 1], try p.result(body), &parts);
+        if (target.start != .import or target.fields.len != 1) return null;
+        var origin: Files.Origin = .empty;
+        const imported = try s.files.bind(.scalar, s.arena, file, target, reached, &origin);
+        const record = try s.factoryRecordAt(imported.file, imported.index orelse return null, reached) orelse return null;
+        try p.checkDecl(alias);
+        if (field) |f| f.value = .{ .record = record };
+        return record.layout;
+    }
+
     fn fieldStorage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, factory: ?*const Program.Factory, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         var scope = enclosing;
         const p = &file.program;
@@ -56902,17 +56917,7 @@ const PointerLayout = struct {
             };
             const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
                 if (err != error.ExpectedNamespace) return err;
-                if (path.fields.len == 0) {
-                    const body = alias.value_body orelse return err;
-                    if (p.tag(body[0]) != .import) return err;
-                    var parts: [names.max_fields][]const u8 = undefined;
-                    const target = try SetWalk.path(p, body[0 .. body.len - 1], try p.result(body), &parts);
-                    if (target.start != .import or target.fields.len != 1) return err;
-                    const imported = try s.files.bind(.scalar, s.arena, file, target, reached, &origin);
-                    const record = try s.factoryRecordAt(imported.file, imported.index orelse return err, reached) orelse return err;
-                    if (field) |f| f.value = .{ .record = record };
-                    return record.layout;
-                }
+                if (path.fields.len == 0) return try importedFactoryField(s, file, alias, field, reached) orelse err;
                 const computed = try s.computedMemberType(file, scope, path, reached, depth) orelse return err;
                 const scalar = try computed.scalar();
                 if (field) |f| f.value = .{ .scalar = scalar };
@@ -57043,6 +57048,7 @@ const PointerLayout = struct {
             {
                 const body = bound.decl.value_body orelse return err;
                 const source = &bound.file.program;
+                if (bound.owner != null) if (try importedFactoryField(s, bound.file, bound.decl, field, reached)) |layout| return layout;
                 if (bound.index != null) if (try s.files.bindFactoryAlias(s.arena, bound.file, body, reached)) |alias| {
                     try source.checkDecl(bound.decl);
                     const record = try s.factoryLayout(try s.boundFactoryScope(alias));

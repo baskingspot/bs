@@ -39,6 +39,27 @@ test "captured struct methods use the imported file or nested namespace" {
     }, "start", 53);
 }
 
+test "a returned record uses an imported factory type through a namespace member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shelf = struct {
+        \\    pub const Item = @import("item.zig").Item;
+        \\};
+        \\const Result = struct { item: Shelf.Item };
+        \\fn obtain(n: u8) Result { return .{ .item = .{ .n = n } }; }
+        \\export fn start() u8 { return obtain(37).item.n; }
+    ;
+    const item =
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\pub const Item = Box(u8);
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "item.zig", .bytes = item },
+    }, "start", 37);
+}
+
 test "a returned record copies an imported field with a named default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
