@@ -50968,10 +50968,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (condition_ref.toIndex()) |i| {
             if (p.tag(i) == .is_non_null) break :guard try s.guardedOptional(live.runtime, p.data(i).un_node.operand, &poll_failure);
         }
-        const yes = try s.endArm(try s.conditionValue(block, condition_ref, 0));
+        const condition = try s.conditionValue(block, condition_ref, 0);
+        const yes = try s.endArm(condition);
         try s.beginElse(live.runtime);
         const no = try s.endArm(zero);
-        break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
+        const guarded = try s.merge(live.runtime, yes, no, .byte);
+        // Both paths yield false, even when the live arm has effects.
+        if (s.knownInt(.typed(byte, condition)) == 0) break :guard Edge{ .known = false };
+        break :guard try s.compare(.neq, guarded, zero, byte);
     } else try s.conditionBranch(block, condition_ref, 0);
     // The header already owns loop parameters and any condition effects.
     // Keep its guard, but never analyze the body or step of a dead loop.
@@ -50983,6 +50987,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             try s.closeLoop(carried[0..len], end, header, edge.runtime, back);
             s.in_loop = outer_loop;
             if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
+            if (value) |v| try v.finish(s, seed, active, updates.fallback);
             return false;
         }
     }

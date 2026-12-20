@@ -92,6 +92,22 @@ test "unsigned lower bound preserves calls and distinguishes equality" {
     , "answer", 10);
 }
 
+test "a guarded while with a false condition evaluates the condition once and returns else" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn tick(i: usize) usize { calls += 1; return i; }
+        \\fn run(a: [0]u8) u8 {
+        \\    var i: usize = 0;
+        \\    return while (tick(i) < a.len) : (i += 1) {
+        \\        if (a[i] != 0) break 3;
+        \\    } else 17;
+        \\}
+        \\export fn start() u8 { const n = run(.{}); return n + calls; }
+    , "start", 18);
+}
+
 test "known function identity and runtime callback comparisons follow edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
