@@ -50,13 +50,16 @@ test "a returned callback cannot substitute a different enum with the same tags"
         \\fn Context(comptime K: type) type { return struct { pub const code = makeCode(K, @This()); }; }
         \\export fn start() u8 { const ctx = Context(A){}; return ctx.code(.x); }
         \\fn makeCode(comptime K: type, comptime C: type) fn(C, K) u8 {
-        \\    return struct { fn code(_: C, k:
     ;
+    const guard = "comptime { if (K == []const u8) @compileError(\"slice key\"); }";
+    const method = "return struct { fn code(_: C, k:";
     const suffix = ") u8 { return @intFromEnum(k); } }.code; }";
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s, prefix ++ "K" ++ suffix, "start", 42);
-    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "B" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ guard ++ method ++ "K" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ guard ++ method ++ "B" ++ suffix, "start"));
+    const reject = "comptime { if (K != []const u8) @compileError(\"expected slice\"); }";
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ reject ++ method ++ "K" ++ suffix, "start"));
 }
 
 test "a nested parameter copy preserves defaulted factory fields" {

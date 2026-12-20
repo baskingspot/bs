@@ -62445,14 +62445,29 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
     }
     const info = p.zir.getFnInfo((try p.result(decl.decl.value_body.?)).toIndex().?);
     var body = info.body;
-    if (body.len == 6 and p.tag(body[0]) == .ret_type and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .block_comptime and
-        p.tag(body[3]) == .ensure_result_used and p.data(body[3]).un_node.operand == body[2].toRef() and
-        p.tag(body[4]) == .restore_err_ret_index_unconditional and p.tag(body[5]) == .ret_implicit)
+    if (body.len >= 6 and p.tag(body[0]) == .ret_type and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .block_comptime and
+        p.tag(body[3]) == .ensure_result_used and p.data(body[3]).un_node.operand == body[2].toRef())
     {
         const node = p.data(body[2]).pl_node.src_node.toAbsolute(p.tree.nodeData(decl.decl.src_node).node_and_node[0]);
         var returns = false;
-        body = try comptime_call.blockBody(p.tree, p.zir, node, body[2], &returns);
-        if (!returns or body.len == 0) return error.UnsupportedBody;
+        const block = try comptime_call.blockBody(p.tree, p.zir, node, body[2], &returns);
+        if (returns) {
+            if (body.len != 6 or p.tag(body[4]) != .restore_err_ret_index_unconditional or p.tag(body[5]) != .ret_implicit or block.len == 0) return error.UnsupportedBody;
+            body = block;
+        } else {
+            var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
+            child.beginFunction();
+            child.caller.instance = args;
+            child.resumeOutput(s);
+            defer s.resumeOutput(&child);
+            const sig = try Program.Signature.init(s.arena, args.len, undefined, args);
+            try child.bindInstance(info.param_body[0..args.len], &sig);
+            child.comptimeStatementResult(node, body[2]) catch |err| {
+                s.diagnostic = child.diagnostic;
+                return err;
+            };
+            body = body[4..];
+        }
     }
     const last = body[body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
