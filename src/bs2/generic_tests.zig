@@ -10856,6 +10856,62 @@ test "factory record slots retain identity, access and lifetime through a call" 
     }
 }
 
+test "forwarded factory fields support whole stores and by-value @This receivers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct {
+        \\    guard: usize,
+        \\    cell: lib.Cell(u8),
+        \\    fn replace(p: *State, v: lib.Cell(u8)) void {
+        \\        defer p.cell = v;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var state: State = .{ .guard = 13, .cell = .empty };
+        \\    var v: lib.Cell(u8) = .empty;
+        \\    v.n = 29;
+        \\    state.replace(v);
+        \\    return state.guard + state.cell.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const impl = @import("impl.zig");
+        \\pub fn Cell(comptime T: type) type { return impl.Make(T, null); }
+        },
+        .{ .path = "impl.zig", .bytes =
+        \\pub const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        n: usize,
+        \\        pub const empty: Self = .{ .items = &.{}, .n = 1 };
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Reader = struct {
+        \\    item: *const lib.Cell(u8),
+        \\    fn read(self: @This()) usize { return self.item.n; }
+        \\};
+        \\export fn start() usize {
+        \\    var item: lib.Cell(u8) = .empty;
+        \\    item.n = 42;
+        \\    const r: Reader = .{ .item = &item };
+        \\    return r.read();
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "forwarded factory pointees bind the defining namespace and null capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

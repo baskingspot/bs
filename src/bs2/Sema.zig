@@ -20448,7 +20448,7 @@ const NamedParams = struct {
                     }
                     return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = scope.owner.toRef() }, &walk) };
                 }
-                if (p.data(scope.owner).extended.opcode != .union_decl) return error.UnsupportedSignature;
+                if (p.data(scope.owner).extended.opcode == .struct_decl) return .file_record;
                 if (params.call == null) return error.UnsupportedSignature;
                 if (params.file != s.file) {
                     if (scope.source != null or scope.factory != null) return error.UnsupportedSignature;
@@ -54691,7 +54691,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         if (!intermediate and f.value == .error_union) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .error_payload = try PointerField.errorRecord(s, f.owner, f.field) };
         }
-        if (intermediate and f.field.factory != null) {
+        if (f.field.factory != null) {
+            if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             // pointerField visited the declaring specialization. Project its
             // storage just as for &ptr.field, without re-binding the factory.
             const elem = try f.field.embeddedElement(s, f.file) orelse return error.TypeMismatch;
