@@ -9,6 +9,71 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reflected pointer field keeps its anonymous child and writable slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(out: anytype) void {
+        \\    switch (@typeInfo(@TypeOf(out.*))) {
+        \\        .pointer => {
+        \\            const p = out.*;
+        \\            bump(p);
+        \\            out.* = p;
+        \\        },
+        \\        .@"struct" => |info| inline for (info.field_names) |name| bump(&@field(out, name)),
+        \\        .int => out.* += 1,
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    const S = struct { foo: *struct { a: u32 = 37, b: u32 } };
+        \\    var p: @typeInfo(@FieldType(S, "foo")).pointer.child = .{ .b = 3 };
+        \\    var x: S = .{ .foo = &p };
+        \\    bump(&x);
+        \\    return p.a + p.b;
+        \\}
+    , "start", 42);
+}
+
+test "an optional pointer field accepts a literal of its anonymous child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const S = struct { foo: ?*const struct { a: u32 = 39, b: u32 } };
+        \\    var x: S = .{ .foo = null };
+        \\    x.foo = &.{ .b = 3 };
+        \\    return x.foo.?.a + x.foo.?.b;
+        \\}
+    , "start", 42);
+}
+
+test "a generic update initializes and then borrows an optional record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(out: anytype, n: u32) void {
+        \\    switch (@typeInfo(@TypeOf(out.*))) {
+        \\        .optional => |o| if (out.* != null) fill(&out.*.?, n) else {
+        \\            var tmp: o.child = undefined;
+        \\            fill(&tmp, n);
+        \\            out.* = tmp;
+        \\        },
+        \\        .@"struct" => out.* = .{ .b = n },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    const S = struct { foo: ?struct { a: u32 = 34, b: u32 } };
+        \\    var x: S = .{ .foo = null };
+        \\    fill(&x.foo, 3);
+        \\    const first = x.foo.?.b;
+        \\    fill(&x.foo, 5);
+        \\    return first + x.foo.?.a + x.foo.?.b;
+        \\}
+    , "start", 42);
+}
+
 test "truncate takes the payload type of an optional field" {
     var s = Session.init(gpa);
     defer s.deinit();

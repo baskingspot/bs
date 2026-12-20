@@ -576,6 +576,10 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
     };
     var local_child: ?Inst.Index = null;
     const target: ?names.Path = if (names.isThis(&p.zir, elem)) null else blk: {
+        if (namespace.structIndex(&p.zir, elem)) |owner| {
+            local_child = owner;
+            break :blk null;
+        }
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingStruct(container, elem)) |owner| {
             local_child = owner;
             break :blk null;
@@ -9451,6 +9455,7 @@ pub const Signature = struct {
                 break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
             } else switch (sig.instance[ptr.child.parameter]) {
                 .record_type => |ty| Result.Single.init(.{ .record = ty.record }, passing),
+                .inline_struct => |fields| if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else Result.Single.init(.{ .record = try resolver.runtimeStruct(fields) }, passing),
                 .inline_local => if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.inlineArrayPointer(ptr.child.parameter, passing),
                 .type_arg => |ty| if (ty == .array) blk: {
                     var array = Result.arrayPointer(ty.array.ty, if (ptr.writable) .writable else .read_only);
