@@ -981,6 +981,10 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 const child_expr = body[0 .. body.len - 1];
                 const end = child_expr[child_expr.len - 1];
                 if (elem != end.toRef()) return error.UnsupportedSignature;
+                if (ptr.size == .slice and zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load) {
+                    _ = try typeExpr(zir, child_expr, elem, params);
+                    return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
+                }
                 if (ptr.size == .slice and body.len == 2) {
                     const child = zir.instructions.get(@backingInt(end));
                     const union_child = child.tag == .extended and child.data.extended.opcode == .union_decl;

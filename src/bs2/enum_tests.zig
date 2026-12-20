@@ -483,6 +483,24 @@ test "qualified enum slice results retain their stride and tag identity" {
     , "start", 42);
 }
 
+test "a generic function returns a mutable slice of a qualified enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u32) { a = 9, b = 42, _ }; };
+        \\fn view(comptime n: usize, buffer: *[n]Node.Index) []Node.Index { return buffer[0..]; }
+        \\fn read(comptime n: usize, buffer: [n]Node.Index) u32 { return @intFromEnum(buffer[1]); }
+        \\export fn start() u32 {
+        \\    var buf: [2]Node.Index = undefined;
+        \\    buf[0] = .a;
+        \\    buf[1] = .a;
+        \\    const idx = view(2, &buf);
+        \\    idx[1] = .b;
+        \\    return read(2, buf);
+        \\}
+    , "start", 42);
+}
+
 test "a generic enum slice can view a subslice of its backing integers" {
     var s = Session.init(gpa);
     defer s.deinit();

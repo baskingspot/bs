@@ -7246,18 +7246,19 @@ pub const Signature = struct {
         } else try dimension(sig.instance, p, array.params, array.len, 0);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
-        if (@TypeOf(resolver) != @TypeOf(null) and array.mode != .value) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
             if (ty == .integer) return sig.arrayParameter(index, try .init(ty.integer, len), array.mode);
+            if (ty == .vector and array.mode == .value) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = null, .vector = ty.vector }, .value);
             if (ty != .enum_type) return error.UnsupportedSignature;
-            _ = try ty.enum_type.runtimeTag();
+            const backing = try ty.enum_type.runtimeTag();
             const elem: Element = .{ .enumeration = ty.enum_type };
             _ = try elem.layout().array(len);
+            sig.arrayParameter(index, .{ .elem = .{ .integer = backing }, .len = len }, array.mode);
             const shape = try resolver.sema.symbols.create(NestedArray);
             shape.* = .{ .elem = elem, .len = len };
             sig.nested_arrays.set(index);
             sig.aggregate_info[index] = .{ .nested_array = shape };
-            sig.passing[index] = if (array.mode == .writable) .mutable_array else .const_array;
             return;
         };
         if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
@@ -8330,6 +8331,12 @@ pub const Signature = struct {
             } else blk: {
                 const child = spec.result.slice;
                 if (child.parameter == null and child.sentinel == null) {
+                    if (@TypeOf(resolver) != @TypeOf(null)) if (child.elem.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+                        const ty = try resolver.signatureType(child.elem);
+                        if (ty != .enum_type) return error.UnsupportedSignature;
+                        _ = try ty.enum_type.runtimeTag();
+                        break :blk .{ .elem = .{ .enumeration = ty.enum_type }, .passing = .forSlice(!child.writable, false) };
+                    };
                     if (try p.resultRecord(child.elem, resolver, context)) |record|
                         break :blk .{ .elem = .{ .record = record }, .passing = .forSlice(!child.writable, false) };
                 }
