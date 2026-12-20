@@ -65495,11 +65495,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (nested) return s.statementIf(expr, target, result, depth + 1);
         if (dispatch) {
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
+            if (p.tag(expr) != .switch_block and p.tag(expr) != .switch_block_ref) return error.UnsupportedBody;
+            if (p.zir.getSwitchBlock(expr).has_continue) return s.switchLoop(expr, depth + 1, null);
             if (p.tag(expr) == .switch_block_ref) {
                 const obj = try s.taggedSwitchRef(expr) orelse return error.UnsupportedBody;
                 return s.taggedStatement(expr, obj, result orelse return error.UnsupportedBody, target, depth + 1);
             }
-            if (p.tag(expr) != .switch_block) return error.UnsupportedBody;
             if (try s.typeSwitch(expr)) |sel| {
                 defer s.endSelection(expr, sel);
                 const node = try switch_cases.statement(sel.index, p.tree, target);

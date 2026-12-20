@@ -4927,6 +4927,36 @@ test "a labeled switch at the end of a while body redispatches without repeating
     , "start", 41);
 }
 
+test "a labeled switch in a loop's else arm rejoins the loop body after redispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Tag = enum { a, b, c };
+        \\fn run(t: Tag) u32 {
+        \\    var i: u32 = 0;
+        \\    var score: u32 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        if (i == 1) {
+        \\            score += 10;
+        \\        } else sw: switch (t) {
+        \\            .a => continue :sw
+    ;
+    const tail =
+        \\,
+        \\            .b => { score += 2; },
+        \\            .c => { score += 5; },
+        \\        }
+        \\        score += 1;
+        \\    }
+        \\    return score;
+        \\}
+        \\export fn start() u32 { return run(.a); }
+    ;
+    try tests.checkSource(&s, head ++ " .b" ++ tail, "start", 17);
+    try tests.checkSource(&s, head ++ " .c" ++ tail, "start", 23);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " true" ++ tail, "start"));
+}
+
 test "switch loop evaluates only taken operands and charges only redispatches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
