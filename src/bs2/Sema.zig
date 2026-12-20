@@ -7214,15 +7214,30 @@ fn checkFieldDefaults(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
     if (decl.field_default_body_lens == null) return;
     const p = &s.file.program;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    // Layout demands defaults even for explicitly initialized fields. Stay
+    // Layout and reflection demand defaults even when no value is read. Stay
     // in the outer body: @TypeOf and unselected arms own separate bodies.
     var fields = decl.iterateFields();
     while (fields.next()) |field| {
         const body = field.default_body orelse continue;
         if (decl.captures.len != 0) for (body) |i| try s.checkParameterCapture(decl.captures, i, decl.fields_baseline_src_node);
-        const value = (p.result(body) catch continue).toIndex() orelse continue;
+        const result = p.result(body) catch continue;
+        const ty = p.result(field.type_body) catch continue;
+        if (aggregate.literalType(&p.zir, result)) |found| {
+            // Check direct scalar kinds without demanding layout of a recursive type.
+            const expected = p.typeValue(ty);
+            const scalar = expected.scalar() catch continue;
+            switch (found) {
+                .undefined_type => continue,
+                .null_type, .type_type => {},
+                .bool_type => if (scalar == .boolean) continue,
+                else => if (scalar != .boolean) continue,
+            }
+            const node = containerFieldAt(&p.tree, decl.src_node, field.idx).ast.value_expr.unwrap().?;
+            return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ try s.typeSpelling(expected), try s.typeSpelling(.{ .ref = found }) }, &.{});
+        }
+        const value = result.toIndex() orelse continue;
         if (p.tag(value) != .str) continue;
-        const dest = try query.initPointer(p.result(field.type_body) catch continue, 0) orelse continue;
+        const dest = try query.initPointer(ty, 0) orelse continue;
         const len = p.data(value).str.get(p.zir).len;
         const conversion: Conversion = .{
             .from = .{ .ptr = .{ .kind = .array, .writable = false, .len = @intCast(len), .sentinel = 0 }, .elem = "u8", .natural = 1 },

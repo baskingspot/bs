@@ -706,6 +706,21 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
     return error.ExpectedDiagnostic;
 }
 
+test "field count checks defaults without forcing unused declarations or recursive pointees" {
+    try expectUnionDiagnostic(
+        \\const S = struct { x: u8 = false };
+        \\export fn start() usize { return @typeInfo(S).@"struct".field_names.len; }
+    , "root.zig:1:28: error: expected type 'u8', found 'bool'\n");
+
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Unused = struct { x: u8 = false };
+        \\const Node = struct { next: ?*Node = null, flag: bool = false };
+        \\export fn start() u8 { return @typeInfo(Node).@"struct".field_names.len; }
+    , "start", 2);
+}
+
 test "type query reports only the conflicting runtime peers" {
     try expectUnionDiagnostic(
         \\export fn a(x: f32, y: u32, z:u8) void { _ = @TypeOf(z, x, y); }
