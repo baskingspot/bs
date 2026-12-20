@@ -6588,7 +6588,7 @@ pub const Signature = struct {
                     .parameter => |n| .{ .scalar = try p.resolveType(.{ .parameter = n }, sig) },
                     .ref => |ref| .{ .scalar = try p.resolveType(.{ .ref = ref }, sig) },
                     .named => |n| try resolver.fileRecord(n.toRef(), .callback) orelse return error.UnsupportedSignature,
-                    .capture => return error.UnsupportedSignature,
+                    .capture, .computed => return error.UnsupportedSignature,
                 };
                 try resolver.checkCallbackPointer(actual, i, child, ptr.writable);
                 continue;
@@ -7271,6 +7271,12 @@ pub const Signature = struct {
                 }
                 break :blk try p.signatureAlignment(a, resolver);
             };
+            if (ptr.child == .computed) {
+                if (@TypeOf(resolver) == @TypeOf(null) or param.optional) return error.UnsupportedSignature;
+                const ty = try resolver.computedResult(decl, ptr.child.computed, sig.instance[0..index]);
+                if (ty != .record) return error.UnsupportedSignature;
+                return sig.setElement(index, .{ .record = ty.record });
+            }
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumPointer(index, ptr.child)) |elem| return sig.setElement(index, elem);
             if (ptr.child == .capture) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;

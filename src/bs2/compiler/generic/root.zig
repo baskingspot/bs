@@ -26,7 +26,7 @@ pub const Type = union(enum) {
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
     pointer: struct {
-        child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref },
+        child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref, computed: Call },
         writable: bool,
         aligned: ?Inst.Index = null,
         many_sentinel: ?Sentinel = null,
@@ -456,20 +456,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             const ref = try operand(zir, func, body[body.len - 1]);
             if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, true)) |array| break :result .{ .array = array };
             const last = body[body.len - 2];
-            // Sema evaluates the call, so its receiver must account for every
-            // preceding instruction other than the call's debug location.
-            if (body.len >= 4 and tags[@backingInt(last)] == .field_call) {
-                const data = zir.instructions.items(.data);
-                if (ref != last.toRef() or tags[@backingInt(body[body.len - 3])] != .dbg_stmt or tags[@backingInt(body[0])] != .decl_ref) return error.UnsupportedSignature;
-                var receiver = body[0].toRef();
-                for (body[1 .. body.len - 3]) |step| {
-                    if (tags[@backingInt(step)] != .field_ptr or zir.extraData(Inst.Field, data[@backingInt(step)].pl_node.payload_index).data.lhs != receiver) return error.UnsupportedSignature;
-                    receiver = step.toRef();
-                }
-                const call = zir.extraData(Inst.FieldCall, data[@backingInt(last)].pl_node.payload_index);
-                if (call.data.obj_ptr != receiver) return error.UnsupportedSignature;
-                break :result .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params } };
-            }
+            if (tags[@backingInt(last)] == .field_call) break :result .{ .type_call = try qualifiedCall(zir, body[0 .. body.len - 1], ref, params) };
         }
         break :result try typeBody(zir, func, body, params);
     };
@@ -555,6 +542,23 @@ pub fn importedCall(zir: Zir, body: []const Inst.Index) Error!Call {
 
 pub fn directCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
     return namedCall(zir, body, result, params, &.{});
+}
+
+// Sema evaluates the call, so its receiver must account for every
+// preceding instruction other than the call's debug location.
+fn qualifiedCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    const last = body[body.len - 1];
+    if (body.len < 3 or result != last.toRef() or tags[@backingInt(body[body.len - 2])] != .dbg_stmt or tags[@backingInt(body[0])] != .decl_ref) return error.UnsupportedSignature;
+    var receiver = body[0].toRef();
+    for (body[1 .. body.len - 2]) |step| {
+        if (tags[@backingInt(step)] != .field_ptr or zir.extraData(Inst.Field, data[@backingInt(step)].pl_node.payload_index).data.lhs != receiver) return error.UnsupportedSignature;
+        receiver = step.toRef();
+    }
+    const call = zir.extraData(Inst.FieldCall, data[@backingInt(last)].pl_node.payload_index);
+    if (call.data.obj_ptr != receiver) return error.UnsupportedSignature;
+    return .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params };
 }
 
 fn computedSlice(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []const Inst.Index, captures: []const Inst.Capture) Error!?Type {
@@ -927,7 +931,16 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
                 if (ptr.size != .one) return error.UnsupportedSignature;
-                const field = zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load;
+                const tag = zir.instructions.items(.tag)[@backingInt(end)];
+                if (tag == .field_call) {
+                    // Keep the lazy one-argument factory path for recursive pointers.
+                    const data = zir.instructions.items(.data)[@backingInt(end)].pl_node;
+                    if (zir.extraData(Inst.FieldCall, data.payload_index).data.flags.args_len > 1) {
+                        const call = try qualifiedCall(zir, child_expr, elem, params);
+                        return .{ .pointer = .{ .child = .{ .computed = call }, .writable = ptr.flags.is_mutable } };
+                    }
+                }
+                const field = tag == .field_ptr_load;
                 if (field or try Callback.factoryPointer(&zir, body, result)) {
                     if (field) _ = try typeExpr(zir, child_expr, elem, params);
                     return .{ .pointer = .{ .child = .{ .named = end }, .writable = ptr.flags.is_mutable } };
@@ -1193,7 +1206,7 @@ test "a comptime slice retains its anonymous union declaration" {
 
 test "a qualified result call preserves its arguments and rejects a computed receiver" {
     var buf: [1]Parameter = undefined;
-    var zir = try lower("fn f(comptime T: type) ns.inner.Make(u8, T) { unreachable; } const ns = struct {}; ");
+    var zir = try lower("fn f(comptime T: type) ns.inner.Make(u8, T) { unreachable; } const ns = struct {};");
     defer zir.deinit(testing.allocator);
     const call = (try decode(zir, function(zir), &buf)).result.type_call;
     try testing.expectEqualStrings("Make", call.name);

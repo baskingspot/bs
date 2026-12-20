@@ -2048,6 +2048,38 @@ test "deferred record replacement can forward caller bytes but not the receiver'
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&w.scratch" ++ tail, "start"));
 }
 
+test "deferred reset uses the destination factory specialization and requires writable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const ns = @import("cell.zig");
+        \\fn reset(comptime flag: bool, ptr: *ns.Box(u8, flag)) void {
+        \\    defer ptr.* = .empty;
+        \\}
+        \\export fn start() u8 {
+    ;
+    const tail = " return b.n; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "var b = ns.Box(u8, true).init(); reset(true, &b);" ++ tail },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Box(comptime T: type, comptime flag: bool) type {
+        \\    return struct {
+        \\        n: T,
+        \\        const Self = @This();
+        \\        pub const enabled = flag;
+        \\        pub const empty: Self = .{ .n = 13 };
+        \\        pub fn init() Self { return .{ .n = 41 }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[0].bytes = head ++ "var b = ns.Box(u8, true).init(); reset(false, &b);" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "const b = ns.Box(u8, true).init(); reset(true, &b);" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "deferred record replacement observes the writer on both exits of a mapped error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

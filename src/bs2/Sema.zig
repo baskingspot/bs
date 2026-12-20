@@ -40950,7 +40950,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         }
         const rhs = store.rhs.toIndex() orelse return error.TypeMismatch;
         if (isAddress(p, rhs)) return error.TypeMismatch;
-        const src = try s.infer(store.rhs, 0, null);
+        const src: Local = if (p.tag(rhs) == .decl_literal)
+            .{ .record = try s.recordOperand(store.rhs, dest.ty, 0) }
+        else
+            try s.infer(store.rhs, 0, null);
         if (src != .record or src.record.borrow != .none or !dest.ty.sameType(src.record.ty)) return error.TypeMismatch;
         // A method on a local record can forward an incoming slice rather
         // than its own storage. With no other arguments to borrow from,
