@@ -15223,6 +15223,16 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                 }
                 if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
                 if (!std.mem.eql(u8, member, "len")) break :string;
+                if (fieldCountOperand(p, i, "enum")) |operand| {
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = try names.read(&p.zir, operand, null, &fields);
+                    var origin: Files.Origin = .empty;
+                    const def = try s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin);
+                    const idx = def.ref.toIndex() orelse return error.TypeMismatch;
+                    if (def.file.program.tag(idx) != .extended) return error.TypeMismatch;
+                    const ty = try s.fileEnum(def.file, idx, null);
+                    return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
+                }
                 const name = p.declName(field.lhs) catch break :string;
                 const bound = try s.bindConstant(file, .decl(name), walk, null);
                 const str = try p.constantString(bound.decl) orelse break :string;
@@ -57662,7 +57672,7 @@ const PointerLayout = struct {
 
     // Evaluate the selector, not the selected type. A named arm must still
     // go through storage in the declaring file, including on replay.
-    fn fieldType(q: LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
+    fn fieldType(q: *LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
         const p = &q.file.program;
         const root = f.ty.toIndex() orelse return f.ty;
         if (p.tag(root) == .typeof_builtin) {
@@ -57674,7 +57684,14 @@ const PointerLayout = struct {
             const idx = try namespace.siblingDecl(&p.zir, walk.container, .decl(name)) orelse return error.UnsupportedSignature;
             const decl = p.zir.getDeclaration(idx);
             try p.checkDecl(decl);
-            if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+            if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedSignature;
+            if (decl.type_body) |annotation| {
+                // The dimension belongs to the sibling declaration, not the field.
+                const ty = try p.scalarBody(annotation);
+                if (ty.toIndex()) |i| if (p.tag(i) != .array_type) return error.UnsupportedSignature;
+                q.scalar.?.baseline = decl.src_node;
+                return ty;
+            }
             const body = try q.sema.files.selectedBody(q.sema.arena, p, decl.value_body orelse return error.UnsupportedSignature, &walk.reached);
             const i = (try p.result(body)).toIndex() orelse return error.UnsupportedSignature;
             if (p.tag(i) != .as_node or body.len < 4 or body[body.len - 2] != i) return error.UnsupportedSignature;
@@ -57688,7 +57705,7 @@ const PointerLayout = struct {
         if (p.tag(root) != .block and p.tag(root) != .switch_block) return f.ty;
         const ctx = q.scalar.?;
         var operand = try p.scalarBody(f.type_body);
-        if (p.tag(root) == .switch_block) if (try unionArm(q, root, depth)) |arm| {
+        if (p.tag(root) == .switch_block) if (try unionArm(q.*, root, depth)) |arm| {
             operand = try p.scalarBody(arm);
         };
         return q.sema.selectedTypeOperand(q.file, operand, ctx.walk, depth, ctx.baseline);
@@ -57869,9 +57886,9 @@ const PointerLayout = struct {
         for (raw, fields, layouts) |*f, *field, *layout| {
             var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
             if (factory) |fac| walk = .specialization(file, fac);
-            const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
+            var q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
             const original = f.ty;
-            f.ty = try fieldType(q, f.*, depth);
+            f.ty = try fieldType(&q, f.*, depth);
             if (f.fixed) return error.UnsupportedDeclaration;
             field.* = .{ .raw = f };
             if (factory) |fac| if (try fac.memberSlice(p, f.type_body, q)) |slice| {
@@ -57954,7 +57971,7 @@ const PointerLayout = struct {
                         walk.container = try namespace.lexicalScope(&p.zir, &p.decls, ns.container, .decl(try p.declName(bound.toRef()))) orelse scope;
                 };
                 const len = q.length(array.len, depth + 1) catch |err| {
-                    if (err == error.UnsupportedExpression and s.diagnostic == null) try s.fieldLengthFailure(file, decl.fields_baseline_src_node, f.ty, array.len);
+                    if (err == error.UnsupportedExpression and s.diagnostic == null) try s.fieldLengthFailure(file, q.scalar.?.baseline, f.ty, array.len);
                     return err;
                 };
                 if (array.elem_type.toIndex() == null) {
@@ -58037,6 +58054,7 @@ const PointerLayout = struct {
                 if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse try p.siblingManyField(ns.container, f.*) orelse .layout_only;
             }
             if (f.align_body) |body| {
+                q.scalar.?.baseline = decl.fields_baseline_src_node;
                 const explicit = p.fieldAlignment(ns.container, body, null) catch |err| switch (err) {
                     error.UnsupportedExpression => try pointer.byteAlignment(try q.length(try p.scalarBody(body), depth + 1)),
                     else => return err,
