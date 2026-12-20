@@ -1093,6 +1093,11 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
                 try resolver.errorPayload(variant);
                 continue;
             }
+            if (resolver.slice_element and p.tag(idx) == .extended and p.data(idx).extended.opcode == .union_decl) {
+                variant.layout_only = try resolver.unionPayloadLayout(idx);
+                has_pointer = true;
+                continue;
+            }
             if (resolver.specialization != null and p.tag(idx) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(idx).un_node.operand)) |ptr| {
                     if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;

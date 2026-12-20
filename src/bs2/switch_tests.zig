@@ -733,6 +733,41 @@ test "union slice elements preserve anonymous records with errors and byte slice
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "api.zig", .bytes = api } }, "start", 32);
 }
 
+test "a copied union slice keeps its anonymous payload's explicit tag layout across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub fn step(xs: anytype) usize {
+        \\    const Child = @typeInfo(@TypeOf(xs)).pointer.child;
+        \\    return @intFromPtr(&xs[1]) - @intFromPtr(&xs[0]) + @alignOf(Child);
+        \\}
+    ;
+    const root =
+        \\const Outer = union(enum) {
+        \\    item: union(Tag) { a: u7, b },
+        \\    none,
+        \\    const Tag = enum(u3) { a = 1, b = 3, _ };
+        \\};
+        \\const Row = struct { xs: []const Outer };
+        \\const Raw = struct { xs: []const u8 };
+        \\const Table = struct { rows: []const Row };
+        \\const Input = struct { rows: []const Raw };
+        \\const step = @import("api.zig").step;
+        \\fn stride(raw: *const anyopaque) usize {
+        \\    const table: *const Table = @ptrCast(@alignCast(raw));
+        \\    var n: usize = 0;
+        \\    for (table.rows) |r| n += step(r.xs);
+        \\    return n;
+        \\}
+        \\export fn start() usize {
+        \\    const rows = [_]Raw{.{ .xs = "abcdef" }};
+        \\    const raw = Input{ .rows = &rows };
+        \\    return stride(&raw);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "api.zig", .bytes = api } }, "start", 4);
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

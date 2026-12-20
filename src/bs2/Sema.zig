@@ -12154,7 +12154,11 @@ const LayoutQuery = struct {
         try q.sema.checkFieldAlignments(q.file, decl);
         if (decl.kind == .@"extern") try q.sema.validateExternFields(q.file, owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
-            if (q.file != q.sema.file or q.scalar != null) return error.UnsupportedUnionTag;
+            if (q.file != q.sema.file or q.scalar != null) {
+                if (variants != null or decl.captures.len != 0) return error.UnsupportedUnionTag;
+                const ty = (try q.sema.unionType(q.file, owner)).union_type;
+                return .{ .storage = try q.reifiedStorage(ty, depth, shapes) };
+            }
             break :blk (try q.sema.unionType(q.file, owner)).union_type.tag.?;
         } else null;
         if (decl.field_align_body_lens != null and decl.kind.layout() != .auto) return error.UnsupportedUnionAlignment;
@@ -21998,6 +22002,13 @@ pub const NamedParams = struct {
             const scope = if (v.enclosing) |e| e.container() else null;
             variant.layout_only = try PointerLayout.resultPayload(v.sema, v.file, scope, variant, &reached);
             try v.sema.visit(reached.items);
+        }
+
+        pub fn unionPayloadLayout(v: Variants, inst: Inst.Index) anyerror!Layout {
+            // An explicit tag need not equal the variant index. Keep the
+            // nested storage opaque rather than inventing an indexed tag.
+            const ty = (try v.sema.unionType(v.file, inst)).union_type;
+            return (try v.sema.unionStorage(ty)).layout;
         }
 
         pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, ref: Inst.Ref) anyerror!Program.Record.FieldType {
@@ -53926,7 +53937,7 @@ const PointerLayout = struct {
             }
             const ns: Files.Namespace = .init(file, record.inst, record.name);
             const elem = try namedElement(s, ns, view.elem, .slice) orelse return null;
-            if (elem != .record and elem != .enumeration) return null;
+            if (elem != .record and elem != .enumeration and elem != .union_storage) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
         }
 
@@ -81964,6 +81975,7 @@ const ArgumentBinding = struct {
             op.inferred = .{ .word = ptr.ptr };
             return .{ .inferred_packed_pointer = .{ .carrier = ptr.carrier, .offset = ptr.slot.offset, .in_host = ptr.slot.in_host, .child = ptr.slot.ty.integer, .alignment = ptr.alignment } };
         }
+        if (value == .union_array and value.union_array.view) value = try s.unionViewPeer(value.union_array, arg);
         if (value == .sequence) {
             var seq = value.sequence;
             if (!seq.array and !seq.array_ptr) seq.elem = try s.sliceElement(seq.elem);
@@ -97088,7 +97100,7 @@ fn unionViewPeer(s: *Sema, view: @FieldType(Local, "union_array"), writer: Inst.
         .alignment = slot.alignment,
         .writer = if (slot.writable) writer else .none,
         .array = false,
-        .local_storage = true,
+        .local_storage = slot.storage_local,
     } };
 }
 
