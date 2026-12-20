@@ -506,7 +506,7 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
         }
     }
     const result = try typeExpr(zir, body, ref, params);
-    if (optional and result != .slice and result != .parameter) return error.UnsupportedSignature;
+    if (optional and result != .slice and result != .parameter and result != .ref) return error.UnsupportedSignature;
     return .{ .params = args, .result = result, .wrapper = .fallible, .error_set = set, .optional_payload = optional };
 }
 

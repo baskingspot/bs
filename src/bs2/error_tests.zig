@@ -472,6 +472,28 @@ test "scoped errdefer discards a checked optional call only on failure" {
     try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
 }
 
+test "a generic fallible named union keeps errors, null and a present slice distinct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { empty, text: []const u8 };
+        \\fn read(n: anytype) !?Value {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    return .{ .text = "a*" };
+        \\}
+        \\fn pick(n: u8) !u8 {
+        \\    const v = try read(n) orelse return 7;
+        \\    return v.text[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((pick(0) catch 3) != 3) return 1;
+        \\    if ((pick(1) catch 3) != 7) return 2;
+        \\    return pick(2) catch 3;
+        \\}
+    , "start", 42);
+}
+
 test "error optional tagged result preserves factory captures, presence and tag" {
     var s = Session.init(gpa);
     defer s.deinit();

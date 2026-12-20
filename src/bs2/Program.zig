@@ -7715,6 +7715,11 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
+        if (spec.optional_payload and spec.result == .ref) {
+            const tagged = try p.taggedResult(spec.result.ref, resolver) orelse return error.UnsupportedSignature;
+            sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };
+            return;
+        }
         if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
             const ptr = spec.result.pointer;
             if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;
