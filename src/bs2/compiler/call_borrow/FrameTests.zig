@@ -773,20 +773,20 @@ test "a caller's last local survives both field widening and memory exhaustion" 
     const a = arena.allocator();
     const fields = 257;
     const root = try analyze(a, &.{
-        .{ .width = .qword, .kind = .{ .alloc = .{ .size = fields * 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32768 + 8, .alignment = 8 } } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
         .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = (fields - 1) * 8, .value = 1 } } },
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
     }, &.{0}, 3);
-    // The same last store wins in both executions. Only the large slot
-    // offset falls outside the exact range and joins the input fields.
-    for ([_]u32{ 32768, 0 }) |offset| {
+    // The last store always wins. Either a widened destination or an
+    // initial read of any field keeps the 257 writes within the budget.
+    for ([_]u32{ 32768, 0, 0 }, [_]u32{ 0, 0, 32768 }) |offset, first| {
         var values: [fields * 2 + 3]ir.Value = undefined;
         values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
         values[1] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = offset + 8, .alignment = 8 } } };
         for (0..fields) |i| {
             const load = 2 + 2 * i;
-            values[load] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = @intCast(i * 8) } } };
+            values[load] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = if (i == 0) first else @intCast(i * 8) } } };
             values[load + 1] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = offset, .value = @intCast(load) } } };
         }
         values[values.len - 1] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } };
@@ -795,8 +795,8 @@ test "a caller's last local survives both field widening and memory exhaustion" 
             .init(leaf, &.{}),
             .init(root, &.{&.{0}}),
         });
-        try testing.expectEqual(offset == 0, actual[0].unknown);
-        try testing.expectEqual(offset != 0, actual[0].closed());
+        try testing.expectEqual(offset == 0 and first == 0, actual[0].unknown);
+        try testing.expectEqual(offset != 0 or first != 0, actual[0].closed());
         try testing.expect(actual[1].escapes);
     }
 }

@@ -95,6 +95,11 @@ const Offset = enum(u32) {
         return @backingInt(a) >> 16 == 1;
     }
 
+    // An unknown field covers every offset, but not a different load depth.
+    fn covers(a: Offset, b: Offset) bool {
+        return a == b or (a == .any and @backingInt(b) < @backingInt(Offset.any));
+    }
+
     fn overlaps(a: Offset, b: Offset) bool {
         if (a == .any or b == .any) return true;
         const x = a.residue();
@@ -537,10 +542,12 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
             if (before.offset != from.offset) old.from.offset = .any;
             return !old.from.eql(before);
         }
-        if (!old.from.eql(from)) continue;
+        if (old.from.offset != from.offset or !old.from.first.covers(from.first) or !old.from.via.covers(from.via)) continue;
         if (old.block == .any) return false;
         if (old.block != entry.block) continue;
         if (old.words & entry.words != 0) return false;
+        // A new destination word needs its own, possibly narrower, source.
+        if (old.from.first != from.first or old.from.via != from.via) continue;
         old.words |= entry.words;
         return true;
     }
@@ -877,6 +884,12 @@ const Scan = struct {
         // Keep direct writes into different parents apart. Splitting every
         // pair of indirect paths multiplies the callback summary size.
         if (to.via != .direct) e.to.field_key = 0;
+        // Reuse an existing read of every field at this depth. The
+        // destination, guard and remaining constraints still join below.
+        if (to.via != .direct and from.via != .any and Offset.any.covers(from.via)) {
+            e.from.via = .any;
+            if (s.effectSlot(e).* == 0) e.from.via = from.via;
+        }
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];

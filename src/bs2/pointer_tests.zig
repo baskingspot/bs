@@ -12177,6 +12177,47 @@ test "an incoming handle writes loop-local bytes until its callback retains them
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "large copies preserve the loan proof for a deferred method" {
+    // The wide copy already transfers any input word to the destination.
+    // Two more pages would exhaust a summary with one effect per word.
+    const head =
+        \\const Page = struct { bytes: [2048]u8 };
+        \\const Wide = struct { bytes: [2056]u8 };
+        \\const Batch = struct { wide: Wide, a: Page, b: Page, saved: usize };
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct {
+        \\    bytes: [2]u8,
+        \\    fn finish(self: *Item, h: Handle, src: *const Batch) void {
+        \\        const dst: *Batch = @ptrCast(@alignCast(h.ctx));
+        \\        dst.wide = src.wide;
+        \\        dst.a = src.a;
+        \\        dst.b = src.b;
+        \\        dst.saved =
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\};
+        \\fn run(h: Handle, src: *const Batch) void {
+        \\    var item = Item{ .bytes = .{ 1, 42 } };
+        \\    defer item.finish(h, src);
+        \\}
+        \\fn invoke(p: *anyopaque, src: *const Batch) void { run(.{ .ctx = p }, src); }
+        \\export fn start() usize {
+        \\    const p = Page{ .bytes = @splat(0) };
+        \\    const src = Batch{ .wide = .{ .bytes = @splat(0) }, .a = p, .b = p, .saved = 0 };
+        \\    var dst: Batch = undefined;
+        \\    invoke(&dst, &src);
+        \\    return dst.saved;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(head ++ "self.bytes[1]" ++ tail, "start");
+    defer s.gpa.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "@intFromPtr(self)" ++ tail, "start"));
+}
+
 test "a writable local record beside a handle may receive a copy but not escape" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
