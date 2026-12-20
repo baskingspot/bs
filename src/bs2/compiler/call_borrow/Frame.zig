@@ -31,14 +31,14 @@ const Call = struct {
     requires: ?Guard,
     known: ?Guard,
     guarded: bool,
-    scoped: bool,
+    stderr: enum { none, clear, scoped, debug },
     expanded_end: Ref,
     allocator: ?borrow.Callbacks.AllocatorMethod,
 };
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
@@ -142,8 +142,9 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
 }
 
 pub const StderrLoan = struct {
-    receiver: Ref,
+    receiver: ?Ref,
     success: Ref,
+    after: ?Ref = null,
 
     // Follow the actual success edge through loops, early returns and lowered
     // defers. An exit reachable without releasing this receiver defeats the loan.
@@ -153,16 +154,21 @@ pub const StderrLoan = struct {
         var work: std.ArrayList(Ref) = .empty;
         try work.append(scratch, scope.success);
         next: while (work.pop()) |i| {
-            if (seen[i]) continue;
+            if (seen[i]) {
+                if (scope.after != null and i == scope.success) return false;
+                continue;
+            }
             seen[i] = true;
             const block = f.blocks[i];
-            const start = if (i == 0) 0 else f.blocks[i - 1].end;
+            const start = if (i == scope.success and scope.after != null) scope.after.? + 1 else if (i == 0) 0 else f.blocks[i - 1].end;
             for (f.values[start..block.end], start..) |v, ref| {
                 if (v.kind != .call or v.kind.call.target != null) continue;
                 const b = &bindings[borrow.bindingIndex(bindings, @intCast(ref)) orelse return false];
-                if (b.stderr_loan != null) return false;
+                if (b.stderr_loan != null or std.mem.eql(u8, b.decl.symbol, "std:debug.zig:lockStderr")) return false;
                 const c = v.kind.call;
-                if (c.len == 1 and f.arguments[c.start] == scope.receiver and b.dependency.kind == .call and
+                if (b.dependency.kind != .call) continue;
+                if (scope.receiver == null and c.len == 0 and std.mem.eql(u8, b.decl.symbol, "std:debug.zig:unlockStderr")) continue :next;
+                if (c.len == 1 and f.arguments[c.start] == scope.receiver and
                     std.mem.eql(u8, b.decl.symbol, "std:Io.zig:unlockStderr")) continue :next;
             }
             switch (block.exit) {
@@ -338,7 +344,16 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     const table = f.values[target.load.ptr].kind;
                     break :method table == .load and table.load.ptr == f.arguments[c.start];
                 };
-                const scoped = if (binding) |b| @hasField(@TypeOf(bindings[b]), "stderr_loan") and bindings[b].stderr_loan != null else false;
+                const stderr: @FieldType(Call, "stderr") = check: {
+                    const b = binding orelse break :check .none;
+                    if (!@hasField(@TypeOf(bindings[b]), "stderr_loan")) break :check .none;
+                    if (bindings[b].stderr_loan != null) break :check .scoped;
+                    const symbol = bindings[b].decl.symbol;
+                    if (std.mem.eql(u8, symbol, "std:Io.zig:LockedStderr:clear")) break :check .clear;
+                    if (c.len != 3 or !std.mem.eql(u8, symbol, "std:debug.zig:lockStderr")) break :check .none;
+                    const scope: StderrLoan = .{ .receiver = null, .success = @intCast(bi), .after = i };
+                    break :check if (try scope.released(scratch, f, bindings)) .debug else .none;
+                };
                 try calls.append(scratch, .{
                     .binding = binding,
                     .shape = shape,
@@ -348,7 +363,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .known = known,
                     .requires = conditions[i],
                     .guarded = guarded,
-                    .scoped = scoped,
+                    .stderr = stderr,
                     .expanded_end = expanded_end,
                     .allocator = allocator,
                 });
@@ -528,11 +543,14 @@ const Effect = struct {
     from: Address,
     requires: ?Guard = null,
     address_store: bool,
+    stderr_install: bool = false,
+
+    const buffer_offset: Offset = .from(@offsetOf(std.Io.File.Writer, "interface") + @offsetOf(std.Io.Writer, "buffer"));
+    const writer_offset: Offset = .from(@offsetOf(std.Io.LockedStderr, "file_writer"));
 
     fn installsBuffer(e: Effect) bool {
         return e.from.base == 1 and e.from.first == .direct and e.from.via == .direct and e.from.offset == .zero and
-            e.to.base == 0 and e.to.first == .direct and e.to.via == Offset.from(@offsetOf(std.Io.LockedStderr, "file_writer")) and
-            e.to.offset == Offset.from(@offsetOf(std.Io.File.Writer, "interface") + @offsetOf(std.Io.Writer, "buffer"));
+            e.to.base == 0 and e.to.first == .direct and e.to.via == writer_offset and e.to.offset == buffer_offset;
     }
 
     fn advancesInPlace(e: Effect) bool {
@@ -979,6 +997,7 @@ const Scan = struct {
         // while both fields are known, before a caller widens their offsets.
         const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
         var e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
+        e.stderr_install = s.current.refinement == .stderr_install;
         // Keep direct writes into different parents apart. Splitting every
         // pair of indirect paths multiplies the callback summary size.
         if (to.via != .direct) e.to.field_key = 0;
@@ -991,6 +1010,10 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.stderr_install and !e.stderr_install) {
+                old.stderr_install = false;
+                s.changed = true;
+            }
             if (old.from.allocator != .none and old.from.allocator != from.allocator) {
                 old.from.allocator = .none;
                 s.changed = true;
@@ -1243,12 +1266,14 @@ const Scan = struct {
                                 // unlockStderr resets this one descriptor. Model it
                                 // as a local writer so a copy of its buffer still
                                 // carries the original allocation through a reload.
-                                if (c.scoped and e.installsBuffer()) {
+                                const debug_install = c.stderr == .debug and e.stderr_install and e.to.base == outside and e.from.base == 0 and e.from.via == .direct;
+                                if (debug_install or (c.stderr == .scoped and e.installsBuffer())) {
                                     const writer: Address = .{ .base = local + step.dst };
-                                    for (s.values[args[0]].items) |ls| try s.store(ls.shift(e.to.via), writer);
+                                    const lock = args[if (debug_install) @as(usize, 2) else 0];
+                                    for (s.values[lock].items) |ls| try s.store(ls.shift(Effect.writer_offset), writer);
                                     for (s.inputs.items) |from| {
                                         if (from.base >= local) s.allocations[from.allocation()].scoped_buffer = true;
-                                        try s.store(writer.shift(e.to.offset), from);
+                                        try s.store(writer.shift(Effect.buffer_offset), from);
                                     }
                                     continue;
                                 }
@@ -1270,6 +1295,7 @@ const Scan = struct {
                                         s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
+                                    if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
                                     if (nodes[target].allocator_wrapper) |slot| {
                                         if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
                                     }

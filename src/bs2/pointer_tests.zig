@@ -12193,8 +12193,13 @@ test "expanded stderr loan ends on every success path with the same receiver" {
     const tail = "if (early) return 9; return lock.file_writer.buffer[1]; }";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = head ++ "_ = other; defer io.unlockStderr();" ++ tail },
-        .{ .path = "std:std.zig", .bytes = "pub const Io = @import(\"Io.zig\");" },
+        .{ .path = "std:std.zig", .bytes = "pub const Io = @import(\"Io.zig\"); pub const debug = @import(\"debug.zig\");" },
         .{ .path = "std:Io.zig", .bytes = io },
+        .{ .path = "std:debug.zig", .bytes =
+        \\const Io = @import("Io.zig");
+        \\pub fn lockStderr(bytes: []u8) Io.LockedStderr { return Io.instance.lockStderr(bytes, null) catch unreachable; }
+        \\pub fn unlockStderr() void { Io.instance.unlockStderr(); }
+        },
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -12206,6 +12211,23 @@ test "expanded stderr loan ends on every success path with the same receiver" {
         "_ = other; defer io.unlockStderr(); saved = lock.file_writer.buffer;",
     }) |body| {
         files[0].bytes = head ++ body ++ tail;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    }
+    const both = head ++
+        \\_ = other; io.unlockStderr(); _ = lock;
+        \\const debug = @import("std").debug;
+        \\var tmp = [_]u8{1, 42};
+        \\const second = debug.lockStderr(&tmp);
+    ;
+    const end = "return second.file_writer.buffer[1]; }";
+    files[0].bytes = both ++ "defer debug.unlockStderr(); if (early) return 2;" ++ end;
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{
+        "_ = early;",
+        "if (early) return 2; defer debug.unlockStderr();",
+        "_ = early; defer debug.unlockStderr(); saved = second.file_writer.buffer;",
+    }) |body| {
+        files[0].bytes = both ++ body ++ end;
         try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     }
 }
