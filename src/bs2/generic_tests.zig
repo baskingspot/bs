@@ -517,6 +517,115 @@ test "generic single pointers preserve bool and float pointees" {
     , "start", 42);
 }
 
+test "instantiation diagnostics check use of types returned by captured union methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn Pair(comptime A: type, comptime B: type) type {
+        \\    return union { a: A, b: B,
+        \\        fn add(comptime x: anytype) type { return Pair(A, Pair(@TypeOf(x), void)); }
+        \\    };
+        \\}
+        \\fn make(x: anytype) Pair(@TypeOf(x), void) { return .{ .a = x }; }
+        \\export fn start() void {
+        \\    _ = @TypeOf(make(3)).add(4);
+        \\    @TypeOf(make(3)).add(4);
+        \\}
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("value of type 'type' ignored", d.reason.lowering);
+    try testing.expectEqual(9, d.location.line);
+}
+
+test "instantiation diagnostics point to the dependent parameter before ABI erasure" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn pair(x: anytype, _: @TypeOf(x)) void {}\nexport fn start() void { pair(@as(u0, 0), ";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedExpression, s.supply(prefix ++ "\"bad\"); }"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("parameter type declared here", d.notes[0].message);
+    try testing.expectEqual(24, d.notes[0].location.column);
+}
+
+test "instantiation diagnostics distinguish a runtime argument from a comptime peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn pair(x: anytype, _: @TypeOf(x)) void {}
+        \\export fn start(y: u32) void { pair(3, y); }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("value casted to 'comptime_int' must be comptime-known", d.notes[0].message);
+}
+
+test "instantiation diagnostics use the returned function's result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\const Pred = fn(type) bool;
+        \\fn predicate(comptime _: bool) Pred { return testType; }
+        \\fn testType(comptime _: type) bool { return false; }
+        \\fn apply(x: anytype) predicate(true)(@TypeOf(x)) {}
+        \\export fn start() void { _ = apply(1); }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'type', found 'bool'", d.reason.lowering);
+    try testing.expectEqual(37, d.location.column);
+    try testing.expectEqualStrings("generic function instantiated here", d.notes[0].message);
+    try testing.expectEqual(35, d.notes[0].location.column);
+}
+
+test "instantiation diagnostics reject a non-inline callback before expansion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn noop() void {}
+        \\inline fn apply(comptime f: fn () callconv(.@"inline") void) void { f(); }
+        \\export fn start() void { apply(noop); }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(32, d.location.column);
+    try testing.expectEqualStrings("expected type 'fn () callconv(.@\"inline\") void', found 'fn () void'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("parameter type declared here", d.notes[1].message);
+}
+
+test "instantiation diagnostics trace arity through an inline callback parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.ArgumentCount, s.supply(
+        \\inline fn noop() void {}
+        \\inline fn apply(comptime f: fn () callconv(.@"inline") void) void { f(1); }
+        \\export fn start() void { apply(noop); }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("called inline here", d.notes[1].message);
+}
+
+test "instantiation diagnostics only trace the still active inline call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.NarrowingReturn, s.supply(
+        \\inline fn inner(x: i32) i32 { return x; }
+        \\inline fn outer(x: i32) u32 { return @as(u32, inner(x)); }
+        \\export fn start(y: i32) u32 { return outer(y); }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("called inline here", d.notes[1].message);
+    try testing.expectEqual(3, d.notes[1].location.line);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

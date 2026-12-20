@@ -1488,6 +1488,7 @@ const Local = union(enum) {
     function_records: []const FunctionRecord,
     function_record: FunctionRecord,
     factory: *const Files.Decl.Enclosing,
+    queried_factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
     enum_array: struct { ty: *const Enum, storage: Sequence },
     frozen_enums: @FieldType(Comptime.Result, "enum_slice"),
@@ -3969,7 +3970,7 @@ fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
     const call = try s.callResult(inst, 0, .{});
     if (call == .terminated) return true;
     if (call == .literal) return s.ignoredValue(stmt, "comptime_int");
-    if (call == .type_value) return s.ignoredValue(stmt, "type");
+    if (call == .type_value or call == .factory or call == .union_type or call == .enum_type or call == .struct_type) return s.ignoredValue(stmt, "type");
     if (call != .emitted) return error.TypeMismatch;
     switch (call.emitted.ty) {
         .plain_void => return false,
@@ -4135,6 +4136,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                 break :blk .{ .struct_type = .{ .record = .{ .file = t.file, .ty = elem.record } } };
             },
             .inline_enum => |e| .{ .enum_type = e },
+            .factory_type => |e| .{ .factory = e },
             .inline_union => |u| blk: {
                 if (s.caller.enclosing.?.element_owner) |outer| {
                     var params: NamedParams = .{ .sema = s, .file = u.file, .enclosing = null };
@@ -7677,6 +7679,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
+            .factory_type => |e| .{ .factory = e },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
             .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
@@ -20372,6 +20375,7 @@ const NamedParams = struct {
         });
         const arg = instance[index];
         return switch (arg) {
+            .literal => .{ .type_value = .{ .ref = .comptime_int_type } },
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
@@ -30794,9 +30798,9 @@ fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature)
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             if (s.namespaceOwner(field.lhs)) |owner| {
                 const name = p.zir.nullTerminatedString(field.field_name_start);
-                const ordinal = try s.localOrdinal(owner);
-                if (!p.isFunctionDecl(try s.localMember(ordinal, name))) return null;
-                const binding = try s.bindFunctionAddress(.decl(name), .{ .local = ordinal }, .address);
+                const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse return error.MissingMember;
+                if (!p.isFunctionDecl(try s.checkedMember(member))) return null;
+                const binding = try s.bindFunctionAddress(.decl(name), try s.localMethodScope(owner), .address);
                 return binding;
             }
         } else if (p.tag(i) != .decl_ref) return null;
@@ -31334,6 +31338,13 @@ fn referenceBase(p: *const Program, ref: Inst.Ref) Inst.Ref {
 
 fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
     return aggregate.pointerInitializer(&p.zir, ref);
+}
+
+fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
+    if (try s.localAt(ref, depth)) |local| return local;
+    const p = &s.file.program;
+    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .typeof_builtin) return try s.typeQuery(i, &.{}, &.{});
+    return null;
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
@@ -55679,7 +55690,14 @@ fn emptyCatch(s: *Sema, call: Emitted) bool {
     if (call.ty.errors() != null) return call.ty.emptyErrors();
     const binding = &s.bindings.items[call.binding orelse return false];
     const decl = binding.decl;
-    if (decl.instance.len != 0 or decl.decl.value_body == null) return false;
+    if (decl.decl.value_body == null) return false;
+    if (decl.instance.len != 0) {
+        const tree = &decl.file.program.tree;
+        if (tree.nodeTag(decl.decl.src_node) != .fn_decl) return false;
+        var buf: [2]Ast.Node.Index = undefined;
+        const body = tree.blockStatements(&buf, tree.nodeData(decl.decl.src_node).node_and_node[1]) orelse return false;
+        if (body.len != 0) return false;
+    }
     // The closed-body proof admits returning a parameter as a payload.
     // An error parameter could instead forward a failure without a literal.
     if (binding.dependency.kind.call.error_params.count() != 0) return false;
@@ -64885,6 +64903,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         };
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
         const inferred = if (shape == null) loaded_error orelse try s.queryOperand(arg) else null;
+        if (inferred) |value| if (value == .queried_factory) {
+            if (args.len != 1) return error.UnsupportedSignature;
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .factory = value.queried_factory };
+        };
         const optional: ?Program.Payload = shape orelse switch (inferred.?) {
             .optional => |v| v.ty,
             .optional_noreturn => .never,
@@ -65877,7 +65900,10 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         },
         .record_type => |r| .{ .record_type = r },
         .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.tagged.?.file).?, .index = u.inst, .storage = u } },
-        .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
+        .factory => |e| if (e.factory_file.?.program.data(e.owner).extended.opcode == .union_decl)
+            .{ .factory_type = e }
+        else
+            .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
         .struct_type => |fields| if (returns_names or fields != .record)
             .{ .inline_struct = fields }
         else blk: {
@@ -66653,6 +66679,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
     if (result == .factory) return .{ .factory = result.factory };
+    if (result == .queried_factory) return .{ .queried_factory = result.queried_factory };
     if (result == .literal) return numberLocal(result.literal);
     if (result == .float_literal) return .{ .float_literal = result.float_literal };
     if (result == .extended_float) return .{ .extended_float = result.extended_float };
@@ -67776,17 +67803,24 @@ fn discardComptimeArgument(s: *Sema, start: usize) !void {
 }
 
 fn integerNumber(s: *Sema, arg: Inst.Ref, depth: u32) !Number {
-    const start = s.values.items.len;
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
+    return s.knownIntegerArgument(arg, depth);
+}
+
+fn knownIntegerArgument(s: *Sema, arg: Inst.Ref, depth: u32) !Number {
+    const start = s.values.items.len;
     const n = try s.coercedInteger(try s.infer(arg, depth, null), null);
     try s.discardComptimeArgument(start);
     return n;
 }
 
 fn integerArgument(s: *Sema, arg: Inst.Ref, depth: u32, ty: ?Int) !Program.Argument {
-    const n = try s.integerNumber(arg, depth);
+    return s.bindInteger(try s.integerNumber(arg, depth), ty);
+}
+
+fn bindInteger(s: *Sema, n: Number, ty: ?Int) !Program.Argument {
     if (n == .spill) {
         if (ty) |to| if (!n.spill.fits(to)) {
             s.reason = .{ .wide_out_of_range = .{ .bits = to.bits(), .signed = to.signedness() == .signed } };
@@ -68101,6 +68135,7 @@ const CallResult = union(enum) {
     inline_optional: Local,
     widened_bytes: ir.Ref,
     factory: *const Files.Decl.Enclosing,
+    queried_factory: *const Files.Decl.Enclosing,
     layout_factory: *const Program.Factory,
     function: *const Program.Argument.Callback,
 
@@ -70280,7 +70315,13 @@ const CallOperand = struct {
             else => s.payloadBits(try .fromScalar(ty), v.*),
         } else s.scalarValue(ty, op.ref, depth + 1);
         return result catch |err| {
-            s.conversionFailure(s.file, op.node(s));
+            if (s.diagnostic == null) {
+                s.conversionFailure(s.file, op.node(s));
+                if (s.diagnostic) |*d| if (d.reason.isTypeMismatch()) {
+                    if (d.reason == .narrowing) try s.addNote(d, s.file, s.file.program.tree.nodeToSpan(op.node(s)), try d.reason.narrowing.note(s.evaluation.scratch));
+                    if (op.decl) |decl| try s.parameterNote(d, decl.*, op.index);
+                };
+            }
             if (err == error.OutOfRange) return error.ArgumentOutOfRange;
             return err;
         };
@@ -71886,7 +71927,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
             break :failure s.runtimePeer(node, stmt.file, branch_ast.ast.cond_expr, ty);
         } else err;
-        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and failure == error.TypeMismatch)) and s.diagnostic != null) {
+        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and (failure == error.TypeMismatch or failure == error.NarrowingReturn or failure == error.ArgumentCount))) and s.diagnostic != null) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
@@ -72262,7 +72303,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else if (s.namespaceOwner(call.data.obj_ptr)) |owner| {
             scope = .{ .local = try s.localOrdinal(owner) };
             target = .decl(member);
-        } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
+        } else if (try s.methodReceiver(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processRecord(local) else try s.projectionBase(call.data.obj_ptr, local);
             if (obj == .record_slot_ptr) {
                 const slot = obj.record_slot_ptr;
@@ -72971,6 +73012,15 @@ const ArgumentBinding = struct {
             break :blk .{ .function = key };
         } else if (param.ty == .prototype) blk: {
             const proto = param.ty.prototype;
+            if (proto.is_inline) {
+                const expected = try s.declaredPrototype(decl, proto, instance[0..proto.outer.len]);
+                const key = try s.functionArgument(arg, depth + 1);
+                const coerced = s.coerceFunction(key, expected, arg.toIndex() orelse i) catch |err| {
+                    if (err == error.TypeMismatch) if (s.diagnostic) |*d| try s.parameterNote(d, decl, index);
+                    return err;
+                };
+                break :blk .{ .function = coerced };
+            }
             if (try s.externArgument(arg, depth + 1)) |f| {
                 try sig.checkCallback(callee, proto, f.signature, named, null);
                 const local = try s.arena.create(Local);
@@ -73134,9 +73184,15 @@ const ArgumentBinding = struct {
                 .{ .extended_float = try s.extendedCast(ty, input, false) };
             try s.discardComptimeArgument(start);
             break :blk value;
-        } else if (sig.comptimeInt(param.ty))
-            try s.integerArgument(arg, depth + 1, null)
-        else if (sig.comptimeVector(param)) |ty|
+        } else if (sig.comptimeInt(param.ty)) blk: {
+            // A dependent type constrains the value, not the evaluation mode of the argument.
+            if (param.is_comptime) break :blk try s.integerArgument(arg, depth + 1, null);
+            const n = s.knownIntegerArgument(arg, depth + 1) catch |err| {
+                if (err != error.RuntimeArgument or s.diagnostic != null) return err;
+                return s.typeDiagnostic(op.node(s), "unable to resolve comptime value", .{}, &.{"value casted to 'comptime_int' must be comptime-known"});
+            };
+            break :blk try s.bindInteger(n, null);
+        } else if (sig.comptimeVector(param)) |ty|
             try s.vectorArgument(i, arg, depth + 1, ty) orelse return error.RuntimeArgument
         else if (inlineFloatPeer(param.ty, instance)) |ty| blk: {
             const lanes = try s.coerceVector(try op.vectorInput(s, ty, depth), ty);
@@ -73792,6 +73848,37 @@ const ComptimeField = struct {
     }
 };
 
+// A concrete callback result can rule out a type without executing the
+// producer or its closure. Only file-level names have unambiguous owners here.
+fn checkReturnedTypeCall(s: *Sema, i: Inst.Index, decl: Files.Decl, expr: Inst.Index) !void {
+    if (decl.enclosing != null) return;
+    const p = &decl.file.program;
+    const call = p.zir.extraData(Inst.Call, p.data(expr).pl_node.payload_index).data;
+    const producer = call.callee.toIndex() orelse return;
+    if (p.tag(producer) != .call) return;
+    const inner = p.zir.extraData(Inst.Call, p.data(producer).pl_node.payload_index).data;
+    const source = p.decls.get(p.declName(inner.callee) catch return) orelse return;
+    if (p.tree.nodeTag(source.src_node) != .fn_decl) return;
+    const info = p.zir.getFnInfo((try p.result(source.value_body orelse return)).toIndex() orelse return);
+    if (info.total_params_len != inner.flags.args_len or info.inferred_error_set or info.ret_ty_body.len != 2) return;
+    const ref = try p.result(info.ret_ty_body);
+    const func = LayoutQuery.prototypeInst(p, ref) orelse blk: {
+        const alias = p.decls.get(p.declName(ref) catch return) orelse return;
+        break :blk (try p.prototypeDecl(alias, .bare) orelse return).func;
+    };
+    const proto = p.zir.getFnInfo(func);
+    if (proto.total_params_len != call.flags.args_len or proto.ret_ty_ref.toIndex() != null) return;
+    const scalar = Program.Scalar.fromRef(proto.ret_ty_ref) catch return;
+    const name = try s.typeSpelling(try scalarTypeValue(scalar));
+    const baseline = p.tree.nodeData(decl.decl.src_node).node_and_node[0];
+    const span = p.tree.nodeToSpan(p.data(expr).pl_node.src_node.toAbsolute(baseline));
+    const failure = s.typeDiagnosticAt(decl.file, span, "expected type 'type', found '{s}'", .{name}, &.{});
+    if (failure != error.TypeMismatch) return failure;
+    const caller = &s.file.program;
+    try s.addNote(&s.diagnostic.?, s.file, caller.tree.nodeToSpan(caller.data(i).pl_node.src_node.toAbsolute(s.baseline)), "generic function instantiated here");
+    return failure;
+}
+
 fn explainComptimeCall(s: *Sema, i: Inst.Index, decl: Files.Decl, args: *const CallOperands, factory: ?Program.generic.Call) !void {
     if (s.diagnostic != null or s.reason != null or s.evaluation.depth != 0) return;
     const caller = &s.file.program;
@@ -74302,7 +74389,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             // The element's declaration index is valid only in this revision.
             if (instance[index] == .type_arg and instance[index].type_arg == .record_array) inline_only = true;
-            if (instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
+            if (instance[index] == .factory_type or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
             }
@@ -74716,6 +74803,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
     };
     const slots = frame.layout.count;
+    if (spec) |g| if (g.result == .ref) if (g.result.ref.toIndex()) |expr| {
+        if (callee.tag(expr) == .call) try s.checkReturnedTypeCall(i, decl, expr);
+    };
     if (spec) |*g| if (g.result == .choice) {
         g.result = try frame.selectType(s, &sig, g.result.choice, ordinary);
         inline_only = true;
@@ -74844,6 +74934,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (err == error.UnsupportedSignature) try s.explainComptimeCall(i, decl, args, g.result.type_call);
                 return s.signatureFailure(decl, .result, err);
             };
+            if (s.query_depth != 0 and call_context.infer_identity and ty == .factory and ty.factory.factory_file.?.program.data(ty.factory.owner).extended.opcode == .union_decl) {
+                try s.recordExpansion(order, reached.items);
+                return .{ .queried_factory = ty.factory };
+            }
             if (ty == .type_value and ty.type_value.is(.comptime_int_type)) {
                 kind = .literal;
             } else if (ty == .type_value and ty.type_value == .vector) {
@@ -75728,7 +75822,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .vector => {},
@@ -75998,6 +76092,16 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     return .{ .emitted = .{ .ty = sig.result, .value = result, .undefined_result = child.inline_undefined != null, .result_ptr = child.return_ptr, .borrows_local = child.inline_borrows_local, .dispatch = child.dispatch } };
 }
 
+fn capturesType(s: *Sema, owner: Inst.Index) bool {
+    for (namespace.captures(&s.file.program.zir, owner)) |capture| {
+        const item = capture.unwrap();
+        if (item != .instruction) continue;
+        const value = s.locals.get(item.instruction.toRef()) orelse continue;
+        if (value == .type_value or value == .factory or value == .struct_type or value == .enum_type or value == .union_type) return true;
+    }
+    return false;
+}
+
 fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const Program.Signature, named: *const NamedParams, input_count: usize, result_kind: std.meta.Tag(CallResult), payload: ?*const Program.generic.Signature, inline_result: bool, statements: []const Ast.Node.Index, body_start: usize) !CallResult {
     var kind = result_kind;
     const decl = child.caller;
@@ -76251,7 +76355,9 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(lanes, @intCast(j)))) orelse return error.RuntimeArgument;
         break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };
     } else if (kind == .type_value) blk: {
-        if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and (p.data(inst).extended.opcode == .struct_decl or p.data(inst).extended.opcode == .opaque_decl)) {
+        if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and (p.data(inst).extended.opcode == .struct_decl or p.data(inst).extended.opcode == .opaque_decl or
+            (p.data(inst).extended.opcode == .union_decl and child.capturesType(inst))))
+        {
             if (input_count != 0) return error.UnsupportedSignature;
             // A reflected prototype borrows this frame. Only the types
             // computed from it can survive as frozen captures.

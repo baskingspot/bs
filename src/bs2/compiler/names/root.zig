@@ -267,7 +267,7 @@ pub const Function = struct {
                 try w.print("callconv(.{{ .{s} = .{{ .incoming_stack_alignment = {d} }} }}) ", .{ if (std.mem.eql(u8, cc, "c")) "x86_64_sysv" else cc, alignment });
             } else if (std.mem.eql(u8, cc, "x86_64_win")) {
                 try w.writeAll("callconv(.{ .x86_64_win = .{ .incoming_stack_alignment = null } }) ");
-            } else try w.print("callconv(.{s}) ", .{cc});
+            } else try w.print("callconv(.{f}) ", .{std.zig.fmtId(cc)});
         }
         if (f.inferred_from) |path| try w.print("@typeInfo(@typeInfo(@TypeOf({s})).@\"fn\".return_type.?).error_union.error_set!", .{path});
         try w.writeAll(f.result);

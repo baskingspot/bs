@@ -5179,6 +5179,7 @@ pub const Argument = union(enum) {
     // A factory captures the declaration. Expanded calls forwarding its
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
+    factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index },
     explicit_error_void: ErrorSet,
     inline_callback_type: *const Signature,
@@ -5291,6 +5292,7 @@ pub const Argument = union(enum) {
 
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
+            .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
@@ -5372,7 +5374,7 @@ pub const Argument = union(enum) {
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .factory_type) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
@@ -6184,6 +6186,7 @@ pub const Factory = struct {
 
     pub fn resolveLayout(f: *Factory, arena: Allocator, p: *const Program, resolver: anytype) !*const Record {
         if (p.data(f.owner).extended.opcode == .opaque_decl) return error.TypeMismatch;
+        if (p.data(f.owner).extended.opcode == .union_decl) return error.UnsupportedSignature;
         if (f.record == null) f.record = try p.makeRecord(arena, "", f.owner, f, resolver) orelse return error.UnsupportedSignature;
         return f.record.?;
     }
@@ -6766,7 +6769,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_error_void, .explicit_error_void => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_error_void, .explicit_error_void, .factory_type => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -8593,7 +8596,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void => false,
+            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

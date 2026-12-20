@@ -74,8 +74,8 @@ pub fn decodePointer(source: anytype, index: Inst.Index, buf: []Parameter, outer
     return proto;
 }
 
-/// An explicit C convention precedes the prototype's return expression.
-pub fn resultStart(source: anytype, func: Inst.Index, inner: []const Inst.Index, n: usize) !usize {
+/// An explicit convention precedes the prototype's return expression.
+pub fn resultStart(source: anytype, func: Inst.Index, inner: []const Inst.Index, n: usize) !struct { index: usize, is_inline: bool = false } {
     const zir = sourceZir(source);
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
@@ -98,11 +98,14 @@ pub fn resultStart(source: anytype, func: Inst.Index, inner: []const Inst.Index,
             }
             if (tags[@backingInt(cc)] != .decl_literal) return error.UnsupportedCallConv;
             const field = zir.extraData(Inst.Field, data[@backingInt(cc)].pl_node.payload_index).data;
-            if (field.lhs != inner[n].toRef() or !std.mem.eql(u8, zir.nullTerminatedString(field.field_name_start), "c")) return error.UnsupportedCallConv;
-            return n + 2;
+            if (field.lhs != inner[n].toRef()) return error.UnsupportedCallConv;
+            const name = zir.nullTerminatedString(field.field_name_start);
+            if (std.mem.eql(u8, name, "inline")) return .{ .index = n + 2, .is_inline = true };
+            if (!std.mem.eql(u8, name, "c")) return error.UnsupportedCallConv;
+            return .{ .index = n + 2 };
         }
     }
-    return n;
+    return .{ .index = n };
 }
 
 pub fn decodeFunction(source: anytype, block: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
@@ -116,7 +119,9 @@ pub fn decodeFunction(source: anytype, block: Inst.Index, buf: []Parameter, oute
     if (tags[@backingInt(func)] != .func and tags[@backingInt(func)] != .func_fancy) return null;
     const info = zir.getFnInfo(func);
     const n = info.total_params_len;
-    const result_start = try resultStart(source, func, inner, n);
+    const start = try resultStart(source, func, inner, n);
+    if (start.is_inline) return error.UnsupportedCallConv;
+    const result_start = start.index;
     // fnProtoExprInner emits the return expression between the parameters
     // and the function, rather than in a separate declaration return body.
     if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;

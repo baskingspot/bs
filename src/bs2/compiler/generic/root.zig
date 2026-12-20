@@ -96,6 +96,7 @@ pub const Peers = struct {
 pub const Prototype = struct {
     func: Inst.Index,
     outer: []const Inst.Index,
+    is_inline: bool = false,
 
     pub fn parameter(proto: Prototype, zir: Zir, param: Inst.Index) Error!Type {
         const inst = zir.instructions.get(@backingInt(param));
@@ -463,6 +464,12 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, true)) |array| break :result .{ .array = array };
             const last = body[body.len - 2];
             if (tags[@backingInt(last)] == .field_call) break :result .{ .type_call = try qualifiedCall(zir, body[0 .. body.len - 1], ref, params) };
+            // A call through a returned function has no direct name. Keep the
+            // expression until Sema has checked the instantiation's arguments.
+            if (tags[@backingInt(last)] == .call and last.toRef() == ref) {
+                const call = zir.extraData(Inst.Call, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
+                if (call.data.callee.toIndex()) |producer| if (tags[@backingInt(producer)] == .call) break :result .{ .ref = ref };
+            }
         }
         break :result try typeBody(zir, func, body, params);
     };
@@ -954,9 +961,9 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (info.param_body_inst != body[0] or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
             // Prototype return types are evaluated in the enclosing block.
             const start = Callback.resultStart(zir, func, inner, info.total_params_len) catch return error.UnsupportedSignature;
-            const result_body = inner[start .. inner.len - 2];
+            const result_body = inner[start.index .. inner.len - 2];
             if (result_body.len != 0) _ = try Callback.checkType(zir, result_body, info.ret_ty_ref, &.{});
-            return .{ .prototype = .{ .func = func, .outer = params } };
+            return .{ .prototype = .{ .func = func, .outer = params, .is_inline = start.is_inline } };
         },
         .ptr_type => {
             const ptr = inst.data.ptr_type;

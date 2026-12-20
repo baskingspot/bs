@@ -1552,11 +1552,11 @@ test "failed conversions belong to the innermost operand in the current imported
         .{ "@as(u8, x)", error.NarrowingReturn, "x", 24, "expected type 'u8', found 'u16'\nlib.zig:4:24: note: unsigned 8-bit int cannot represent all possible unsigned 16-bit values" },
         .{ "if (x == 0) 1 else 256", error.OutOfRange, "256", 35, "type 'u8' cannot represent integer value '256'" },
         .{ "take(true, take(x == 0, -1))", error.ArgumentOutOfRange, "-1", 40, "type 'u8' cannot represent integer value '-1'" },
-        .{ "take(true, x)", error.NarrowingReturn, "x", 27, "expected type 'u8', found 'u16'" },
-        .{ "take(x, 0)", error.UnsupportedCondition, "x", 21, "expected type 'bool', found 'u16'" },
-        .{ "take(42, @intCast(x))", error.UnsupportedCondition, "42", 21, "expected type 'bool', found 'comptime_int'" },
-        .{ "take(x == 0, true)", error.UnsupportedExpression, "true", 29, "expected type 'u8', found 'bool'" },
-        .{ "take(x == 0, flag)", error.TypeMismatch, "flag", 29, "expected type 'u8', found 'bool'" },
+        .{ "take(true, x)", error.NarrowingReturn, "x", 27, "expected type 'u8', found 'u16'\nlib.zig:4:27: note: unsigned 8-bit int cannot represent all possible unsigned 16-bit values\nlib.zig:1:21: note: parameter type declared here" },
+        .{ "take(x, 0)", error.UnsupportedCondition, "x", 21, "expected type 'bool', found 'u16'\nlib.zig:1:12: note: parameter type declared here" },
+        .{ "take(42, @intCast(x))", error.UnsupportedCondition, "42", 21, "expected type 'bool', found 'comptime_int'\nlib.zig:1:12: note: parameter type declared here" },
+        .{ "take(x == 0, true)", error.UnsupportedExpression, "true", 29, "expected type 'u8', found 'bool'\nlib.zig:1:21: note: parameter type declared here" },
+        .{ "take(x == 0, flag)", error.TypeMismatch, "flag", 29, "expected type 'u8', found 'bool'\nlib.zig:1:21: note: parameter type declared here" },
     }) |case| {
         const source = try gpa.printSentinel("{s}{s}{s}", .{ prefix, case[0], suffix }, 0);
         {
@@ -1658,7 +1658,7 @@ test "a member initializer owns its range error, the caller owns a rejected call
     var buf: [128]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     try call.write(&w);
-    try testing.expectEqualStrings("root.zig:3:45: error: expected type 'bool', found 'i8'\n", w.buffered());
+    try testing.expectEqualStrings("root.zig:3:45: error: expected type 'bool', found 'i8'\nroot.zig:2:13: note: parameter type declared here\n", w.buffered());
 }
 
 test "failed scalar edits point to the leaf, typed alias or argument that rejected the value" {
@@ -1680,7 +1680,7 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
         .{ typed, "\npub const n: i8 = -129;", error.ArgumentOutOfRange, 2, "-129", "leaf.zig:2:19: error: type 'i8' cannot represent integer value '-129'\n" },
         .{ typed, "pub const n = 300;", error.ArgumentOutOfRange, 1, "leaf.n", "lib.zig:2:27: error: type 'u8' cannot represent integer value '300'\n" },
         .{ typed, "pub const n = true;", error.TypeMismatch, 1, "leaf.n", "lib.zig:2:27: error: expected type 'u8', found 'bool'\n" },
-        .{ plain, "pub const n = true;", error.TypeMismatch, 0, "lib.value", "root.zig:3:38: error: expected type 'u8', found 'bool'\n" },
+        .{ plain, "pub const n = true;", error.TypeMismatch, 0, "lib.value", "root.zig:3:38: error: expected type 'u8', found 'bool'\nroot.zig:2:12: note: parameter type declared here\n" },
     }) |case| {
         const files = [_]Session.Source{ root, case[0], .{ .path = good.path, .bytes = case[1] } };
         try testing.expectError(case[2], s.beginFiles(&files, "main"));
