@@ -8314,13 +8314,13 @@ fn nestedGuard(tree: Ast, statements: []const Ast.Node.Index) bool {
     return false;
 }
 
-fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?Local {
+fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!?Local {
     const outer = s.value_block;
     const base = s.value_base;
     defer s.value_block = outer;
     defer s.value_base = base;
     s.value_block = inst;
-    s.value_base = s.deferred.items.len;
+    if (outer != inst) s.value_base = s.deferred.items.len;
     const p = &s.file.program;
     // A trailing continue supplies the next iteration, not a fallback
     // value. Only the label's breaks reach the rest of this iteration.
@@ -62757,6 +62757,13 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         } else if (exits or skips) try s.voidBreakOperand(last);
         try s.leaveScope(loop.base);
         try s.repeatFromArm(loop, if (skips) .skip_field else if (exits) .exit else .advance, ty);
+        return true;
+    }
+    // A nested guard can supply several values to the same label. Join
+    // those breaks before merging this arm with its sibling.
+    if (to_label and result != null and guardedValueBreak(p.tree, inner) != null) {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        _ = try s.valueBody(target_label.?, inner, body, result.?, depth + 1);
         return true;
     }
     const terminated = if (result) |ty| try s.lowerStatements(inner, body, ty, depth + 1) else try s.wrapStatements(inner, body, depth + 1);

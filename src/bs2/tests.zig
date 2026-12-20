@@ -3921,6 +3921,39 @@ test "either arm can break to the loop's value label" {
     , "start", 21);
 }
 
+test "nested runtime guards break from a labeled conditional operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn choose(n: u8, flag: bool, out: *u8) u8 {
+        \\    const x = if (n > 3) value: {
+        \\        const a = n - 3;
+        \\        out.* += a;
+        \\        break :value a;
+        \\    } else value: {
+        \\        if (flag) {
+        \\            if (n == 3) {
+        \\                const b = out.* - 1;
+        \\                out.* += b;
+        \\                break :value b;
+        \\            }
+        \\            break :value n + 10;
+        \\        }
+        \\        break :value n + 20;
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var total: u8 = 5;
+        \\    if (choose(7, true, &total) != 4) return 1;
+        \\    if (choose(3, true, &total) != 8) return 2;
+        \\    if (choose(2, true, &total) != 12) return 3;
+        \\    if (choose(3, false, &total) != 23) return 4;
+        \\    return total;
+        \\}
+    , "start", 17);
+}
+
 test "nested value blocks keep the break value on either side of a return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
