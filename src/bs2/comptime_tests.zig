@@ -2543,6 +2543,44 @@ test "array initialization publishes one complete table and charges each back ed
     }
 }
 
+test "factory array block resolves the captured integer width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\fn Table(comptime bits: u16) type {
+        \\    return struct {
+        \\        const Entry = @Int(.unsigned, bits);
+        \\        const items: [3]Entry = make: {
+        \\            var a: [3]Entry = undefined;
+        \\            for (&a, 0..) |*x, i| x.* = @intCast(7 + i * 13);
+        \\            break :make a;
+        \\        };
+        \\        fn get(i: usize) u8 { return @intCast(items[i]); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(
+    ;
+    const end = ").get(2); }";
+    try tests.checkSource(&s, root ++ "9" ++ end, "start", 33);
+    try testing.expectError(error.OutOfRange, s.begin(root ++ "5" ++ end, "start"));
+}
+
+test "typed array block checks its declared shape before indexing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\ = make: {
+        \\    var a: [3]u16 = undefined;
+        \\    for (&a, 0..) |*x, i| x.* = @intCast(7 + i * 13);
+        \\    break :make a;
+        \\};
+        \\export fn start() u8 { return @intCast(items[2]); }
+    ;
+    try tests.checkSource(&s, "const items: [3]u16" ++ body, "start", 33);
+    try testing.expectError(error.TypeMismatch, s.begin("const items: [2]u16" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const items: [3]i16" ++ body, "start"));
+}
+
 test "array block snapshots before cleanup and only reads require initialized bytes" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -3512,9 +3512,10 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
 // Recognize array initializers without executing scalar blocks or calls
 // speculatively. Sema checks the statements and the actual result type.
 pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const init_body = decl.value_body orelse return null;
     if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
+        if (decl.type_body != null) return null;
         const call = init_body[2];
         if ((p.result(init_body) catch return null) != call.toRef()) return null;
         const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
@@ -3532,7 +3533,12 @@ pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
     if ((p.result(init_body) catch return null) != root.toRef()) return null;
     const body = p.blockBody(root);
     if (body.len == 0) return null;
-    const load = (p.result(body) catch return null).toIndex() orelse return null;
+    var load = (p.result(body) catch return null).toIndex() orelse return null;
+    if (decl.type_body) |annotation| {
+        const target = (p.result(annotation) catch return null).toIndex() orelse return null;
+        if (p.tag(target) != .array_type or p.tag(load) != .as_node) return null;
+        load = p.storeOperands(load).rhs.toIndex() orelse return null;
+    }
     if (p.tag(load) != .load) return null;
     const alloc = p.data(load).un_node.operand.toIndex() orelse return null;
     if (p.tag(alloc) != .alloc_comptime_mut) return null;

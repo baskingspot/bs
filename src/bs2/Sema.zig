@@ -5587,7 +5587,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     return value;
 }
 
-fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index) anyerror!Program.Array {
+fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery) anyerror!Program.Array {
     // Charge the initializer once per caller, even for repeated subscripts.
     // A literal edited into a block needs a new evaluation in source order.
     if (s.replaying) return error.UnsupportedExpression;
@@ -5601,6 +5601,15 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index) anyerror!Program.Ar
         .storage = .{ .snapshot = value.result.array.bytes },
         .sentinel = null,
     };
+    if (bound.decl.type_body) |annotation| {
+        if (bound.enclosing) |scope| {
+            const walk = query.scalar.?.walk;
+            walk.container = scope.container();
+            if (scope.factory) |f| walk.captures = .{ .file = bound.file, .factory = f };
+        }
+        const spec = try query.arraySpec(try bound.file.program.scalarBody(annotation));
+        if (spec.len != array.len() or !spec.elem.same(array.elem)) return error.TypeMismatch;
+    }
     try s.arrays.put(s.arena, key, array);
     return array;
 }
@@ -5764,7 +5773,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const cell = p.hasStorage(decl);
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
     var local_cell: ?Program.Global = null;
-    const computed = if (block) |root| try s.blockArray(bound, root) else if (decl.kind == .@"var" and decl.type_body != null) blk: {
+    const computed = if (block) |root| try s.blockArray(bound, root, query) else if (decl.kind == .@"var" and decl.type_body != null) blk: {
         const body = decl.value_body orelse return error.UnsupportedDeclaration;
         if (body.len > 2 or (p.scalarBody(body) catch break :blk null) != .undef) break :blk null;
         const ty = try p.scalarBody(decl.type_body.?);
@@ -9854,6 +9863,16 @@ const LayoutQuery = struct {
         if (q.scalar == null and q.file == q.sema.file) if (try q.sema.localArrayType(operand)) |a| return a;
         const ty = try p.arrayType(operand);
         const len = try q.length(ty.len, 0);
+        // The block's local array and its declared result share the same
+        // specialization, even when the element width is computed there.
+        if (ty.sentinel == .none) if (ty.elem_type.toIndex()) |i| if (p.tag(i) == .decl_val) {
+            const source = if (q.scalar) |ctx| ctx.owner else if (q.file == q.sema.file) &q.sema.caller else null;
+            if (source) |decl| if (decl.enclosing) |scope| if (scope.factory) |f| {
+                var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = scope };
+                if (try params.memberInteger(f, ty.elem_type)) |int|
+                    return .{ .elem = .{ .scalar = .{ .integer = int } }, .len = len, .sentinel = null };
+            };
+        };
         if (q.scalar) |ctx| if (ctx.owner) |source| {
             if (ty.sentinel == .none) if (source.enclosing) |scope| {
                 if (try p.siblingIntegerElement(scope.owner, ty.elem_type)) |elem|
