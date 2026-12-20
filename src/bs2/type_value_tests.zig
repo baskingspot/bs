@@ -13,6 +13,18 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "conditional union field initializer binds the optional payload only when present" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { unchanged, new: u8 };
+        \\const Opt = struct { field: V };
+        \\fn read(o: Opt) u8 { return switch (o.field) { .unchanged => 2, .new => |n| n }; }
+        \\fn check(x: ?u8) u8 { return read(.{ .field = if (x) |n| .{ .new = n } else .unchanged }); }
+        \\export fn start() u8 { return check(40) + check(null); }
+    , "start", 42);
+}
+
 test "empty literals resolve @This aliases in their declaring structs" {
     var s = Session.init(gpa);
     defer s.deinit();

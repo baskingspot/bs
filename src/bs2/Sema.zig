@@ -38777,12 +38777,25 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     }
     const i = operand.toIndex() orelse return error.TypeMismatch;
     const source = s.recordSource(operand);
-    // AstGen pushes the field's result type into both literals. Join just
-    // the discriminant and leave the destination intact until the test runs.
+    // AstGen pushes the field's result type into both literals.
     if (p.tag(i) == .block and !s.locals.contains(source)) tags: {
         const expr = p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) orelse break :tags;
-        if (expr.payload_token != null or p.tree.nodeTag(expr.ast.then_expr) != .enum_literal or
-            p.tree.nodeTag(expr.ast.else_expr.unwrap() orelse break :tags) != .enum_literal) break :tags;
+        const other = expr.ast.else_expr.unwrap() orelse break :tags;
+        if (expr.error_token != null) break :tags;
+        var buf: [2]Ast.Node.Index = undefined;
+        if (p.tree.fullStructInit(&buf, expr.ast.then_expr) != null or p.tree.fullStructInit(&buf, other) != null) {
+            // Each arm needs the destination union to type its anonymous literal.
+            const cond = try p.conditional(i);
+            const edge = try s.conditionBranch(i, cond.condition, depth);
+            if (edge == .known) return s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(if (edge.known) cond.yes else cond.no)), stores, depth + 1, layout);
+            const a = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.yes)), stores, depth + 1, layout);
+            const yes = try s.endArm(ptr);
+            try s.beginElse(edge.runtime);
+            const b = try s.initVariant(ptr, offset, tagged, s.armOperand(try p.result(cond.no)), stores, depth + 1, layout);
+            _ = try s.merge(edge.runtime, yes, try s.endArm(ptr), .qword);
+            return a or b;
+        }
+        if (expr.payload_token != null or p.tree.nodeTag(expr.ast.then_expr) != .enum_literal or p.tree.nodeTag(other) != .enum_literal) break :tags;
         const cond = try p.conditional(i);
         const edge = try s.conditionBranch(i, cond.condition, depth);
         const tag = if (edge == .known)
