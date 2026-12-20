@@ -2549,6 +2549,32 @@ test "scoped errdefer discards a checked optional call only on failure" {
     try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
 }
 
+test "a fallible scalar reads a snapshot with a writable context without publishing its bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Options = struct { context: *anyopaque, source: []const u8 };
+        \\const Color = enum { red, green };
+        \\var saved: []const u8 = undefined;
+        \\fn publish(data: []const u8) void { saved = data; }
+        \\fn read(T: type, options: Options) error{Empty}!T {
+    ;
+    const tail =
+        \\    if (options.source.len == 0) return error.Empty;
+        \\    return if (options.source[0] == 42) .green else .red;
+        \\}
+        \\fn run() !u8 {
+        \\    var n: u8 = 1;
+        \\    var bytes = [_]u8{ 42, 3 };
+        \\    const value = try read(Color, .{ .context = &n, .source = &bytes });
+        \\    return if (value == .green) 42 else 0;
+        \\}
+        \\export fn start() u8 { return run() catch 0; }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "publish(options.source);" ++ tail, "start"));
+}
+
 test "a fallible union borrows bytes from a snapshot with a writable context" {
     var s = Session.init(gpa);
     defer s.deinit();

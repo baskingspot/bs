@@ -83049,7 +83049,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
             const slot_result = sig.result == .error_single and sig.result.error_single.payload.child == .address;
             const owned_union = if (sig.result.taggedPayload()) |u| !u.has_slice and !u.mayBorrowPointer() else false;
-            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result or owned_union) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
+            const snapshots = if ((scalar or sig.result.recordPayload() != null or table_result or slot_result or owned_union) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
             if (snapshots != .none) {
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;
