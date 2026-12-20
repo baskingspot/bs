@@ -46,6 +46,37 @@ test "try passes the argument record type to a declaration literal call" {
     , "start", 43);
 }
 
+test "try resolves a union argument's declaration literal without changing its result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Other = union(enum) { ok: u8, bad: u16, empty };
+        \\const U = union(enum) {
+        \\    ok: u8, bad: u16, empty,
+        \\    fn init(n: u8) error{Bad}!
+    ;
+    const tail =
+        \\ {
+        \\        if (n == 0) return error.Bad;
+        \\        if (n > 10) return .{ .bad = n };
+        \\        return .{ .ok = n };
+        \\    }
+        \\};
+        \\fn read(item: U) u8 {
+        \\    const n = switch (item) { .ok => |v| v, else => |u| { return other(u); } };
+        \\    return n;
+        \\}
+        \\fn other(u: U) u8 { return switch (u) { .bad => |v| @intCast(v + 3), else => 1 }; }
+        \\fn run(n: u8) error{Bad}!u8 { return read(try .init(n)); }
+        \\export fn start() u8 {
+        \\    if (run(0)) |_| return 1 else |_| {}
+        \\    return (run(5) catch 2) + (run(34) catch 3);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "U" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "Other" ++ tail, "start"));
+}
+
 test "mutable catch binding can leave an outer label across a value block" {
     var s = Session.init(gpa);
     defer s.deinit();

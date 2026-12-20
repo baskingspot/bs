@@ -2771,6 +2771,7 @@ return_union: ?*const UnionType = null,
 return_packed: ?*const PackedParam = null,
 contextual_enum: ?struct { target: Inst.Ref, ty: *const Enum },
 contextual_record: ?struct { target: Inst.Ref, ty: *const Program.Record } = null,
+contextual_union: ?struct { target: Inst.Ref, ty: *const UnionType } = null,
 extended_argument: ?struct { call: Inst.Ref, ty: Inst.Ref } = null,
 deferred: std.ArrayList(Ast.Node.Index),
 exit_defers: []const Inst.Index,
@@ -25915,6 +25916,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
 fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     const p = &s.file.program;
     const target = Program.generic.castTarget(p.zir, ty) catch return null;
+    if (s.contextual_union) |ctx| if (target == ctx.target) return ctx.ty;
     if (target.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_union;
     const ref = try s.localTypeOperand(target);
     if (s.caller.enclosing) |scope| if (scope.factory) |factory| if (factory.selected) {
@@ -26160,6 +26162,9 @@ fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const Union
             return s.unionInit(fields, literal.fields, null, depth);
         };
     };
+    const previous = s.contextual_union;
+    defer s.contextual_union = previous;
+    s.contextual_union = .{ .target = owner.toRef(), .ty = fields };
     const value = try s.enumArgument(owner, ref, depth, null);
     if (value == .enum_literal or value == .enum_value) return s.unionFromTag(fields, value, depth, expression_site.instruction(p.zir, s.baseline, ref));
     return value;
