@@ -3569,6 +3569,29 @@ test "comptime calls update the receiver without changing earlier record views" 
     , "start", 'b' + 'y');
 }
 
+test "comptime record call snapshots survive nested receiver updates" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { name: []const u8 };
+        \\const Data = struct { const model: Model = .{ .name = "xyz" }; };
+        \\const Counter = struct {
+        \\    n: u8,
+        \\    fn add(c: *Counter, n: u8) void { c.n += n; }
+        \\};
+        \\const State = struct { model: *const Model, counter: Counter };
+        \\fn init() State { return make(&Data.model); }
+        \\fn make(m: *const Model) State { return .{ .model = m, .counter = .{ .n = 5 } }; }
+        \\fn read(comptime x: State) u8 { return x.counter.n + @as(u8, @intCast(x.model.name.len)); }
+        \\export fn start() u8 {
+        \\    comptime var x = init();
+        \\    const first = read(x);
+        \\    comptime x.counter.add(26);
+        \\    return first + read(x);
+        \\}
+    , "start", 42);
+}
+
 test "frozen fields specialize a call alongside runtime record arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

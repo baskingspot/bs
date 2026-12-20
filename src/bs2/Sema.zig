@@ -3591,7 +3591,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 if (p.tag(call) != .field_call) break :receiver;
                 break :blk call;
             };
-            const ref = p.zir.extraData(Inst.FieldCall, p.data(method).pl_node.payload_index).data.obj_ptr;
+            const obj = p.zir.extraData(Inst.FieldCall, p.data(method).pl_node.payload_index).data.obj_ptr;
+            const ref = if (parent.localProjection(obj)) |field| field.base else obj;
             if (parent.locals.get(ref)) |local| if (local == .record_state) {
                 const state = local.record_state;
                 if (parent.runtime_depth != state.runtime_depth or parent.query_depth != 0) return error.RuntimeArgument;
@@ -3791,11 +3792,10 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         result.* = .{ .optional_bytes = emitted.result_ptr.? };
     } else if (emitted.ty == .record) {
         const record = emitted.ty.record;
-        if (!struct_field) try s.checkResultRecord(record);
         // Factory layouts can belong to the evaluation graph. Check the
         // constructor here and freeze the result with the caller's layout.
         if (request.record_default) |expected| if (!expected.sameType(record)) return error.TypeMismatch;
-        result.* = .{ .record = request.record_default orelse record };
+        result.* = .{ .record = request.record_default orelse if (struct_field) record else try parent.resultRecord(record) };
     } else if (emitted.ty == .array) {
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
@@ -10593,6 +10593,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             .comptime_depth = s.runtime_depth,
                         };
                         const value = try s.infer(init_store.rhs, 0, null);
+                        if (value == .record and value.record.frozen != null) {
+                            const frozen = value.record.frozen.?;
+                            if (frozen.storage != null) return unsupported;
+                            try s.locals.put(s.arena, ref, .{ .record_state = .{
+                                .value = try frozen.snapshot(s.arena),
+                                .runtime_depth = s.runtime_depth,
+                                .alignment = null,
+                            } });
+                            continue;
+                        }
                         if (TypeCell.Value.from(value)) |ty| {
                             try s.bindComptimeType(ref, ty);
                             continue;
@@ -60456,6 +60466,14 @@ fn markPackedByte(s: *Sema, ptr: ir.Ref, defined: bool) void {
     }
 }
 
+fn loadedRecordState(s: *const Sema, ref: Inst.Ref) ?RecordState {
+    const p = &s.file.program;
+    const load = ref.toIndex() orelse return null;
+    if (p.tag(load) != .load) return null;
+    const obj = s.locals.get(p.data(load).un_node.operand) orelse return null;
+    return if (obj == .record_state) obj.record_state else null;
+}
+
 const RecordState = struct {
     value: *Comptime.RecordOutput,
     runtime_depth: u32,
@@ -60464,10 +60482,7 @@ const RecordState = struct {
 
     // Copy the slots, not the allocations named by pointer values.
     fn snapshot(state: *RecordState, arena: Allocator) !void {
-        const value = try arena.create(Comptime.RecordOutput);
-        value.* = state.value.*;
-        value.words = try state.value.words.clone(arena);
-        state.value = value;
+        state.value = try state.value.snapshot(arena);
         state.links = try arena.dupe(?*const Local, state.links);
     }
 
@@ -82506,7 +82521,7 @@ const ArgumentBinding = struct {
                 break :blk .{ .inline_struct = .{ .record = .{ .file = t.file, .ty = elem.record } } };
             }
             break :blk ty;
-        } else if (callee.cpuParameter(param)) blk: {
+        } else if (callee.cpuParameter(param) and s.loadedRecordState(arg) == null) blk: {
             if (!try s.targetCpu(arg, .value)) return error.TypeMismatch;
             break :blk .target_cpu;
         } else if (param.is_comptime and param.ty == .slice and param.ty.slice.elem == .type_type and !param.ty.slice.writable) blk: {
@@ -82710,6 +82725,13 @@ const ArgumentBinding = struct {
                     const output = result.result.record;
                     break :blk try named.comptimeRecord(index, .{ .ty = ty, .ptr = try s.materializeRecord(output), .frozen = output });
                 };
+                if (s.loadedRecordState(operand)) |input| {
+                    if (!ty.sameType(input.value.ty)) return error.TypeMismatch;
+                    if (input.runtime_depth != s.runtime_depth or input.links.len != 0) return error.RuntimeArgument;
+                    var state = input;
+                    try state.snapshot(s.arena);
+                    break :blk try named.inlineLocal(index, .{ .record_state = state });
+                }
                 break :blk try named.comptimeRecord(index, try s.recordInput(i, operand, .{ .record = ty }, level));
             }
             if (expected != .enum_type and callee.tag(param.ty.ref.toIndex().?) == .field_ptr_load) return error.UnsupportedSignature;
@@ -85252,6 +85274,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (s.evaluation.depth != 0 and runtime_result and s.inline_depth < 16) {
         for (frame.words()) |ref| {
             if (s.values.items[ref].kind != .constant) break;
+        } else if (declared_inline and named.result != null and sig.result == .scalar) {
+            // Keep a known enum tag available to select a following switch
+            // before lowering its arms. The interpreter still charges the call.
+            inline_only = true;
         } else if (comparisonBody(decl, &sig)) |body| {
             expansion = body;
             inline_only = true;
@@ -86186,6 +86212,10 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
         }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_local) {
             var local = named.inline_locals[index].*;
+            if (local == .record_state) {
+                const output = local.record_state.value;
+                local = .{ .record = .{ .ty = output.ty, .ptr = try child.materializeRecord(output), .frozen = output } };
+            }
             // Like a many-pointer parameter, this slice's backing storage
             // belongs to the caller. The call frame tracks the result loan.
             if (local == .optional_single and local.optional_single.ty.passing.isMany() and sig.result.hasOptionalSlice())
@@ -86357,8 +86387,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     errdefer s.childFailure(&child);
     const params = info.param_body[0..sig.count];
     try child.bindInstance(params, sig);
-    const body_start = child.values.items.len;
     var layout = try child.bindExpanded(decl, params, sig, named, inputs, tuples);
+    // Binding a frozen argument can materialize a private copy. Only the
+    // body that follows it can have effects that preclude folding.
+    const body_start = child.values.items.len;
     if (kind == .emitted and payload != null) {
         const call_inst = payload.?.result.type_call.inst;
         const value = try child.infer(call_inst.toRef(), 0, null);
@@ -91369,9 +91401,13 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .record_state) {
         const state = obj.record_state.value;
         const index = try state.ty.fieldIndex(name);
-        const word = state.wordAt(state.ty.fields[index].offset);
+        const field = state.ty.fields[index];
+        if (field.fixed or field.ty != .scalar) {
+            return s.recordMember(.{ .ty = state.ty, .ptr = try s.materializeRecord(state), .frozen = state }, name, lhs, i.toRef());
+        }
+        const word = state.wordAt(field.offset);
         if (word.bytes) |bytes| return s.comptimeBytes(bytes);
-        return .typed(state.ty.fields[index].ty.scalar, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
+        return .typed(field.ty.scalar, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
     }
     return switch (obj) {
         .record => |r| s.recordMember(r, name, lhs, i.toRef()),

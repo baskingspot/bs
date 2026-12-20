@@ -330,6 +330,13 @@ pub const RecordOutput = struct {
     contains_types: bool = false,
     storage: ?constant_data.Table = null,
 
+    pub fn snapshot(out: *const RecordOutput, arena: Allocator) !*RecordOutput {
+        const copy = try arena.create(RecordOutput);
+        copy.* = out.*;
+        copy.words = try out.words.clone(arena);
+        return copy;
+    }
+
     pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
         return out.wordPtr(offset).*;
     }
@@ -1191,9 +1198,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         // an iterator often retains its entire input across every poll.
         var next: RecordOutput = .{ .ty = r.state.ty, .words = .empty };
         try next.read(a, parent, graph, slots[r.ptr]);
+        if (next.storage != null or next.words.items.len != r.state.words.items.len) return error.UnsupportedBody;
         for (r.state.words.items, next.words.items) |old, *word| {
+            if (old.offset != word.offset or old.width != word.width) return error.UnsupportedBody;
             const bytes = word.bytes orelse continue;
-            word.bytes = if (std.mem.eql(u8, old.bytes.?, bytes)) old.bytes else try parent.arena.dupe(u8, bytes);
+            word.bytes = if (old.bytes != null and std.mem.eql(u8, old.bytes.?, bytes)) old.bytes else try parent.arena.dupe(u8, bytes);
         }
         // Existing field aliases point into this array.
         @memcpy(r.state.words.items, next.words.items);
@@ -1426,7 +1435,7 @@ const Graph = struct {
     }
 
     fn freezeGlobal(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
-        const source = g.constants.get(ptr) orelse blk: {
+        const source = g.constants.get(ptr) orelse g.named_records.get(ptr) orelse blk: {
             const index = (ptr -% global_base) >> 32;
             if (@as(u32, @truncate(ptr)) != 0 or index >= g.globals.count()) return error.UnsupportedBody;
             break :blk g.globals.values()[index];
@@ -1437,9 +1446,10 @@ const Graph = struct {
             binding.* = parent.inlineData(.{ .literal_aggregate = .{
                 .bytes = try parent.arena.dupe(u8, table.bytes),
                 .alignment = table.alignment,
-                .slots = &.{},
+                .slots = try parent.arena.dupe(constant_data.Table.Slot, table.slots),
                 .symbol = try parent.symbols.dupe(u8, table.symbol.?),
             } });
+            binding.named_record = source.named_record;
             return binding;
         }
         binding.* = source.*;

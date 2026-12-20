@@ -965,6 +965,31 @@ test "inline switch returns the selected namespace's array with its own element 
     try testing.expectError(error.ComptimeError, s.begin(good ++ "comptime { @compileError(\"invalid table\"); } };", "start"));
 }
 
+test "comptime inline enum method spends the lowering budget only on the selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Family = enum { bad, good };
+        \\const Arch = enum {
+        \\    first, second,
+        \\    inline fn family(a: Arch) Family {
+        \\        return switch (a) { .first => .good, .second => .bad };
+        \\    }
+        \\};
+        \\fn add(x: *usize, n: usize) void { x.* += n; }
+        \\fn run(count: usize) usize {
+        \\    @setEvalBranchQuota(100000);
+        \\    var x: usize = 0;
+        \\    for (0..count) |n| add(&x, n);
+        \\    return x;
+        \\}
+        \\fn read(a: Arch) usize { return switch (a.family()) { .good => 42, .bad => comptime run(8200) }; }
+        \\export fn start() usize { return comptime read(.
+    ;
+    try tests.checkSource(&s, source ++ "first); }", "start", 42);
+    try testing.expectError(error.BudgetExceeded, s.begin(source ++ "second); }", "start"));
+}
+
 test "inline switch returns a nested constant address from a method-selected namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
