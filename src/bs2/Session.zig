@@ -204,7 +204,7 @@ const Snapshot = struct {
         selection: ?TestSelection,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
-        literals: std.StringHashMapUnmanaged([]const u8) = .empty,
+        literals: std.StringHashMapUnmanaged(struct { symbol: []const u8, offset: u32 = 0 }) = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
         retry: ?usize = null,
@@ -516,7 +516,20 @@ const Snapshot = struct {
                     },
                     .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
                     .named => |child| .{ .offset = field.offset, .target = child.symbol.?, .target_offset = 0, .encoding = .abs64 },
-                    .interior => |offset| .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
+                    .interior => |offset| blk: {
+                        if (field.string_descriptor) {
+                            const len = std.mem.readInt(u64, init_data.bytes[field.offset + 8 ..][0..8], .little);
+                            const bytes = init_data.bytes[offset..][0..len];
+                            const entry = try q.literals.getOrPut(q.scratch, bytes);
+                            if (!entry.found_existing) {
+                                // The table may belong to a temporary lowering arena.
+                                entry.key_ptr.* = try q.scratch.dupe(u8, bytes);
+                                entry.value_ptr.* = .{ .symbol = symbol, .offset = offset };
+                            }
+                            break :blk .{ .offset = field.offset, .target = entry.value_ptr.symbol, .target_offset = entry.value_ptr.offset, .encoding = .abs64 };
+                        }
+                        break :blk .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 };
+                    },
                 };
             }
             slot.value_ptr.* = try init_data.encodeTable(a, symbol, pointers);
@@ -1005,13 +1018,19 @@ const Snapshot = struct {
                     bindings[index].receiver_loan = saved;
                 };
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(proofs);
+                var literal_offset: u32 = 0;
                 const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .extern_address => |ext| try a.dupe(u8, ext.name),
                     .math => |name| name,
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
                     .literal_aggregate => |t| t.symbol,
-                    .string => |str| if (str == .literal) queue.literals.get(str.literal) else null,
+                    .string => |str| blk: {
+                        if (str != .literal) break :blk null;
+                        const location = queue.literals.get(str.literal) orelse break :blk null;
+                        literal_offset = location.offset;
+                        break :blk location.symbol;
+                    },
                     else => null,
                 };
                 const symbol = named orelse try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
@@ -1023,7 +1042,7 @@ const Snapshot = struct {
                     },
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
                     .trailing = 0,
-                    .target_offset = 0,
+                    .target_offset = literal_offset,
                 };
                 switch (binding.dependency.kind) {
                     .call => {
@@ -1071,9 +1090,9 @@ const Snapshot = struct {
                             // Equal literals share an address. Index only snapshot-owned
                             // bytes, never the previous revision's replay input.
                             if (str == .literal and binding.dependency.target == null)
-                                try queue.literals.put(queue.scratch, storage, symbol);
+                                try queue.literals.put(queue.scratch, storage, .{ .symbol = symbol });
                         }
-                        if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
+                        if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[literal_offset..][0..str.literal.len];
                     },
                     .global => {},
                     .data => |array| {

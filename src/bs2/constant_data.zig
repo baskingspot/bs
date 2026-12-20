@@ -21,7 +21,11 @@ const Sema = @import("Sema.zig");
 /// Replay resolves callback queries against the current declarations.
 /// Evaluated units always rebuild, so their slots can name snapshot symbols.
 pub const Table = struct {
-    pub const Slot = struct { offset: u32, target: union(enum) { callback: usize, evaluated: []const u8, interior: u32, named: *const Table } };
+    pub const Slot = struct {
+        offset: u32,
+        target: union(enum) { callback: usize, evaluated: []const u8, interior: u32, named: *const Table },
+        string_descriptor: bool = false,
+    };
 
     bytes: []const u8,
     alignment: u32,

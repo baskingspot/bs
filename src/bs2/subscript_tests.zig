@@ -78,6 +78,21 @@ test "fixed array pointers preserve narrow element widths and stride" {
     , "start", 42);
 }
 
+test "string literals share addresses across slice array initializers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: []const []const u8, b: []const []const u8) bool {
+        \\    return a[0].ptr == b[1].ptr and a[1].ptr == b[0].ptr and a[0].ptr != b[0].ptr;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_][]const u8{ "a", "a\x00b" };
+        \\    if (!same(&a, &.{ "a\x00b", "a" })) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "row pointer captures write through while iteration snapshots the dereferenced records" {
     var s = Session.init(gpa);
     defer s.deinit();

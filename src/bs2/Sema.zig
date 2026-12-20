@@ -15088,7 +15088,7 @@ const LiteralTree = struct {
     fn stringDescriptor(tree: *LiteralTree, arena: Allocator, descriptor: u32, str: []const u8) !void {
         const bytes = try tree.reserve(arena, str.len + 1, 1);
         @memcpy(tree.bytes.items[bytes..][0..str.len], str);
-        try tree.link(arena, descriptor, bytes);
+        try tree.slots.append(arena, .{ .offset = descriptor, .target = .{ .interior = bytes }, .string_descriptor = true });
         constant_data.writeBits(tree.bytes.items[descriptor + 8 ..][0..8], str.len);
     }
 
@@ -60010,7 +60010,10 @@ const ForInputs = struct {
         return .{ .sequence = .{
             .elem = .byte,
             .array = false,
-            .ptr = try s.fieldPtr(addr.base, slot.target.interior),
+            .ptr = if (slot.string_descriptor and s.evaluation.depth == 0)
+                try s.dataAddress(s.inlineData(.{ .string = .{ .literal = table.bytes[slot.target.interior..][0..len] } }))
+            else
+                try s.fieldPtr(addr.base, slot.target.interior),
             .len = try s.coerce(.{ .literal = len }, usize_type),
         } };
     }
