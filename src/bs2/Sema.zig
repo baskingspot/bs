@@ -22310,7 +22310,8 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
             const ty = try s.namedUnion(def.file, i);
             if (ty.kind != .tagged and ty.kind != .@"extern") return error.UnsupportedSignature;
             if (def.file != s.file or def.file != owner) {
-                for (ty.fields.values()) |field| if (field.toIndex()) |inst| {
+                for (ty.fields.values(), 0..) |field, index| if (field.toIndex()) |inst| {
+                    if (ty.factory_layouts.len != 0 and ty.factory_layouts[index] != null) continue;
                     if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (ty.kind == .@"extern" and try ty.optionalRecord(s, field) != null) continue;
                     if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;

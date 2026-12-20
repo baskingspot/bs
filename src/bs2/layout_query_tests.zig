@@ -2977,6 +2977,17 @@ test "a recursive tagged union follows its list factory's layout across edits" {
     try tests.checkFiles(&s, &files, "start", 32);
     files[0].bytes =
         \\const Value = @import("tree.zig").Value;
+        \\fn read(v: Value) usize {
+        \\    return switch (v) { .number => |n| n + @sizeOf(Value), else => 1 };
+        \\}
+        \\export fn start() usize { return read(.{ .number = 10 }); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = guarded;
+    try tests.checkFiles(&s, &files, "start", 50);
+    files[2].bytes = list ++ " }; }";
+    files[0].bytes =
+        \\const Value = @import("tree.zig").Value;
         \\var words = [_]u64{ 17, 0, 0, 0, 0, 0, 0, 1 };
         \\fn stride(items: anytype) usize { return @sizeOf(@TypeOf(items[0])); }
         \\fn view(comptime T: type) error{Bad}![]align(@alignOf(T)) T {
