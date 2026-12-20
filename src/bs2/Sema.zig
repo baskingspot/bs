@@ -1724,7 +1724,7 @@ const Local = union(enum) {
     optional_slice: Sequence,
     optional_single: OptionalSingle,
     pointer_word: PointerWord,
-    address_slot: Cursor,
+    address_slot: struct { cursor: Cursor, writable: bool = false, owns_slot: bool = false },
     single_slot: *OptionalSingle,
     borrowed_single_slot: OptionalSingle,
     // A checked payload address aliases the slot. Only a load snapshots the pointer.
@@ -1964,7 +1964,7 @@ const Local = union(enum) {
             .writable = ty.passing == .writable,
             .local = false,
         } };
-        if (ty.elem == .address and ty.passing.isSingle()) return .{ .address_slot = .element(ptr, ty.elem.address, true) };
+        if (ty.elem == .address and ty.passing.isSingle()) return .{ .address_slot = .{ .cursor = .element(ptr, ty.elem.address, true) } };
         if (ty.elem == .incomplete) return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = ty.elem.incomplete, .writable = ty.passing == .writable } };
         if (ty.passing == .many_string) return .{ .many_string = ptr };
         if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing.isMutableMany(), .is_c = ty.passing.isC(), .allow_zero = ty.passing.allowZero(), .sentinel = ty.sequenceType().sentinel(), .alignment = ty.alignment } };
@@ -27525,7 +27525,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .pointer_word) return base.pointer_word.load();
             if (base == .borrowed_single_slot) return s.loadOptionalSingle(base.borrowed_single_slot);
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
-            if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
+            if (base == .address_slot) return s.loadCursor(ref, &base.address_slot.cursor);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
             if (base == .tuple_storage) return base.tuple_storage.snapshot(s);
@@ -55072,6 +55072,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         },
         .pointer_word => return error.TypeMismatch,
+        .address_slot => |slot| {
+            if (!slot.writable) return error.TypeMismatch;
+            // Loads inherit possible local borrows, but only an owned
+            // table may retain a new one without a storage proof.
+            var cursor = slot.cursor;
+            cursor.local_storage = slot.owns_slot;
+            return s.storeAddressElement(cursor, store.rhs);
+        },
         inline .scalar_ptr, .lane_ptr => |address_ptr, tag| {
             const ptr = if (tag == .lane_ptr) address_ptr.slot else address_ptr;
             if (!ptr.writable) return error.TypeMismatch;
@@ -55501,21 +55509,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (!slot.local_storage and store.rhs != .null_value) s.retention.stores_descriptor = true;
             return s.storeOptionalSingle(slot.ptr, value);
         }
-        if (addr == .address) {
-            var slot = addr.address;
-            try s.storePointer(&slot, store.rhs, 0);
-            if (!addr.address.local_storage and slot.local_storage) {
-                const offset = s.values.items[slot.slot].kind;
-                if (offset != .binary or offset.binary.op != .add or offset.binary.pointer_check != .offset) return error.UnsupportedBody;
-                for (s.bindings.items) |*b| {
-                    if (b.local_table != offset.binary.lhs) continue;
-                    b.dependency.require_managed = .{ .line = s.debugLine().?, .column = s.location.column };
-                    return;
-                }
-                return error.UnsupportedBody;
-            }
-            return;
-        }
+        if (addr == .address) return s.storeAddressElement(addr.address, store.rhs);
         if (addr == .slice) {
             _ = try s.storeDescriptor(addr.slice, 0, store.rhs, 0);
             return;
@@ -55555,6 +55549,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     const ptr = s.pointerAt(store.lhs) orelse {
         const base = s.pointerBase(store.lhs);
         if (base == store.lhs) return error.UnsupportedBody;
+        if (base.toIndex()) |i| if (p.tag(i) == .deref) {
+            const slot = s.pointerLocal(p.data(i).un_node.operand) orelse return error.UnsupportedBody;
+            if (slot != .address_slot) return error.UnsupportedBody;
+            const dest = try s.loadCursor(base, &slot.address_slot.cursor);
+            if (dest != .pointer or !dest.pointer.writable) return error.TypeMismatch;
+            return s.storeElement(store, dest);
+        };
         const proj = s.localProjection(base) orelse return error.UnsupportedBody;
         if (proj.obj != .record) return error.UnsupportedBody;
         const record = proj.obj.record;
@@ -55567,6 +55568,20 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (!ptr.writable) return error.TypeMismatch;
     try s.storeThrough(ptr, store.rhs, 0);
+}
+
+fn storeAddressElement(s: *Sema, dest: Cursor, rhs: Inst.Ref) !void {
+    var slot = dest;
+    try s.storePointer(&slot, rhs, 0);
+    if (dest.local_storage or !slot.local_storage) return;
+    const offset = s.values.items[slot.slot].kind;
+    if (offset != .binary or offset.binary.op != .add or offset.binary.pointer_check != .offset) return error.UnsupportedBody;
+    for (s.bindings.items) |*b| {
+        if (b.local_table != offset.binary.lhs) continue;
+        b.dependency.require_managed = .{ .line = s.debugLine().?, .column = s.location.column };
+        return;
+    }
+    return error.UnsupportedBody;
 }
 
 fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
@@ -59010,6 +59025,10 @@ const ForInputs = struct {
                         continue;
                     }
                     item.value = .{ .sequence = seq };
+                    if (elem.by_ref and seq.elem == .address and seq.local_storage and !s.in_loop and s.inline_depth == 0) {
+                        const prefix: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = .byte };
+                        if (call_borrow.initialTable(prefix, seq.ptr, s.bindings.items)) |ptr| item.value.sequence.ptr = ptr;
+                    }
                     if (f.unroll and !elem.by_ref and item.capture != .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
                         if (seq.array and seq.writer == .none) if (base.toIndex()) |i| if (p.tag(i) == .array_init) {
                             item.initializer = (try p.arrayInit(i)).operands;
@@ -59236,6 +59255,11 @@ const ForInputs = struct {
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
                         }
+                        if (seq.elem == .address) break :blk .{ .address_slot = .{
+                            .cursor = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage),
+                            .writable = writableElement(seq, item.borrow),
+                            .owns_slot = seq.local_storage and seq.owns_pointer_slots,
+                        } };
                         if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
                             break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };

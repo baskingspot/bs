@@ -807,6 +807,28 @@ pub const Projection = struct {
 // use of its allocation, including writes on back edges. A direct call
 // also needs the resolved callee's retention check on each revision.
 pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: anytype) bool {
+    return checkField(f, p, bindings, site, null);
+}
+
+// The caller snapshots the slice outside any enclosing loop. The
+// initializer must dominate the load and no alias may replace the pointer.
+pub fn initialTable(f: ir.Function, ptr: ir.Ref, bindings: anytype) ?ir.Ref {
+    const load = f.values[ptr].kind;
+    if (load != .load or load.load.offset != 0 or load.load.is_volatile) return null;
+    const base = load.load.ptr;
+    if (base + 1 >= ptr or f.values[base].kind != .alloc) return null;
+    const init = f.values[base + 1].kind;
+    if (init != .store or init.store.ptr != base or init.store.offset != 0) return null;
+    for (bindings) |b| {
+        if (b.local_table == init.store.value) break;
+    } else return null;
+    for (f.blocks) |block| if (block.end == base + 1) return null;
+    const p: Projection = .{ .base = base, .region = .{ .field = 0 } };
+    if (!checkField(f, p, bindings, null, init.store.value)) return null;
+    return init.store.value;
+}
+
+fn checkField(f: ir.Function, p: Projection, bindings: anytype, site: anytype, initial: ?ir.Ref) bool {
     const base = p.base;
     if (f.values[base].kind != .alloc) return false;
     var found = false;
@@ -821,6 +843,7 @@ pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: any
             if (c.abi.extended_result) |result| if (p.names(f, result.ptr)) return false;
             const args = f.arguments[c.start..][0..c.len];
             if (!p.passed(f, args)) continue;
+            if (initial != null) return false;
             if (c.target != null or index >= bindings.len) return false;
             const dep = &bindings[index].dependency;
             if (dep.kind != .call or dep.function_address or dep.kind.call.c_abi) return false;
@@ -854,7 +877,10 @@ pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: any
                     },
                 };
                 if (st.offset >= offset + 8 or st.offset + @backingInt(v.width) / 8 <= offset) continue;
-                if (!st.nonlocal_pointer or st.offset != offset or v.width != .qword) return false;
+                if (st.offset != offset or v.width != .qword) return false;
+                if (initial) |value| {
+                    if (st.value != value) return false;
+                } else if (!st.nonlocal_pointer) return false;
                 found = true;
             },
             .binary => |b| if (p.names(f, b.rhs) or (p.names(f, b.lhs) and !p.index(f, b))) return false,

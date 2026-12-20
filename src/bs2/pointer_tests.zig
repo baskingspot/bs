@@ -519,6 +519,43 @@ test "generic pointer parameters update both words of a wide integer" {
     , "run", 42);
 }
 
+test "pointer captures over pointer slices alias the slot and preserve both const levels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const run =
+        \\var b: u8 = 7;
+        \\export fn start() u8 {
+        \\    var a: u8 = 3;
+        \\    var slots = [_]*u8{ &a, &a };
+        \\    fill(&slots) catch return 1;
+        \\    return slots[0].* + slots[1].* + a;
+        \\}
+    ;
+    const write =
+        \\    for (slots, 0..) |*item, i| {
+        \\        item.* = try get();
+        \\        item.*.* += @intCast(i + 1);
+        \\    }
+        \\}
+    ;
+    const get = "fn get() error{Oops}!*u8 { return &b; }";
+    const fill = "fn fill(slots: []*u8) error{Oops}!void {";
+    try tests.checkSource(&s, run ++ get ++ fill ++ write, "start", 23);
+    try tests.checkSource(&s, run ++
+        \\fn fill(slots: []const *u8) error{Oops}!void {
+        \\    for (slots) |*item| { item.*.* += 1; }
+        \\}
+    , "start", 15);
+    try testing.expectError(error.TypeMismatch, s.begin(run ++ get ++ "fn fill(slots: []const *u8) error{Oops}!void {" ++ write, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(run ++ "fn get() error{Oops}!*const u8 { return &b; }" ++ fill ++ write, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(run ++
+        \\fn fill(slots: []*u8) error{Oops}!void {
+        \\    var local: u8 = 7;
+        \\    for (slots) |*item| { item.* = &local; }
+        \\}
+    , "start"));
+}
+
 test "pointer captures update both words of wide array elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -895,7 +932,7 @@ test "an empty list initializer leaves its many pointer undefined without borrow
 test "a local pointer table follows its allocation through a wrapper edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const root =
+    const setup =
         \\const A = @import("std").A;
         \\const Pool = struct {
         \\    bytes: []u8,
@@ -911,6 +948,8 @@ test "a local pointer table follows its allocation through a wrapper edit" {
         \\export fn start() u8 {
         \\    var space: [16]u8 align(8) = undefined;
         \\    var pool = Pool{ .bytes = &space };
+    ;
+    const root = setup ++
         \\    const items = pool.handle().table(?[*:0]const u8) catch return 1;
         \\    var buf = [_]u8{42, 0};
         \\    items[1] = buf[0..1 :0].ptr;
@@ -947,6 +986,27 @@ test "a local pointer table follows its allocation through a wrapper edit" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
     files[2].bytes = allocation;
     try tests.checkFiles(&s, &files, "start", 42);
+    const table =
+        \\    var items = pool.handle().table(?[*:0]const u8) catch return 1;
+    ;
+    const loop =
+        \\    for (items) |*item| {
+        \\        item.* = buf[0..1 :0].ptr;
+        \\    }
+    ;
+    files[0].bytes = setup ++ "var buf = [_]u8{42, 0};" ++ table ++ loop ++ "items = items[1..]; return items[0].?[0]; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = head ++ "other" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[2].bytes = allocation;
+    files[0].bytes = setup ++ table ++
+        \\    items[1] = null;
+        \\    items = items[1..];
+        \\    for (items) |*item| { item.* = "ok"; }
+        \\    return if (items[0] == null) 1 else items[0].?[1];
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 'k');
 }
 
 test "local handle and external slice backing have distinct lifetimes" {
