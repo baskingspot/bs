@@ -11247,6 +11247,38 @@ test "a checked dispatch can consume a caller-backed message slice through an ex
     try tests.checkSource(&s, head ++ "dispatch(&b, h); b.bytes[0] -= 3;" ++ tail, "start", 39);
 }
 
+test "an expanded tuple writer rechecks a copied context on replay" {
+    const head =
+        \\const Context = struct { ptr: *anyopaque };
+        \\const Options = struct { ctx: Context, n: *u8 };
+        \\var saved: usize = 0;
+        \\fn fill(T: type, out: *T, flag: bool, opts: Options) error{Bad}!void {
+        \\    if (!flag) return error.Bad;
+        \\    const p: *u8 = @ptrCast(opts.ctx.ptr);
+        \\    out.* = .{ p.*, read(opts.n) };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = struct { u8, u8 };
+        \\    var t: T = undefined;
+        \\    var a: u8 = 7;
+        \\    var b: u8 = 35;
+        \\    fill(T, &t, true, .{ .ctx = .{ .ptr = &a }, .n = &b }) catch return 1;
+        \\    return t[0] + t[1];
+        \\}
+        \\fn read(n: *u8) u8 {
+    ;
+    const tail = "return n.*; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    const escape = head ++ "saved = @intFromPtr(n); " ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded writer with a local handle rechecks escaping addresses" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
