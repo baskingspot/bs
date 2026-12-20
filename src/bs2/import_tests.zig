@@ -1156,7 +1156,7 @@ test "unsupported types follow the imported signature and body across edits" {
         .{ .path = "a.zig", .source = "pub fn run(_: u8, _: [2]u128) u8 { return 0; }", .line = 1, .column = 22, .ty = "[2]u128" },
         .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) ?u256 { return 0; }", .line = 2, .column = 26, .ty = "?u256" },
         .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u128) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u128" },
-        .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: [2]u128 = undefined;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "[2]u128" },
+        .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: [2]u256 = undefined;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "[2]u256" },
     }) |edit| {
         var buf: [128]u8 = undefined;
         const root = try std.mem.printSentinel(&buf, "const lib = @import(\"{s}\");\n{s}", .{ edit.path, call }, 0);
@@ -1170,6 +1170,16 @@ test "unsupported types follow the imported signature and body across edits" {
         try testing.expectEqual(edit.column, d.location.column);
         try testing.expectEqualStrings(edit.ty, edit.source[d.span.start..d.span.end]);
     }
+    const fixed: Session.Source = .{ .path = "b.zig", .bytes =
+        \\pub fn run(a: u8, b: u8) u8 {
+        \\    var x: [2]u128 = undefined;
+        \\    x[0] = @as(u128, a) << 100;
+        \\    x[1] = b;
+        \\    return @truncate((x[0] >> 100) + x[1]);
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = "const lib = @import(\"b.zig\");\n" ++ call }, fixed }, "main", 3);
+    try testing.expect(s.diagnostic == null);
 }
 
 test "unsupported generic types distinguish a caller argument from a returned type" {

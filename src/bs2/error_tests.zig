@@ -25,6 +25,28 @@ test "generic fallible extended float returns preserve both words and status" {
     , "start", 42);
 }
 
+test "anytype preserves the status and payload of fallible extended floats" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Bad, Worse };
+        \\fn read(comptime T: type, ok: bool) E!T {
+        \\    if (!ok) return error.Worse;
+        \\    return 1.25;
+        \\}
+        \\fn check(arg: anytype) u8 {
+        \\    if (arg) |value| {
+        \\        return if (value == 1.25) 40 else 0;
+        \\    } else |err| {
+        \\        return if (err == error.Worse) 2 else 0;
+        \\    }
+        \\}
+        \\export fn run() u8 {
+        \\    return check(read(f80, true)) + check(read(f128, false));
+        \\}
+    , "run", 42);
+}
+
 test "generic indirect error arguments keep the payload and remap the status" {
     var s = Session.init(gpa);
     defer s.deinit();

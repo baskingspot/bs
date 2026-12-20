@@ -10,6 +10,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime indexing of wide integer array literals retains each word" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(comptime T: type, i: usize) T {
+        \\    return switch (T) {
+        \\        u128 => ([2]u128{ 3, 0x290000000000000001 })[i],
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn run() u8 {
+        \\    return if (get(u128, 1) == 0x290000000000000001 and get(u128, 0) == 3) 42 else 1;
+        \\}
+    , "run", 42);
+}
+
 test "copying back an input slice cannot publish a sibling stack slice" {
     var s = Session.init(gpa);
     defer s.deinit();

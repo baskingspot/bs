@@ -24,6 +24,27 @@ test "array assignment checks the call result length before copying" {
     try tests.checkSource(&s, head ++ "3" ++ tail, "start", 42);
 }
 
+test "optional extended float results forward presence independently of both words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn maybe(comptime T: type, ok: bool) ?T {
+        \\    if (!ok) return null;
+        \\    return 1.25;
+        \\}
+        \\fn forward(ok: bool) ?f80 {
+        \\    return maybe(f80, ok);
+        \\}
+        \\export fn run() u8 {
+        \\    if (forward(false) != null) return 1;
+        \\    const x = forward(true) orelse return 2;
+        \\    if (x != 1.25) return 3;
+        \\    if (maybe(f128, true)) |y| return if (y == 1.25) 42 else 4;
+        \\    return 5;
+        \\}
+    , "run", 42);
+}
+
 test "cast context rounds at the inner block type before widening" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4572,6 +4572,28 @@ test "assigning a factory result to a parameter copy reads the old fields" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ " Other" ++ body, "start"));
 }
 
+test "computed factory fields preserve both integer words through an optional result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bits(comptime T: type) type {
+        \\    return switch (T) { f32, f64 => u64, f80, f128 => u128, else => unreachable };
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    const N = Bits(T);
+        \\    return struct { n: N, other: Bits(T), mark: bool };
+        \\}
+        \\fn make(comptime T: type, ok: bool) ?Box(T) {
+        \\    if (!ok) return null;
+        \\    return .{ .n = 0x290000000000000001, .other = 0x10000000000000002, .mark = true };
+        \\}
+        \\export fn run() u8 {
+        \\    const b = make(f80, true) orelse return 0;
+        \\    return if (b.mark and b.other == 0x10000000000000002 and b.n == 0x290000000000000001) 42 else 1;
+        \\}
+    , "run", 42);
+}
+
 test "computed record parameters use the producing factory specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

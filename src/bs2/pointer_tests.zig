@@ -184,6 +184,22 @@ test "for break returns a writable element pointer or exits on exhaustion" {
     , "start", 1);
 }
 
+test "generic pointer parameters update both words of a wide integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mul(comptime T: type, x: *T, comptime base: u8) void {
+        \\    x.* *%= base;
+        \\    x.* +%= 1;
+        \\}
+        \\export fn run() u8 {
+        \\    var x: u128 = 0x290000000000000001;
+        \\    mul(u128, &x, 16);
+        \\    return if (x == 0x2900000000000000011) 42 else 1;
+        \\}
+    , "run", 42);
+}
+
 test "pointer captures update both words of wide array elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

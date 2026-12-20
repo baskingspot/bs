@@ -1547,7 +1547,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk try resolver.namedField(arena, f);
         } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
-            break :blk .{ .scalar = try resolver.fieldScalar(call) };
+            break :blk try resolver.computedField(call);
         } else if (context) |c|
             try c.fieldType(p, arena, f, resolver)
         else
@@ -3990,6 +3990,7 @@ pub const Result = union(enum) {
     scalar: Scalar,
     wide: Int,
     extended: Inst.Ref,
+    optional_extended: Inst.Ref,
     record: *const Record,
     tagged: *const Record.Tagged,
     optional_tagged: *const Record.Tagged,
@@ -4250,6 +4251,7 @@ pub const Result = union(enum) {
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;
         if (a == .extended) return a.extended == b.extended;
+        if (a == .optional_extended) return a.optional_extended == b.optional_extended;
         if (a == .error_wide and !std.meta.eql(a.error_wide.payload, b.error_wide.payload)) return false;
         if (a == .error_vector and (a.error_vector.optional != b.error_vector.optional or !std.meta.eql(a.error_vector.payload, b.error_vector.payload))) return false;
         if (a == .array) return a.array.same(b.array);
@@ -4291,7 +4293,7 @@ pub const Result = union(enum) {
         return switch (r) {
             .wide => |int| .{ .size = if (int.isWordPair()) 8 else wordBytes(int), .alignment = 8 },
             .extended => .{ .size = 8, .alignment = 8 }, // high word
-            .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
+            .optional_extended, .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
             .array => |a| a.layout(),
@@ -4317,7 +4319,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .optional_extended, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
             .error_tagged => |t| if (t.optional) .qword else .byte,
             .error_vector => |v| if (v.optional) .qword else .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
@@ -7650,6 +7652,10 @@ pub const Signature = struct {
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional and arg_type.type_arg.array.sentinel == null)
                     return sig.setElement(index, arg_type.type_arg.array.asRow());
+                if (!ptr.many and !param.optional) if (arg_type.type_arg.wordPair()) |int| {
+                    sig.scalars[index] = .{ .integer = int };
+                    return;
+                };
                 if (arg_type.type_arg != .ref) return error.UnsupportedSignature;
                 break :blk arg_type.type_arg.ref;
             };
@@ -7951,9 +7957,9 @@ pub const Signature = struct {
             sig.result = .{ .record = try resolver.signatureRecord(decl, spec.result.struct_decl, sig.instance) };
             return;
         }
-        if (spec.wrapper == .plain) if (sig.constantFloatType(p, spec.result)) |ref| {
+        if (spec.wrapper != .fallible) if (sig.constantFloatType(p, spec.result)) |ref| {
             if (ref == .comptime_float_type) return error.UnsupportedSignature;
-            sig.result = .{ .extended = ref };
+            sig.result = if (spec.wrapper == .optional) .{ .optional_extended = ref } else .{ .extended = ref };
             return;
         };
         const set = if (spec.error_parameter) |slot| blk: {
@@ -9149,6 +9155,7 @@ fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: 
     if (try p.optionalError(i, resolver)) |ty| return ty;
     if (try p.decodeOptionalPointer(i.toRef(), resolver, null, &.{})) |ty| return ty;
     const child = p.data(i).un_node.operand;
+    if (p.typeValue(child).extendedFloat()) return .{ .optional_extended = child };
     if (try p.namedResult(child, .optional, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
 }

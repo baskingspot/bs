@@ -9804,11 +9804,11 @@ const LayoutQuery = struct {
         return q.storageElement(operand, false);
     }
 
-    // Only immutable arrays and read-only views have two-word element loads.
+    // Read-only views can use scalar pairs; writable storage needs the full stride.
     fn storageElement(q: LayoutQuery, operand: Inst.Ref, allow_pair: bool) !Program.Element {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
-        if (allow_pair) if (p.typeValue(ref).wordPair()) |int| return .{ .scalar = .{ .integer = int } };
+        if (p.typeValue(ref).wordPair()) |int| return if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) if (try p.optionalElement(ref)) |elem| return elem;
@@ -19430,12 +19430,13 @@ const NamedParams = struct {
         return params.file.program.resolvedTuple(s.symbols, site, baseline, fields, shape.offsets, shape.layout);
     }
 
-    pub fn fieldScalar(params: *NamedParams, call: Program.generic.Call) !Program.Scalar {
+    pub fn computedField(params: *NamedParams, call: Program.generic.Call) !Program.Record.FieldType {
         const factory = params.enclosing.?.factory.?;
         if (factory.origin == .local) return error.UnsupportedSignature;
         const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
         if (result != .type_value) return error.TypeMismatch;
-        return result.type_value.scalar();
+        if (result.type_value.wordPair()) |int| return .{ .wide = int };
+        return .{ .scalar = try result.type_value.scalar() };
     }
 
     fn switchType(params: *NamedParams, ref: Inst.Ref) !Files.MemberType {
@@ -22926,7 +22927,7 @@ fn bindWide(s: *Sema, ref: Inst.Ref, ty: Int, rhs: Inst.Ref) !void {
     if (s.foldingLocals() and rhs != .undef and !s.file.program.addresses.contains(ref)) {
         return s.bindFoldedPair(ref, try s.wideValue(rhs, 0, ty));
     }
-    const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+    const ptr = try s.stackSpace(Program.Record.wide_layout);
     if (rhs == .undef) {
         try s.poison(ptr, try s.coerce(.{ .literal = 16 }, usize_type));
     } else {
@@ -30551,7 +30552,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
             try s.bindFoldedPair(dest, value.wide);
             return null;
         }
-        const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+        const ptr = try s.stackSpace(Program.Record.wide_layout);
         const bits = if (value == .wide) value.wide else value.wide_enum.bits;
         try s.storePair(ptr, 0, bits.lo, bits.hi);
         try s.locals.put(s.arena, dest, if (value == .wide)
@@ -32736,6 +32737,7 @@ fn pointerSource(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
 
 fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
     if (s.pointerAt(ref)) |ptr| return ptr;
+    if (s.integerSlot(ref)) |slot| if (slot.ty.isWordPair()) return .{ .ty = slot.ty, .ptr = slot.ptr, .writable = true, .local_storage = true };
     if (s.variables.get(ref)) |v| if (v.uninitialized_slot) |ptr| return .{ .ty = v.ty.integer, .ptr = ptr, .writable = true, .local_storage = true };
     if (s.elementTarget(ref)) |target| {
         const addr = try s.checkedElement(ref, target, depth, .borrow);
@@ -35403,7 +35405,11 @@ fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, lite
 }
 
 fn runtimeOptionalVector(s: *Sema, ty: Program.Vector, ptr: ir.Ref, present: ir.Ref) !Local {
-    var value = try s.wrapWide(.{ .vector = ty }, try s.loadLanes(ptr, try vectorScalar(ty), ty.len, false));
+    return s.runtimeOptionalWide(.{ .vector = ty }, try s.loadLanes(ptr, try vectorScalar(ty), ty.len, false), present);
+}
+
+fn runtimeOptionalWide(s: *Sema, child: Program.TypeValue, payload: Local, present: ir.Ref) !Local {
+    var value = try s.wrapWide(child, payload);
     value.optional_wide.runtime = true;
     value.optional_wide.present = present;
     return value;
@@ -59165,6 +59171,21 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         try s.assignVector(try s.vectorSlots(s.return_ptr.?, result.error_vector.payload), ref, depth + 1);
         return s.endAggregateReturn(result);
     }
+    if (result == .optional_extended) {
+        const ty = result.optional_extended;
+        const previous = s.extended_result;
+        defer s.extended_result = previous;
+        s.extended_result = ty;
+        const value = try s.infer(ref, depth + 1, null);
+        if (try s.optionalWideOperand(.{ .ref = ty }, value)) |payload| {
+            try s.storeExtended(s.return_ptr.?, ty, payload);
+        } else {
+            // Callers load both words before testing presence.
+            const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+            try s.storePair(s.return_ptr.?, 0, zero, zero);
+        }
+        return s.endReturn(try s.widePresence(value));
+    }
     if (result == .wide or result == .extended or result == .error_wide) {
         if (result == .wide and !result.wide.isWordPair()) {
             const src = try s.wordPointer(.{ .integer = result.wide }, try s.indirectInput(.{ .layout_int = result.wide }, ref, depth + 1));
@@ -61207,6 +61228,7 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
     switch (call.ty) {
         .error_void => call.ty.error_void = set,
         .error_scalar => |*r| r.errors = set,
+        .error_wide => |*r| r.errors = set,
         .error_slice => |*r| r.errors = set,
         .error_record => |*r| r.errors = set,
         .error_tagged => |*r| r.errors = set,
@@ -63572,11 +63594,15 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (context.names != null and call.ty.fallible()) return .{ .fallible = call };
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.wrapper == .optional_union)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
-    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector) return .{ .fallible = call };
+    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector or call.ty == .error_wide) return .{ .fallible = call };
     if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
+    if (call.ty == .optional_extended) {
+        const ty = call.ty.optional_extended;
+        return s.runtimeOptionalWide(.{ .ref = ty }, try s.loadExtended(call.result_ptr.?, ty), call.value);
+    }
     if (call.ty == .array) return call.arrayValue(s);
     if (call.ty == .tagged) return s.taggedCallValue(call);
     if (call.ty == .optional_tagged) return .{ .optional_tagged = call };
@@ -69908,7 +69934,7 @@ const ArgumentBinding = struct {
         if (value == .fallible) {
             const call = value.fallible;
             // A full-width scalar also needs its result slot on the success edge.
-            const indirect_scalar = call.ty == .error_scalar and call.result_ptr != null;
+            const indirect_scalar = (call.ty == .error_scalar or call.ty == .error_wide) and call.result_ptr != null;
             // An open set needs its identity beside the status, just as at a branch join.
             if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_single or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                 if (call.borrows_local) frame.local.data = true;
@@ -72032,7 +72058,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
     }
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
-    if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .vector or value.type_value == .small)) return .{ .type_arg = value.type_value };
+    if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .vector or value.type_value == .small or value.type_value == .layout_int)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
     const ty, const ref = value.scalarArgument() catch return .fixed;
     const word = s.values.items[ref];
