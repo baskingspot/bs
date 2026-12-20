@@ -1117,7 +1117,7 @@ pub const Output = struct {
     slot: u8,
     source: union(enum) { store: ir.Width, forward: struct { binding: u32, slot: u8 } },
 
-    pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs) ![]const Output {
+    pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs, error_void: bool) ![]const Output {
         var candidates = writable.intersectWith(scanInputs(f, .output, null));
         if (candidates.count() == 0) return &.{};
         var sources: [ir.max_arguments]?Output = @splat(null);
@@ -1159,7 +1159,7 @@ pub const Output = struct {
             switch (block.exit) {
                 .ret => |ref| {
                     const status = f.values[ref].kind;
-                    if (status != .constant or status.constant == 0) candidates = candidates.differenceWith(pending);
+                    if (!error_void or status != .constant or status.constant == 0) candidates = candidates.differenceWith(pending);
                 },
                 .branch => |b| {
                     missing[b.no].setUnion(pending);
@@ -1735,6 +1735,11 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
             scan.use(shift.operand);
             scan.use(shift.count);
         },
+        .float_unary => |u| if (purpose == .output) scan.use(u.operand) else return .empty,
+        inline .float_binary, .float_compare => |b| if (purpose == .output) {
+            scan.use(b.lhs);
+            scan.use(b.rhs);
+        } else return .empty,
         .unary => |u| if (mode == .address or mode == .factory or mode == .receiver or mode == .handle) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .nonnegative => |ref| if (!expanded and mode == .address) scan.use(ref) else return .empty,

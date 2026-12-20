@@ -15138,8 +15138,29 @@ test "a writable argument alone does not establish an initialized value" {
         \\    var status: u16 = undefined;
     ;
     const read = "return @truncate(status + 1); }";
+    try tests.checkSource(&s, source ++ "set(&status);" ++ read, "start", 43);
     try testing.expectError(error.Uninitialized, s.begin(source ++ "leave(&status);" ++ read, "start"));
     try testing.expectError(error.Uninitialized, s.begin(source ++ "set(&status); status = undefined;" ++ read, "start"));
+}
+
+test "a scalar output needs a store on every ordinary return across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn split(x: f32, out: *i32) f32 { ";
+    const tail =
+        \\    return x - 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var exponent: i32 = undefined;
+        \\    const fraction = split(3, &exponent);
+        \\    const sum = 7 + exponent;
+        \\    return if (fraction == 2) @intCast(sum) else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "out.* = 35;" ++ tail, "start", 42);
+    inline for (.{ "_ = out;", "if (x > 0) return 2; out.* = 35;", "out.* = undefined;", "out.* += 1;" }) |body|
+        try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
 }
 
 test "try defines a scalar output only on success and only with a definite store" {
