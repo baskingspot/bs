@@ -2839,10 +2839,10 @@ test "qualified factory constants use the selected captures even inside another 
     , "start", 55);
 }
 
-test "packed factory fields can have zero bits" {
+test "packed factory fields can have zero, one or two words" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const factory =
         \\fn Box(comptime n: u16) type {
         \\    return packed struct(Word) {
         \\        const Word = @Int(.unsigned, n);
@@ -2850,8 +2850,13 @@ test "packed factory fields can have zero bits" {
         \\    };
         \\}
         \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+    ;
+    try tests.checkSource(&s, factory ++
         \\export fn start() u8 { return 10 * size(Box(0)) + size(Box(5)); }
     , "start", 1);
+    try tests.checkSource(&s, factory ++
+        \\export fn start() u8 { return size(Box(64)) + size(Box(65)) + size(Box(127)) + size(Box(128)); }
+    , "start", 56);
 }
 
 test "packed factory methods follow edits to the captured width and initial value" {

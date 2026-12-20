@@ -16557,11 +16557,12 @@ const NamedParams = struct {
         const backing = try s.packedBacking(params.file, f.owner, &walk, 0);
         const ty = try s.packedField(params.file, try p.scalarBody(field.type_body), &walk, 0);
         if (ty != .integer) return error.UnsupportedSignature;
-        if (ty.integer.bits() > 64) return error.UnsupportedDeclaration;
+        if (ty.integer.bits() > 128) return error.UnsupportedDeclaration;
         var layout: PackedLayout = .{ .overlay = false };
         _ = try layout.place(ty.integer);
         _ = try s.finishPacked(params.file, p.zir.getStructDecl(f.owner).src_node, layout, backing);
         try s.visit(walk.reached.items);
+        if (ty.integer.isWordPair()) return .{ .wide = ty.integer };
         return .{ .scalar = .{ .integer = ty.integer } };
     }
 
@@ -34266,7 +34267,8 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
     if (walk.factory(file)) |f| {
         const value = try s.scalarExpr(file, ref, walk, 0, p.zir.getStructDecl(f.owner).fields_baseline_src_node);
         if (value != .type_value) return error.TypeMismatch;
-        return .{ .integer = try value.type_value.integer() };
+        const ty = value.type_value;
+        return .{ .integer = if (ty == .layout_int) ty.layout_int else try ty.integer() };
     }
     const scalar = p.typeValue(ref);
     if (scalar == .small) return .{ .integer = scalar.small };
