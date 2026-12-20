@@ -187,6 +187,10 @@ const FrozenStorage = struct {
     fn string(f: *FrozenStorage, g: *const Graph, src: u64, offset: u32, sentinel: bool) !void {
         const ptr = try g.mem.load(src, 8);
         const len = try g.mem.load(src + 8, 8);
+        if (!sentinel and len == 0 and ptr == Sema.zeroSizeAddress(1)) {
+            std.mem.writeInt(u64, f.bytes.items[offset..][0..8], ptr, .little);
+            return;
+        }
         // A const view can refer to mutable storage. Only anonymous string
         // inputs belong to this result, never stack slots or named globals.
         const input = g.strings.get(ptr) orelse return error.UnsupportedBody;
@@ -335,7 +339,7 @@ pub const RecordOutput = struct {
     fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64) !void {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
-        try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining);
+        try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining, null);
         // Only a local receiver can bring these words back into this declaration.
         if (storage.contains_types and (graph.file_initializer != null or graph.outputs.result != .record)) return error.RuntimeArgument;
         out.contains_types = storage.contains_types;
@@ -346,7 +350,26 @@ pub const RecordOutput = struct {
         };
     }
 
-    fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize) !void {
+    fn readRows(storage: *FrozenStorage, parent: *Sema, graph: *Graph, ptr: u64, record: *const Program.Record, count: usize, remaining: *usize) anyerror!u32 {
+        if (storage.forwarded != null or record.layout.size == 0) return error.UnsupportedBody;
+        const base = std.mem.alignForward(u32, @intCast(storage.bytes.items.len), record.layout.alignment);
+        if (count > (max_values -| base) / record.layout.size or count > remaining.*) return error.NoSpaceLeft;
+        remaining.* -= count;
+        storage.alignment = @max(storage.alignment, record.layout.alignment);
+        try storage.bytes.appendNTimes(graph.arena, 0, base + count * record.layout.size - storage.bytes.items.len);
+        var rows: RecordOutput = .{ .ty = record, .words = .empty };
+        for (0..count) |i| {
+            const offset: u32 = @intCast(i * record.layout.size);
+            try rows.readFields(graph.arena, parent, graph, ptr, record, offset, storage, remaining, base);
+        }
+        for (rows.words.items) |word| {
+            if (word.poison) return error.Uninitialized;
+            constant_data.writeBits(storage.bytes.items[base + word.offset ..][0 .. @backingInt(word.width) / 8], word.bits);
+        }
+        return base;
+    }
+
+    fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize, rows_base: ?u32) !void {
         const mem = &graph.mem;
         for (record.fields, 0..) |field, field_index| {
             if (field.fixed or field.ty == .void_value) continue;
@@ -361,7 +384,7 @@ pub const RecordOutput = struct {
                 remaining.* -= count;
                 for (0..count) |j| {
                     const offset = base + @as(u32, @intCast(j)) * elem.layout.size;
-                    try out.readFields(arena, parent, graph, address, elem, offset, storage, remaining);
+                    try out.readFields(arena, parent, graph, address, elem, offset, storage, remaining, rows_base);
                 }
                 continue;
             }
@@ -372,11 +395,11 @@ pub const RecordOutput = struct {
                 const present = try mem.load(address + presence, 1);
                 try out.words.append(arena, .scalar(presence, .byte, present));
                 if (present == 0) continue;
-                try out.readFields(arena, parent, graph, address, ty.optional_record, base, storage, remaining);
+                try out.readFields(arena, parent, graph, address, ty.optional_record, base, storage, remaining, rows_base);
                 continue;
             }
             if (ty == .record) {
-                try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining);
+                try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
             if (ty == .tagged) {
@@ -391,7 +414,7 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
-            if (graph.outputs.result == .records) switch (ty) {
+            if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
                 .tag, .optional, .slice, .sentinel_slice => {},
@@ -476,8 +499,19 @@ pub const RecordOutput = struct {
                 continue;
             }
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
+            if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (ty == .slice) {
-                if (field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element) and graph.outputs.result == .record) {
+                if (graph.file_initializer != null and rows_base == null and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record) {
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    const elem = ty.slice.elem.record;
+                    var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(elem.layout.alignment) else 0);
+                    if (len != 0) word.interior = try readRows(storage, parent, graph, ptr, elem, len, remaining);
+                    try out.words.append(arena, word);
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                }
+                if (graph.outputs.result == .record and rows_base == null and field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element)) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);
                     var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
@@ -487,8 +521,18 @@ pub const RecordOutput = struct {
                     continue;
                 }
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
-                if (graph.outputs.result == .records) {
-                    try storage.string(graph, address + base, base, sentinel);
+                if (rows_base) |offset| {
+                    const ptr = try mem.load(address + base, 8);
+                    if (graph.seals.types.get(ptr)) |index| {
+                        const source = parent.evaluation.snapshots.items[index];
+                        const len = try mem.load(address + base + 8, 8);
+                        if (sentinel or source != .array or !source.array.elem.same(.byte) or source.array.len != len) return error.UnsupportedBody;
+                        const target = try storage.add(graph, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } });
+                        try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
+                        try out.words.append(arena, .scalar(base + 8, .qword, len));
+                        continue;
+                    }
+                    try storage.string(graph, address + base, offset + base, sentinel);
                     continue;
                 }
                 const len = try mem.load(address + base + 8, 8);
@@ -1023,16 +1067,8 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const count = @divExact(arr.size, arr.ty.layout.size);
             if (count == 0) break :blk .{ .records = .literal(.{ .record = arr.ty }, &.{}, null) };
             var storage: FrozenStorage = .{};
-            try storage.bytes.appendNTimes(graph.arena, 0, arr.size);
-            var output: RecordOutput = .{ .ty = arr.ty, .words = .empty };
             var remaining: usize = max_values;
-            for (0..count) |i| {
-                try output.readFields(graph.arena, parent, graph, bits, arr.ty, @intCast(i * arr.ty.layout.size), &storage, &remaining);
-            }
-            for (output.words.items) |word| {
-                if (word.poison) return error.Uninitialized;
-                constant_data.writeBits(storage.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8], word.bits);
-            }
+            _ = try RecordOutput.readRows(&storage, parent, graph, bits, arr.ty, count, &remaining);
             const table = try parent.symbols.create(constant_data.Table);
             table.* = .{
                 .alignment = arr.ty.layout.alignment,

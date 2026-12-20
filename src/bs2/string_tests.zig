@@ -664,6 +664,82 @@ test "a module can shadow an embedded sibling for one revision" {
     }
 }
 
+test "named record projects an embedded file with a sibling table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Bundle = struct { data: []const u8, labels: []const []const u8 };
+        \\const bundle: Bundle = .{ .data = @embedFile("bin"), .labels = &[_][]const u8{"a"} };
+        \\export fn start() usize { return read(bundle.data); }
+        \\fn read(bytes: []const u8) usize { return bytes.len + bytes[1]; }
+    };
+    try tests.checkFiles(&s, &.{ root, .{ .path = "bin", .bytes = "\x00\x28" } }, "start", 42);
+}
+
+test "named record freezes splatted rows inside a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { name: []const u8 };
+        \\const Bundle = struct { entries: []const Entry };
+        \\const bundle: Bundle = .{ .entries = &[_]Entry{
+        \\    .{ .name = @ptrCast(&@as([2][3]u8, @splat("abc".*))) },
+        \\    .{ .name = text: {
+        \\        const buf: [3][2]u8 = @splat("xy".*);
+        \\        const prefix: []const u8 = @ptrCast(&buf);
+        \\        break :text prefix ++ "!";
+        \\    } },
+        \\} };
+        \\export fn start() usize {
+        \\    const b = bundle;
+        \\    const name = b.entries[0].name;
+        \\    const other = b.entries[1].name;
+        \\    if (other.len != 7 or other[5] != 'y' or other[6] != '!') return 0;
+        \\    return name.len + name[2] + name[3];
+        \\}
+    , "start", 6 + 'c' + 'a');
+}
+
+test "named records keep embedded bytes and nested slice bounds across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "sub/lib.zig", .bytes =
+        \\pub const Bundle = struct {
+        \\    const Row = struct { name: []const u8, id: u32 = 3, extra: []const u8 = &[0]u8{} };
+        \\    data: []const u8,
+        \\    labels: []const []const u8 = &[_][]const u8{},
+        \\    rows: []const Row = &[_]@This().Row{},
+        \\    err: ?anyerror = null,
+        \\};
+        \\pub const empty: Bundle = .{ .data = "", .err = error.Empty };
+        \\pub const bundle: Bundle = .{
+        \\    .data = @embedFile("blob"),
+        \\    .rows = &[_]Bundle.Row{ .{ .name = "a" }, .{ .name = "xyz", .id = 9 } },
+        \\    .labels = &[_][]const u8{ "xy", "q" },
+        \\};
+    };
+    const head =
+        \\const lib = @import("sub/lib.zig");
+        \\export fn start() usize { return read(lib.bundle); }
+        \\fn read(b: lib.Bundle) usize {
+        \\    const empty = lib.empty;
+        \\    if (empty.err.? != error.Empty or b.err != null) return 6;
+        \\    if (empty.rows.len != 0 or empty.labels.len != 0 or b.rows[1].extra.len != 0) return 5;
+        \\    if (b.rows.len != 2 or b.rows[0].id != 3 or b.rows[1].id != 9) return 1;
+        \\    if (b.rows[1].name.len != 3 or b.rows[1].name[2] != 'z') return 2;
+        \\    if (b.labels.len != 2 or b.labels[0].len != 2 or b.labels[1][0] != 'q') return 3;
+        \\    if (b.data.len != 3 or b.data[0] != 255 or b.data[1] != 0) return 4;
+    ;
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = head ++ "return b.data[2]; }" }, lib, .{ .path = "sub/blob", .bytes = "\xff\x00\x2a" } };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "\xff\x00\x17";
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[0].bytes = head ++ "return b.rows[0].name[1]; }";
+    try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+    files[0].bytes = head ++ "return b.labels[2].len; }";
+    try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+}
+
 test "embedFile reobserves binary data after edits and a missing file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

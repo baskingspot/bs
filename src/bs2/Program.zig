@@ -11863,6 +11863,32 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
     return p.scalarResult(body, try p.result(body));
 }
 
+// The record evaluator executes blocks reached through literal elements.
+// A separate statement in the initializer cannot be skipped this way.
+fn literalContains(p: *const Program, ref: Inst.Ref, block: Inst.Ref, depth: u32) bool {
+    if (ref == block) return true;
+    if (depth >= 64) return false;
+    const i = ref.toIndex() orelse return false;
+    switch (p.tag(i)) {
+        .struct_init => {
+            const init = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index);
+            var cursor = init.end;
+            for (0..init.data.fields_len) |_| {
+                const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+                if (p.literalContains(item.data.init, block, depth + 1)) return true;
+                cursor = item.end;
+            }
+        },
+        .array_init, .array_init_ref => {
+            const array = aggregate.arrayInit(&p.zir, i) catch return false;
+            for (array.operands) |item| if (p.literalContains(item, block, depth + 1)) return true;
+        },
+        .ref => return p.literalContains(aggregate.pointerInitializer(&p.zir, p.data(i).un_tok.operand), block, depth + 1),
+        else => {},
+    }
+    return false;
+}
+
 pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Inst.Ref {
     var result_ref = ref;
     var receiver: ?Inst.Ref = null;
@@ -11881,15 +11907,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             const consumer = result_ref.toIndex() orelse return error.UnsupportedExpression;
             switch (p.tag(consumer)) {
                 .switch_block => if (p.zir.getSwitchBlock(consumer).main_operand != i.toRef()) return error.UnsupportedExpression,
-                .struct_init => {
-                    const init = p.zir.extraData(Inst.StructInit, p.data(consumer).pl_node.payload_index);
-                    var cursor = init.end;
-                    for (0..init.data.fields_len) |_| {
-                        const item = p.zir.extraData(Inst.StructInit.Item, cursor);
-                        if (item.data.init == i.toRef()) break;
-                        cursor = item.end;
-                    } else return error.UnsupportedExpression;
-                },
+                .struct_init => if (!p.literalContains(result_ref, i.toRef(), 0)) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             }
         },
@@ -11904,7 +11922,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();
         },
-        .elem_type, .struct_init_ref, .array_init, .validate_array_init_ty, .coerce_ptr_elem_ty, .splat_op_result_ty, .splat => {
+        .error_value, .embed_file, .ptr_cast, .deref, .elem_type, .struct_init_ref, .array_init, .validate_array_init_ty, .coerce_ptr_elem_ty, .splat_op_result_ty, .splat => {
             const init = result_ref.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(init) != .struct_init) return error.UnsupportedExpression;
         },
