@@ -7131,7 +7131,7 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     const key = .{ bound.file, root };
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
-    const array: Program.Array = blk: {
+    var array: Program.Array = blk: {
         const saved = try s.evaluation.budget.beginInitializer(.array, s.evaluation.depth);
         errdefer s.evaluation.budget.endInitializer(saved, .failure);
         const id: Initializers.Key = .{ .file = bound.file, .root = root, .depth = s.evaluation.depth, .kind = .array };
@@ -7169,6 +7169,7 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
         const spec = try query.arraySpec(try bound.file.program.scalarBody(annotation));
         if (spec.len != array.len() or !spec.elem.same(array.elem)) return error.TypeMismatch;
     }
+    array.alignment = try bound.file.program.declAlignment(bound.decl);
     try s.arrays.put(s.arena, key, array);
     return array;
 }

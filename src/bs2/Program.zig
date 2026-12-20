@@ -335,7 +335,7 @@ fn checkAttributes(p: *const Program, decl: Decl) !void {
     if (decl.align_body == null and decl.linksection_body == null) return;
     if (decl.linkage == .@"extern" or (decl.is_threadlocal and decl.linksection_body != null)) return error.UnsupportedDeclaration;
     // Sema evaluates the alignment in the array's declaring namespace.
-    if (decl.linksection_body == null and try p.staticArray(decl)) return;
+    if (decl.linksection_body == null and (try p.staticArray(decl) or p.arrayBlock(decl, null) != null)) return;
     if (!p.isFunctionDecl(decl) and !(decl.kind == .@"const" and decl.linksection_body == null and p.selfInitializer(decl))) {
         const ty = decl.type_body orelse return error.UnsupportedDeclaration;
         if (ty.len == 1) {

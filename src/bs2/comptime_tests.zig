@@ -11,6 +11,23 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an aligned array declaration retains its alignment after a comptime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn make(reverse: bool) [3]u8 {
+        \\    var a: [3]u8 = undefined;
+        \\    for (&a, 0..) |*v, i| v.* = @intCast(if (reverse) 9 - i else 7 + i);
+        \\    return a;
+        \\}
+        \\const table align(32) = make(false);
+        \\fn read(a: *align(32) const [3]u8) u8 { return a[2]; }
+        \\export fn start() u8 { return read(&table); }
+    ;
+    try tests.checkSource(&s, source, "start", 9);
+    try testing.expectEqual(32, s.committed.?.data.get("root.zig:table").?.alignment);
+}
+
 test "an inferred comptime integer accepts typed results in an initializer loop" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1033,7 +1033,7 @@ test "frozen record arrays relocate reflected names and optional strings after e
     defer s.deinit();
     const body =
         \\const Item = struct { name: []const u8 = undefined, other: ?[:0]const u8, n: u8 };
-        \\const data = blk: {
+        \\const data align(32) = blk: {
         \\    var result: [2]Item = undefined;
         \\    result[0] = .{ .other = null, .n = 1 };
         \\    result[1] = .{ .other = "ok", .n = 3 };
@@ -1051,6 +1051,7 @@ test "frozen record arrays relocate reflected names and optional strings after e
     ;
     try tests.checkSource(&s, "const E = enum { one, two };" ++ body, "start", 227);
     try tests.checkSource(&s, "const E = enum { one, six };" ++ body, "start", 226);
+    try testing.expectEqual(32, s.committed.?.data.get("root.zig:data").?.alignment);
 }
 
 test "a nested loop guard selects a frozen optional record or the switch fallback" {

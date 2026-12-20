@@ -420,7 +420,9 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
             for (pointers, f.table.slots) |*ptr, slot| {
                 ptr.* = .{ .offset = slot.offset, .target = symbol, .target_offset = slot.target.interior, .encoding = .abs64 };
             }
-            return f.table.encodeTable(arena, symbol, pointers);
+            var table = f.table.*;
+            table.alignment = @max(table.alignment, layout.alignment);
+            return table.encodeTable(arena, symbol, pointers);
         },
         .snapshot => |cells| {
             const image = try arena.alloc(u8, cells.len);
