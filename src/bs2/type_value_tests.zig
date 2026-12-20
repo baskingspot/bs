@@ -5209,6 +5209,25 @@ test "a method on a tagged record payload updates its owner, not a snapshot" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
 }
 
+test "a checked union factory keeps its scalar argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { item: u8, empty };
+        \\fn Box(comptime T: type) type { return Storage(T, true); }
+        \\fn Storage(comptime T: type, comptime enabled: bool) type {
+        \\    return struct {
+        \\        pub const Element = T;
+        \\        pub const active = enabled;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Storage(Value, false).active) return 1;
+        \\    return if (Box(Value).active) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "a union element lends its factory payload to a method" {
     var s = Session.init(gpa);
     defer s.deinit();

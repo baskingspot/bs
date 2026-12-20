@@ -80205,7 +80205,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // These arguments borrow analysis state. Check the namespace
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
-                .type_arg, .record_type, .inline_enum, .function => {},
+                .type_arg, .record_type, .inline_enum, .function, .value_arg => {},
                 .inline_local => arg.* = try s.factoryUnionArg(named.inline_locals[n].*),
                 else => return error.UnsupportedSignature,
             };
