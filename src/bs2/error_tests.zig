@@ -5347,6 +5347,34 @@ test "a captured catch in a nested loop assignment returns the count before the 
     , "start", 42);
 }
 
+test "a catch switch breaks before the compound assignment and forwards other errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: usize, fail: bool) error{End, Failed}!usize {
+        \\    if (n < 7) return 3;
+        \\    if (fail) return error.Failed;
+        \\    return error.End;
+        \\}
+        \\fn sum(fail: bool) error{Failed}!usize {
+        \\    var n: usize = 2;
+        \\    while (true) {
+        \\        n += next(n, fail) catch |err| switch (err) {
+        \\            error.End => break,
+        \\            else => |e| return e,
+        \\        };
+        \\    }
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = sum(false) catch return 1;
+        \\    if (n != 9) return 2;
+        \\    _ = sum(true) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "short reads replace the slice descriptor and accumulate only successful calls" {
     var s = Session.init(gpa);
     defer s.deinit();

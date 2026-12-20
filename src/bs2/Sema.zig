@@ -49509,7 +49509,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         // The handler's error and the prong capture have different types.
         // Keep the original status available when both occur in one arm.
-        if (binding or use == .statement or loop_discard or use == .returned) {
+        if (binding or use == .statement or loop_discard or use == .returned or use == .inplace) {
             const captured: Local = .{ .captured_error = .{ .names = codes, .ref = status } };
             try s.locals.put(s.arena, ref, captured);
             if (sw.payload_capture_placeholder.unwrap()) |slot| try s.locals.put(s.arena, slot.toRef(), captured);
@@ -49521,6 +49521,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const aggregate_label = if (use == .statement) try s.aggregateSwitchExit(sw) else null;
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
             .returned, .stored => .catch_return,
+            .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
             .attempt => .error_statement,
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
             .binding => blk: {
@@ -49695,6 +49696,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             escapes = escapes or breaksLabel(p, case.arm);
         }
         if (binding and !value_binding and recovers) return error.UnsupportedBody;
+        if (use == .inplace and (escapes or recovers)) return s.catchBinding(block, &call, status, cases, result, handler, depth);
         if (escapes and use == .binding) {
             if (use.binding) |tail| if (tail.scope.tuple) |tuple| {
                 if (recovers or try p.result(success.body) != ref) return error.UnsupportedBody;
