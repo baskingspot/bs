@@ -276,6 +276,21 @@ test "a tuple forwards a runtime union tag beside a slice" {
     , "start", 42);
 }
 
+test "optional enum fields track the declaring container across tag edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Query = struct { arch: ?Cpu.Arch = null };
+        \\fn get() Query { return .{ .arch = .x86 }; }
+        \\export fn start() u8 {
+        \\    const q = get();
+        \\    return @backingInt(q.arch.?);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Cpu = struct { const Arch = enum(u8) { arm, x86 = 42 }; };" ++ source, "start", 42);
+    try tests.checkSource(&s, "const Cpu = struct { const Arch = enum(u8) { x86, arm = 42 }; };" ++ source, "start", 0);
+}
+
 test "anonymous enum defaults and overrides beside an optional enum" {
     var s = Session.init(gpa);
     defer s.deinit();

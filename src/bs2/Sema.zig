@@ -47833,12 +47833,14 @@ const PointerLayout = struct {
                         return optionalUnionStorage(s, member.file, index, field, depth, reached);
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
-                    // Only file-level names can replay directly.
-                    if (field) |f| if (member.prefix) |name| {
-                        if (sibling == null and e.tag.bits() > 0 and e.tag.bits() <= 64 and member.file.program.decls.contains(name)) {
-                            f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
-                            return integerLayout(s, e.tag).withPresence(true);
-                        }
+                    if (field) |f| if (e.tag.bits() > 0 and e.tag.bits() <= 64) {
+                        // Replay observes the declaring container, not the alias used by the field.
+                        var parts: [64][]const u8 = undefined;
+                        const declaring = namespace.containerPath(&member.file.program.zir, index, &parts) catch
+                            return optionalStorage(integerLayout(s, e.tag), field);
+                        const name = if (declaring.names.len == 1) declaring.names[0] else try std.mem.join(s.symbols, ":", declaring.names);
+                        f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
+                        return integerLayout(s, e.tag).withPresence(true);
                     };
                     return optionalStorage(integerLayout(s, e.tag), field);
                 }
