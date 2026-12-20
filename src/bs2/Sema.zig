@@ -61034,6 +61034,25 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
     if (result.taggedPayload()) |tagged| {
         if (result == .optional_tagged and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+        if (result == .optional_tagged and !s.locals.contains(ref)) if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
+            const context: CallContext = .{
+                .payload = s.return_ptr,
+                .container_type = if (p.tag(i) == .call and tagged.factory == null) .{
+                    .file = s.files.by_path.get(tagged.file).?,
+                    .ref = tagged.inst.toRef(),
+                } else null,
+            };
+            const returned = try s.callResult(i, depth + 1, context);
+            if (returned == .emitted) {
+                const call = returned.emitted;
+                if (call.ty != .tagged and call.ty != .optional_tagged) return error.TypeMismatch;
+                if (!tagged.sameType(call.ty.taggedPayload().?)) return error.TypeMismatch;
+                if (call.borrows_local or call.result_ptr != s.return_ptr) return error.UnsupportedBody;
+                // Absence leaves the caller's slot untouched and returns zero.
+                return s.endReturn(if (call.ty == .optional_tagged) call.value else s.return_ptr.?);
+            }
+            try s.bindConst(ref, try s.callLocal(i, context, returned));
+        };
         if (try s.initVariant(s.return_ptr.?, 0, tagged, ref, null, depth, null)) {
             // An unwrapped result can borrow a local argument. Check the final
             // transfers across all calls and loop edges before allowing it out.
@@ -73871,7 +73890,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     const runtime_result = kind == .emitted and computed == null;
     if (s.naked_ops != null and runtime_result and !declared_inline and !forced and s.query_depth == 0) return s.rejectNakedCall(i);
-    const forward = runtime_result and (sig.result.fallible() or sig.result == .tagged or (sig.result.recordPayload() != null and call_context.record != null));
+    const forward = runtime_result and (sig.result.fallible() or sig.result.taggedPayload() != null or (sig.result.recordPayload() != null and call_context.record != null));
     const slice_sources = if (runtime_result and expansion == null and !sig.variadic and !sig.c_abi and s.query_depth == 0 and s.evaluation.depth == 0) frame.sliceSources(s, sig.result) else null;
     if (slice_sources) |proof| for (frame.records.items) |*arg| {
         if (arg.value_slot) |slot| if (proof.handles.isSet(slot)) {

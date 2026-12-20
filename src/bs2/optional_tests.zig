@@ -426,6 +426,9 @@ test "a named tagged union result distinguishes a record payload from absence" {
         \\const Item = struct { id: u32 };
         \\const Value = union(enum) { item: Item, other: u8 };
         \\fn lookup(id: u32) ?Value {
+        \\    return find(id);
+        \\}
+        \\fn find(id: u32) ?Value {
         \\    if (id != 0) return .{ .item = .{ .id = id } };
         \\    return null;
         \\}
