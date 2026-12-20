@@ -2886,8 +2886,15 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const slice = emitted.ty.optional_slice;
         if (slice.passing != .slice or !slice.elem.same(.byte)) return error.UnsupportedSignature;
         result.* = .{ .optional_bytes = emitted.result_ptr.? };
-    } else if (emitted.ty == .record and (emitted.ty.record.fileOwned() or struct_field)) {
-        result.* = .{ .record = emitted.ty.record };
+    } else if (emitted.ty == .record) {
+        const record = emitted.ty.record;
+        if (!record.fileOwned() and !struct_field) {
+            // Nested declarations can lack a top-level name. Only let the
+            // file's cached layout outlive the evaluation graph.
+            const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+            if ((file.program.local_records.types.get(record.inst) orelse null) != record) return error.UnsupportedSignature;
+        }
+        result.* = .{ .record = record };
     } else if (emitted.ty == .array) {
         try outputs.setArray(emitted.ty.array.elem, emitted.ty.array.len);
     } else if (emitted.ty == .wide) {
@@ -39718,6 +39725,32 @@ fn concatOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
 
 fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     const left = try s.concatOperand(bin.lhs, depth);
+    // Freeze calls straight into the new slice. Materializing their results
+    // as stack slots would leave runtime writes in a comptime expression.
+    if (s.comptime_argument and left == .sequence and !left.sequence.array and left.sequence.elem == .record) fold: {
+        const seq = left.sequence;
+        const elem = seq.elem;
+        const p = &s.file.program;
+        const rhs = bin.rhs.toIndex() orelse break :fold;
+        if (elem.record.hasBorrow(.any) or p.tag(rhs) != .array_init_anon or s.locals.contains(bin.rhs)) break :fold;
+        const items = (try aggregate.arrayInit(&p.zir, rhs)).operands;
+        for (items) |item| if (s.locals.contains(item) or !error_flow.isCall(p.tag(item.toIndex() orelse break :fold))) break :fold;
+        const prefix = try seq.fixedLen(s);
+        if (prefix + items.len > Comptime.max_values) return error.NoSpaceLeft;
+        const len = prefix + items.len;
+        const layout = try elem.layout().array(len);
+        const bytes = try s.symbols.alloc(u8, layout.size);
+        const stride = elem.layout().size;
+        if (prefix != 0) @memcpy(bytes[0 .. prefix * stride], try s.knownStorage(seq));
+        for (items, prefix..) |item, index| {
+            const call = item.toIndex().?;
+            const value = try s.evaluate(s.caller, call, p.data(call).pl_node.src_node.toAbsolute(s.baseline));
+            if (value.result != .record or !elem.record.sameType(value.result.record.ty)) return error.TypeMismatch;
+            try writeFrozenRecord(bytes[index * stride ..][0..stride], value.result.record);
+        }
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+        return arrayAddress(.{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .array = true });
+    }
     const right = try s.concatOperand(bin.rhs, depth);
     if (left == .tuple and right == .tuple) {
         const a = left.tuple;
@@ -49980,7 +50013,9 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
         if (p.tree.nodeTag(tail.?) == .@"break") {
             const target = s.value_block.?;
             if (try p.breakTarget(last) != target) return error.UnsupportedBody;
-            try s.bindConst(target.toRef(), try s.infer(s.armOperand(p.data(last).@"break".operand), depth + 1, null));
+            const operand = s.armOperand(p.data(last).@"break".operand);
+            const expected = if (result == .scalar and returnOperand(p, operand) != operand) result.scalar else null;
+            try s.bindConst(target.toRef(), try s.infer(operand, depth + 1, expected));
             // A break leaves the label's outer cleanups pending for the return.
             try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
@@ -60727,6 +60762,7 @@ const ArgumentBinding = struct {
         if (value == .null_value) return .{ .singleton = .null };
         if (value == .undefined_value) return .{ .singleton = .undefined };
         if (value == .type_value) return .{ .type_arg = value.type_value };
+        if (value == .enum_type) return .{ .inline_enum = value.enum_type };
         if (value == .type_address) return .{ .type_address = value.type_address };
         if (!param.is_comptime) s.resolveSelfLink(&value);
         if (!param.is_comptime) if (IndirectType.of(s, value)) |ty| {
@@ -63265,7 +63301,7 @@ fn knownStorage(s: *Sema, seq: Sequence) ![]const u8 {
 }
 
 fn storageView(s: *Sema, seq: Sequence) !Program.Argument.String {
-    if (seq.elem != .scalar and seq.elem != .vector) return error.UnsupportedSignature;
+    if (seq.elem != .scalar and seq.elem != .vector and (seq.elem != .record or seq.elem.record.hasBorrow(.any))) return error.UnsupportedSignature;
     const len = try std.math.mul(usize, try seq.fixedLen(s), seq.elem.layout().size);
     const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
     const ptr = s.values.items[addr.base].kind;

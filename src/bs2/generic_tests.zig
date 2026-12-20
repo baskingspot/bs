@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anytype parameter preserves a forwarded enum type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn decode(T: anytype, x: u8) T { return @fromBackingInt(x); }
+        \\fn wrap(T: type, x: u8) T { return decode(T, x); }
+        \\export fn start() u8 { return @backingInt(wrap(enum(u8) { a, b }, 1)); }
+    , "start", 1);
+}
+
+test "a selected block inherits the return type for a bit cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bits(T: type, x: u8) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => blk: {
+        \\            const y = x + 1;
+        \\            break :blk @bitCast(y);
+        \\        },
+        \\        else => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intFromBool(bits(i8, 254) == -1); }
+    , "start", 1);
+}
+
 test "a generic record initializer coerces only the selected arm to the local type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11,6 +11,39 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record results survive a second comptime frame and an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Box = struct {
+        \\    const Span = extern struct {
+        \\        a: u64, b: u64, c: u64,
+        \\        inline fn make(x: u64) Span {
+        \\            return .{ .a = x, .b = x + delta, .c = 17 };
+        \\        }
+        \\    };
+        \\};
+        \\const Item = Box.Span;
+        \\inline fn spans(T: type) []const Item {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => blk: {
+        \\            var list: []const Item = &.{};
+        \\            list = list ++ .{Item.make(9)};
+        \\            list = list ++ .{Item.make(27)};
+        \\            break :blk list;
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u64 {
+        \\    const list = spans(u32);
+        \\    return list[0].a + list[1].b + list[0].c;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const delta = 3;", "start", 56);
+    try tests.checkSource(&s, source ++ "const delta = 8;", "start", 61);
+}
+
 test "a comptime error switch returns a record with a slice" {
     var s = Session.init(gpa);
     defer s.deinit();
