@@ -11,6 +11,23 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime range uses the final mutable bound" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn square(comptime count: comptime_int) comptime_int {
+        \\    var n = count + 1;
+        \\    n -= 1;
+        \\    var result = 3;
+        \\    for (0..n) |_| {
+        \\        result *= result;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return square(2) + square(0); }
+    , "start", 84);
+}
+
 test "constant record table constructors charge one branch per call" {
     var s = Session.init(gpa);
     defer s.deinit();

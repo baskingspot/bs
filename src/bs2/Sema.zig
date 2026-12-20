@@ -54955,11 +54955,17 @@ fn writesComptimeValue(s: *Sema, updates: Program.LoopUpdates) bool {
     if (iteration.pollReceiver(p.zir, updates.block)) |ref| {
         if (s.locals.get(ref)) |local| if (local == .record_state) return true;
     }
-    for (updates.parts) |part| for (part) |i| {
+    for (updates.parts) |part| if (s.writesComptimeLocal(part)) return true;
+    return false;
+}
+
+fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
+    const p = &s.file.program;
+    for (body) |i| {
         if (p.tag(i) != .store_node) continue;
         const local = s.locals.get(p.storeOperands(i).lhs) orelse continue;
         if (local == .comptime_integer or local == .comptime_function or local == .comptime_float_cell or local == .comptime_strings) return true;
-    };
+    }
     return false;
 }
 
@@ -55159,6 +55165,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         else if (handler != null) .statements else .plain,
     };
     if (each) |e| {
+        if ((s.folded_return != null or s.evaluation.depth != 0) and s.writesComptimeLocal(e.body)) captures.unroll = true;
         if (s.evaluation.depth != 0 and ForInputs.shiftsLiteral(p, inputs, e.body)) captures.unroll = true;
         limit = try captures.prepare(s, inputs, syntax.?);
         if (captures.unroll) {
