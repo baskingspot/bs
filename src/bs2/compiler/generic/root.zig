@@ -35,6 +35,7 @@ pub const Type = union(enum) {
     type_of: usize,
     choice: struct { parameter: usize, yes: Inst.Ref, no: Inst.Ref },
     type_call: Call,
+    tag_member: struct { root: Inst.Ref, parameter: usize, member: []const u8, slice: enum { none, constant, mutable } },
     computed_slice: struct { child: Call, writable: bool },
     prototype: Prototype,
     callback: struct { ptr: Inst.Index, outer: []const Inst.Index },
@@ -262,6 +263,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);
+                    if (inst.tag == .param and result == last.toRef()) if (try tagMember(zir, expr, buf[0..i])) |member| break :blk member;
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
                         const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
                         const receiver = expr[0 .. expr.len - 2];
@@ -572,6 +574,40 @@ fn qualifiedCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: [
     const call = zir.extraData(Inst.FieldCall, data[@backingInt(last)].pl_node.payload_index);
     if (call.data.obj_ptr != receiver) return error.UnsupportedSignature;
     return .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params };
+}
+
+// @field(root, @tagName(parameter)).Member, optionally behind a slice.
+fn tagMember(zir: Zir, expr: []const Inst.Index, params: []const Parameter) Error!?Type {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    const last = expr[expr.len - 1];
+    const slice = tags[@backingInt(last)] == .ptr_type;
+    const body = expr[0 .. expr.len - @intFromBool(slice)];
+    if (body.len < 4) return null;
+    const load = body[body.len - 1];
+    const named = body[body.len - 2];
+    const tag = body[body.len - 3];
+    if (tags[@backingInt(load)] != .field_ptr_load or tags[@backingInt(named)] != .field_ptr_named or tags[@backingInt(tag)] != .tag_name) return null;
+    const field = zir.extraData(Inst.Field, data[@backingInt(load)].pl_node.payload_index).data;
+    const select = zir.extraData(Inst.FieldNamed, data[@backingInt(named)].pl_node.payload_index).data;
+    if (field.lhs != named.toRef() or select.field_name != tag.toRef()) return error.UnsupportedSignature;
+    for (body[0 .. body.len - 3]) |step| switch (tags[@backingInt(step)]) {
+        .decl_ref, .import, .ref, .field_ptr => {},
+        else => return error.UnsupportedSignature,
+    };
+    const source = data[@backingInt(tag)].un_node.operand;
+    const slot = for (params, 0..) |param, i| {
+        if (param.is_comptime and param.inst.toRef() == source) break i;
+    } else return error.UnsupportedSignature;
+    var ty: Type = .{ .tag_member = .{ .root = select.lhs, .parameter = slot, .member = zir.nullTerminatedString(field.field_name_start), .slice = .none } };
+    if (slice) {
+        const ptr = data[@backingInt(last)].ptr_type;
+        var flags = ptr.flags;
+        flags.is_mutable = false;
+        if (ptr.size != .slice or @as(u8, @bitCast(flags)) != 0 or zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != load.toRef()) return error.UnsupportedSignature;
+        ty.tag_member.slice = if (ptr.flags.is_mutable) .mutable else .constant;
+    }
+    return ty;
 }
 
 fn computedSlice(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []const Inst.Index, captures: []const Inst.Capture) Error!?Type {

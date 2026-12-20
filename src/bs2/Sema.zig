@@ -17307,9 +17307,10 @@ fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local 
     }
     if (p.pointerSizeType(ref)) return .{ .pointer_size = std.meta.stringToEnum(pointer.Size, name.?) orelse return error.MissingMember };
     const e = if (p.tag(ref.toIndex().?) == .decl_val or p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
-        const named = try s.namedType(s.file, ref, null);
-        if (named != .enum_type) return error.TypeMismatch;
-        break :blk named.enum_type;
+        const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        const named = try params.namedComptimeType(ref);
+        if (named != .value or named.value != .enum_type) return error.TypeMismatch;
+        break :blk named.value.enum_type;
     } else try s.fileEnum(s.file, ref.toIndex().?, null);
     return s.enumValue(s.caller.decl.src_node, e, .{ .enum_literal = name.? });
 }
@@ -17568,6 +17569,9 @@ const NamedParams = struct {
         const path = if (captured) |name| names.Path.decl(name) else try names.read(&p.zir, ref, null, &fields);
         if (params.enclosing) |e| if (e.source != null and e.factory == null and params.file == s.file and path.start == .decl and path.fields.len == 0) {
             if (try s.localReifiedEnum(e.owner, path.start.decl)) |ty| return .{ .value = .{ .enum_type = ty } };
+        };
+        if (enclosing) |e| if (e.source == null and e.factory == null and path.fields.len != 0) {
+            if (try params.lexicalType(e, ref)) |ty| return .{ .value = ty };
         };
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const sibling = if (enclosing != null and path.start == .decl and path.fields.len == 0) blk: {
@@ -18428,7 +18432,7 @@ const NamedParams = struct {
         return s.factoryLayout(&try s.factoryAliasScope(bound.file, bound.value));
     }
 
-    fn lexicalType(params: *NamedParams, scope: Program.Enclosing, ref: Inst.Ref) !?NamedType {
+    fn lexicalType(params: *const NamedParams, scope: Program.Enclosing, ref: Inst.Ref) !?NamedType {
         const p = &params.file.program;
         if (p.tag(scope.owner) != .extended) return null;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -19319,7 +19323,7 @@ const NamedParams = struct {
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = tag } } else .{ .integer = tag } };
     }
 
-    fn selfEnum(params: *NamedParams, scope: Program.Enclosing) !*const Enum {
+    fn selfEnum(params: *const NamedParams, scope: Program.Enclosing) !*const Enum {
         if (scope.source != null) return params.sema.fileEnum(params.file, scope.owner, null);
         return params.sema.observedEnum(params.file, scope.owner, scope.prefix[params.file.path.len + 1 ..]);
     }
@@ -19980,6 +19984,25 @@ const NamedParams = struct {
             .union_type => |fields| return params.unionParameter(index, fields, true),
             else => return error.UnsupportedSignature,
         }
+    }
+
+    pub fn tagMemberParameter(params: *NamedParams, sig: *Program.Signature, index: usize, member: @FieldType(Program.generic.Type, "tag_member")) !void {
+        const arg = sig.instance[member.parameter];
+        if (arg != .enum_arg) return error.UnsupportedSignature;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const base = try names.read(&params.file.program.zir, member.root, arg.enum_arg, fields[0 .. fields.len - 1]);
+        if (std.mem.findScalar(u8, member.member, ':') != null) return error.ExpectedName;
+        fields[fields.len - 1] = member.member;
+        const target = names.Path.init(base.start, fields[fields.len - base.fields.len - 1 ..]);
+        const ty = try params.sema.resolveType(params.file, target, params.call);
+        if (ty != .enum_type) return error.UnsupportedSignature;
+        if (member.slice != .none) {
+            _ = try ty.enum_type.runtimeTag();
+            sig.passing[index] = if (member.slice == .mutable) .mutable_slice else .slice;
+            return sig.setElement(index, .{ .enumeration = ty.enum_type });
+        }
+        params.enums[index] = ty.enum_type;
+        sig.scalars[index] = .{ .integer = try ty.enum_type.runtimeTag() };
     }
 
     pub fn resolve(params: *NamedParams, sig: *Program.Signature, index: usize, ref: Inst.Ref, passing: *pointer.Passing) !Program.Element {

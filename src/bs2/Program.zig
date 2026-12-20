@@ -6597,7 +6597,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             };
             break :blk try Scalar.fromPeers(peers) orelse error.UnsupportedSignature;
         },
-        .any_type, .anyerror_payload, .slice, .computed_slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice => error.UnsupportedSignature,
+        .any_type, .anyerror_payload, .slice, .computed_slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .tag_member, .choice => error.UnsupportedSignature,
     };
 }
 
@@ -6906,7 +6906,7 @@ pub const Signature = struct {
                 while (it.next()) |i| if (!sig.instance[i].isLiteral()) break :blk false;
                 break :blk true;
             },
-            .any_type, .anyerror_payload, .slice, .computed_slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice, .reify_int, .vector_child => false,
+            .any_type, .anyerror_payload, .slice, .computed_slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .tag_member, .choice, .reify_int, .vector_child => false,
         };
     }
 
@@ -7762,6 +7762,8 @@ pub const Signature = struct {
         }
         if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
             return resolver.computedParameter(sig, index, decl, param);
+        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .tag_member)
+            return resolver.tagMemberParameter(sig, index, param.ty.tag_member);
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| {

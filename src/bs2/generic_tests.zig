@@ -14697,6 +14697,32 @@ test "ordinary CPU arguments in root calls follow aliases and CPU changes" {
     try tests.checkSource(&s, source ++ "\nexport fn run() u16 { const alias = selected; return line(alias, 9); }", "run", 39);
 }
 
+test "generic enum parameters keep the declaration selected by a comptime tag" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Target = @This();
+        \\const arm = struct { const Feature = enum(u8) { fast = 42 }; };
+        \\const x86 = struct { const Feature = enum(u8) { fast = 11 }; };
+        \\const Cpu = struct {
+        \\    const Arch = enum { a, b, const Family = enum { arm, x86 }; };
+        \\    fn one(_: Cpu, comptime family: Arch.Family, f: @field(Target, @tagName(family)).Feature) u8 {
+        \\        return @backingInt(f);
+        \\    }
+        \\    fn first(_: Cpu, comptime family: Arch.Family, fs: []const @field(Target, @tagName(family)).Feature) u8 {
+        \\        return @backingInt(fs[0]);
+        \\    }
+        \\};
+        \\export fn start() u8 { const cpu: Cpu = .{}; return
+    ;
+    try tests.checkSource(&s, source ++ " cpu.one(.arm, .fast) - cpu.one(.x86, .fast); }", "start", 31);
+    try tests.checkSource(&s, source ++ " cpu.first(.arm, &.{.fast}) - cpu.first(.x86, &.{.fast}); }", "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ " cpu.one(.arm, x86.Feature.fast); }", "start"));
+    try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
+}
+
 test "typed comptime CPU forwarding follows baseline feature and import edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
