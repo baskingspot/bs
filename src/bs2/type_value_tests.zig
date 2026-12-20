@@ -4278,6 +4278,36 @@ test "a qualified union parameter resolves in the method's enclosing record" {
     try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
 }
 
+test "an ordinary union default selects its void member and checks overridden defaults" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const Msg = struct { extra: union { offset: usize, none: void } = .{ .";
+    const tail =
+        \\ = {} } };
+        \\fn read(m: Msg) usize { return m.extra.offset; }
+        \\export fn start() usize { return read(.{ .extra = .{ .offset = 47 } }); }
+    ;
+    try tests.checkSource(&session, head ++ "none" ++ tail, "start", 47);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "offset" ++ tail, "start"));
+    try tests.checkSource(&session, head ++
+        \\none = {} } };
+        \\fn read(m: Msg) usize { _ = m.extra.none; return 31; }
+        \\export fn start() usize { return read(.{}); }
+    , "start", 31);
+}
+
+test "a nested union initializer takes its type from the parameter field" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Token = struct { const Tag = enum { a, b }; };
+        \\const Msg = struct { extra: union { none: void, expected: Token.Tag, offset: usize } };
+        \\fn read(m: Msg) bool { return m.extra.expected == .b; }
+        \\fn check(t: Token.Tag) bool { return read(.{ .extra = .{ .expected = t } }); }
+        \\export fn start() u8 { return if (check(.b) and !check(.a)) 97 else 0; }
+    , "start", 97);
+}
+
 test "a tuple in an ordinary union keeps its nested enum methods across layout edits" {
     var session = Session.init(gpa);
     defer session.deinit();

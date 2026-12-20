@@ -39348,7 +39348,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                         try s.poison(slot.ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
                         continue;
                     }
-                    const value = try s.infer(init_field.operand, depth + 1, null);
+                    const value = blk: {
+                        const p = &s.file.program;
+                        if (init_field.operand.toIndex()) |i| if (p.tag(i) == .struct_init) {
+                            const literal = try s.readStruct(p, i);
+                            if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
+                                break :blk try s.unionLiteral(i, slot.ty, literal.fields, stores, depth + 1);
+                        };
+                        break :blk try s.infer(init_field.operand, depth + 1, null);
+                    };
                     if (value != .union_value) return error.UnsupportedUnionType;
                     if (info.underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
                     if (value.union_value.payload.* == .field_address) {
@@ -39694,6 +39702,21 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden and info.value == .slice) continue;
             const owner = &s.files.by_path.get(record.file).?.program;
             const body = field.default_body orelse return error.UnsupportedBody;
+            if (info.tagged_union) |u| {
+                if (body.len != 4 or owner.tag(body[0]) != .validate_struct_init_result_ty or owner.tag(body[1]) != .struct_init_field_type or
+                    owner.tag(body[2]) != .struct_init or try owner.result(body) != body[2].toRef()) return error.UnsupportedBody;
+                const literal = try s.readStruct(owner, body[2]);
+                if (literal.ty != record.inst.toRef() or literal.fields.len != 1 or literal.fields[0].operand != .void_value) return error.UnsupportedBody;
+                try s.visit(&.{});
+                const ty = try s.namedUnion(u.file, u.owner);
+                if ((ty.fields.get(literal.fields[0].name) orelse return error.MissingMember) != .void_type) return error.TypeMismatch;
+                if (overridden) continue;
+                if (record.projected or info.underaligned) return error.UnsupportedBody;
+                const slot: UnionSlot = .{ .ty = ty, .storage = u.storage, .ptr = try s.fieldPtr(ptr, offset + field.offset) };
+                try s.storeUnion(slot, try s.unionInit(ty, literal.fields, null, depth + 1));
+                initialized += 1;
+                continue;
+            }
             if (info.value == .error_union and !info.underaligned) {
                 if (body.len != 2 or owner.tag(body[0]) != .error_value or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
                 const eu = info.value.error_union;
