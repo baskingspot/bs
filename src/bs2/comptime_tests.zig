@@ -1024,6 +1024,40 @@ test "comptime reader can return a record but cannot save its inline bytes throu
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved = &r.bytes;" ++ tail, "start"));
 }
 
+test "comptime slice pointer stores distinguish literal storage from a loan" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { saved: []const u8 };
+        \\const Sink = struct { ctx: *anyopaque };
+        \\fn save(state: *State, data: []const u8) void { state.saved.ptr = data.ptr; }
+        \\fn put(sink: Sink, bytes: []u8) void {
+        \\    const state: *State = @ptrCast(@alignCast(sink.ctx));
+        \\    bytes[0] = 17;
+    ;
+    const tail =
+        \\}
+        \\fn send(sink: Sink) void {
+        \\    var scratch: [1]u8 = undefined;
+        \\    put(sink, &scratch);
+        \\}
+        \\const Result = struct { view: ?[]const u8 };
+        \\fn run() Result {
+        \\    var state = State{ .saved = "!" };
+        \\    send(.{ .ctx = &state });
+        \\    return .{ .view = state.saved };
+        \\}
+        \\const saved = run();
+        \\export fn start() u8 { return saved.view.?[0]; }
+    ;
+    try tests.checkSource(&s, head ++ "save(state, \"*\");" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "save(state, bytes);" ++ tail, "start"));
+    // Reusing the same helper must check each execution, even if the final
+    // value would pass the separate check when freezing the result.
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "save(state, \"*\"); save(state, bytes); save(state, \"A\");" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "save(state, \"A\");" ++ tail, "start", 65);
+}
+
 test "comptime callbacks may write local bytes but cannot retain them through an erased context" {
     var s = Session.init(gpa);
     defer s.deinit();

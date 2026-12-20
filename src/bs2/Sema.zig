@@ -56085,7 +56085,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 const slice = field.ty.slice;
                 const value = try s.manyArgument(store.rhs, .{ .elem = slice.elem, .passing = .forMany(!slice.writable, false), .alignment = slice.alignment }, 0);
                 const ptr = value.slice_ptr;
-                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = ptr.ptr } } });
+                // At comptime the executed store knows the backing address,
+                // even when a helper received the slice through a parameter.
+                const check = if (s.evaluation.depth != 0 and !ptr.local_storage and slice.elem.same(.byte)) check: {
+                    const root = s.locals.get(field.base).?;
+                    break :check root != .record or root.record.ptr != field.ptr or root.record.borrow != .none;
+                } else false;
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = ptr.ptr, .check_byte_pointer = check } } });
+                if (check) return;
                 break :blk ptr.local_storage;
             } else try s.storeSliceField(field.ptr, field.offset, field.ty, store.rhs, 0);
             const root = s.locals.getPtr(field.base).?;

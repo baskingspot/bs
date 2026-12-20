@@ -746,7 +746,11 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     // branch-paid entries too, even for @setEvalBranchQuota(maxInt(u32)).
     const budget: ir.Budget = .{ .blocks = 32768, .branch_blocks = 32768, .branches = &ctx.budget.branches };
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, budget, &graph.mem);
-    var fold: ir.Machine.Fold = .{ .arena = a };
+    var fold: ir.Machine.Fold = .{ .arena = a, .loans = .{
+        .strings = &graph.strings,
+        .guarded = &graph.guarded,
+        .stores_descriptor = &graph.stores_descriptor,
+    } };
     machine.fold = &fold;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];

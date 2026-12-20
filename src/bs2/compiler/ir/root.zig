@@ -783,7 +783,7 @@ pub const Value = struct {
         },
         // Only a typed pointer store can certify a field independently of
         // other addresses stored in the same allocation.
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null },
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
@@ -1882,6 +1882,13 @@ pub const Function = struct {
                     .store => |s| blk: {
                         errdefer frame.failed_store = @intCast(i);
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
+                        if (s.check_byte_pointer) {
+                            const loans = (fold orelse return error.UnsupportedExecution).loans orelse return error.UnsupportedExecution;
+                            if (!loans.strings.contains(scratch[s.value])) {
+                                loans.stores_descriptor.* = true;
+                                if (loans.guarded.*) return error.UnsupportedBody;
+                            }
+                        }
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
                     },
@@ -2144,6 +2151,13 @@ pub const Machine = struct {
     /// They never become a program-visible @errorReturnTrace pointer.
     pub const Fold = struct {
         arena: Allocator,
+        // Lowering can discover the loan before or after a pointer write.
+        // Only an exact immutable string address is independent of the loan.
+        loans: ?struct {
+            strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
+            guarded: *const bool,
+            stores_descriptor: *bool,
+        } = null,
         caller: ?*const Value = null,
         returns: std.ArrayList(struct {
             site: *const Value,
