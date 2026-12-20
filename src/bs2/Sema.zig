@@ -2134,6 +2134,7 @@ pub const Binding = struct {
     local_scalars: ?ir.Ref = null,
     sealed_array: ?u32 = null,
     frozen_record: ?*const Comptime.RecordOutput = null,
+    string_descriptors: bool = false,
 };
 
 const String = union(enum) {
@@ -3234,7 +3235,17 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                 break :blk .{ .emitted = .{ .ty = .{ .single = view }, .value = seq.ptr } };
             }
             if (!seq.array or seq.sentinel != null) return error.UnsupportedExpression;
-            try outputs.setArray(seq.elem, try seq.fixedLen(s));
+            if (seq.elem == .record and initializer and p.arrayBlock(s.caller.decl) == root) {
+                const layout = try seq.elem.layout().array(try seq.fixedLen(s));
+                if (layout.size == 0 or layout.size > Comptime.max_values) return error.NoSpaceLeft;
+                // The wrapper's arena dies with the graph. Resolve the same
+                // declaration in the caller before retaining its layout.
+                const record = seq.elem.record;
+                if (!record.fileOwned()) return error.UnsupportedBody;
+                const ty = try parent.resolveValueRecord(.init(parent.files.by_path.getIndex(record.file).?, record.inst, record.name));
+                if (!ty.sameType(record)) return error.TypeMismatch;
+                result.* = .{ .records = .{ .ty = ty, .size = layout.size } };
+            } else try outputs.setArray(seq.elem, try seq.fixedLen(s));
             try s.endReturn(seq.ptr);
             return s.finish(.qword);
         }
@@ -3421,6 +3432,14 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
         } else try work.append(s.arena, stmt);
     }
     if (try s.wrapStatements(work.items, body, 0)) return error.UnsupportedExpression;
+    // A final array load with no cleanups can be frozen in place. The
+    // interpreter checks each pointee before releasing its frame.
+    if (base == s.deferred.items.len and p.arrayBlock(s.caller.decl) == i) {
+        const load = (try p.result(body)).toIndex().?;
+        if (p.tag(load) == .load) if (s.locals.get(p.data(load).un_node.operand)) |local| {
+            if (local == .sequence and local.sequence.array and local.sequence.elem == .record) return local;
+        };
+    }
     // Save the literal or IR definition, never the load instruction.
     const value = try s.infer(try p.result(body), 0, null);
     try s.emitActions(base, cleanups.firstRun(p.zir, body), false);
@@ -6019,11 +6038,10 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
     const value = try s.evaluate(bound, root, node);
-    if (value.result != .array) return error.TypeMismatch;
-    const array: Program.Array = .{
-        .elem = value.result.array.elem,
-        .storage = .{ .snapshot = value.result.array.bytes },
-        .sentinel = null,
+    const array: Program.Array = switch (value.result) {
+        .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
+        .records => |a| a,
+        else => return error.TypeMismatch,
     };
     if (bound.decl.type_body) |annotation| {
         if (bound.enclosing) |scope| {
@@ -12561,7 +12579,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .reflected_pointer, .field_names, .aggregate, .array, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .reflected_pointer, .field_names, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -43029,7 +43047,9 @@ fn fieldNameTable(s: *Sema, fields: Program.StructFields) !Sequence {
     for (0..fields.len()) |index| try tree.stringDescriptor(s.arena, @intCast(index * 16), try s.fieldName(fields, index));
     var elem = string_element;
     elem.slice.sentinel = 0;
-    return .{ .elem = elem, .array = false, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = fields.len() }, usize_type) };
+    const ptr = try tree.address(s);
+    s.bindings.items[s.values.items[ptr].kind.data].string_descriptors = true;
+    return .{ .elem = elem, .array = false, .ptr = ptr, .len = try s.coerce(.{ .literal = fields.len() }, usize_type) };
 }
 
 fn tupleLen(obj: Local) usize {

@@ -162,6 +162,52 @@ test "tuple borrows a returned record slice from its enclosing namespace" {
     , "start", 42);
 }
 
+test "frozen record arrays relocate reflected names and optional strings after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Item = struct { name: []const u8 = undefined, other: ?[:0]const u8, n: u8 };
+        \\const data = blk: {
+        \\    var result: [2]Item = undefined;
+        \\    result[0] = .{ .other = null, .n = 1 };
+        \\    result[1] = .{ .other = "ok", .n = 3 };
+        \\    const ti = @typeInfo(E);
+        \\    for (&result, 0..) |*elem, i| {
+        \\        elem.name = ti.@"enum".field_names[i];
+        \\    }
+        \\    break :blk result;
+        \\};
+        \\fn read(i: usize) u8 {
+        \\    if (data[i].other) |v| return data[i].name[0] + v[1] + data[i].n;
+        \\    return data[i].n;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1); }
+    ;
+    try tests.checkSource(&s, "const E = enum { one, two };" ++ body, "start", 227);
+    try tests.checkSource(&s, "const E = enum { one, six };" ++ body, "start", 226);
+}
+
+test "frozen record array rejects a const view of mutable comptime storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { name: []const u8 };
+        \\const data = blk: {
+        \\    var result: [1]Item = undefined;
+    ;
+    const tail =
+        \\    break :blk result;
+        \\};
+        \\export fn start() u8 { return data[0].name[0]; }
+    ;
+    const bad = head ++ "var bytes = [_]u8{ 42, 99 }; result[0] = .{ .name = bytes[0..] };" ++ tail;
+    try tests.checkSource(&s, head ++ "result[0] = .{ .name = \"*c\" };" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(bad, "start"));
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(bad, "start"));
+}
+
 test "comptime field name indexing reads the relocated bytes" {
     var s = Session.init(gpa);
     defer s.deinit();

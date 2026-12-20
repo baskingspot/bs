@@ -59,6 +59,7 @@ pub const Result = union(enum) {
     field_names: Program.StructFields,
     aggregate: Aggregate,
     array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
+    records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
@@ -165,6 +166,23 @@ const FrozenStorage = struct {
         return layout.size == 0 and ptr == Sema.zeroSizeAddress(layout.alignment);
     }
 
+    fn string(f: *FrozenStorage, g: *const Graph, src: u64, offset: u32, sentinel: bool) !void {
+        const ptr = try g.mem.load(src, 8);
+        const len = try g.mem.load(src + 8, 8);
+        // A const view can refer to mutable storage. Only anonymous string
+        // inputs belong to this result, never stack slots or named globals.
+        const input = g.strings.get(ptr) orelse return error.UnsupportedBody;
+        if (len > input.len or (sentinel and (len == input.len or input[len] != 0))) return error.OutOfBounds;
+        const target = try f.offsets.getOrPut(g.arena, ptr);
+        if (!target.found_existing) {
+            if (input.len > max_values - f.bytes.items.len) return error.NoSpaceLeft;
+            target.value_ptr.* = @intCast(f.bytes.items.len);
+            try f.bytes.appendSlice(g.arena, input);
+        }
+        try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target.value_ptr.* } });
+        std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
+    }
+
     fn add(f: *FrozenStorage, g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType) !u32 {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
@@ -197,20 +215,7 @@ const FrozenStorage = struct {
                 }
                 for (0..a.len) |i| {
                     const pos: u32 = @intCast(i * 16);
-                    const src = try g.mem.load(ptr + pos, 8);
-                    const len = try g.mem.load(ptr + pos + 8, 8);
-                    // A const view can refer to mutable storage. Only anonymous
-                    // string inputs belong to this result, never named globals.
-                    const input = g.strings.get(src) orelse return error.UnsupportedBody;
-                    if (len > input.len) return error.OutOfBounds;
-                    const target = try f.offsets.getOrPut(g.arena, src);
-                    if (!target.found_existing) {
-                        if (input.len > max_values - f.bytes.items.len) return error.NoSpaceLeft;
-                        target.value_ptr.* = @intCast(f.bytes.items.len);
-                        try f.bytes.appendSlice(g.arena, input);
-                    }
-                    try f.slots.append(g.arena, .{ .offset = base + pos, .target = .{ .interior = target.value_ptr.* } });
-                    std.mem.writeInt(u64, f.bytes.items[base + pos + 8 ..][0..8], len, .little);
+                    try f.string(g, ptr + pos, base + pos, false);
                 }
             },
             .record => |r| for (r.fields) |field| {
@@ -331,6 +336,12 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
+            if (graph.outputs.result == .records) switch (ty) {
+                .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
+                .array => if (ty.array.elem != .wide_integer and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
+                .tag, .optional, .slice, .sentinel_slice => {},
+                else => return error.UnsupportedBody,
+            };
             if (ty == .callback) return error.UnsupportedBody;
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .single or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = mem.load(address + base, 8) catch |err| {
@@ -393,7 +404,8 @@ pub const RecordOutput = struct {
                 if (present == 0 or size == 0) continue;
                 ty = .{ .scalar = payload };
             }
-            if (ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte) {
+            const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
+            if (sentinel) {
                 if (ty.sentinel_slice.optional and try mem.load(address + base, 8) == 0) {
                     try out.words.append(arena, .scalar(base, .qword, 0));
                     continue;
@@ -402,6 +414,10 @@ pub const RecordOutput = struct {
             }
             if (ty == .slice) {
                 if (ty.slice.writable or ty.slice.optional or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
+                if (graph.outputs.result == .records) {
+                    try storage.string(graph, address + base, base, sentinel);
+                    continue;
+                }
                 const len = try mem.load(address + base + 8, 8);
                 if (len > remaining.*) return error.NoSpaceLeft;
                 remaining.* -= len;
@@ -448,6 +464,7 @@ pub const Outputs = struct {
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
         array: struct { elem: Program.Element, len: u32, size: u32 },
+        records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
@@ -781,6 +798,27 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             try graph.mem.snapshot(bits, bytes);
             break :blk .{ .array = .{ .elem = arr.elem, .len = arr.len, .bytes = bytes } };
         },
+        .records => |arr| blk: {
+            const count = @divExact(arr.size, arr.ty.layout.size);
+            var storage: FrozenStorage = .{};
+            try storage.bytes.appendNTimes(graph.arena, 0, arr.size);
+            var output: RecordOutput = .{ .ty = arr.ty, .words = .empty };
+            var remaining: usize = max_values;
+            for (0..count) |i| {
+                try output.readFields(graph.arena, parent, graph, bits, arr.ty, @intCast(i * arr.ty.layout.size), &storage, &remaining);
+            }
+            for (output.words.items) |word| {
+                if (word.poison) return error.Uninitialized;
+                constant_data.writeBits(storage.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8], word.bits);
+            }
+            const table = try parent.symbols.create(constant_data.Table);
+            table.* = .{
+                .alignment = arr.ty.layout.alignment,
+                .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
+                .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
+            };
+            break :blk .{ .records = .{ .elem = .{ .record = arr.ty }, .storage = .{ .frozen = .{ .table = table, .count = count } }, .sentinel = null } };
+        },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
             // Only the wrapper owns the IR references. Freeze its computed
@@ -853,7 +891,7 @@ const Graph = struct {
 
     arena: Allocator,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
-    outputs: Outputs = .{ .returned = false },
+    outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
     guarded: bool = false,
     stores_descriptor: bool = false,
     // @extern function addresses have a symbol but no Zig declaration.
@@ -1085,6 +1123,10 @@ const Graph = struct {
                         for (literal.slots) |slot| {
                             if (slot.target != .interior) return error.UnsupportedBody;
                             g.relocate(literal.bytes.len, slot.offset, ptr + slot.target.interior);
+                            if (binding.string_descriptors and g.outputs.result == .records) {
+                                const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
+                                try g.strings.put(a, ptr + slot.target.interior, literal.bytes[slot.target.interior..][0 .. len + 1]);
+                            }
                         }
                         break :blk ptr;
                     } else blk: {

@@ -2807,7 +2807,13 @@ pub const Array = struct {
     owner: ?Inst.Index = null,
     /// Evaluated bytes include any sentinel. Undefined static arrays need
     /// only an extent, never one synthetic operand per element.
-    storage: union(enum) { operands: []const Inst.Ref, evaluated: []const u8, snapshot: []const ?u8, uninitialized: u32 },
+    storage: union(enum) {
+        operands: []const Inst.Ref,
+        evaluated: []const u8,
+        snapshot: []const ?u8,
+        frozen: struct { count: u32, table: *const @import("constant_data.zig").Table },
+        uninitialized: u32,
+    },
     /// Coerced storage bits. The terminator isn't an initializer operand.
     sentinel: ?u64,
 
@@ -2823,6 +2829,7 @@ pub const Array = struct {
         return switch (a.storage) {
             .operands => |operands| operands.len,
             .snapshot => |bytes| @divExact(bytes.len, a.elem.layout().size),
+            .frozen => |f| f.count,
             .evaluated => |bytes| @divExact(bytes.len, a.elem.layout().size) - @intFromBool(a.sentinel != null),
             .uninitialized => |count| count,
         };

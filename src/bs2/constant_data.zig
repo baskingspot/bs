@@ -388,6 +388,14 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     const operands = switch (array.storage) {
         .operands => |items| items,
         .evaluated => |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{}),
+        .frozen => |f| {
+            if (kind != .rodata) return error.UnsupportedBody;
+            const pointers = try arena.alloc(Pointer, f.table.slots.len);
+            for (pointers, f.table.slots) |*ptr, slot| {
+                ptr.* = .{ .offset = slot.offset, .target = symbol, .target_offset = slot.target.interior, .encoding = .abs64 };
+            }
+            return f.table.encodeTable(arena, symbol, pointers);
+        },
         .snapshot => |cells| {
             const image = try arena.alloc(u8, cells.len);
             for (cells, image) |cell, *byte| byte.* = cell orelse 0xaa;
