@@ -1,6 +1,8 @@
 # Called once by the ELF entry stub, which only uses the returned AL.
 # No external relocations: test_start.zig appends frames and rel32 jumps.
 .text
+    push %rcx                      # preserve the borrowed environment for every setup
+    push %rdx
     mov $1, %ecx                   # skip argv[0] in the borrowed slice (rdi, rsi)
     sub $40, %rsp                  # aligned calls; result and request scratch
     lea .Lmetadata(%rip), %r12
@@ -141,7 +143,7 @@
     mov %r13b, %al
     and $1, %al
 .Lreturn:
-    add $40, %rsp
+    add $56, %rsp
     ret
 .Lbad:
     mov $1, %al
@@ -182,6 +184,8 @@
     mov %rdx, 8(%r15)
     movq $32, 16(%r15)
     push %rax                     # aligned calls; save target, then status
+    mov 56(%rsp), %rdi            # envp after scratch, return address and target
+    mov 64(%rsp), %rsi            # envc
     call .Lsetup
     call *(%rsp)
     mov %al, (%rsp)

@@ -1990,7 +1990,7 @@ test "the std test root runs file checks but uses the test runner's startup" {
     try testing.expectEqualStrings("root check", s.diagnostic.?.reason.lowering);
 }
 
-test "runner hooks follow the selected allocator cell across revisions" {
+test "runner hooks follow the selected allocator and I/O cells across revisions" {
     const plain = "test { try @import(\"std\").testing.expect(true); }";
     const user =
         \\test {
@@ -2001,13 +2001,43 @@ test "runner hooks follow the selected allocator cell across revisions" {
         \\}
     ;
     const leak = "test { const a = @import(\"std\").testing.allocator; a.n = 1; }";
+    const io_user =
+        \\test {
+        \\    const io = &@import("std").testing.io_instance;
+        \\    if (io.initial != 7) return error.Bad;
+        \\    io.initial = 0;
+        \\}
+    ;
     const sources = std.StaticStringMap([:0]const u8).initComptime(.{
         .{ "compiler:test_runner.zig", "pub const value = @import(\"bs2_test_allocator.zig\").value;" },
         .{ "compiler:bs2_test_allocator.zig", "pub const value: u8 = 42;" },
-        .{ "std:std.zig", "pub const testing = @import(\"testing.zig\"); pub const heap = @import(\"heap.zig\");" },
+        .{
+            "std:std.zig",
+            \\pub const testing = @import("testing.zig");
+            \\pub const heap = @import("heap.zig");
+            \\pub const Io = @import("Io.zig");
+            \\pub const process = struct { pub const Init = struct { pub const Minimal = struct {}; }; };
+        },
+        .{
+            "std:Io.zig",
+            \\const Allocator = @import("testing.zig").SafeAllocator;
+            \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
+            \\const Environ = struct { block: Block };
+            \\const Options = struct { environ: Environ };
+            \\pub const Threaded = struct {
+            \\    a: *Allocator,
+            \\    initial: usize,
+            \\    pub fn init(a: *Allocator, options: Options) Threaded {
+            \\        _ = options;
+            \\        return .{ .a = a, .initial = a.n };
+            \\    }
+            \\    pub fn deinit(self: *Threaded) void { self.a.n = self.initial; }
+            \\};
+        },
         .{
             "std:testing.zig",
             \\pub fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+            \\pub var io_instance: @import("Io.zig").Threaded = undefined;
             \\pub const allocator: *SafeAllocator = &allocator_instance;
             \\pub var allocator_instance: SafeAllocator = undefined;
             \\pub const SafeAllocator = struct {
@@ -2024,12 +2054,13 @@ test "runner hooks follow the selected allocator cell across revisions" {
     });
     var s = Session.init(gpa);
     defer s.deinit();
-    const Step = enum { unrelated, reject, add, replay, leaking };
-    revisions: for ([_]Step{ .unrelated, .reject, .add, .reject, .replay, .leaking, .unrelated, .add }) |step| {
+    const Step = enum { unrelated, reject, add, replay, leaking, io };
+    revisions: for ([_]Step{ .unrelated, .reject, .add, .reject, .replay, .io, .io, .leaking, .unrelated, .add }) |step| {
         _ = try s.requestTests("root.zig", &.{});
         var requested = try s.supply(switch (step) {
             .unrelated => plain,
             .leaking => leak,
+            .io => io_user ++ "\n" ++ io_user,
             else => user,
         });
         while (requested) |path| {
@@ -2044,10 +2075,11 @@ test "runner hooks follow the selected allocator cell across revisions" {
         const image = try s.finish();
         defer gpa.free(image);
         const snapshot = &s.committed.?;
+        try testing.expectEqual(step == .io, snapshot.files.by_path.contains("std:Io.zig"));
         try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains("std:heap.zig"));
         try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains(paths.test_allocator));
         if (step == .replay) try testing.expectEqual(snapshot.units.count(), snapshot.reused);
         const status: u8 = @intFromBool(step == .leaking);
-        if (helpers.native) try helpers.executeOutput(image, .{ .exited = status }, &.{status});
+        if (helpers.native) try helpers.executeOutput(image, .{ .exited = status }, if (step == .io) &.{ 0, 0 } else &.{status});
     }
 }

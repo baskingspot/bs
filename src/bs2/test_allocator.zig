@@ -1,4 +1,4 @@
-//! Compiled into the test image when it owns std.testing.allocator_instance.
+//! Per-test hooks selected by the std.testing globals the image reaches.
 
 const std = @import("std");
 const testing = std.testing;
@@ -12,4 +12,17 @@ pub fn setup() void {
 
 pub fn teardown() usize {
     return testing.allocator_instance.deinit();
+}
+
+pub fn setupIo(env: [:null]const ?[*:0]const u8) void {
+    setup();
+    // Threaded.Argv0 is empty on Linux.
+    testing.io_instance = std.Io.Threaded.init(testing.allocator, .{
+        .environ = .{ .block = .{ .slice = env } },
+    });
+}
+
+pub fn teardownIo() usize {
+    testing.io_instance.deinit();
+    return teardown();
 }

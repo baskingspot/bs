@@ -634,16 +634,16 @@ const Snapshot = struct {
                     return err;
                 }) continue;
                 // Wait for the full data closure, including replayed globals.
-                // Tests that never use this cell need no allocator or extra imports.
-                if (queue.tests.items.len == 0 or s.test_allocator != null or
-                    !s.data.contains(import_path.std_prefix ++ "testing.zig:allocator_instance")) break;
+                if (queue.tests.items.len == 0 or s.test_allocator != null) break;
+                const io = s.data.contains(import_path.std_prefix ++ "testing.zig:io_instance");
+                if (!io and !s.data.contains(import_path.std_prefix ++ "testing.zig:allocator_instance")) break;
                 const path = import_path.test_allocator;
                 try s.files.enqueue(a, path);
                 const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
                 try s.files.observe(session.gpa, a, .{ .bytes = @embedFile("test_allocator.zig") }, previous, &session.diagnostic);
                 const file = s.files.by_path.get(path).?;
-                const setup = file.declaration(file.program.decls.getIndex("setup").?);
-                const teardown = file.declaration(file.program.decls.getIndex("teardown").?);
+                const setup = file.declaration(file.program.decls.getIndex(if (io) "setupIo" else "setup").?);
+                const teardown = file.declaration(file.program.decls.getIndex(if (io) "teardownIo" else "teardown").?);
                 s.test_allocator = .{ .setup = setup.symbol, .teardown = teardown.symbol };
                 try queue.demand(setup, 0);
                 try queue.demand(teardown, 0);
