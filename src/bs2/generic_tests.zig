@@ -4407,6 +4407,27 @@ test "factory scalar members follow the type parameter specialization" {
     try tests.checkSource(&s, source ++ " 21)); }", "start", 25);
 }
 
+test "a qualified factory alias sizes an array across length edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Page(comptime Row: type) type {
+        \\    return struct { pub const width = Row.size; };
+        \\}
+        \\const Catalog = struct { pub const Small = Page(Entry); };
+        \\export fn start() usize {
+        \\    const bytes: [Catalog.Small.width]u8 = undefined;
+        \\    return bytes.len;
+        \\}
+        \\fn Line(comptime n: usize) type {
+        \\    return struct { data: u8, pub const size = n; };
+        \\}
+        \\const Entry = Line(
+    ;
+    try tests.checkSource(&s, source ++ "13);", "start", 13);
+    try tests.checkSource(&s, source ++ "27);", "start", 27);
+}
+
 test "a factory reads nested constants in the type argument's namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

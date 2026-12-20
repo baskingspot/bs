@@ -14095,11 +14095,19 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
     }
     var origin: Files.Origin = .empty;
     const scope = try walk.projectionScope(p, path);
-    return s.files.bindScoped(.projection, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
+    const bound = s.files.bindScoped(.projection, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
         error.MissingMember => return if (origin.missing_builtin != null) s.missingBuiltin(file, expr, origin) else s.pathFailure(error.MissingMember, file, expr, origin),
         error.PrivateFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
+    // A call in a namespace can produce a type rather than a record value.
+    const name = bound.field orelse return bound;
+    const container: names.Container = .{ .owner = bound.owner orelse return bound, .scope = .file };
+    const specialized = try s.siblingFactoryScope(bound.file, container, walk.factory(bound.file), bound.decl, &walk.reached) orelse return bound;
+    const source = specialized.factory_file.?;
+    const factory = specialized.factory.?;
+    const decl = try factoryMemberDecl(file, source, factory, name);
+    return .{ .file = source, .decl = decl, .index = null, .owner = factory.owner, .factory = factory };
 }
 
 pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Program.Record, operand: Inst.Ref) !Inst.Ref {
@@ -59677,21 +59685,19 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     try reached.appendSlice(s.arena, probe.items);
     try p.checkDecl(decl);
     const args = try PointerLayout.mixedArguments(s, source, container, decl.src_node, call, wrapper, null, outer, reached);
-    if (try callee.returnedStruct(target.index, args)) |factory| {
-        const scope = try s.factoryAliasScope(target.file, factory);
-        return scope;
-    }
-    // The wrapper supplies fixed arguments, but the returned struct owns the method.
-    if (args.len == 1) if (PointerLayout.tailCall(callee, info) catch null) |inner| {
-        _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
-        const file, const factory = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
-        const scope = try s.factoryAliasScope(file, factory);
-        return scope;
+    const factory = try callee.returnedStruct(target.index, args) orelse evaluated: {
+        // The wrapper supplies fixed arguments, but the returned struct owns the method.
+        if (args.len == 1) if (PointerLayout.tailCall(callee, info) catch null) |inner| {
+            _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
+            const file, const forwarded = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
+            const scope = try s.factoryAliasScope(file, forwarded);
+            return scope;
+        };
+        // Evaluate guards before accepting the returned namespace.
+        const mark = s.values.items.len;
+        defer s.values.shrinkRetainingCapacity(mark);
+        break :evaluated try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
     };
-    // Evaluate guards before accepting the returned namespace.
-    const mark = s.values.items.len;
-    defer s.values.shrinkRetainingCapacity(mark);
-    const factory = try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
     // mixedArguments and freezeCaptures already own these in symbols. A
     // query clone would reject the captured types local to this snapshot.
     try checkFactoryArgs(factory.args);
