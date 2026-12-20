@@ -45945,7 +45945,12 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         };
         return s.memoryLoop(seq, .{ .fill = fill }, false);
     }
-    const src = try s.sequenceWithLength(bin.rhs, .{ .elem = elem, .passing = .slice }, 0, if (dest == .sequence) dest.sequence.len else null);
+    // The scalar copy loop loads one element at a time, even for an unaligned source.
+    const src = try s.sequenceWithLength(bin.rhs, .{
+        .elem = elem,
+        .passing = .slice,
+        .alignment = if (elem == .scalar) .@"1" else null,
+    }, 0, if (dest == .sequence) dest.sequence.len else null);
     // A cast's extent is a limit, not the count to transfer.
     const seq = if (dest == .slice_ptr) blk: {
         const ptr = dest.slice_ptr;

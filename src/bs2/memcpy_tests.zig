@@ -7,6 +7,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory slice parameters preserve alignment and const through a copy" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn F(comptime T: type) type {
+        \\    return struct {
+        \\        fn copy(dst: []T, src: []align(
+    ;
+    const body =
+        \\T) void { @memcpy(dst, src); }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var dst: [2]u32 = undefined;
+        \\    const src: [2]
+    ;
+    const end = " align(1) = .{ 3, 42 }; F(u32).copy(&dst, &src); return dst[1]; }";
+    try tests.checkSource(&s, head ++ "1) const " ++ body ++ "u32" ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "1) const " ++ body ++ "i32" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "1) " ++ body ++ "u32" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "4) const " ++ body ++ "u32" ++ end, "start"));
+}
+
 test "copy and overlapping move preserve enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();

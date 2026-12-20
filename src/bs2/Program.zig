@@ -6492,6 +6492,7 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
         };
         if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) continue;
         if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .error_union_type) continue;
+        if (ptr.child == i.toRef() and ptr.size == .slice and generic.captureSlot(p.zir, i) != null) continue;
         if (ptr.child != i.toRef() or (p.tag(i) != .optional_type and !names.isThis(&p.zir, ptr.child) and p.tag(i) != .decl_val)) return error.UnsupportedSignature;
     }
     return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
@@ -10483,7 +10484,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             sig.alignments[index] = aligned.alignment;
             passing = aligned.ty.passing();
             ref = aligned.ty.child;
-            if (aligned.ty.size != .one) _ = try aligned.ty.resolve(try intType(ref), aligned.alignment);
+            if (context) |c| if (aligned.ty.size == .slice and !aligned.ty.allow_zero) {
+                if (ref.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+                    nested = try Factory.capturedElement(try c.factory.capture(p, slot));
+                };
+            };
+            if (aligned.ty.size != .one and nested == null) _ = try aligned.ty.resolve(try intType(ref), aligned.alignment);
             if (try pointer.decode(&p.zir, ref)) |inner| {
                 if (passing != .read_only) return error.UnsupportedSignature;
                 nested = try Element.sliceType(inner);
