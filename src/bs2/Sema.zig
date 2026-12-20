@@ -2664,6 +2664,7 @@ enum_factories: std.AutoHashMapUnmanaged(struct { *const Files.File, usize, *con
 factory_enums: std.StringHashMapUnmanaged(*const Enum) = .empty,
 field_types: std.StringHashMapUnmanaged(Program.TypeValue) = .empty,
 vector_projections: std.AutoHashMapUnmanaged(VectorProjection, Number) = .empty,
+enum_offsets: std.AutoHashMapUnmanaged(EnumOffset.Key, EnumOffset) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 anonymous_blocks: std.StringHashMapUnmanaged(Comptime.Aggregate),
 comptime_argument: bool,
@@ -39940,7 +39941,8 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
         const cond = try p.conditional(block);
         if (cond.condition.toIndex()) |check| if (p.tag(check) == .is_non_null and s.armOperand(try p.result(cond.no)) == .undef) {
             if (s.locals.get(p.data(check).un_node.operand)) |value| {
-                const absent = value == .null_value or (value == .optional and s.knownInt(.typed(usize_type, value.optional.status orelse value.optional.ref)) == 1);
+                const absent = value == .null_value or (value == .optional and s.knownInt(.typed(usize_type, value.optional.status orelse value.optional.ref)) == 1) or
+                    (value == .optional_slice and s.knownInt(.typed(usize_type, value.optional_slice.present orelse value.optional_slice.ptr)) == 0);
                 if (absent) return s.poison(seq.ptr, try s.sequenceBytes(seq));
             }
         };
@@ -39963,6 +39965,14 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     }
     const fill = switch (seq.elem) {
         .scalar => |scalar| try s.scalarValue(scalar, operand, depth + 1),
+        .slice => |child| blk: {
+            if (child.optional) return error.UnsupportedBody;
+            const value = try s.sequenceAs(operand, child.sequenceType(), depth + 1);
+            if (try s.staticAddress(value.ptr) == null) return error.UnsupportedBody;
+            const ptr = try s.stackSpace(seq.elem.layout());
+            try s.writeSliceField(ptr, 0, value);
+            break :blk ptr;
+        },
         .wide_integer => |int| blk: {
             if (!int.ty.isWordPair()) return error.UnsupportedBody;
             const value = try s.wideValue(operand, depth + 1, int.ty);
@@ -46806,8 +46816,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
     var initialized = fields.len;
     for (record.fields, 0..) |field, index| {
         const reified_default = if (record.reified) |r| r.fields[index].default else null;
-        const record_default = if (record.reified) |r| r.fields[index].record_default else null;
-        if (field.default_body == null and reified_default == null and record_default == null) continue;
+        const bytes_default = if (record.reified) |r| r.fields[index].bytes_default else null;
+        if (field.default_body == null and reified_default == null and bytes_default == null) continue;
         const supplied = for (fields) |explicit| {
             if (std.mem.eql(u8, field.name, explicit.name)) break true;
         } else false;
@@ -46815,10 +46825,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         // of its defaults may overwrite the explicit parent value.
         if (parent_overridden and !supplied) initialized += 1;
         const overridden = parent_overridden or supplied;
-        if (record_default) |bytes| {
+        if (bytes_default) |bytes| {
             if (overridden) continue;
-            const src = try s.frozenArrayAddress(.{ .record = field.ty.record }, bytes);
-            try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), src, field.ty.record.layout.size);
+            if (field.ty == .slice) {
+                try s.writeSliceField(ptr, offset + field.offset, (try s.comptimeBytes(bytes)).sequence);
+            } else {
+                const src = try s.frozenArrayAddress(.{ .record = field.ty.record }, bytes);
+                try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), src, field.ty.record.layout.size);
+            }
             initialized += 1;
             continue;
         }
@@ -51612,7 +51626,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
     const ptr = try s.elementPtr(seq, at);
     if (s.evaluation.depth != 0 and input == .copy) {
         try s.comptimeMove(ptr, try s.elementPtr(input.copy, at), layout.size);
-    } else if (seq.elem == .slice) {
+    } else if (seq.elem == .slice and input == .copy) {
         try s.snapshotArray(ptr, try s.elementPtr(input.copy, at), .{ .integer = usize_type }, 2);
     } else if (seq.elem != .scalar) {
         const src = if (input == .fill) input.fill else try s.elementPtr(input.copy, at);
@@ -52765,6 +52779,12 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel:
         if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
     }
     const count = try Program.Array.storageCount(len, sentinel);
+    // Expanded calls share their caller's frame. The returned array remains
+    // local, including any descriptors borrowed from its arguments.
+    if (elem == .slice and dst == s.return_ptr and s.inline_parent != null) {
+        if (!src.elem.same(elem)) return error.TypeMismatch;
+        return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
+    }
     if (elem == .optional_record_address) {
         // Only a fresh literal or field snapshot still has its initial borrow facts.
         const i = operand.toIndex() orelse return error.UnsupportedBody;
@@ -71380,7 +71400,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return peer;
         };
-        const is_type = local == .factory or local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
+        const is_type = local == .factory or local == .function_type or local == .function_pointer_type or local == .type_value or local == .inline_array_type or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == singletons and nulls == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -79014,9 +79034,49 @@ fn vectorProjection(decl: Files.Decl, info: frontend.Zir.FnInfo) !?VectorProject
     return .{ .file = decl.file, .node = decl.decl.src_node, .vector = decl.instance[0].type_arg.vector };
 }
 
+// Borrowed enum methods cannot have a persistent symbol. Keep a checked
+// offset calculation only for this lowering and this factory's captures.
+const EnumOffset = struct {
+    const Key = struct { *const Files.File, Ast.Node.Index, [*]const Program.Argument, Int, Int };
+    base: u64,
+    op: ir.Op,
+    bits: u6,
+    width: ir.Width,
+    result: ir.Width,
+
+    fn identify(decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Program.Signature, named: *const NamedParams) ?Key {
+        const factory = (decl.enclosing orelse return null).factory orelse return null;
+        if (factory.args.len == 0 or sig.count != 1 or sig.passing[0] != .value or named.result != null or
+            sig.result != .scalar or sig.result.scalar != .integer or named.packed_result != null) return null;
+        const e = named.enums[0] orelse return null;
+        const p = &decl.file.program;
+        for (info.body) |i| switch (p.tag(i)) {
+            .dbg_stmt, .backing_int, .int, .sub, .int_cast, .as_node, .restore_err_ret_index_fn_entry, .ret_node => {},
+            .extended => if (p.data(i).extended.opcode != .closure_get) return null,
+            else => return null,
+        };
+        return .{ decl.file, decl.decl.src_node, factory.args.ptr, e.tag, sig.result.scalar.integer };
+    }
+
+    fn capture(values: []const ir.Value, first: usize, input: ir.Ref, output: ir.Ref) ?EnumOffset {
+        if (values.len != 3 or output != first + 2 or values[0].kind != .constant or values[1].kind != .binary or
+            values[2].kind != .widen or values[2].kind.widen != first + 1) return null;
+        const op = values[1].kind.binary;
+        if (op.lhs != input or op.rhs != first or op.overflow_site != 0 or values[0].width != values[1].width) return null;
+        return .{ .base = values[0].kind.constant, .op = op.op, .bits = op.bits, .width = values[1].width, .result = values[2].width };
+    }
+
+    fn emit(offset: EnumOffset, s: *Sema, input: ir.Ref) !ir.Ref {
+        const base = try s.add(.{ .width = offset.width, .kind = .{ .constant = offset.base } });
+        const difference = try s.add(.{ .width = offset.width, .kind = .{ .binary = .{ .op = offset.op, .bits = offset.bits, .lhs = input, .rhs = base } } });
+        return s.add(.{ .width = offset.result, .kind = .{ .widen = difference } });
+    }
+};
+
 // Only these operands and bindings survive argument lowering. Pop its large
 // Debug frame before expanding the body, without allocating per call.
 const PendingExpansion = struct {
+    enum_offset: ?EnumOffset.Key,
     field_type_key: ?[]const u8,
     vector_projection: ?VectorProjection,
     decl: Files.Decl,
@@ -79167,6 +79227,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             s.evaluation.budget.restore(before);
         }
     }
+    if (pending.enum_offset) |key| if (expanded == .emitted and s.blocks.items.len == block_start) {
+        if (EnumOffset.capture(s.values.items[body_start..], body_start, frame.inputs[0], expanded.emitted.value)) |offset|
+            try s.enum_offsets.put(s.arena, key, offset);
+    };
     if (pending.field_type_key) |key| if (expanded == .type_value and before.left == s.evaluation.budget.branches.left) {
         try s.field_types.put(s.arena, key, expanded.type_value);
     };
@@ -79686,7 +79750,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const field = if (obj == .reified_attrs) reifiedDefault(obj.reified_attrs) else obj.tuple_attrs;
                 if (!std.meta.eql(ty, field.ty)) return error.TypeMismatch;
                 if (ty == .array_pointer) return .{ .optional_literal_string = if (field.fixed) |v| v.bytes else null };
-                if (ty == .pointer and ty.pointer.size == .slice and field.fixed == null) {
+                if (ty == .pointer and ty.pointer.size == .slice) {
+                    if (field.fixed) |v| {
+                        if (obj != .reified_attrs or v != .bytes) return error.UnsupportedSignature;
+                        return .{ .inline_optional = .{ .optional_slice = (try s.comptimeBytes(v.bytes)).sequence } };
+                    }
                     const slice = Program.Result.fromSlice(ty.pointer).slice;
                     return .{ .inline_optional = .{ .optional_slice = try s.optionalSliceValue(slice, .null_value, depth) } };
                 }
@@ -80771,6 +80839,7 @@ const ArgumentBinding = struct {
         if (value == .null_value) return .{ .singleton = .null };
         if (value == .undefined_value) return .{ .singleton = .undefined };
         if (value == .type_value) return .{ .type_arg = value.type_value };
+        if (value == .inline_array_type) return named.inlineLocal(index, value);
         if (value == .struct_type and value.struct_type == .declared and value.struct_type.declared.schema().layout == .@"packed")
             return .{ .inline_struct = value.struct_type };
         if (value == .record_type) return .{ .record_type = value.record_type };
@@ -82964,7 +83033,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             s.next_order = order;
             return .{ .literal = n };
         };
-        try s.recordExpansion(order, reached.items);
+        const offset_key = if (ordinary and runtime_result and spec == null and slots == 1 and s.query_depth == 0 and !guarded)
+            EnumOffset.identify(decl, expansion.?, &sig, &named)
+        else
+            null;
+        const cached_offset = if (offset_key) |key| s.enum_offsets.get(key) else null;
+        if (cached_offset != null)
+            try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items })
+        else
+            try s.recordExpansion(order, reached.items);
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
             if (instance.len != 0) {
@@ -83029,12 +83106,18 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
         if (forward_error) sig.result = .bare_status;
         const saved = if (runtime_result) try s.callTrace(i, args, sig.result) else null;
+        if (cached_offset) |offset| {
+            const value = try offset.emit(s, frame.inputs[0]);
+            if (saved) |trace| try trace.finish(s, value);
+            return .{ .emitted = .{ .ty = sig.result, .value = value } };
+        }
         named.call = null;
         // A layout-only tail call can keep borrowing its file's enum types
         // instead of freezing them into a persistent method namespace.
         const layout_only = call_context.layout_factory and kind == .type_value and decl.file == s.file and
             decl.enclosing == null and slots == 0 and borrowsEnum(instance);
         storage.pending = .{
+            .enum_offset = offset_key,
             .field_type_key = field_type_key,
             .vector_projection = projection,
             .decl = decl,
@@ -83383,6 +83466,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.factory_enums = from.factory_enums;
     s.field_types = from.field_types;
     s.vector_projections = from.vector_projections;
+    s.enum_offsets = from.enum_offsets;
     s.values = from.values;
     s.arguments = from.arguments;
     s.blocks = from.blocks;
@@ -86490,6 +86574,7 @@ fn reifiedSplat(s: *Sema, i: Inst.Index, count: usize) ![]const Inst.Ref {
 }
 
 fn reifiedDefault(field: *const Reified.Field) TupleField {
+    if (field.bytes_default) |bytes| return .{ .ty = field.ty.scalar, .fixed = .{ .bytes = bytes } };
     return .{ .ty = field.ty.scalar, .fixed = if (field.default) |n| .{ .bits = n } else null };
 }
 
@@ -86551,7 +86636,12 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             else => return error.UnsupportedSignature,
         } };
         const runtime: Program.Record.FieldType = switch (field.ty) {
-            .scalar => |t| if (t == .optional and layout == .auto) .{ .optional = t.optional } else .{ .scalar = try t.scalar() },
+            .scalar => |t| if (t == .optional and layout == .auto)
+                .{ .optional = t.optional }
+            else if (layout == .auto and t == .pointer and std.meta.eql(t.pointer, try pointer.Info.fromPassing(byte, .slice, null)))
+                .{ .slice = .{ .elem = .byte, .writable = false } }
+            else
+                .{ .scalar = try t.scalar() },
             .record => |r| .{ .record = r },
             .type_fields => |a| .{ .type_fields = a },
         };
@@ -86571,8 +86661,10 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                     continue;
                 } else if (ptr == .default_ptr) {
                     const data = ptr.default_ptr.fixed orelse return error.UnsupportedExpression;
-                    if (runtime == .record and data == .bytes and std.meta.eql(ptr.default_ptr.ty, Program.TypeValue.tupleRecord(runtime.record))) {
-                        field.record_default = data.bytes;
+                    if (data == .bytes and ((runtime == .record and std.meta.eql(ptr.default_ptr.ty, Program.TypeValue.tupleRecord(runtime.record))) or
+                        (runtime == .slice and std.meta.eql(ptr.default_ptr.ty, field.ty.scalar))))
+                    {
+                        field.bytes_default = data.bytes;
                     } else if ((runtime == .scalar or runtime == .optional) and data == .bits and std.meta.eql(ptr.default_ptr.ty, field.ty.scalar)) {
                         field.default = data.bits;
                     } else return error.TypeMismatch;
@@ -86620,6 +86712,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         }
         slot.* = switch (runtime) {
             .type_fields => .{ .size = 0, .alignment = 1 },
+            .slice => .{ .size = 16, .alignment = 8 },
             .record => |r| r.layout,
             .optional => |payload| try payload.optionalLayout(),
             .scalar => |scalar| scalar.layout(),
@@ -87421,6 +87514,14 @@ fn constantOptionalAddress(s: *Sema, ref: Inst.Ref) !?Local {
     const base = referenceBase(p, cast.source).toIndex() orelse return null;
     if (p.tag(base) != .optional_payload_unsafe) return null;
     const outer = s.locals.get(p.data(base).un_node.operand) orelse return null;
+    if (outer == .optional_slice) {
+        const seq = outer.optional_slice;
+        if (seq.present != null or s.knownInt(.typed(usize_type, seq.ptr)) == 0) return null;
+        const ty = try seq.sliceInfo(s);
+        if (!std.meta.eql(ty, try pointer.Info.fromPassing(byte, .slice, null))) return null;
+        const bytes = try s.symbols.dupe(u8, try s.knownBytes(seq));
+        return .{ .default_ptr = .{ .ty = .{ .pointer = ty }, .fixed = .{ .bytes = bytes } } };
+    }
     if (outer == .optional) {
         const bits = try s.optionalBits(outer.optional) orelse return null;
         const scalar = outer.optional.ty.scalar();
@@ -88555,7 +88656,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             const bits = try obj.record_attrs.defaultBits(s, scalar, body);
             return .{ .default_ptr = .{ .ty = ty.type_value, .fixed = .{ .bits = bits } } };
         };
-        if (obj == .reified_attrs and obj.reified_attrs.default != null) return .{ .default_ptr = reifiedDefault(obj.reified_attrs) };
+        if (obj == .reified_attrs and obj.reified_attrs.ty == .scalar and (obj.reified_attrs.default != null or obj.reified_attrs.bytes_default != null)) return .{ .default_ptr = reifiedDefault(obj.reified_attrs) };
         if (obj == .tuple_attrs and obj.tuple_attrs.fixed != null) return .{ .default_ptr = obj.tuple_attrs };
         return .{ .optional_single = try s.nullSingle(.{ .child = .{ .incomplete = null }, .passing = .read_only, .nested = false }) };
     }

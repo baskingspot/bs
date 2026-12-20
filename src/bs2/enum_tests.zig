@@ -33,6 +33,33 @@ test "nested enum method returns a cousin enum" {
     , "start", 42);
 }
 
+test "repeated enum projections reuse the body within one factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Index(comptime E: type) type {
+        \\    const base = @backingInt(E.x);
+        \\    return struct {
+        \\        pub fn offset(e: E) usize { return @as(usize, @intCast(@backingInt(e) - base)); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = enum(u8) { x = 3, y = 8 };
+        \\    const B = enum(u8) { x = 6, y = 8 };
+        \\    const I = Index(A);
+        \\    const J = Index(B);
+        \\    var n: usize = 0;
+        \\
+    ;
+    const step = "n += I.offset(.y) + I.offset(.x);\n";
+    const end =
+        \\    return @intCast(n + J.offset(.y));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ tests.repeat(step, 8) ++ end, "start", 42);
+    s.gpa.free(try s.compile(source ++ tests.repeat(step, 513) ++ "n -= 2525;\n" ++ end, "start"));
+}
+
 test "factory aliases preserve the enum in a slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -556,6 +583,23 @@ const builder =
     \\}
     \\
 ;
+
+test "direct enum array keeps slice defaults distinct from explicit runtime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, builder ++
+        \\fn same(a: anytype, b: anytype) bool { return @TypeOf(a, b) == type and a == b; }
+        \\export fn start() u8 {
+        \\    const Key = enum(i4) { a = 4, b = 6, c = 2 };
+        \\    var b = "xy";
+        \\    _ = &b;
+        \\    const items = build(Key, []const u8, "*abc", 4, .{ .a = "a", .b = b });
+        \\    if (!same([7][]const u8, @TypeOf(items)) or same([6][]const u8, @TypeOf(items))) return 2;
+        \\    if (items[4].len != 1 or items[6][1] != 'y' or items[0].len != 4) return 1;
+        \\    return items[2][0];
+        \\}
+    , "start", 42);
+}
 
 test "direct enum array uses tag values, fills gaps and checks its extent" {
     var s = Session.init(gpa);

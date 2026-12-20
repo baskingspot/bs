@@ -5202,7 +5202,7 @@ pub const StructFields = union(enum) {
             ty: union(enum) { scalar: TypeValue, record: *const Record, type_fields: *const Anonymous },
             alignment: ?std.mem.Alignment = null,
             default: ?Int.Literal = null,
-            record_default: ?[]const u8 = null,
+            bytes_default: ?[]const u8 = null,
         };
 
         pub fn sameType(a: *const Reified, b: *const Reified) bool {
@@ -5210,9 +5210,9 @@ pub const StructFields = union(enum) {
             if (!std.meta.eql(a.site, b.site) or a.fields.len != b.fields.len) return false;
             for (a.fields, b.fields) |x, y| {
                 if (!std.mem.eql(u8, x.name, y.name) or x.alignment != y.alignment or x.default != y.default) return false;
-                if (x.record_default) |bytes| {
-                    if (!std.mem.eql(u8, bytes, y.record_default orelse return false)) return false;
-                } else if (y.record_default != null) return false;
+                if (x.bytes_default) |bytes| {
+                    if (!std.mem.eql(u8, bytes, y.bytes_default orelse return false)) return false;
+                } else if (y.bytes_default != null) return false;
                 if (x.ty == .type_fields) {
                     if (y.ty != .type_fields or !(x.ty.type_fields.sameType(y.ty.type_fields.*) catch false)) return false;
                 } else if (!std.meta.eql(x.ty, y.ty)) return false;
@@ -7821,6 +7821,8 @@ pub const Signature = struct {
             if (instance[index] == .record_type) return .{ .record = instance[index].record_type.record };
         };
         const elem = try arrayTypeValue(instance, p, params, child);
+        if (elem == .pointer and elem.pointer.size == .slice and !elem.pointer.attrs.is_volatile)
+            return .{ .slice = try .fromInfo(elem.pointer) };
         if (elem == .vector) return .{ .vector = elem.vector };
         if (elem == .ref) if (elem.ref.toIndex()) |i| {
             if (p.tag(i) == .vector_type) {
