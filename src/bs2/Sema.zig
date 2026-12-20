@@ -45638,14 +45638,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (p.tag(i) == .field_ptr_named_load) if (s.nominalIdentity(obj)) |ty| {
         const zir = &ty.file.program.zir;
         if (ty.pointer_mutable == null) if (try names.findMember(zir, .file, zir.typeDecls(ty.index), name)) |member| {
-            if (namespace.method(zir, member) != null) {
-                var reached: std.ArrayList(Files.Namespace) = .empty;
-                var origin: Files.Origin = .empty;
-                const scope = try s.containerMethodScope(ty.file.path, ty.index);
-                const method = try s.resolve(.decl(name), scope, &reached, &origin, null);
-                try s.visit(reached.items);
-                return .{ .function = .{ .returned = try s.fileCallback(method) } };
-            }
+            if (namespace.method(zir, member) != null) return s.nominalMethod(ty, name);
             const decl = zir.getDeclaration(member);
             if (decl.kind == .@"const" and decl.linkage == .normal and decl.type_body != null) {
                 if (ty.file != s.file and !decl.is_pub) return error.PrivateFunction;
@@ -82648,11 +82641,21 @@ fn sourceField(s: *Sema, loc: *const Program.SourceLocation, name: []const u8) !
     return value;
 }
 
+fn nominalMethod(s: *Sema, ty: NominalType, name: []const u8) !Local {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const scope = try s.containerMethodScope(ty.file.path, ty.index);
+    const method = try s.resolve(.decl(name), scope, &reached, &origin, null);
+    try s.visit(reached.items);
+    return .{ .function = .{ .returned = try s.fileCallback(method) } };
+}
+
 fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     const p = &t.file.program;
     const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(t.index), name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
     if (t.file != s.file and !decl.is_pub) return error.PrivateFunction;
+    if (namespace.method(&p.zir, index) != null) return s.nominalMethod(t, name);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
     if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return error.TypeMismatch;

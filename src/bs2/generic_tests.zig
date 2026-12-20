@@ -14274,6 +14274,33 @@ test "always_inline through a container alias evaluates arguments once in order 
     });
 }
 
+test "always_inline resolves a method on the reflected child of an imported pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Sink = @import("sink.zig").Sink;
+        \\fn feed(sink: anytype, bytes: anytype) void {
+        \\    const Owner = @typeInfo(@TypeOf(sink)).pointer.child;
+        \\    @call(.always_inline, Owner.update, .{ sink, &bytes });
+        \\}
+        \\export fn start() usize {
+        \\    var sink = Sink{ .n = 7 };
+        \\    feed(&sink, [_]u8{ 32, 4, 2 });
+        \\    return sink.n;
+        \\}
+        },
+        .{ .path = "sink.zig", .bytes =
+        \\pub const Sink = struct {
+        \\    n: usize,
+        \\    pub fn update(self: *Sink, bytes: []const u8) void {
+        \\        self.n += bytes.len + bytes[0];
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "always_inline binds generic pointers and callbacks across method edits" {
     const prefix =
         \\fn double(x: u8) u8 { return x * 2; }
