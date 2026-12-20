@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a dependent return type follows a field type parameter across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Wire = struct {
+        \\    const Header = @import("data.zig").Header;
+        \\    fn next(n: @FieldType(Header, "len")) @TypeOf(n) { return n +% 1; }
+        \\};
+        \\export fn start() u32 { return Wire.next(255); }
+    };
+    var data: Session.Source = .{ .path = "data.zig", .bytes = "pub const Header = extern struct { len: u8 };" };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 0);
+    data.bytes = "pub const Header = extern struct { len: u16 };";
+    try tests.checkFiles(&s, &.{ root, data }, "start", 256);
+}
+
 test "a factory constant follows edits through a qualified type alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

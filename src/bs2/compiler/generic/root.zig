@@ -1010,6 +1010,13 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     }
     if (result != last.toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(last));
+    if (inst.tag == .field_type_ref) {
+        for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+            .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .str => {},
+            else => return error.UnsupportedSignature,
+        };
+        return .{ .ref = result };
+    }
     if (body.len == 2 and inst.tag == .block) return addressChoice(zir, body[0], last, params);
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
     if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_sentinel and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {

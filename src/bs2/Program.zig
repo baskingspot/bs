@@ -9287,7 +9287,7 @@ pub const Signature = struct {
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (!param.optional) if (try p.tupleParameter(param.ty.ref, resolver)) |tuple|
                     return sig.setElement(index, .{ .record = tuple });
-                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
+                if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or p.tag(i) == .field_type_ref or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
                     if (!param.optional and try sig.siblingArrayParameter(index, p, param.ty.ref, .value, resolver)) return;
                     if (!param.optional) if (try resolver.selfType(param.ty.ref, index == 0)) |record|
                         return sig.setElement(index, .{ .record = record });
