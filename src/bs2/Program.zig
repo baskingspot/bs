@@ -8182,6 +8182,10 @@ pub const Signature = struct {
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional and arg_type.type_arg.array.sentinel == null)
                     return sig.setElement(index, arg_type.type_arg.array.asRow());
+                if (!ptr.many and !param.optional and arg_type.type_arg.extendedFloat()) {
+                    sig.extended[index] = arg_type.type_arg.ref;
+                    return;
+                }
                 if (!ptr.many and !param.optional) if (arg_type.type_arg.wordPair()) |int| {
                     sig.scalars[index] = .{ .integer = int };
                     return;
@@ -8991,7 +8995,7 @@ pub const Signature = struct {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         assert(!sig.callbacks.isSet(index));
         assert(!sig.named_params.isSet(index));
-        if (sig.passing[index].isSlice() and sig.extended[index] != .none) return .{ .elem = .{ .extended = sig.extended[index] }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
+        if (sig.extended[index] != .none and (sig.passing[index].isSlice() or sig.passing[index].isSingle())) return .{ .elem = .{ .extended = sig.extended[index] }, .passing = sig.passing[index], .alignment = sig.alignments[index], .array_len = 0, .tagged_optional = false };
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.enum_slices.isSet(index)) return .{ .elem = .{ .enumeration = sig.aggregate_info[index].enumeration }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };

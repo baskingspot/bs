@@ -1978,6 +1978,7 @@ const Local = union(enum) {
         } };
         if (ty.elem == .slice) return .{ .descriptor = .{ .ptr = ptr, .child = ty.elem.slice, .alignment = ty.alignment, .writable = ty.passing == .writable, .table = .parameters } };
         if (ty.elem == .type_value) return .{ .type_slot = ptr };
+        if (ty.elem == .extended) return .{ .extended_slot = .{ .ptr = ptr, .ty = ty.elem.extended, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         if (ty.elem.scalar == .optional) return .{ .optional_slot = .{ .ptr = ptr, .ty = ty.elem.scalar.optional, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         if (ty.elem.scalar != .integer) return .{ .scalar_ptr = .{ .ptr = ptr, .ty = ty.elem.scalar, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing.writableSingle(), .is_volatile = ty.passing.isVolatile(), .allow_zero = ty.passing.allowZero(), .field_alignment = ty.alignment, .local_storage = true } };
@@ -74470,6 +74471,15 @@ const CallArguments = struct {
                     if (writable) a.local.writable_table = true;
                     a.local.data = a.local.data or desc.local_storage;
                     a.inputs[slot] = desc.ptr;
+                },
+                .extended => |child| {
+                    const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
+                    if (obj != .extended_slot) return error.TypeMismatch;
+                    const src = obj.extended_slot;
+                    if (src.ty != child or (writable and !src.writable)) return error.TypeMismatch;
+                    try checkAlignment(ty.elem, src.alignment, ty.alignment);
+                    a.local_scalar = true;
+                    a.inputs[slot] = src.ptr;
                 },
                 .scalar => |child| {
                     if (child == .optional) {

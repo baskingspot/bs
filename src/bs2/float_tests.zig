@@ -133,6 +133,29 @@ test "optional extended float results forward presence independently of both wor
     , "run", 42);
 }
 
+test "generic extended float output pointers preserve both words and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const set = "fn set(T: type, dst: *T, x: T) error{Bad}!void { dst.* = x; }";
+    try tests.checkSource(&s, set ++
+        \\fn get(T: type, src: *const T) T { return src.*; }
+        \\fn parse(T: type, x: T) error{Bad}!T {
+        \\    var v: T = undefined;
+        \\    try set(T, &v, x);
+        \\    return get(T, &v);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = parse(f80, 1.25) catch return 1;
+        \\    const b = parse(f128, 0x1.0000000000000000000000000001p0) catch return 2;
+        \\    if (a != 1.25 or b != 0x1.0000000000000000000000000001p0) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    const tail = " = 1.5; set(f128, &v, 2.5) catch return 1; return 0; }";
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn start() u8 { const v: f128" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn start() u8 { var v: f80" ++ tail, "start"));
+}
+
 test "generic pointer argument reads the address of an extended float parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
