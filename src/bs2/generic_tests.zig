@@ -5648,10 +5648,13 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\            key: Bits, used: u1 = 0,
         \\            const slot_free: u8 = @bitCast(Entry{ .key = free });
         \\            pub fn isFree(self: Entry) bool { return @as(u8, @bitCast(self)) == slot_free; }
-        \\            fn clear(self: *Entry) void { self.used = 0; }
+        \\            fn clear(self: *Entry) void { self.used = 0; self.key = free; }
         \\        };
         \\        items: ?[*]Entry = null,
         \\        size: T = 42,
+        \\        fn init(self: *@This(), memory: []u8) void {
+        \\            self.items = @ptrCast(@alignCast(memory.ptr));
+        \\        }
         \\        fn read(self: @This()) T {
         \\            if (self.items == null) return self.size;
         \\            var it = self.items.? + 2;
@@ -5662,8 +5665,15 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\        }
         \\    };
         \\}
-        \\export fn start() u8 { const t: Table(u8) = .{}; return t.read(); }
-    , "start", 42);
+        \\export fn start() u8 {
+        \\    var t: Table(u8) = .{};
+        \\    if (t.read() != 42) return 1;
+        \\    var bytes = [4]u8{ 1, 2, 3, 170 };
+        \\    t.init(&bytes);
+        \\    if (t.read() != 3) return 2;
+        \\    return bytes[3];
+        \\}
+    , "start", 5);
 }
 
 test "a factory casts bytes to its sibling record with alignment and const checks" {
@@ -5672,18 +5682,19 @@ test "a factory casts bytes to its sibling record with alignment and const check
     const head =
         \\fn Box(comptime T: type) type {
         \\    return struct {
-        \\        const Header = struct { count: T };
+        \\        const Header = struct { counts: [*]T };
         \\        fn put(memory:
     ;
     const tail =
-        \\            p.count = 0x2a01;
+        \\            p.counts = @ptrCast(@alignCast(memory.ptr + 8));
+        \\            p.counts[0] = 0x2a01;
         \\        }
         \\    };
         \\}
         \\export fn start() u8 {
-        \\    var bytes: [2]u8 align(2) = @splat(0);
+        \\    var bytes: [16]u8 align(8) = @splat(0);
         \\    Box(u16).put(&bytes);
-        \\    return bytes[1];
+        \\    return bytes[9];
         \\}
     ;
     const cast = ") void { const p = @as(*Header, @ptrCast(";
@@ -6665,6 +6676,21 @@ test "a factory pointer field preserves a captured array's length and access" {
     try tests.checkSource(&s, source ++ "var a = [3]u8{ 1, 2, 3 };" ++ use, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "const a = [3]u8{ 1, 2, 3 };" ++ use, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "var a = [2]u8{ 1, 2 };" ++ use, "start"));
+}
+
+test "a factory many-pointer layout uses one word even for a zero-bit child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        fn measure() u8 { return @sizeOf([*]T); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return View(u32).measure() + View([2]u32).measure() + View(void).measure();
+        \\}
+    , "start", 24);
 }
 
 test "a factory many-pointer result indexes captured rows by their stride" {

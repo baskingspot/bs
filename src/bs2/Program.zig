@@ -2654,7 +2654,7 @@ pub const Element = union(enum) {
     }
 };
 
-fn comptimeBody(p: *const Program, ref: Inst.Ref) ?[]const Inst.Index {
+pub fn comptimeBody(p: *const Program, ref: Inst.Ref) ?[]const Inst.Index {
     if (ref.toIndex()) |i| if (p.tag(i) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
         return p.zir.bodySlice(block.end, block.data.body_len);

@@ -11255,7 +11255,15 @@ const LayoutQuery = struct {
             }
         };
         if (ref.toIndex()) |i| switch (p.tag(i)) {
-            .ptr_type => if (try q.singlePointer(ref, depth) != null) return pointerShape(false, false),
+            .ptr_type => {
+                if (try q.singlePointer(ref, depth) != null) return pointerShape(false, false);
+                if (q.scalar == null and q.file == q.sema.file and p.data(i).ptr_type.size == .many) {
+                    if (q.sema.caller.context(q.sema.symbols)) |c| if (try pointer.decode(&p.zir, ref)) |ptr| {
+                        if (p.comptimeBody(ptr.elem)) |body| if (try c.factory.capturedParameter(p, body) != null)
+                            return pointerShape(false, ptr.passing.acceptsZero());
+                    };
+                }
+            },
             .error_union_type => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
                 if (!try q.isErrorSet(bin.lhs) or try q.isErrorSet(bin.rhs)) return error.TypeMismatch;
@@ -14272,6 +14280,15 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
     };
     const ty = type_ref.toIndex() orelse return null;
     if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
+    // A packed sibling's integer alias belongs to unprojectedScalar, even
+    // when the file also declares a record with that name.
+    if (bound.owner) |container| if (isPacked(p, container.toRef()) and p.tag(ty) == .decl_val) {
+        const decls = p.zir.typeDecls(container);
+        if (try names.findMember(&p.zir, .checked, decls, try p.declName(type_ref))) |member| {
+            const alias = try p.nestedAlias(.checked, decls, p.zir.getDeclaration(member), s.files.platform());
+            if (try NamedParams.integerAlias(p, alias) != null) return null;
+        }
+    };
     // Scalar fields need no layout. A referenced literal needs its field's
     // expected type and stable storage, just as when copying the whole record.
     var depth: u32 = 0;
@@ -33895,7 +33912,11 @@ const PointerCast = struct {
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
-            .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC()) return error.UnsupportedExpression,
+            .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC()) {
+                if (!target.passing.isMany()) return error.UnsupportedExpression;
+                const dest = try s.resultLocationPtr(cast.dest.toIndex().?);
+                if (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression) != .field_ptr) return error.UnsupportedExpression;
+            },
             else => return error.UnsupportedExpression,
         }
         return s.pointerCast(arg, target, try cast.operand(s, depth), cast.flags);
@@ -51049,6 +51070,16 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const owner = field.record orelse return error.UnsupportedBody;
             const dest = s.locals.get(field.base) orelse return error.UnsupportedBody;
             if (dest != .record or dest.record.ptr != field.ptr) return error.UnsupportedBody;
+            if (field.ty == .optional_single and PointerCast.read(p, store.rhs) != null) {
+                const ty = field.ty.optional_single;
+                // A non-null many pointer is already the complete optional payload.
+                if (ty.passing.isMany() and !ty.tagged() and !ty.passing.terminated()) {
+                    const many: Program.Result.Slice = .{ .elem = ty.child, .passing = ty.passing, .alignment = ty.alignment };
+                    if (try s.storeManyField(field.ptr, field.offset, many, store.rhs, 0)) return error.UnsupportedBody;
+                    if (dest.record.borrow != .none) s.retention.stores_descriptor = true;
+                    return;
+                }
+            }
             if (field.ty != .record_pointer and dest.record.borrow != .none) return error.UnsupportedBody;
             if (field.ty == .record_pointer) if (try s.recordLink(dest, field.ty.record_pointer, store.rhs)) |value| {
                 if (value.local_storage) try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
