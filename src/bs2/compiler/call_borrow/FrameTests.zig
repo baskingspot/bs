@@ -157,6 +157,30 @@ test "masking then widening copies the contents, not the address of the vector" 
     }
 }
 
+test "a data address is independent of a published local but its contents may alias it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1, 3 }) |source| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            slot,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            slot,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = source } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 7);
+        var node: Frame.Node = .init(body, &.{});
+        node.loan_roots = &.{.{ .storage = 6 }};
+        const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
+        try testing.expect(!summary.unknown and !summary.closed());
+        try testing.expectEqual(source != 0, summary.loan_escapes);
+    }
+}
+
 test "a published container reaches a loan through a later store only when the pointees alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

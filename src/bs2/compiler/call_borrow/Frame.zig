@@ -36,7 +36,7 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data } = .none,
     variant: ?u8 = null,
     dst: Ref,
     src: Ref,
@@ -164,7 +164,8 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         const next: Step = switch (v.kind) {
             .parameter => |slot| .{ .op = .argument, .dst = i, .src = slot },
             .alloc => .{ .op = .stack, .dst = i, .src = i },
-            .data, .tls_address, .return_address, .thread_pointer, .error_trace, .syscall => .{ .op = .external, .dst = i, .src = 0 },
+            .data => .{ .op = .external, .dst = i, .src = 0, .refinement = .data },
+            .tls_address, .return_address, .thread_pointer, .error_trace, .syscall => .{ .op = .external, .dst = i, .src = 0 },
             .register_stores => |r| .{ .op = .move, .dst = i, .src = r.ptr },
             .constant, .loop_param, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
             .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
@@ -360,6 +361,7 @@ const Address = struct {
     first: Offset = .direct,
     prefix: u16 = 0,
     child_prefix: u16 = 0,
+    data: bool = false,
     numeric_field: bool = false,
     fragment_only: bool = false,
 
@@ -371,7 +373,11 @@ const Address = struct {
     }
 
     inline fn eql(p: Address, q: Address) bool {
-        return p.base == q.base and p.via == q.via and p.offset == q.offset and p.first == q.first and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+        return p.sameSource(q) and p.via == q.via and p.offset == q.offset and p.first == q.first;
+    }
+
+    inline fn sameSource(p: Address, q: Address) bool {
+        return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.data == q.data and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -477,7 +483,7 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
     var siblings: usize = 0;
     for (list.items) |*old| {
         if (old.variant != variant) continue;
-        if (old.from.base != from.base or old.from.prefix != from.prefix or old.from.child_prefix != from.child_prefix or old.from.numeric_field != from.numeric_field or old.from.fragment_only != from.fragment_only) continue;
+        if (!old.from.sameSource(from)) continue;
         // Every load sees a write at an unknown destination. Bound the
         // resulting cross product as in insert, retaining four fields
         // before reading any field at the same depth of the same input.
@@ -508,7 +514,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var item = value;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.base != item.base or old.via != item.via or old.first != item.first or old.prefix != item.prefix or old.child_prefix != item.child_prefix or old.numeric_field != item.numeric_field or old.fragment_only != item.fragment_only) continue;
+        if (!old.sameSource(item) or old.via != item.via or old.first != item.first) continue;
         if (old.offset == .any or old.offset == item.offset) return false;
         siblings += 1;
         if (siblings >= 4) item.offset = .any;
@@ -628,6 +634,9 @@ const Scan = struct {
             };
             if (root >= s.values.len or s.values[root].items.len == 0) return true;
             for (s.values[root].items) |p| {
+                // A data symbol cannot name this frame. Loading through it
+                // still produces an unknown external value, not a symbol.
+                if (entry_point == .storage and p.data) continue;
                 if (p.base < local) return true;
                 const i = p.allocation();
                 if (s.allocations[i].reach == .escaped) return true;
@@ -807,6 +816,10 @@ const Scan = struct {
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.from.data and !from.data) {
+                old.from.data = false;
+                s.changed = true;
+            }
             if (old.from.child_prefix > from.child_prefix or old.to.child_prefix > to.child_prefix) {
                 old.from.child_prefix = @min(old.from.child_prefix, from.child_prefix);
                 old.to.child_prefix = @min(old.to.child_prefix, to.child_prefix);
@@ -928,7 +941,7 @@ const Scan = struct {
                 s.current = step;
                 switch (step.op) {
                     .stack => try s.add(step.dst, .{ .base = local + step.src }),
-                    .external => try s.add(step.dst, .{ .base = outside }),
+                    .external => try s.add(step.dst, .{ .base = outside, .data = step.refinement == .data }),
                     .argument => try s.add(step.dst, .{ .base = step.src }),
                     .move => for (0..s.values[step.src].items.len) |idx| {
                         var p = s.values[step.src].items[idx];
