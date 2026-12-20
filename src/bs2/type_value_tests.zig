@@ -9395,6 +9395,52 @@ test "undefined qualified tagged union local receives a payload through its addr
     , "start", 42);
 }
 
+test "imported fallible result uses a sibling enum in a tagged payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("api.zig").Table;
+        \\export fn start() u32 {
+        \\    var diag: Table.Diagnostic = undefined;
+        \\    const result = Table.read(&diag, 40) catch return 0;
+        \\    return @backingInt(result.found) + diag.extra;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Table = struct {
+        \\    const Entry = struct { pub const Offset = enum(u32) { _ }; };
+        \\    pub const Result = union(enum) { empty, found: Entry.Offset };
+        \\    pub const Diagnostic = union(enum) { empty, extra: u32 };
+        \\    pub fn read(diag: *Diagnostic, n: u32) error{Bad}!Result {
+        \\        diag.* = .{ .extra = 2 };
+        \\        return .{ .found = @fromBackingInt(n) };
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "imported fallible result uses a sibling enum directly" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("api.zig").Table;
+        \\export fn start() u32 {
+        \\    const index = Table.read(42) catch return 0;
+        \\    return @backingInt(index);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Table = struct {
+        \\    const Entry = struct { pub const Index = enum(u32) { _ }; };
+        \\    pub fn read(n: u32) error{Bad}!Entry.Index { return @fromBackingInt(n); }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "qualified union annotations check the producer's declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

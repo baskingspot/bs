@@ -11280,7 +11280,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (p.zir.getStructDecl(resolver.enclosing.?.owner).layout == .@"packed") break :blk try resolver.resolve(&sig, index, ref, &passing);
                 break :blk identity;
             }
-            if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
+            if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| switch (sibling) {
+                .record => break :blk .{ .record = sibling.record },
+                .union_type => break :blk try resolver.pointerIdentity(ref),
+                else => {},
+            };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (!c_abi and names.isThis(&p.zir, ref)) {

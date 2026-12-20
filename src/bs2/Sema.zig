@@ -19922,7 +19922,10 @@ const NamedParams = struct {
                 if (role != .value or target.start != .decl or target.fields.len != 1) return err;
                 const scope = params.enclosing orelse return err;
                 if (scope.source != null or scope.factory != null) return err;
-                const elem = try PointerLayout.factoryAliasElement(s, params.file, scope.container(), .decl(target.start.decl), .sibling) orelse return err;
+                const elem = try PointerLayout.factoryAliasElement(s, params.file, scope.container(), .decl(target.start.decl), .sibling) orelse {
+                    const ty = try params.lexicalType(scope, ref) orelse return err;
+                    return if (ty == .record) ty.record else null;
+                };
                 const factory = elem.record.factory orelse return err;
                 const file = s.files.by_path.get(elem.record.file).?;
                 const member = try names.findMember(&file.program.zir, factory.scope, file.program.zir.typeDecls(factory.owner), target.fields[0]) orelse return error.MissingMember;
@@ -21240,6 +21243,13 @@ const NamedParams = struct {
     pub fn taggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
         var fields: [names.max_fields][]const u8 = undefined;
         const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        if (params.enclosing) |scope| if (scope.source == null and scope.factory == null and target.fields.len != 0) {
+            if (try params.lexicalType(scope, ref)) |ty| {
+                if (ty != .union_type) return null;
+                const u = ty.union_type;
+                return params.declaredTagged(u.file, target.fields[target.fields.len - 1], u.owner);
+            }
+        };
         return params.taggedResultPath(target);
     }
 
@@ -52771,13 +52781,27 @@ const PointerLayout = struct {
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;
                 record = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| {
-                    // Value variants use declaredVariants for the enum's full
-                    // identity. A storage query only needs its backing integer.
-                    if (err != error.ExpectedNamespace or variants != null) return err;
-                    const member = try s.files.memberType(s.arena, file, walk.container, path, reached, &origin);
+                    const scope = switch (err) {
+                        error.UnknownNamespace => try namespace.lexicalScope(&p.zir, &p.decls, owner, path) orelse return err,
+                        error.ExpectedNamespace => if (variants == null) walk.container.? else return err,
+                        else => return err,
+                    };
+                    const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
                     if (member.file.program.data(inst).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, inst, null);
+                    if (variants) |items| {
+                        // The signature outlives this analysis. Keep the declaring
+                        // path, not the caller's spelling or a borrowed Enum.
+                        var parts: [64][]const u8 = undefined;
+                        const declaring = try namespace.containerPath(&member.file.program.zir, inst, &parts);
+                        try items[seen.count() - 1].resolve(arena, .{ .tag = .{
+                            .file = member.file.path,
+                            .inst = inst,
+                            .name = try std.mem.join(arena, ":", declaring.names),
+                            .ty = try e.runtimeTag(),
+                        } });
+                    }
                     payload.add(integerLayout(s, e.tag), null);
                     continue;
                 } orelse return error.UnsupportedUnionType;
