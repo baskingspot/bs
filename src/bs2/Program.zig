@@ -1750,6 +1750,10 @@ pub fn tag(p: *const Program, i: Inst.Index) Inst.Tag {
     return p.tags[@backingInt(i)];
 }
 
+pub fn isTypeQuery(p: *const Program, i: Inst.Index) bool {
+    return p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer);
+}
+
 pub fn data(p: *const Program, i: Inst.Index) Inst.Data {
     return p.payloads[@backingInt(i)];
 }
@@ -8659,7 +8663,7 @@ pub const Signature = struct {
                 sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
                 return;
             };
-            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin or p.tag(i) == .optional_payload_safe) {
+            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe) {
                 if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = if (p.tag(i) == .switch_block)
                     try resolver.switchResult(decl, i)
@@ -10104,8 +10108,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .ptr_type and body.len >= 5) {
                 if (try p.factoryPointerResult(decl, body[0 .. body.len - 1], resolver)) |ty| return ty;
             }
-            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
-                (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
+            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and p.isTypeQuery(last))
                 return resolver.queryResult(decl, last, &.{}, &.{});
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi) if (try p.reflectedUnionTag(body)) |target| {
                 const ty = try resolver.signatureType(target);

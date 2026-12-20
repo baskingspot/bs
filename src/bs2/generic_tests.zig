@@ -16023,6 +16023,22 @@ test "runtime vector reduction guards a generic vector return" {
     if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
 }
 
+test "generic result peers widen projected fields in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { re: f32, im: f64 };
+        \\const B = struct { re: f64, im: f32 };
+        \\fn first(z: anytype) @TypeOf(z.re, z.im) { return z.re; }
+        \\export fn start() u8 {
+        \\    const a = first(A{ .re = 3, .im = 4 });
+        \\    const b = first(B{ .re = 39, .im = 6 });
+        \\    if (@TypeOf(a) != f64 or @TypeOf(b) != f64) return 1;
+        \\    return @intFromFloat(a + b);
+        \\}
+    , "start", 42);
+}
+
 test "generic vector result peers widen lanes in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

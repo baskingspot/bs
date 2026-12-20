@@ -414,14 +414,9 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
         // Leave projections and calls to ordinary @TypeOf inference.
         // AstGen can hoist the address of a parameter out of the query.
-        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .typeof_builtin) {
+        if (body.len >= 2) {
             const query = body[body.len - 2];
-            const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(query)].pl_node.payload_index);
-            if (block.data.body_len > 1) {
-                const steps = zir.bodySlice(block.end, block.data.body_len);
-                const projection = (try operand(zir, query, steps[steps.len - 1])).toIndex() orelse return error.UnsupportedSignature;
-                const tag = tags[@backingInt(projection)];
-                if (tag != .elem_ptr_load and tag != .field_ptr_load and tag != .call and tag != .field_call) return error.UnsupportedSignature;
+            if (try computedTypeQuery(zir, query)) {
                 for (body[0 .. body.len - 2]) |i| {
                     if (tags[@backingInt(i)] != .ref or try direct(zir.instructions.items(.data)[@backingInt(i)].un_tok.operand, params) != .parameter)
                         return error.UnsupportedSignature;
@@ -714,6 +709,31 @@ fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
 
 fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []const Inst.Index) Error!Type {
     return typeExpr(zir, body[0 .. body.len - 1], try operand(zir, owner, body[body.len - 1]), params);
+}
+
+fn computedTypeQuery(zir: Zir, query: Inst.Index) Error!bool {
+    const inst = zir.instructions.get(@backingInt(query));
+    if (inst.tag == .extended and inst.data.extended.opcode == .typeof_peer) {
+        const peer = zir.extraData(Inst.TypeOfPeer, inst.data.extended.operand);
+        // Bare parameters retain the signature's direct peer resolution.
+        if (peer.data.body_len <= 1) return false;
+        const steps = zir.bodySlice(peer.data.body_index, peer.data.body_len);
+        if (try operand(zir, query, steps[steps.len - 1]) != .void_value) return error.UnsupportedSignature;
+        for (steps[0 .. steps.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+            .dbg_stmt, .ref, .field_ptr, .field_ptr_load => {},
+            else => return error.UnsupportedSignature,
+        };
+        return true;
+    }
+    if (inst.tag != .typeof_builtin) return false;
+    const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+    if (block.data.body_len <= 1) return false;
+    const steps = zir.bodySlice(block.end, block.data.body_len);
+    const projection = (try operand(zir, query, steps[steps.len - 1])).toIndex() orelse return error.UnsupportedSignature;
+    return switch (zir.instructions.items(.tag)[@backingInt(projection)]) {
+        .elem_ptr_load, .field_ptr_load, .call, .field_call => true,
+        else => error.UnsupportedSignature,
+    };
 }
 
 pub fn typeOfParameter(zir: Zir, query: Inst.Index, params: []const Inst.Index) Error!usize {

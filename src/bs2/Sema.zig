@@ -66636,9 +66636,7 @@ fn merge(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, width: ir.Width) !ir.
     return s.add(.{ .width = width, .kind = .{ .merge = .{ .branch = split, .yes = yes, .no = no } } });
 }
 
-fn isTypeQuery(p: *const Program, i: Inst.Index) bool {
-    return p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer);
-}
+const isTypeQuery = Program.isTypeQuery;
 
 // Inspect a binding's type without loading runtime bits from another frame.
 fn optionalBinding(s: *const Sema, ref: Inst.Ref) ?Program.Payload {
