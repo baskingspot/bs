@@ -73,6 +73,29 @@ test "returned switch prongs keep deferred actions local to their label" {
     , "start", 2021);
 }
 
+test "switch captures a qualified enum from an optional union slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const H = struct { const E = enum { a, b }; };
+        \\const Other = enum { a, b };
+        \\const U = union(enum) { none: void, val: H.E };
+        \\const Q = struct { item: ?U = null };
+        \\export fn start() u8 {
+        \\    var q: Q = .{};
+        \\    q.item = .{ .val = H.E.b };
+        \\    return run(q);
+        \\}
+        \\fn run(opt: Q) u8 {
+        \\    if (opt.item) |v| switch (v) {
+        \\        .none => {},
+        \\        .val => |e| return if (e ==
+    ;
+    const tail = ".b) 42 else 0, }; return 1; }";
+    try tests.checkSource(&s, source ++ " H.E" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ tail, "start"));
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

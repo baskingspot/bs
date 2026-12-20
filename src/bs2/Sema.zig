@@ -84635,7 +84635,7 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
                 }
             }
         }
-        const value = try slot.read(s, try s.unionMemberType(slot.ty, name), name);
+        const value = try slot.readActive(s, ty, name, capture.ref);
         return s.locals.put(s.arena, capture.ref, value);
     }
     var value = key;
