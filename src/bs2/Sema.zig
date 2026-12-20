@@ -6472,9 +6472,16 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     defer s.resumeOutput(&child);
     errdefer if (child.diagnostic != null) s.childFailure(&child);
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-    const value = try child.lowerCall(idx, depth + 1);
-    s.evaluation.budget.restore(saved);
-    return value;
+    defer s.evaluation.budget.restore(saved);
+    return child.lowerCall(idx, depth + 1) catch |err| {
+        s.childFailure(&child);
+        // Outside the comptime interpreter no call frame supplies the note.
+        if (err == error.ComptimeError and s.evaluation.depth == 0 and s.diagnostic != null) {
+            const node = p.data(idx).pl_node.src_node.toAbsolute(root.decl.src_node);
+            try s.addNote(&s.diagnostic.?, root.file, p.tree.nodeToSpan(node), "called at comptime here");
+        }
+        return err;
+    };
 }
 
 // A computed scalar alias needs its declaring scope for the call arguments.
