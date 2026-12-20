@@ -59202,47 +59202,6 @@ fn vectorElementNote(s: *Sema, file: *const Files.File, span: Ast.Span, index: u
 }
 
 fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, source: ?OverflowSite.Source) !Operand {
-    if (ty == Program.zero_bit) switch (operation) {
-        .bit_and, .bit_or, .xor => return .typed(ty, lhs),
-        .add_wrap, .sub_wrap, .mul_wrap => {
-            if (flag) |out| out.* = lhs;
-            return .typed(ty, lhs);
-        },
-        else => return error.UnsupportedExpression,
-    };
-    const width = Program.storageWidth(ty);
-    var bits: u6 = 0;
-    var scale = false;
-    if (ty.bits() != @backingInt(width)) switch (operation) {
-        .bit_and, .bit_or, .xor => {}, // Canonical padding survives bitwise operations.
-        .div, .div_ceil, .div_exact, .mod, .mod_signed, .rem_signed => {},
-        .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .div_exact_signed => bits = @intCast(ty.bits()),
-        else => {
-            if (!operation.supportsPadding()) return error.UnsupportedExpression;
-            scale = ty.signedness() == .signed or flag != null;
-            if (!scale) bits = @intCast(ty.bits());
-        },
-    };
-    const op: ir.Op = if (ty.signedness() == .unsigned) operation else switch (operation) {
-        .add => .add_signed,
-        .sub => .sub_signed,
-        .mul => .mul_signed,
-        .add_sat => .add_sat_signed,
-        .sub_sat => .sub_sat_signed,
-        .mul_sat => .mul_sat_signed,
-        else => operation,
-    };
-    var l = lhs;
-    var r = rhs;
-    if (scale) {
-        // Align the top bit with the carrier's so its overflow or carry flag
-        // describes the logical width. Scale a product only once.
-        l = try s.shiftPadding(ty, l, .left);
-        if (operation != .mul and operation != .mul_wrap and operation != .mul_sat)
-            r = try s.shiftPadding(ty, r, .left);
-    }
-    const left = s.values.items[l].kind;
-    const right = s.values.items[r].kind;
     const site: ?OverflowSite = if (source) |src| .{
         .file = s.file,
         .node = expression_site.instruction(s.file.program.zir, s.baseline, src.inst.toRef()) orelse s.baseline,
@@ -59252,36 +59211,23 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
         .lhs = lhs,
         .rhs = rhs,
     } else null;
-    const result = if (left == .constant and right == .constant) folded: {
-        // Comptime remainders need no representable quotient, unlike x86 IDIV.
-        if ((op == .rem_signed or op == .mod_signed) and right.constant == width.mask())
-            return Operand.typed(ty, try s.add(try s.constant(0, ty)));
-        const n = op.evalBits(width, bits, left.constant, right.constant) catch |err| {
-            if (err == error.Overflow) if (site) |origin| {
-                try origin.report(s, s.values.items[lhs].kind.constant, s.values.items[rhs].kind.constant);
-                return err;
-            };
-            s.reason = switch (err) {
-                error.Overflow => OverflowSite.reason(operation, ty, s.values.items[lhs].kind.constant, s.values.items[rhs].kind.constant),
-                error.DivisionByZero => .division_by_zero,
-                error.UnexpectedRemainder => .unexpected_remainder,
-            };
+    const sites = &s.evaluation.overflow_sites;
+    const id = if (site != null) std.math.cast(u32, sites.items.len + 1) orelse return error.FunctionTooLarge else 0;
+    const result = integer_ir.binary(s.emitter(), operation, ty, lhs, rhs, flag, id) catch |err| {
+        if (err == error.Overflow) if (site) |origin| {
+            try origin.report(s, s.values.items[lhs].kind.constant, s.values.items[rhs].kind.constant);
             return err;
         };
-        break :folded try s.add(.{ .width = width, .kind = .{ .constant = n } });
-    } else emitted: {
-        const sites = &s.evaluation.overflow_sites;
-        if (site) |origin| try sites.append(s.evaluation.scratch, origin);
-        break :emitted try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = op, .lhs = l, .rhs = r, .bits = bits, .overflow_site = if (site != null) @intCast(sites.items.len) else 0 } } });
+        s.reason = switch (err) {
+            error.Overflow => OverflowSite.reason(operation, ty, s.values.items[lhs].kind.constant, s.values.items[rhs].kind.constant),
+            error.DivisionByZero => .division_by_zero,
+            error.UnexpectedRemainder => .unexpected_remainder,
+            else => return err,
+        };
+        return err;
     };
-    // Read the aligned operation's flags before shifting its result back.
-    if (flag) |out| {
-        out.* = if (left == .constant and right == .constant) blk: {
-            const bit = op.overflowed(ty.signedness(), width, left.constant, right.constant);
-            break :blk try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(bit) } });
-        } else try s.add(.{ .width = .byte, .kind = .{ .overflow = ty.signedness() } });
-    }
-    return Operand.typed(ty, if (scale) try s.restorePadding(ty, result, .high) else result);
+    if (site) |origin| if (s.values.items[result].kind != .constant) try sites.append(s.evaluation.scratch, origin);
+    return .typed(ty, result);
 }
 
 fn numberLocal(n: Number) Local {

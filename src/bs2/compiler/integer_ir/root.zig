@@ -1,4 +1,4 @@
-//! Convert a logical integer carried by one IR word. Signed inputs and
+//! Lower logical integers carried by one IR word. Signed inputs and
 //! outputs fill unused bits of the carrier with copies of the sign bit.
 
 const std = @import("std");
@@ -111,6 +111,73 @@ pub fn convert(e: ir.Emitter, input: Operand, to: Int, mode: Conversion) !ir.Ref
     return if (to.signedness() == .signed) restorePadding(e, to, low, .low) else low;
 }
 
+/// Both operands already have type ty. A wrapping operation can also return
+/// its carry or overflow bit. Only emitted operations use the caller's site.
+pub fn binary(e: ir.Emitter, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, overflow_site: u32) !ir.Ref {
+    if (ty.bits() == 0) switch (operation) {
+        .bit_and, .bit_or, .xor => return lhs,
+        .add_wrap, .sub_wrap, .mul_wrap => {
+            if (flag) |out| out.* = lhs;
+            return lhs;
+        },
+        else => return error.UnsupportedExpression,
+    };
+    const width = ir.Width.forBits(ty.bits()).?;
+    var bits: u6 = 0;
+    var scale = false;
+    if (ty.bits() != @backingInt(width)) switch (operation) {
+        .bit_and, .bit_or, .xor => {}, // Canonical padding survives bitwise operations.
+        .div, .div_ceil, .div_exact, .mod, .mod_signed, .rem_signed => {},
+        .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .div_exact_signed => bits = @intCast(ty.bits()),
+        else => {
+            if (!operation.supportsPadding()) return error.UnsupportedExpression;
+            scale = ty.signedness() == .signed or flag != null;
+            if (!scale) bits = @intCast(ty.bits());
+        },
+    };
+    const op: ir.Op = if (ty.signedness() == .unsigned) operation else switch (operation) {
+        .add => .add_signed,
+        .sub => .sub_signed,
+        .mul => .mul_signed,
+        .add_sat => .add_sat_signed,
+        .sub_sat => .sub_sat_signed,
+        .mul_sat => .mul_sat_signed,
+        else => operation,
+    };
+    // Align the logical sign or carry bit with the top of the carrier.
+    // A product needs the scale factor on only one operand.
+    const l = if (scale) try shiftPadding(e, ty, lhs, .left) else lhs;
+    const r = if (scale and operation != .mul and operation != .mul_wrap and operation != .mul_sat)
+        try shiftPadding(e, ty, rhs, .left)
+    else
+        rhs;
+    const left = e.values.items[l].kind;
+    const right = e.values.items[r].kind;
+    const folded = left == .constant and right == .constant;
+    const result = if (folded) blk: {
+        // Comptime remainders need no representable quotient, unlike x86 IDIV.
+        const n = if ((op == .rem_signed or op == .mod_signed) and right.constant == width.mask())
+            0
+        else
+            try op.evalBits(width, bits, left.constant, right.constant);
+        break :blk try e.add(.{ .width = width, .kind = .{ .constant = n } });
+    } else try e.add(.{ .width = width, .kind = .{ .binary = .{
+        .op = op,
+        .lhs = l,
+        .rhs = r,
+        .bits = bits,
+        .overflow_site = overflow_site,
+    } } });
+    // Read the aligned operation's flags before shifting its result back.
+    if (flag) |out| {
+        out.* = if (folded) blk: {
+            const bit = op.overflowed(ty.signedness(), width, left.constant, right.constant);
+            break :blk try e.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(bit) } });
+        } else try e.add(.{ .width = .byte, .kind = .{ .overflow = ty.signedness() } });
+    }
+    return if (scale) restorePadding(e, ty, result, .high) else result;
+}
+
 const Range = struct {
     first: i128,
     last: i128,
@@ -123,6 +190,76 @@ const Range = struct {
         return .{ .first = first, .last = first + size - 1, .mask = (@as(i128, 1) << carrier) - 1 };
     }
 };
+
+test "folded and runtime arithmetic use the logical range for overflow, wrapping and saturation" {
+    var buf: [10]ir.Value = undefined;
+    var slots: [buf.len]u64 = undefined;
+    var values: std.ArrayList(ir.Value) = .initBuffer(&buf);
+    const e: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &values, .line = null };
+    for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| for (1..65) |bits| {
+        const ty = try Int.init(sign, @intCast(bits));
+        const range: Range = .init(ty);
+        const width = ir.Width.forBits(ty.bits()).?;
+        const samples = [_]i128{ range.first, range.first + 1, -1, 0, 1, 2, range.last - 1, range.last };
+        for ([_]ir.Op{ .add, .sub, .mul, .add_sat, .sub_sat, .mul_sat, .add_wrap, .sub_wrap, .mul_wrap }) |op| {
+            const wrapping = op == .add_wrap or op == .sub_wrap or op == .mul_wrap;
+            const checked = op == .add or op == .sub or op == .mul;
+            for ([_]bool{ false, true }) |flagged| {
+                if (flagged and !wrapping) continue;
+                errdefer std.debug.print("{s} {s} {d} flagged={}\n", .{ @tagName(op), @tagName(sign), bits, flagged });
+                values.clearRetainingCapacity();
+                const lhs = try e.add(.{ .width = width, .kind = .{ .parameter = 0 } });
+                const rhs = try e.add(.{ .width = width, .kind = .{ .parameter = 1 } });
+                var flag: ir.Ref = undefined;
+                const ref = try binary(e, op, ty, lhs, rhs, if (flagged) &flag else null, 19);
+                const f: ir.Function = .{
+                    .values = values.items,
+                    .arguments = &.{},
+                    .blocks = &.{.{ .end = @intCast(values.items.len), .exit = .{ .ret = ref } }},
+                    .result = width,
+                };
+                const replay = try f.prepareReplay();
+                for (values.items) |v| if (v.kind == .binary) try testing.expectEqual(19, v.kind.binary.overflow_site);
+                for (samples) |a| for (samples) |b| {
+                    if (a < range.first or a > range.last or b < range.first or b > range.last) continue;
+                    errdefer std.debug.print("a={d} b={d}\n", .{ a, b });
+                    // Even the square of the largest u64 fits in this signed domain.
+                    const exact = switch (op) {
+                        .add, .add_wrap, .add_sat => @as(i130, a) + b,
+                        .sub, .sub_wrap, .sub_sat => @as(i130, a) - b,
+                        .mul, .mul_wrap, .mul_sat => @as(i130, a) * b,
+                        else => unreachable,
+                    };
+                    const overflow = exact < range.first or exact > range.last;
+                    const actual = replay.execute(&.{ @intCast(a & range.mask), @intCast(b & range.mask) }, &.{}, &slots, 1);
+                    var folded: [7]ir.Value = undefined;
+                    var list: std.ArrayList(ir.Value) = .initBuffer(&folded);
+                    const fold: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &list, .line = null };
+                    const l = try fold.add(try constant(a, ty));
+                    const r = try fold.add(try constant(b, ty));
+                    var carry: ir.Ref = undefined;
+                    const stored = binary(fold, op, ty, l, r, if (flagged) &carry else null, 0);
+                    if (checked and overflow) {
+                        try testing.expectError(error.Overflow, actual);
+                        try testing.expectError(error.Overflow, stored);
+                        continue;
+                    }
+                    const expected = if (wrapping)
+                        range.first + ((exact - range.first) & (range.last - range.first))
+                    else
+                        std.math.clamp(exact, range.first, range.last);
+                    const word: u64 = @intCast(expected & range.mask);
+                    try testing.expectEqual(word, try actual);
+                    try testing.expectEqual(word, list.items[try stored].kind.constant);
+                    if (flagged) {
+                        try testing.expectEqual(@intFromBool(overflow), slots[flag]);
+                        try testing.expectEqual(@intFromBool(overflow), list.items[carry].kind.constant);
+                    }
+                };
+            }
+        }
+    };
+}
 
 test "folded and runtime conversions agree with mathematical intervals and modular reduction" {
     var buf: [8]ir.Value = undefined;
