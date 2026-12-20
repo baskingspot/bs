@@ -14702,7 +14702,18 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         }
     };
     // A captured record has a slot, not a lexical declaration path.
-    if (field.lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
+    var selectors: [names.max_fields - 1][]const u8 = undefined;
+    var first = selectors.len;
+    var lhs = field.lhs;
+    while (lhs.toIndex()) |ptr| {
+        if (p.tag(ptr) != .field_ptr) break;
+        if (first == 0) return error.NameTooDeep;
+        const step = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
+        first -= 1;
+        selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
+        lhs = step.lhs;
+    }
+    if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
             const arg = try outer.capture(p, slot);
@@ -14714,8 +14725,12 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
                     .factory_type => |e| .{ .declared = .{ .file = e.factory_file.?, .inst = e.owner } },
                     else => unreachable,
                 };
-                const owner = fields.declaration() orelse return error.UnsupportedCapture;
+                var owner = fields.declaration() orelse return error.UnsupportedCapture;
                 const factory = if (arg == .factory_type) arg.factory_type.factory else if (fields == .record) fields.record.ty.factory else null;
+                for (selectors[first..]) |selector| {
+                    if (factory != null) return error.UnsupportedCapture;
+                    owner = try s.namespaceMember(file, owner, selector, &walk.reached);
+                }
                 const target = &owner.file.program;
                 const member = try names.findMember(&target.zir, if (factory) |f| f.scope else .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
                 const decl = target.zir.getDeclaration(member);
@@ -14731,7 +14746,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
                 }, walk, depth + 1);
                 return scalar;
             }
-            if (arg != .options) return error.UnsupportedCapture;
+            if (arg != .options or first != selectors.len) return error.UnsupportedCapture;
             for (arg.options.fields) |item| {
                 if (!std.mem.eql(u8, item.name, name)) continue;
                 return switch (item.value) {
@@ -90157,15 +90172,20 @@ fn nominalMethod(s: *Sema, scope: CallScope, name: []const u8) !Local {
 }
 
 fn nestedNamespace(s: *Sema, t: NominalType, name: []const u8) !Local {
-    const zir = &t.file.program.zir;
-    const index = try names.findMember(zir, .file, zir.typeDecls(t.index), name) orelse return error.MissingMember;
-    if (t.file != s.file and !zir.getDeclaration(index).is_pub) return error.PrivateFunction;
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    var origin: Files.Origin = .empty;
-    const ty = try s.files.memberType(s.arena, t.file, .{ .owner = t.index, .scope = .file }, .decl(name), &reached, &origin);
-    const child = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.ExpectedNamespace;
+    const child = try s.namespaceMember(s.file, .{ .file = t.file, .inst = t.index }, name, &reached);
     try s.visit(reached.items);
-    return .{ .nominal_type = .{ .file = ty.file, .index = child } };
+    return .{ .nominal_type = .{ .file = child.file, .index = child.inst } };
+}
+
+fn namespaceMember(s: *Sema, caller: *const Files.File, owner: Program.StructFields.Declaration, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Program.StructFields.Declaration {
+    const zir = &owner.file.program.zir;
+    const index = try names.findMember(zir, .file, zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
+    if (owner.file != caller and !zir.getDeclaration(index).is_pub) return error.PrivateFunction;
+    var origin: Files.Origin = .empty;
+    const ty = try s.files.memberType(s.arena, owner.file, .{ .owner = owner.inst, .scope = .file }, .decl(name), reached, &origin);
+    const child = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.ExpectedNamespace;
+    return .{ .file = ty.file, .inst = child };
 }
 
 fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {

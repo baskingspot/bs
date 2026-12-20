@@ -4154,6 +4154,34 @@ test "factory reads a nested constant through an imported type parameter" {
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
+test "a factory constant follows an imported namespace on a captured type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("lib.zig").Table;
+        \\fn Row(comptime T: type, comptime extra: usize) type {
+        \\    return struct {
+        \\        pub const size = T.cell.width;
+        \\        pub const stride = size * extra;
+        \\    };
+        \\}
+        \\const Wide = Row(Table, 3);
+        \\export fn start() usize {
+        \\    const R = Wide;
+        \\    return R.stride;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Table = struct { pub const cell = @import(\"cell.zig\"); };" },
+        .{ .path = "cell.zig", .bytes = "pub const width = 7;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 21);
+    files[2].bytes = "pub const width = 11;";
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[2].bytes = "const width = 11;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "sibling aliases follow a factory's forwarded type arguments across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
