@@ -26526,7 +26526,8 @@ pub const NamedParams = struct {
             return (try v.sema.unionStorage(ty)).layout;
         }
 
-        pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, ref: Inst.Ref) anyerror!Program.Record.FieldType {
+        pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, variant: *Program.Record.Tagged.Variant) anyerror!Program.Record.FieldType {
+            const ref = variant.ty;
             const p = &v.file.program;
             // Array bounds and wide integers need the storage resolver, not
             // a lookup of the payload as a declaration name.
@@ -26618,8 +26619,15 @@ pub const NamedParams = struct {
             const zir = &def.file.program.zir;
             if (namespace.structIndex(zir, def.ref) != null or names.isThis(zir, def.ref)) {
                 const record = try params.fileRecord(ref, .value) orelse return error.UnsupportedSignature;
-                if (record.hasBorrow(.any) and (!v.slice_element or record.hasBorrow(.writable) or record.hasBorrow(.context) or record.hasBorrow(.scalar_pointer))) return error.UnsupportedSignature;
+                if (record.hasBorrow(.any) and (!v.slice_element or record.hasBorrow(.writable) or record.hasBorrow(.context))) return error.UnsupportedSignature;
                 try v.sema.visit(reached.items);
+                if (record.hasBorrow(.scalar_pointer)) {
+                    // A specialized return needs the inactive arm's storage,
+                    // but cannot expose its indirect pointers to a store.
+                    if (v.specialization == null or p.tag(ref.toIndex().?) != .field_ptr_load) return error.UnsupportedSignature;
+                    variant.layout_only = record.layout;
+                    return .layout_only;
+                }
                 return .{ .record = record };
             }
             const name = def.enum_name orelse return error.UnsupportedSignature;
@@ -48376,8 +48384,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                     if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) break :blk null;
                     break :blk try params.declaredTagged(u.file, "", u.owner);
                 };
-                if (!named_child) break :blk null;
+                if (!named_child and p.tag(child.toIndex() orelse break :blk null) != .field_ptr_load) break :blk null;
                 break :blk params.taggedResult(child) catch |err| switch (err) {
+                    error.ExpectedName => if (!named_child) null else return err,
                     error.UnsupportedSignature => if (rhs == .null_value) null else return err,
                     else => return err,
                 };
@@ -65659,7 +65668,20 @@ const PointerLayout = struct {
                     const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, path);
                     var origin: Files.Origin = .empty;
                     const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
-                    const inst = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
+                    const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
+                    if (member.file.program.data(inst).extended.opcode == .union_decl) {
+                        // Reserve the presence byte without claiming a codec for
+                        // the optional arm or losing the nested union's loans.
+                        const nested = try taggedStorage(s, member.file, inst, "", null, depth + 1, reached);
+                        const storage_layout = try nested.shape.layout.withPresence(true);
+                        if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                        borrowed_record = true;
+                        record_pointer = true;
+                        only_byte_views = false;
+                        only_const_views = false;
+                        break :blk storage_layout;
+                    }
+                    if (member.file.program.data(inst).extended.opcode != .struct_decl) return error.UnsupportedSignature;
                     const ns = member.container(s.files, inst);
                     const storage_layout = try recordFieldStorage(s, ns, true, null, depth, reached);
                     if (variants) |items| {
@@ -103793,6 +103815,7 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
             return .{ .record = record };
         };
         const qualified = file.program.tag(i) == .field_ptr_load;
+        if (qualified and tagged.factory != null and v.layout_only != null) return error.UnsupportedBody;
         const named = switch (file.program.tag(i)) {
             .decl_val, .call, .field_call => v.layout_only != null,
             else => false,

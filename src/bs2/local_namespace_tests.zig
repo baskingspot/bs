@@ -5,6 +5,18 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anonymous callback captures each specialization without a local binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(f: *const fn (u8) u8, v: u8) u8 { return f(v); }
+        \\fn call(comptime n: u8, v: u8) u8 {
+        \\    return run(struct { fn add(x: u8) u8 { return n + x; } }.add, v);
+        \\}
+        \\export fn start() u8 { return call(10, 3) + call(22, 7); }
+    , "start", 42);
+}
+
 test "a projected local record retains its identity for indirect assignment" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1239,9 +1239,12 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
                 variant.ty = try resolver.siblingPayload(inst, field.payload);
                 if (namespace.structIndex(&p.zir, variant.ty) == null) continue;
             }
-            const resolved = try arena.create(Record.FieldType);
-            resolved.* = try resolver.variantType(arena, inst, variant.ty);
-            variant.resolved = resolved;
+            const resolved = try resolver.variantType(arena, inst, variant);
+            if (resolved == .layout_only) {
+                has_pointer = true;
+                continue;
+            }
+            try variant.resolve(arena, resolved);
         }
     }
     const implicit = if (external) null else Record.Tagged.soleVariant(variants);
@@ -12884,6 +12887,9 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
+        if (@TypeOf(resolver) == @TypeOf(null)) if (bin.lhs.toIndex()) |set| {
+            if (p.tag(set) == .field_ptr_load) return error.IncompleteResult;
+        };
         if (p.comptimeBody(bin.lhs) != null) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
             if (payload != .void_type) return error.UnsupportedSignature;
@@ -13404,7 +13410,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         };
-        if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse blk: {
+        if (decl.linkage == .normal) if ((p.callbackType(param, param_body) catch |err| resolved: {
+            if (@TypeOf(resolver) == @TypeOf(null) or err != error.IncompleteResult) return err;
+            // Imported error sets belong to this signature, not the file's syntax cache.
+            break :resolved try p.resolveCallback(param, param_body, resolver, resolver.sema.symbols, null);
+        }) orelse blk: {
             if (param_body.len == 2) {
                 const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
                 break :blk try p.scopedCallbackAlias(ref, scope);

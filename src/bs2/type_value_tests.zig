@@ -11,6 +11,55 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a mutable optional resolves a qualified union alias before its first assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Identifier = union(enum) { number: i64, string: []const u8 };
+        \\const Rpc = union(enum) {
+        \\    request: ID,
+        \\    other,
+        \\    pub const ID = Identifier;
+        \\};
+        \\export fn start() u8 {
+        \\    var id: ?Rpc.ID = null;
+        \\    if (id != null) return 1;
+        \\    id = .{ .number = 42 };
+        \\    const first = id orelse return 2;
+        \\    id = null;
+        \\    if (id != null) return 3;
+        \\    return @intCast(first.number);
+        \\}
+    , "start", 42);
+}
+
+test "a factory return reserves the optional union in an inactive qualified variant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { number: u64, text: []const u8 };
+        \\const Rpc = union(enum) {
+        \\    response: Response,
+        \\    pub const Response = struct {
+        \\        result: union(enum) { yes: ?Data, no: u8 },
+        \\        id: u16,
+        \\    };
+        \\};
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: T,
+        \\        response: Rpc.Response,
+        \\        pub fn get(x: T) error{Bad}!@This() { return .{ .request = x }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const m = Message(u8).get(42) catch return 1;
+        \\    if (m.request != 42) return 2;
+        \\    return @sizeOf(Rpc.Response);
+        \\}
+    , "start", 48);
+}
+
 test "a qualified variant with an optional union reserves no space for fixed bytes" {
     var s = Session.init(gpa);
     defer s.deinit();

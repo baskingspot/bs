@@ -296,6 +296,23 @@ test "inline generic arguments pass both a captured error and a fallible slice" 
     , "start", 44);
 }
 
+test "callback parameters recheck imported error sets after an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn op(v: u8) error{Oops}!void { if (v == 3) return error.Oops; }
+        \\fn run(f: *const fn (u8) api.Error!void, v: u8) u8 { f(v) catch return 37; return 5; }
+        \\export fn start() u8 { return run(op, 3) + run(op, 4); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Error = error{Oops};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Error = error{Other};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "a callback type factory specializes its error set per call" {
     var s = Session.init(gpa);
     defer s.deinit();
