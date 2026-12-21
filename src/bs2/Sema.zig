@@ -10759,7 +10759,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             }
             if (label) |scope| {
                 const unroll = scope.continue_block != null;
-                const node = if (unroll and p.tree.nodeTag(stmt) == .@"comptime") p.tree.nodeData(stmt).node else stmt;
+                const node = if (unroll and p.tree.nodeTag(stmt) == .@"comptime") iteration.singleAction(p.tree, p.tree.nodeData(stmt).node) orelse stmt else stmt;
                 if (node != stmt and (p.tree.nodeTag(node) == .@"break" or p.tree.nodeTag(node) == .@"continue")) {
                     const loop = s.inline_loop orelse return unsupported;
                     if (loop.target != scope.target) return unsupported;
@@ -10772,7 +10772,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
                 if (wrapped != null or iteration.guardedExit(p.tree, node)) {
-                    const guard = if (wrapped) |action| try p.comptimeBreak(block, action, s.baseline) else try p.ifStatement(inst);
+                    const guard = if (wrapped) |action| try p.comptimeBreak(block, action, s.baseline) else guard: {
+                        // A braced comptime guard discards the if result before yielding void.
+                        if (unroll and node != stmt) if (p.comptimeBody(block.toRef())) |parts| {
+                            if (parts.len == 3 and p.tag(parts[1]) == .ensure_result_used and
+                                p.data(parts[1]).un_node.operand == parts[0].toRef() and try p.result(parts) == .void_value)
+                                break :guard try p.ifBlock(parts[0]);
+                        };
+                        break :guard try p.ifStatement(inst);
+                    };
                     if (!unroll and s.inline_loop != null and p.tag(guard.action) == .break_inline) {
                         if (try s.statementIf(block, stmt, result, depth)) return true;
                         continue;
@@ -10785,7 +10793,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (target != scope.target and target != scope.continue_block) return unsupported;
                     if (p.data(guard.action).@"break".operand != .void_value) return unsupported;
-                    const edge = try s.conditionBranch(block, guard.condition, 0);
+                    const edge = guard_edge: {
+                        const previous = s.comptime_argument;
+                        defer s.comptime_argument = previous;
+                        if (unroll and node != stmt) s.comptime_argument = true;
+                        break :guard_edge try s.conditionBranch(block, guard.condition, 0);
+                    };
                     if (edge == .runtime or edge.known) {
                         if (iteration.discardedExit(p.zir, guard.yes)) |check| try s.discardValue(p.data(check).un_node.operand);
                     }

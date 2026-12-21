@@ -14940,6 +14940,45 @@ test "a nested method initializes a sibling record by its local name" {
     , "start", 42);
 }
 
+test "a comptime inline loop guard evaluates calls with reflected field names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn skip(name: []const u8) bool { return name.len == 4; }
+        \\const Pair = struct { foo: u8, omit: u8, bar: u8 };
+        \\export fn start() u8 {
+        \\    const p = Pair{ .foo = 40, .omit = 1, .bar = 2 };
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(Pair).@"struct".field_names) |name| {
+        \\        comptime {
+        \\            if (skip(name)) continue;
+        \\        }
+        \\        n += @field(p, name);
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "inline loop skips iterations through a braced comptime guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..4) |i| {
+        \\        comptime {
+        \\            if (i == 1 or i == 3) {
+        \\                continue;
+        \\            }
+        \\        }
+        \\        n += 20 + i;
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "a labeled break initializes a mutable nested record" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -884,7 +884,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (z.tag(inner) != .block_comptime or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
-            const expr = tree.nodeData(stmt).node;
+            const expr = singleAction(tree, tree.nodeData(stmt).node) orelse return error.UnsupportedBody;
             var buf: [1]Node = undefined;
             if (!loopControl(tree, expr) and tree.fullCall(&buf, expr) == null and !(simpleIf(tree, expr, true) and guardedExit(tree, expr))) return error.UnsupportedBody;
         } else if (scope != .step and tag == .ensure_result_used and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(stmt)), "@compileLog")) {
@@ -918,7 +918,7 @@ pub fn assignment(tree: Ast, node: Node) bool {
     };
 }
 
-fn singleAction(tree: Ast, expr: Node) ?Node {
+pub fn singleAction(tree: Ast, expr: Node) ?Node {
     const node = ungroup(tree, expr);
     var buf: [2]Node = undefined;
     const body = tree.blockStatements(&buf, node) orelse return node;
