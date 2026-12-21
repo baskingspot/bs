@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic local callback takes a pointer to its own specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { n: u8 };
+        \\fn run(T: type, state: *T, flip: bool) u8 {
+        \\    const Joiner = struct {
+        \\        ptr: *T,
+        \\        call: *const fn (*const @This()) u8,
+        \\        fn one(self: *const @This()) u8 { return self.ptr.n + 1; }
+        \\        fn two(self: *const @This()) u8 { return self.ptr.n + 3; }
+        \\    };
+        \\    const j: Joiner = if (flip) .{ .ptr = state, .call = Joiner.one } else .{ .ptr = state, .call = Joiner.two };
+        \\    return j.call(&j);
+        \\}
+        \\export fn start() u8 { var s: State = .{ .n = 19 }; return run(State, &s, true) + run(State, &s, false); }
+    , "start", 42);
+}
+
 test "switch on the tag of a generic type info value through the builtin alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -10785,7 +10785,9 @@ pub const Signature = struct {
                 // A callback may read a writable argument, never the reverse.
                 if (x.passing != y.passing and !(x.passing == .writable and y.passing == .read_only) and
                     !(x.passing == .mutable_slice and y.passing == .slice)) return false;
-                if (!std.meta.eql(x.elem, y.elem)) return false;
+                if (x.elem == .record) {
+                    if (y.elem != .record or !x.elem.record.sameType(y.elem.record)) return false;
+                } else if (!std.meta.eql(x.elem, y.elem)) return false;
                 continue;
             }
             if (x.passing != y.passing or x.alignment != y.alignment or x.array_len != y.array_len or x.sequenceType().sentinel() != y.sequenceType().sentinel() or !x.elem.same(y.elem)) return false;
@@ -12509,6 +12511,10 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
 fn optionalErrorPointer(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
+    if (@TypeOf(resolver) == @TypeOf(null)) {
+        // A qualified error set needs the caller's import dependencies.
+        if (p.data(i).un_node.operand.toIndex()) |child| if (p.tag(child) == .field_ptr_load) return error.IncompleteResult;
+    }
     return p.errorParameterType(i, resolver);
 }
 

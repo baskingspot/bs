@@ -46,6 +46,38 @@ test "a null factory field takes its layout from a reflected error union" {
     , "start", 42);
 }
 
+test "a generic local callback resolves an imported optional error slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "errors.zig", .bytes = "pub const Error = error{Bad};" },
+        .{ .path = "root.zig", .bytes =
+        \\const Errors = @import("errors.zig");
+        \\const State = struct { n: u8 };
+        \\fn run(T: type, state: *T) u8 {
+        \\    const Table = struct {
+        \\        const Self = @This();
+        \\        ptr: *T,
+        \\        call: *const fn (*const @This(), *?Errors.Error) void,
+        \\        fn write(self: *const Self, out: *?Errors.Error) void {
+        \\            self.ptr.n += 2;
+        \\            out.* = error.Bad;
+        \\        }
+        \\        fn apply(self: *const Self) u8 {
+        \\            var err: ?Errors.Error = null;
+        \\            self.call(self, &err);
+        \\            if (err) |_| return self.ptr.n;
+        \\            return 0;
+        \\        }
+        \\    };
+        \\    const t: Table = .{ .ptr = state, .call = Table.write };
+        \\    return t.apply();
+        \\}
+        \\export fn start() u8 { var s: State = .{ .n = 40 }; return run(State, &s); }
+        },
+    }, "start", 42);
+}
+
 test "a borrowed callback table writes a qualified optional error into the caller's slot" {
     var s = Session.init(gpa);
     defer s.deinit();
