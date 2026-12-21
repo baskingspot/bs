@@ -7,6 +7,30 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch continue initializes a mutable record on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Stats = struct { n: u8 };
+        \\fn get(n: u8) error{Bad}!Stats {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn pick(ns: []const u8) u8 {
+        \\    for (ns) |n| {
+        \\        var stats: Stats = get(n) catch |err| {
+        \\            if (err != error.Bad) return 1;
+        \\            continue;
+        \\        };
+        \\        stats.n += 2;
+        \\        return stats.n;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return pick(&.{ 0, 40 }); }
+    , "start", 42);
+}
+
 test "an inline return bypasses the guarded label's fallthrough value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

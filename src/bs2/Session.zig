@@ -1062,12 +1062,7 @@ const Snapshot = struct {
                 const kind = binding.dependency.kind;
                 switch (kind) {
                     .global => {},
-                    .data => |array| {
-                        if (binding.dependency.target == null or array.elem != .record or array.storage != .operands) continue;
-                        for (array.elem.record.fields) |field| {
-                            if (field.ty == .record_pointer or field.ty == .tag) break;
-                        } else continue;
-                    },
+                    .data => |array| if (binding.dependency.target == null or !constant_data.needsWriter(array)) continue,
                     else => continue,
                 }
                 if (s.data.contains(binding.decl.symbol)) continue;

@@ -6,6 +6,35 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime array loops read evaluated record fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Limits = struct { fn top() u8 { return 41; } };
+        \\const Item = struct { n: u8 };
+        \\const items = [2]Item{ .{ .n = Limits.top() }, .{ .n = 1 } };
+        \\const sums = blk: {
+        \\    var arr: [2]u8 = undefined;
+        \\    for (items, 0..) |item, i| arr[i] = item.n + 1;
+        \\    break :blk arr;
+        \\};
+        \\fn read(i: usize) u8 { return sums[i]; }
+        \\export fn start() u8 { return read(0); }
+    , "start", 42);
+}
+
+test "global record array fields evaluate namespace calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Limits = struct { fn top() u8 { return 255; } };
+        \\const Item = struct { n: u8 };
+        \\const items = [2]Item{ .{ .n = Limits.top() }, .{ .n = Limits.top() / 3 + 128 } };
+        \\fn read(i: usize) u8 { return items[i].n; }
+        \\export fn start() u8 { return read(0) - read(1); }
+    , "start", 42);
+}
+
 test "small slice copies after a large inline expansion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -15741,7 +15741,11 @@ pub fn globalScalarBits(s: *Sema, decl: Files.Decl, record: ?*const Program.Reco
     const ty = field.ty.scalar;
     const baseline = if (is_default) record.?.baseline else owner.decl.src_node;
     var walk: ScalarWalk = .{ .container = if (owner.enclosing) |e| e.container() else null, .default_record = if (is_default) record else null };
-    const value = if (error_flow.isCall(file.program.tag(i))) blk: {
+    const evaluate_field = switch (file.program.tag(i)) {
+        .add, .sub, .mul, .div => true,
+        else => |tag| error_flow.isCall(tag),
+    };
+    const value = if (evaluate_field) blk: {
         // The field break supplies the declaring struct's source baseline.
         const root = if (is_default) field.default_body.?[field.default_body.?.len - 1] else i;
         s.baseline = baseline;
@@ -46087,7 +46091,12 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         }
     };
     switch (p.tag(i)) {
-        .field_ptr_load => {
+        .field_ptr_load, .block => {
+            if (p.tag(i) == .block) {
+                if (local_rhs) |value| {
+                    if (value != .record or value.record.borrow != .none) return null;
+                } else if (p.tree.nodeTag(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) != .@"catch") return null;
+            }
             const record = try s.contextRecordType(type_ref) orelse try s.tryImportRecord(type_ref) orelse return null;
             return try s.recordCopy(try s.recordOperand(rhs, record, 0));
         },
@@ -68957,7 +68966,8 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         // A block can run rollback statements before returning. valueExit
         // lowers the whole handler; only the success arm supplies a value.
         const last = p.tag(body[body.len - 1]);
-        if (s.returnGuard(block.toRef()) == null and last != .ret_node and last != .ret_err_value and last != .ret_load) {
+        const exits_block = if (valueTarget(p, body)) |target| target != @backingInt(block) else false;
+        if (!exits_block and s.returnGuard(block.toRef()) == null and last != .ret_node and last != .ret_err_value and last != .ret_load) {
             if (s.evaluation.depth == 0 or unwrap.source != .call or last != .compile_error) return error.UnsupportedExpression;
             if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
         }

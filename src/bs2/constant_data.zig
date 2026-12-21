@@ -399,6 +399,14 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return encodeArray(arena, scratch, p, symbol, kind, array, null);
 }
 
+pub fn needsWriter(array: Program.Array) bool {
+    if (array.elem != .record or array.storage != .operands) return false;
+    for (array.elem.record.fields) |field| {
+        if (field.ty == .record_pointer or field.ty == .tag or field.ty == .scalar) return true;
+    }
+    return false;
+}
+
 pub fn linkedArray(s: *Sema, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable), array: Program.Array) !Data {
     const decl = s.caller;
     const writer: GlobalWriter = .{ .files = s.files, .decl = decl, .sema = s, .addresses = addresses, .tables = tables, .tags = .{ .nested = array.owner }, .source = .array };
@@ -1205,7 +1213,7 @@ fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tag
 fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Program.Record.Field, ref: Ref, default: ?*const Program.Record) !void {
     const ty = field.ty.scalar;
     if (global) |w| if (w.sema) |s| if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .decl_val, .field_ptr_load, .call, .field_call, .block => {
+        .decl_val, .field_ptr_load, .call, .field_call, .block, .add, .sub, .mul, .div => {
             const bits = try s.globalScalarBits(w.decl, default orelse w.scope, field, i, default != null);
             return writeBits(dest[0..ty.layout().size], bits);
         },

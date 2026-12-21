@@ -1973,7 +1973,16 @@ const Graph = struct {
                             slot.value_ptr.* = try g.mem.input(array.storage.snapshot, array.elem.layout().alignment);
                             break :blk slot.value_ptr.*;
                         }
-                        const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
+                        const input = if (binding.dependency.target != null and constant_data.needsWriter(array)) init: {
+                            var writer = Sema.init(a, a, sema.files, decl, ctx);
+                            var addresses: std.ArrayList(constant_data.Address) = .empty;
+                            var tables: std.ArrayList(constant_data.GlobalTable) = .empty;
+                            const image = try constant_data.linkedArray(&writer, &addresses, &tables, array);
+                            if (addresses.items.len != 0 or tables.items.len != 0) return error.UnsupportedBody;
+                            try writer.orderedTargets(&g.targets);
+                            for (g.targets.items) |target| try g.reached.appendSlice(a, target);
+                            break :init image;
+                        } else try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         const base = try g.mem.input(input.bytes, input.alignment);
                         if (g.outputs.static_slices and binding.dependency.target != null and decl.decl.kind == .@"const" and
                             array.elem.same(.byte) and array.sentinel == null and input.bytes.len == array.len() and input.pointers.len == 0)
