@@ -17,17 +17,17 @@ test "loop input coerces a tuple to an enum array by length and nominal element 
         \\const Other = enum(u16) { blue = 300 };
         \\fn total(comptime T: type, items: anytype) u16 {
         \\    var sum: u16 = 0;
-        \\    for (@as([
+        \\    for (0.., @as([
     ;
     const body =
-        \\]T, items)) |item| sum += @backingInt(item);
+        \\]T, items)) |index, item| sum += @as(u16, @intCast(index + 1)) * @backingInt(item);
         \\    return sum;
         \\}
-        \\export fn start() u16 { return total(Color, .{ .red,
+        \\export fn start() u8 { return if (total(Color, .{ .red,
     ;
-    const tail = ", .red }); }";
+    const tail = ", .blue }) == 1502) 42 else 1; }";
     const inferred = head ++ "items.len" ++ body;
-    gpa.free(try s.compile(inferred ++ "Color.blue" ++ tail, "start"));
+    try tests.checkSource(&s, inferred ++ "Color.blue" ++ tail, "start", 42);
     try testing.expectError(error.ArrayLengthMismatch, s.compile(head ++ "2" ++ body ++ ".blue" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.compile(inferred ++ "true" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.compile(inferred ++ "Other.blue" ++ tail, "start"));
