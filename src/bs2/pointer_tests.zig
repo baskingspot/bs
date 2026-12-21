@@ -19735,11 +19735,47 @@ test "errdefer reads a scalar written on every return of a payload call" {
     }
 }
 
-test "expanded loop outputs require stores on break, failure and exhaustion" {
+test "loop errdefer reads the output of a nested try on either failure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
-        \\inline fn scan(input: []const u8, end: *usize) error{Bad}!void {
+        \\const Item = struct { n: u8 };
+        \\fn parse(c: u8, n: *usize) error{Bad}!Item {
+    ;
+    const tail =
+        \\    if (c == '!') return error.Bad;
+        \\    n.* = 1;
+        \\    return Item{ .n = c };
+        \\}
+        \\fn append(item: Item) error{Bad}!void {
+        \\    if (item.n == '?') return error.Bad;
+        \\}
+        \\fn read(text: []const u8, out: *usize) error{Bad}!void {
+        \\    var i: usize = 0;
+        \\    while (i != text.len) {
+        \\        var n: usize = undefined;
+        \\        errdefer out.* = i + n;
+        \\        try append(try parse(text[i], &n));
+        \\        i += n;
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var out: usize = 0;
+        \\    read("ab!", &out) catch {};
+        \\    if (out != 42) return 1;
+        \\    read("abc?", &out) catch return out;
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "errdefer n.* = 40;" ++ tail, "start", 4);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ tail, "start"));
+}
+
+test "loop outputs require stores on break, failure and exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn scan(input: []const u8, end: *usize) error{Bad}!void {
         \\    var seen = false;
         \\    for (input, 0..) |c, i| {
     ;
@@ -19772,12 +19808,14 @@ test "expanded loop outputs require stores on break, failure and exhaustion" {
     const transition = "end.* = i;";
     const advance = "seen = true; }";
     const exhausted = "else end.* = input.len;";
-    try tests.checkSource(&s, head ++ failure ++ body ++ transition ++ advance ++ exhausted ++ tail, "start", 42);
-    inline for (.{
-        head ++ body ++ transition ++ advance ++ exhausted ++ tail,
-        head ++ failure ++ body ++ advance ++ exhausted ++ tail,
-        head ++ failure ++ body ++ transition ++ advance ++ tail,
-    }) |source| try testing.expectError(error.Uninitialized, s.begin(source, "start"));
+    inline for (.{ "", "inline " }) |mode| {
+        try tests.checkSource(&s, mode ++ head ++ failure ++ body ++ transition ++ advance ++ exhausted ++ tail, "start", 42);
+        inline for (.{
+            head ++ body ++ transition ++ advance ++ exhausted ++ tail,
+            head ++ failure ++ body ++ advance ++ exhausted ++ tail,
+            head ++ failure ++ body ++ transition ++ advance ++ tail,
+        }) |source| try testing.expectError(error.Uninitialized, s.begin(mode ++ source, "start"));
+    }
 }
 
 test "a failed try never defines the output for a catch or an errdefer" {

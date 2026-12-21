@@ -57077,7 +57077,10 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8, al
     if (binding.try_split) |split| {
         const arms = s.blocks.items[split].exit.branch;
         all_returns = arms.yes == s.blocks.items.len;
-        if (!all_returns and (s.in_loop or arms.no != s.blocks.items.len)) return null;
+        if (!all_returns and (s.in_loop or arms.no != s.blocks.items.len)) {
+            if (!outputs.privateTry(slot, binding.call_ref.?, split, s.blocks.items)) return null;
+            all_returns = true;
+        }
         if (!sig.result.fallible()) return null;
         if (std.mem.countScalar(ir.Ref, args, slot) != 1) return null;
     } else {
@@ -57099,7 +57102,7 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8, al
 
 fn expandedOutput(s: *Sema, slot: ir.Ref, ty: Program.Scalar) !bool {
     if (s.evaluation.depth != 0 or s.query_depth != 0) return false;
-    return call_borrow.WordOutputs.expanded(s.arena, s.values.items, s.blocks.items, s.arguments.items, slot, ty.storage());
+    return call_borrow.WordOutputs.definiteStore(s.arena, s.values.items, s.blocks.items, s.arguments.items, slot, ty.storage());
 }
 
 // A spawn passes the address in a packet, not in the call's argument list.

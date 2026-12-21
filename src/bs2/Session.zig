@@ -2124,17 +2124,37 @@ const Snapshot = struct {
 
     // Recheck all call sites, including reused ones. A private function
     // can publish static storage even when its signature accepts stack data.
-    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
-        if (!s.privateSymbol(name)) return false;
-        var found = false;
-        for (s.units.values(), frames) |*u, summary| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
-            if (!std.mem.eql(u8, r.target, name)) continue;
-            // A caller can close a loan and still return the address as an integer.
-            if (r.kind != .call or !words.subsetOf(dep.static_inputs)) return false;
-            if (!slots.subsetOf(dep.static_inputs) and !summary.closesCall(u.frame, binding)) return false;
-            found = true;
-        };
-        return found;
+    fn staticCallers(s: *const Snapshot, scratch: Allocator, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) !bool {
+        var work: LoanWork = .empty;
+        var target = name;
+        var required = slots;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            if (!s.privateSymbol(target)) return false;
+            var called = false;
+            for (s.units.values(), frames, 0..) |*u, summary, index| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
+                if (!std.mem.eql(u8, r.target, target)) continue;
+                if (r.kind != .call) return false;
+                called = true;
+                // A caller can close a loan and still return the address as an integer.
+                if (i == 0 and !words.subsetOf(dep.static_inputs)) return false;
+                if (required.subsetOf(dep.static_inputs) or (i == 0 and summary.closesCall(u.frame, binding))) continue;
+                // Through private wrappers follow only unchanged parameters,
+                // requiring static storage at every source.
+                const frame = u.frame orelse return false;
+                var missing = required.differenceWith(dep.static_inputs).iterator(.{});
+                while (missing.next()) |slot| {
+                    const param = frame.forwardedParameter(binding, slot) orelse return false;
+                    try work.put(scratch, .{ .unit = index, .slot = param }, {});
+                }
+            };
+            if (!called) return false;
+            if (i == work.count()) return true;
+            const caller = work.keys()[i];
+            target = s.units.keys()[caller.unit];
+            required = .empty;
+            required.set(caller.slot);
+        }
     }
 
     fn joinedThread(s: *const Snapshot, u: *const Unit, frame: call_borrow.Frame.Summary, frames: []const call_borrow.Frame.Summary) bool {
@@ -2203,7 +2223,7 @@ const Snapshot = struct {
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts, u.retention.leading_slices).intersectWith(lent);
                 if (!closed or published.count() != 0 or words.count() != 0) {
-                    if (!closed or !s.staticCallers(name, published, words, frames.?)) {
+                    if (!closed or !try s.staticCallers(scratch, name, published, words, frames.?)) {
                         if (live == null) live = try s.runtimeSymbols(scratch, queue);
                         if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                     }

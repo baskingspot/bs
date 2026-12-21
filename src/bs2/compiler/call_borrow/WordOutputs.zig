@@ -58,6 +58,11 @@ pub fn advance(w: *WordOutputs, arena: std.mem.Allocator, values: []const ir.Val
             w.expose(values, op.lhs);
             w.expose(values, op.rhs);
         },
+        .bounds => |b| {
+            w.expose(values, b.index);
+            w.expose(values, b.len);
+        },
+        .trace_push => |status| w.expose(values, status),
         .shift => |op| {
             w.expose(values, op.operand);
             w.expose(values, op.count);
@@ -97,15 +102,25 @@ pub fn writer(w: *const WordOutputs, ref: ir.Ref, start: ir.Ref, bindings: anyty
     return index;
 }
 
+// If the allocation and its only writer share a block, every use of the
+// private slot after that block has passed the call, even in a loop. The
+// callee must initialize it on both exits, not only on success.
+pub fn privateTry(w: *const WordOutputs, ref: ir.Ref, call: ir.Ref, split: ir.Ref, blocks: []const ir.Block) bool {
+    const slot = w.slots.get(ref).?;
+    const first = if (split == 0) 0 else blocks[split - 1].end;
+    return first <= ref and call < blocks[split].end and ref >= w.barrier and
+        slot.private and slot.uses == 1 and slot.poisoned <= call and slot.first_load > call;
+}
+
 pub fn rewind(w: *WordOutputs, len: usize) void {
     if (w.values_seen <= len) return;
     w.slots.clearRetainingCapacity();
     w.* = .{ .slots = w.slots };
 }
 
-// In an expansion there is no call to summarize. Follow only paths still
-// missing a full store. The loop's return/break flags and switch tags can
-// exclude paths even when the store and read occur in different iterations.
+// Follow only paths still missing a full store. The loop's return/break
+// flags and switch tags can exclude paths even when the store and read
+// occur in different iterations.
 const Tags = u64;
 const any_tag = std.math.maxInt(Tags);
 
@@ -128,17 +143,22 @@ const Path = struct {
     }
 };
 
-pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []const ir.Block, args: []const ir.Ref, slot: ir.Ref, width: ir.Width) !bool {
+// An expanded prefix must reach its pending read initialized. A callee's
+// output parameter must also be initialized on every return.
+pub fn definiteStore(arena: std.mem.Allocator, values: []const ir.Value, blocks: []const ir.Block, args: []const ir.Ref, slot: ir.Ref, width: ir.Width) !bool {
+    const parameter = values[slot].kind == .parameter;
     // Only exact private stores count. A later discard or an alias could
     // invalidate a store even on a path we stopped following.
     const origin = for (blocks, 0..) |b, i| {
         if (b.end > slot) break i;
     } else blocks.len;
+    if (parameter and origin != 0) return false;
     for (args) |arg| if (address(values, arg) == slot) return false;
     var stored = false;
     var poisoned = false;
     for (values[slot..], slot..) |v, i| switch (v.kind) {
-        .alloc, .constant, .data, .merge, .loop_param, .load, .trace_push, .trace_restore, .trace_save, .overflow, .check_overflow => {},
+        .parameter, .alloc, .constant, .data, .merge, .loop_param, .trace_push, .trace_restore, .trace_save, .overflow, .check_overflow => {},
+        .load => |l| if (parameter and l.ptr == slot and (l.offset != 0 or v.width != width)) return false,
         .store => |st| {
             if (address(values, st.value) == slot) return false;
             if (address(values, st.ptr) == slot) {
@@ -149,7 +169,7 @@ pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []co
         .poison => |p| if (address(values, p.dst) == slot) {
             // A later block can run again after a store via a back edge.
             if (origin < blocks.len and i >= blocks[origin].end) return false;
-            if (poisoned or stored or p.local != null) return false;
+            if (parameter or poisoned or stored or p.local != null) return false;
             poisoned = true;
         },
         .bounds => |b| if (address(values, b.index) == slot) return false,
@@ -194,7 +214,8 @@ pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []co
             } else {
                 if (i == blocks.len) return false;
                 switch (blocks[i].exit) {
-                    .ret, .trap => {},
+                    .ret => if (parameter) return false,
+                    .trap => {},
                     .branch => |b| {
                         const lhs = path.possible(facts, b.lhs);
                         const rhs = facts[b.rhs];
@@ -309,10 +330,10 @@ test "expanded output follows concrete success and failure paths through a loop"
         prefix[1].exit.branch.no = 0;
         prefix[3].exit.jump.target = 0;
         values[6].kind.loop_param.back = 0;
-        const early = try expanded(storage.allocator(), values[0..9], &prefix, args[0..1], 4, .qword);
+        const early = try definiteStore(storage.allocator(), values[0..9], &prefix, args[0..1], 4, .qword);
         values[6].kind.loop_param.back = 5;
         try std.testing.expectEqual(header == .write, early);
-        const proven = try expanded(storage.allocator(), values[0..12], blocks[0..6], &args, 4, .qword);
+        const proven = try definiteStore(storage.allocator(), values[0..12], blocks[0..6], &args, 4, .qword);
         const safe = (cleanup == .none or !unsafe_cleanup) and (status != 2 or initialized);
         if (header != .discard and (writes != 0 or header == .write)) {
             try std.testing.expectEqual(safe, proven);

@@ -713,6 +713,23 @@ test "a scoped deferred pointer store rechecks the caller's loan after edits" {
     try tests.checkSource(&s, safe, "start", 1);
 }
 
+test "deferred publication follows forwarded static arguments through private callers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\fn save(out: *usize, bytes: []const u8) void {
+        \\    { defer out.* = @intFromPtr(bytes.ptr); }
+        \\}
+        \\fn forward(bytes: []const u8) void { save(&saved, bytes); }
+        \\export fn start() u8 {
+        \\    forward("first");
+    ;
+    const tail = "return @intFromBool(saved != 0); }";
+    try tests.checkSource(&s, head ++ "forward(\"second\");" ++ tail, "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf = [_]u8{42}; forward(&buf);" ++ tail, "start"));
+}
+
 test "an expanded loop errdefer cannot publish a local address" {
     var s = Session.init(gpa);
     defer s.deinit();

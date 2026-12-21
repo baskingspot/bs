@@ -1323,6 +1323,18 @@ pub const Output = struct {
         // Reading or forwarding it could supply an undefined word.
         if (!error_void and arrays.differenceWith(safe).count() != 0) return &.{};
         var candidates = writable.intersectWith(safe);
+        // A loop may reload its output in a state reached only after a
+        // store. Check that path just as for an expanded call.
+        if (candidates.count() == 0 and writable.count() == 1 and arrays.count() == 0) {
+            for (f.values) |v| {
+                if (v.kind != .load) continue;
+                const ptr = v.kind.load.ptr;
+                const dest = f.values[ptr].kind;
+                if (dest != .parameter or !writable.isSet(dest.parameter)) continue;
+                if (!try WordOutputs.definiteStore(scratch, f.values, f.blocks, f.arguments, ptr, v.width)) return &.{};
+                return arena.dupe(Output, &.{.{ .slot = dest.parameter, .all_returns = true, .source = .{ .store = v.width } }});
+            }
+        }
         // A second writable parameter may actually supply the first one's
         // value. Never certify a copy from a potentially undefined input.
         if (!error_void and candidates.count() != writable.count()) return &.{};

@@ -13,6 +13,17 @@ const Frame = @This();
 const Allocator = std.mem.Allocator;
 const Ref = ir.Ref;
 
+pub fn forwardedParameter(f: *const Frame, binding: usize, slot: usize) ?u8 {
+    for (f.calls) |call| {
+        if ((call.binding orelse continue) != binding) continue;
+        if (slot >= call.len) return null;
+        const arg = f.args[call.start + slot];
+        for (f.steps) |step| if (step.op == .argument and step.dst == arg) return @intCast(step.src);
+        return null;
+    }
+    return null;
+}
+
 test {
     _ = Guard;
 }
