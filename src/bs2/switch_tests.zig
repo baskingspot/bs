@@ -1516,6 +1516,36 @@ test "a boolean guard and terminal switch break to the same label" {
     , "start", 6);
 }
 
+test "a comptime record loop selects an optional cast by enum tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { flag, one };
+        \\fn Box(comptime T: type) type {
+        \\    return struct { value: T, kind: Kind = .flag };
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    const boxes = [_]Box(T){ .{ .value = 1 }, .{ .value = 7, .kind = .one } };
+        \\    var count: usize = 0;
+        \\    for (boxes) |box| {
+        \\        if (box.value == 0) continue;
+        \\        count += 1;
+        \\    }
+        \\    var types: [count]type = undefined;
+        \\    var n: usize = 0;
+        \\    for (boxes) |box| {
+        \\        const v = switch (box.kind) { .flag => @as(u8, 0), else => @as(?T, null) };
+        \\        const V = @TypeOf(v);
+        \\        types[n] = V;
+        \\        if (V == ?T) return [n + 3]u8;
+        \\        n += 1;
+        \\    }
+        \\    return [n]u8;
+        \\}
+        \\export fn start() u8 { return @sizeOf(Select(u8)); }
+    , "start", 4);
+}
+
 test "a selected imported function reflects its error union through a type helper" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

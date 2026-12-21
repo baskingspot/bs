@@ -1206,9 +1206,9 @@ const Reader = struct {
                 },
                 .as_node => {
                     const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
-                    if (cast.operand == ref) ref = user.toRef();
+                    if (cast.operand == ref or cast.dest_type == ref) ref = user.toRef();
                 },
-                .bit_not => if (inst.data.un_node.operand == ref) {
+                .optional_type, .bit_not => if (inst.data.un_node.operand == ref) {
                     ref = user.toRef();
                 },
                 .bit_and,
@@ -1533,6 +1533,7 @@ const Reader = struct {
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
                 if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
             },
+            .optional_type => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .ptr_type, .ptr_from_int => |tag| {
                 if (tag == .ptr_from_int and r.suppliesResult(i, body[next], value)) continue;
                 const load = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));

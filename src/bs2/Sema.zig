@@ -102514,13 +102514,18 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
         .record, .pointer, .scalar_ptr => try FieldAddress.fromLocal(operand),
         else => null,
     };
-    const key = if (address) |ptr| Operand.typed(usize_type, ptr.ptr) else switch (operand) {
+    var key = if (address) |ptr| Operand.typed(usize_type, ptr.ptr) else switch (operand) {
         .integer => |n| n,
         .enum_value => |v| Operand.typed(v.ty.tag, v.ref),
         .packed_value => |v| Operand.typed(v.ty.carrier, v.ref),
         .boolean => |v| Operand.typed(byte, v),
         else => return error.UnsupportedExpression,
     };
+    // A borrowed loop folds comparisons. Select the prong before emitting branches.
+    if (address == null and key == .value and s.borrowedLoop() and s.knownInt(key) == null) {
+        const bits = try s.evaluation.prefixWord(s, key.value.ref);
+        key.value.ref = try s.add(.{ .width = Program.storageWidth(key.value.ty), .kind = .{ .constant = bits } });
+    }
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
     if (key != .value and mode != .expression and mode != .initializer and mode != .inferred and mode != .return_expression and mode != .break_operand and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
