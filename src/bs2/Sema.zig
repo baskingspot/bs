@@ -49943,6 +49943,14 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                     try s.recordAddress(operand, elem, field.writable, field.optional, field.alignment, depth);
                 local = projected or addr.local;
                 if (call and local and s.checkParameterStore(ptr)) local = false;
+                // A fallback may inspect a local without returning it. Check
+                // both arms against the current callees before publishing.
+                if (local and ptr == s.return_ptr and (call or s.values.items[addr.ptr].kind == .merge) and
+                    s.inline_depth == 0 and s.evaluation.depth == 0 and s.query_depth == 0)
+                {
+                    if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+                    local = false;
+                }
                 break :blk addr.ptr;
             }
         }

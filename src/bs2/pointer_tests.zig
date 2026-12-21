@@ -14124,6 +14124,46 @@ test "forwarded fallible byte slice checks which tuple input reaches the return 
     try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
 }
 
+test "returned record pointers check which fallback input survived the join" {
+    const head =
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn view(self: *Item) *Item { return self; }
+        \\};
+        \\const Options = struct { existing: ?*Item = null };
+        \\const Pair = struct { one: *Item, two: *Item };
+        \\fn select(x: *Item, other: *Item) error{Missing}!*Item {
+        \\    if (other.n == x.n) return error.Missing;
+    ;
+    const tail =
+        \\}
+        \\fn pick(opt: Options, x: *Item) error{Missing}!Pair {
+        \\    const chosen = opt.existing orelse blk: {
+        \\        var temp: Item = .{ .n = 1 };
+        \\        break :blk try select(x, &temp);
+        \\    };
+        \\    return .{ .one = chosen, .two = chosen.view() };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Item = .{ .n = 13 };
+        \\    var b: Item = .{ .n = 29 };
+        \\    const x = pick(.{ .existing = &a }, &b) catch return 1;
+        \\    const y = pick(.{}, &b) catch return 2;
+        \\    if (x.one != x.two or y.one != y.two) return 3;
+        \\    return x.one.n + y.two.n;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return x;" ++ tail, "start", 42);
+    const escape = head ++ "return other;" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try tests.checkSource(&s, head ++ "return x;" ++ tail, "start", 42);
+}
+
 test "returned aligned header borrows incoming bytes but cannot escape local bytes" {
     const head =
         \\const Header = extern struct { n: u32 };
