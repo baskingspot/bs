@@ -575,8 +575,8 @@ pub fn discardRhs(tree: Ast, stmt: Node) ?Node {
 
 // The success arm checks the discarded payload, so there is no trailing
 // ensure_result_non_error for the assignment itself.
-pub fn discardedOrelse(tree: Ast, node: Node, remaining: []const Node) bool {
-    return tree.nodeTag(node) == .@"orelse" and remaining.len != 0 and discardRhs(tree, remaining[0]) == node;
+pub fn discardedFallback(tree: Ast, node: Node, remaining: []const Node) bool {
+    return (tree.nodeTag(node) == .@"orelse" or tree.nodeTag(node) == .@"catch") and remaining.len != 0 and discardRhs(tree, remaining[0]) == node;
 }
 
 // AstGen pushes the discard into each prong, leaving no check after the switch.
@@ -696,7 +696,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                     pos += ptr + 1;
                     n += 1;
                 } else if (tag == .block) {
-                    if (discardedOrelse(tree, node, statements[n..])) n += 1;
+                    if (discardedFallback(tree, node, statements[n..])) n += 1;
                 } else if (discardedSwitch(tree, zir, inst, baseline, statements[n..]) != null) n += 1;
                 continue;
             },
@@ -1392,7 +1392,7 @@ test "only a discarded orelse consumes its loop statement at the block" {
     const loop = try f.read();
     for (loop.statements, 0..) |stmt, i| {
         const rhs = ungroup(f.tree, f.tree.nodeData(stmt).node_and_node[1]);
-        try testing.expectEqual(i == 0, discardedOrelse(f.tree, rhs, loop.statements[i..]));
+        try testing.expectEqual(i == 0, discardedFallback(f.tree, rhs, loop.statements[i..]));
     }
 }
 

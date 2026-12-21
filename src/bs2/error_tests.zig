@@ -9395,6 +9395,22 @@ test "a conditional return preserves the selected error in a void error union" {
     , "main", 21);
 }
 
+test "loop discards the successful payload and returns on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var x: u8 = 0;
+        \\fn read() !u8 { if (x == 3) return error.Done; x += 1; return x; }
+        \\fn run() void {
+        \\    while (true) {
+        \\        _ = read() catch return;
+        \\        if (x > 7) return;
+        \\    }
+        \\}
+        \\export fn start() u8 { run(); return x; }
+    , "start", 3);
+}
+
 test "loop catch returns on the first failed call, including in an unbraced arm" {
     var s = Session.init(gpa);
     defer s.deinit();

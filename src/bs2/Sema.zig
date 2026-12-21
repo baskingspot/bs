@@ -10217,7 +10217,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                 }
-                if (iteration.discardedOrelse(p.tree, node, statements[count..])) {
+                if (p.tree.nodeTag(node) == .@"orelse" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
                     if (discarded != 0 or store != null) return unsupported;
                     const cond = try p.conditional(inst);
                     if (cond.yes.len != 3 or p.tag(cond.yes[0]) != .optional_payload_unsafe or p.tag(cond.yes[1]) != .ensure_result_non_error or
@@ -70911,7 +70911,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     count += 1;
                     continue;
                 }
-                if (iteration.discardedOrelse(p.tree, node, statements[count..])) {
+                if (iteration.discardedFallback(p.tree, node, statements[count..])) {
                     const terminated = try s.statementsBeforeReturn(statements[count..][0..1], &.{inst}, result, 0, null);
                     count += 1;
                     if (!terminated) continue;
