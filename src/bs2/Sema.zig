@@ -32245,6 +32245,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
 }
 
+fn optionalPayloadPointer(p: *const Program, operand: Inst.Ref) bool {
+    return switch (p.tag(operand.toIndex() orelse return false)) {
+        .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => true,
+        else => false,
+    };
+}
+
 fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, discard: bool) anyerror!Local {
     const p = &s.file.program;
     const ref = i.toRef();
@@ -32373,10 +32380,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 slot.borrows_local = slot.borrows_local or base.incomplete_pointer.local;
                 return s.unionCopy(slot);
             };
-            if (base == .union_slot) switch (p.tag(operand.toIndex().?)) {
-                .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => return s.unionCopy(base.union_slot),
-                else => {},
-            };
+            if (base == .union_slot and optionalPayloadPointer(p, operand)) return s.unionCopy(base.union_slot);
             if (base == .descriptor) return s.loadDescriptor(base.descriptor, ref);
             if (base == .type_slot) return .{ .type_id = try s.wordAt(base.type_slot, 0) };
             if (base != .sequence or !base.sequence.array_ptr) return s.invalidProjection(i, operand, base, error.TypeMismatch);
@@ -38083,6 +38087,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (s.sliceAliasAddress(operand)) |addr| return .{ .slice_address = addr };
             const local = try s.derefBase(inst, depth + 1) orelse return null;
             if (local == .constant_pointer) return local.constant_pointer.*;
+            if (local == .union_slot and optionalPayloadPointer(p, operand)) return local;
             // The field projection already produced the many pointer. The
             // dereference cancels & in (&p.ptr).*, not the pointer itself.
             if (local == .slice_ptr and p.tag(operand.toIndex().?) == .field_ptr) return local;

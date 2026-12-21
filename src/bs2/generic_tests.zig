@@ -209,6 +209,25 @@ test "a comptime call reflects the payload captured from an optional type" {
     , "start", 'b');
 }
 
+test "named field address through a captured union pointer updates the payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = struct { n: u8 = 42 };
+        \\const Choice = union(enum) { a: bool, b: Opt };
+        \\const Result = struct { value: ?Choice };
+        \\export fn start() u8 {
+        \\    var r = Result{ .value = null };
+        \\    r.value = @unionInit(Choice, "b", .{});
+        \\    if (r.value) |*v| {
+        \\        const target = &@field(v.*, "b");
+        \\        target.n += 1;
+        \\    }
+        \\    return r.value.?.b.n;
+        \\}
+    , "start", 43);
+}
+
 test "pointer capture of an optional union field in a factory record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
