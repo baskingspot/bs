@@ -58259,6 +58259,17 @@ fn storeArrayElements(s: *Sema, dst: ir.Ref, elem: Program.Element, ptrs: []cons
         const operand = try stores.take(ptr.toRef());
         switch (elem) {
             .scalar => |scalar| try s.storeScalar(dst, offset, scalar, operand, depth),
+            .row => |row| {
+                const p = &s.file.program;
+                const target = try s.fieldPtr(dst, offset);
+                const src = operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(src) == .validate_ptr_array_init) {
+                    const parts = aggregate.Stores.components(&p.zir, src);
+                    if (parts.len != row.len()) return error.ArrayLengthMismatch;
+                    try s.storeArrayElements(target, row.element(), parts, stores, depth + 1);
+                    if (row.sentinel) |bits| try s.storeSentinel(target, row.element(), row.len(), bits);
+                } else try s.initArrayField(target, row.element(), row.len(), row.sentinel, operand, depth + 1);
+            },
             .slice => |child| _ = try s.storeDescriptor(.{ .ptr = dst, .child = child, .ownership = .owned }, offset, operand, depth),
             .vector => |v| try s.initVectorAt(dst, offset, v, operand, stores, depth),
             .enumeration => |ty| try s.storeTag(dst, offset, ty, operand, depth),

@@ -104,6 +104,23 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "factory method returns nested array field literals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Grid(comptime T: type) type {
+        \\    return extern struct {
+        \\        data: [2][2]T,
+        \\        fn init(x: T) @This() { return .{ .data = .{ .{ 1, x }, .{ 2, 3 } } }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const m = Grid(f32).init(40);
+        \\    return @intFromFloat(m.data[0][1] + m.data[1][0]);
+        \\}
+    , "start", 42);
+}
+
 test "literal evaluates a guarded file factory in its declaring scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
