@@ -2108,6 +2108,23 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "@FieldType consumes a sentinel name returned by a comptime search" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: struct { c: u8 }, b: struct { d: u16 } };
+        \\fn nameFor(comptime field: []const u8) [:0]const u8 {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    inline for (info.field_names, info.field_types) |name, T| {
+        \\        if (@hasField(T, field)) return name;
+        \\    }
+        \\    @compileError("missing");
+        \\}
+        \\fn Child(comptime field: []const u8) type { return @FieldType(S, nameFor(field)); }
+        \\export fn start() u8 { return 10 * @sizeOf(Child("c")) + @sizeOf(Child("d")); }
+    , "start", 12);
+}
+
 test "factory result carries a nonstandard optional integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

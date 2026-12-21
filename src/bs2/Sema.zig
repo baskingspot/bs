@@ -3999,6 +3999,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         return s.finish(.byte);
     }
     const emitted = call.emitted;
+    const copy_bytes = request.reify_element != null and request.reify_element.?.same(.byte);
     if (emitted.ty == .optional_slice and outputs.receiver != null) {
         const slice = emitted.ty.optional_slice;
         if (slice.passing != .slice or !slice.elem.same(.byte)) return error.UnsupportedSignature;
@@ -4011,9 +4012,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         result.* = .{ .record = request.record_default orelse if (struct_field) record else try parent.resultRecord(record) };
     } else if (emitted.ty == .array) {
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
-    } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
+    } else if (emitted.ty == .slice and emitted.ty.slice.elem.same(.byte) and
+        (emitted.ty.slice.passing == .slice or (emitted.ty.slice.passing == .slice_z and copy_bytes)))
+    {
         // A consumer that copies the elements needs no escaping pointer.
-        result.* = if (request.reify_element != null and request.reify_element.?.same(.byte)) .{ .byte_copy = emitted.result_ptr.? } else .{ .string = emitted.result_ptr.? };
+        result.* = if (copy_bytes) .{ .byte_copy = emitted.result_ptr.? } else .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .record) {
@@ -12140,7 +12143,16 @@ const LayoutQuery = struct {
         const ref = if (q.scalar == null and q.file == s.file) try s.selectedCapture(args.owner) orelse args.owner else args.owner;
         const query: aggregate.Query = .{
             .kind = args.kind,
-            .name = args.literal orelse if (q.scalar == null) try s.stringArgument(args.name, depth + 1) else return error.UnsupportedCondition,
+            .name = args.literal orelse name: {
+                if (q.scalar != null) return error.UnsupportedCondition;
+                if (args.name.toIndex()) |call| if (s.type_result and !s.locals.contains(args.name) and (p.tag(call) == .call or p.tag(call) == .field_call)) {
+                    const node = p.data(call).pl_node.src_node.toAbsolute(s.baseline);
+                    const value = try s.evaluateExpression(s.caller, call, .{ .node = node, .reify_element = .byte });
+                    if (value.result != .string) return error.TypeMismatch;
+                    break :name value.result.string.view();
+                };
+                break :name try s.stringArgument(args.name, depth + 1);
+            },
         };
         var local_walk: ScalarWalk = .lexical(s);
         const walk = if (q.scalar) |ctx| ctx.walk else &local_walk;
