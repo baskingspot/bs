@@ -818,6 +818,20 @@ test "factory record field captures a locally specialized type" {
     , "start", 11);
 }
 
+test "switch arms coerce factory aliases and nested declarations to type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Sized(comptime n: usize) type { return struct { data: [n]u8 }; }
+        \\const Small = Sized(3);
+        \\const Lib = struct { const Large = struct { value: u64 }; };
+        \\fn Select(comptime flag: bool) type {
+        \\    return switch (flag) { true => Small, false => Lib.Large };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Select(true)) * 10 + @sizeOf(Select(false)); }
+    , "start", 38);
+}
+
 test "local array length reads a constant from a file factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();

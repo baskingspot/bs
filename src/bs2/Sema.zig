@@ -33737,7 +33737,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (try s.floatType(dest, expected)) |width| return .{ .float = try s.scalarValue(.{ .float = width }, cast.operand, depth + 1) };
             if (dest == .type_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                return if (value == .type_value or value == .type_id or value == .enum_type or value == .struct_type or value == .error_set or value == .inferred_set or value == .optional_error_type) value else error.TypeMismatch;
+                return switch (value) {
+                    .type_value, .type_id, .enum_type, .struct_type, .factory, .nominal_type, .error_set, .inferred_set, .optional_error_type => value,
+                    else => error.TypeMismatch,
+                };
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
                 if (try s.callbackType(dest, ty)) |sig| return .{ .function_pointer = .{
