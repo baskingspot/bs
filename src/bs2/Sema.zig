@@ -64469,7 +64469,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 const member = try PointerLayout.recordMember(s, ty, index);
                 f.ty = try member.recordSlice(s, ty) orelse return error.UnsupportedBody;
             }
-            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or (f.ty != .slice and f.ty != .tag and f.ty != .record))) return error.UnsupportedBody;
+            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and f.ty != .record and (intermediate or (f.ty != .slice and f.ty != .tag))) return error.UnsupportedBody;
             return .{ .base = target.base, .ptr = ptr, .offset = f.offset, .record = ty, .ty = f.ty };
         }
         if (target.ty != .record) return error.TypeMismatch;

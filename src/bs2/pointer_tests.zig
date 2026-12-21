@@ -1568,6 +1568,25 @@ test "aggregate assignment through a pointer accepts either slice argument" {
     }
 }
 
+test "a by-value receiver stores a nested field through a pointer field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cursor = struct { col: u16 = 2, row: u16 = 0 };
+        \\const Screen = struct { n: u16 = 3, cursor: Cursor = .{} };
+        \\const Window = struct {
+        \\    screen: *Screen,
+        \\    fn show(self: Window, row: u16) void { self.screen.cursor.row = row; }
+        \\};
+        \\export fn start() u16 {
+        \\    var screen: Screen = .{};
+        \\    const w: Window = .{ .screen = &screen };
+        \\    w.show(23);
+        \\    return screen.n + screen.cursor.col + screen.cursor.row;
+        \\}
+    , "start", 28);
+}
+
 test "a slice stored through a pointer field belongs to the pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
