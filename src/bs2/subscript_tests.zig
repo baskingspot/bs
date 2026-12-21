@@ -7875,6 +7875,24 @@ test "tuple fallback clears the global and binds a null slice only on absence" {
     , "start", 42);
 }
 
+test "a fallible tuple preserves a writable record slice beside const bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn pair(rows: []Row) error{Empty}!struct { []Row, []const u8 } {
+        \\    if (rows.len == 0) return error.Empty;
+        \\    return .{ rows, "ab" };
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]Row{.{ .n = 40 }};
+        \\    const rows, const text = pair(&data) catch return 1;
+        \\    rows[0].n += @intCast(text.len);
+        \\    return data[0].n;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible optional tuple returns a qualified record and a slice" {
     var s = Session.init(gpa);
     defer s.deinit();

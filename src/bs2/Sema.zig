@@ -64781,12 +64781,12 @@ const PointerLayout = struct {
                         field.value = try p.namedPointerField(s.symbols, if (scope) |ns| ns.owner else .main_struct_inst, ptr);
                         break :blk (try LayoutQuery.pointerShape(false, false)).layout;
                     }
-                    if (ptr.passing != .slice) return error.UnsupportedSignature;
+                    if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
                     const elem: Program.Element = if (ptr.elem.toIndex() != null and p.tag(ptr.elem.toIndex().?) == .decl_val)
                         try ctx.resolver.mutableSliceElement(ptr.elem)
                     else
                         .{ .scalar = if (try ctx.typeArgument(ptr.elem)) |ty| try ty.scalar() else try Program.Scalar.fromRef(ptr.elem) };
-                    field.value = .{ .slice = .{ .elem = elem, .writable = false } };
+                    field.value = .{ .slice = .{ .elem = elem, .writable = ptr.passing.isMutableSlice() } };
                     break :blk (try LayoutQuery.pointerShape(true, false)).layout;
                 };
                 if (params) |ctx| if (item.ty.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
