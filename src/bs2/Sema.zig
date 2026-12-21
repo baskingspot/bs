@@ -22829,6 +22829,10 @@ pub const NamedParams = struct {
         if (def.ref.toIndex()) |i| if (def.file.program.tag(i) == .array_type) {
             return (try params.arrayAliasType(def.file, def.baseline, i, reached)).asField();
         };
+        if (isPacked(&def.file.program, def.ref)) {
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return params.packedFieldIn(def.file, def.ref.toIndex().?);
+        }
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
             return .{ .tagged = try params.taggedStorage(def.file, def.extended().?, name, &reached) };
@@ -22921,10 +22925,14 @@ pub const NamedParams = struct {
     }
 
     pub fn packedFieldLayout(params: *NamedParams, inst: Inst.Index) anyerror!Program.Record.FieldType {
+        return params.packedFieldIn(params.file, inst);
+    }
+
+    fn packedFieldIn(params: *NamedParams, file: *const Files.File, inst: Inst.Index) anyerror!Program.Record.FieldType {
         var walk: ScalarWalk = .{};
-        const ty = try params.sema.packedType(.{ .file = params.file, .ref = inst.toRef() }, &walk);
+        const ty = try params.sema.packedType(.{ .file = file, .ref = inst.toRef() }, &walk);
         if (ty.carrier.bits() == 0 or ty.carrier.bits() > 64) return error.UnsupportedSignature;
-        return .{ .packed_record = .{ .file = params.file.program.file_path, .inst = inst, .int = ty.carrier } };
+        return .{ .packed_record = .{ .file = file.program.file_path, .inst = inst, .int = ty.carrier } };
     }
 
     pub fn factoryPacked(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {

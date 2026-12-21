@@ -2090,6 +2090,17 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "factory result stores a named packed field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = packed struct(u3) { flag: bool = false, base: u2 = 0 };
+        \\fn Box(comptime T: type) type { return struct { x: T, state: State }; }
+        \\fn make(x: u8) Box(u8) { return .{ .x = x, .state = .{ .base = 2 } }; }
+        \\export fn start() u8 { const x = make(40); return x.x + x.state.base; }
+    , "start", 42);
+}
+
 test "factory captures distinct reified tags alongside an enum type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
