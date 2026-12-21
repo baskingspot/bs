@@ -2533,6 +2533,61 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
     }
 }
 
+test "disk replay guards named dependencies but ignores edits in sibling modules" {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "main", .{ .root = "root.zig", .deps = .empty });
+    for ([_][]const u8{ "api", "left", "right", "other" }) |id| {
+        try modules.put(a, id, .{ .root = try a.print("mod:{s}:lib.zig", .{id}), .deps = .empty });
+        try modules.getPtr("main").?.deps.put(a, id, id);
+    }
+    const root =
+        \\export fn start() u8 {
+        \\    return @import("left").n + @import("right").n + @import("other").n + @import("api").value();
+        \\}
+    ;
+    const one = "pub const n: u8 = 1;";
+    const two = "pub const n: u8 = 2;";
+    const api = "pub fn value() u8 { return @import(\"mid\").n; }";
+    const right = "pub const n: u8 = 7;";
+    // The reachable set stays fixed even when cfg changes its target.
+    try modules.put(a, "mid", .{ .root = "mod:mid:lib.zig", .deps = .empty });
+    try modules.getPtr("api").?.deps.put(a, "mid", "mid");
+    try modules.getPtr("mid").?.deps.put(a, "a", "left");
+    try modules.getPtr("mid").?.deps.put(a, "b", "right");
+    var retained = Session.init(gpa);
+    defer retained.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { []const u8, [:0]const u8, [:0]const u8, u8, usize }{
+        .{ "left", one, one, 10, 0 },
+        .{ "left", one, two, 11, 1 },
+        .{ "left", two, two, 13, 0 },
+        .{ "right", two, two, 18, 0 },
+    }) |step| {
+        try modules.getPtr("mid").?.deps.put(a, "cfg", step[0]);
+        var disk = Session.init(gpa);
+        defer disk.deinit();
+        for ([_]*Session{ &retained, &disk }) |s| {
+            _ = try s.request("root.zig", "start");
+            s.setModules(modules);
+            s.restoreDeclarations(saved);
+            try testing.expectEqualStrings("mod:left:lib.zig", (try s.supplyAndGenerate(root)).?);
+            try testing.expectEqualStrings("mod:right:lib.zig", (try s.supplyAndGenerate(step[1])).?);
+            try testing.expectEqualStrings("mod:other:lib.zig", (try s.supplyAndGenerate(right)).?);
+            try testing.expectEqualStrings("mod:api:lib.zig", (try s.supplyAndGenerate(step[2])).?);
+            try testing.expectEqualStrings("mod:mid:lib.zig", (try s.supplyAndGenerate(api)).?);
+            try testing.expectEqual(null, try s.supplyAndGenerate("pub const n = @import(\"cfg\").n;"));
+            const image = try s.finish();
+            defer gpa.free(image);
+            if (helpers.native) try helpers.execute(image, .{ .exited = step[3] });
+        }
+        try testing.expectEqual(step[4], disk.committed.?.reused);
+        saved = try disk.saveDeclarations(a, 4096);
+    }
+}
+
 test "file ownership follows imported modules even when the importer is reused" {
     const root = "export fn answer() u8 { return @import(\"a\").pick() + @import(\"b\").pick(); }";
     const lib = "pub fn pick() u8 { return 12; }";

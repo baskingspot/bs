@@ -20,6 +20,7 @@ const Sema = @import("Sema.zig");
 pub const Prefix = struct {
     hash: Cache.HashHelper = .{},
     inputs: std.ArrayList(Cache.BinDigest) = .empty,
+    modules: []Cache.HashHelper = &.{},
     count: usize = 0,
     // Stop accumulating optional transcripts long before a large application
     // could retain a whole lowering arena's worth of them per declaration.
@@ -30,14 +31,28 @@ pub const Prefix = struct {
     }
 
     pub fn key(p: *Prefix, scratch: Allocator, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
-        if (import_path.stdRelative(decl.file.path) == null or files.is_test or files.embeds.count() != 0) return null;
+        const named = import_path.named(decl.file.path);
+        if (named == null and import_path.stdRelative(decl.file.path) == null) return null;
+        if (files.is_test or files.embeds.count() != 0) return null;
+        if (named != null and files.zon.count() != 0) return null;
         const target = Locator.Target.capture(scratch, files, decl) orelse return null;
         // Hash each source once. Discovery order can change error numbers,
         // but Recorder rejects folded codes and replay relocates by name.
         if (p.count != files.observed) {
             const added = files.by_path.values()[p.count..files.observed];
-            p.inputs.ensureUnusedCapacity(files.discovery.?.arena, added.len) catch return null;
+            const arena = files.discovery.?.arena;
+            p.inputs.ensureUnusedCapacity(arena, added.len) catch return null;
+            if (p.modules.len == 0 and files.modules.count() != 0) {
+                p.modules = arena.alloc(Cache.HashHelper, files.modules.count()) catch return null;
+                @memset(p.modules, .{});
+            }
             for (added) |file| {
+                if (import_path.named(file.path)) |n| {
+                    const module = &p.modules[files.modules.getIndex(n.module) orelse continue];
+                    module.addBytes(file.path);
+                    module.addBytes(file.program.tree.source);
+                    continue;
+                }
                 if (import_path.library(file.path) == null) continue;
                 var input: Cache.HashHelper = .{};
                 input.addBytes(file.path);
@@ -51,6 +66,28 @@ pub const Prefix = struct {
             p.hash.addBytes(std.mem.sliceAsBytes(p.inputs.items));
         }
         var hash = p.hash;
+        // A dependency can see std and its own transitive imports, not
+        // siblings selected by the application. Guard the aliases as well
+        // as the sources: two already observed modules can trade names.
+        if (named) |n| {
+            var reachable: std.array_hash_map.String(void) = .empty;
+            reachable.put(scratch, n.module, {}) catch return null;
+            var i: usize = 0;
+            while (i < reachable.count()) : (i += 1) {
+                const name = reachable.keys()[i];
+                const index = files.modules.getIndex(name) orelse return null;
+                if (index == 0) return null;
+                const module = &files.modules.values()[index];
+                hash.addBytes(module.root);
+                hash.addBytes(&p.modules[index].peekBin());
+                hash.add(module.deps.count());
+                for (module.deps.keys(), module.deps.values()) |alias, target_name| {
+                    hash.addBytes(alias);
+                    hash.addBytes(target_name);
+                    reachable.put(scratch, target_name, {}) catch return null;
+                }
+            }
+        }
         hash.addBytes(decl.file.path);
         hash.addBytes(decl.symbol);
         // The same qualified method can be reached through a receiver or
@@ -125,7 +162,7 @@ pub const Transcript = struct {
     }
 
     fn library(files: *const Files, path: []const u8) ?*const Files.File {
-        if (import_path.stdRelative(path) == null) return null;
+        if (import_path.stdRelative(path) == null and import_path.named(path) == null) return null;
         const index = files.by_path.getIndex(path) orelse return null;
         if (index >= files.observed) return null;
         return files.by_path.values()[index];
@@ -142,6 +179,11 @@ pub const Recorder = struct {
     demands: std.ArrayList(Demand) = .empty,
     seen: std.AutoHashMapUnmanaged(struct { usize, Inst.Index }, void) = .empty,
     failed: bool = false,
+    named: bool = false,
+
+    fn covered(r: *const Recorder, path: []const u8) bool {
+        return import_path.stdRelative(path) != null or (r.named and import_path.named(path) != null);
+    }
 
     pub fn start(id: Cache.BinDigest, sema: *const Sema) ?Recorder {
         const o = sema.files.observations;
@@ -159,13 +201,13 @@ pub const Recorder = struct {
             }
         }
         for (sema.queries.items) |b| if (b.dependency.export_name != null) return null;
-        return .{ .id = id, .arena = sema.arena, .files = sema.files };
+        return .{ .id = id, .arena = sema.arena, .files = sema.files, .named = import_path.named(sema.caller.file.path) != null };
     }
 
     pub fn visit(r: *Recorder, index: usize, container: Inst.Index, name: ?[]const u8) void {
         if (r.failed or (index == 0 and container == .main_struct_inst)) return;
         const file = r.files.by_path.values()[index];
-        if (import_path.stdRelative(file.path) == null or r.seen.count() >= Writer.limit / @sizeOf(Visit)) {
+        if (!r.covered(file.path) or r.seen.count() >= Writer.limit / @sizeOf(Visit)) {
             r.failed = true;
             return;
         }
@@ -191,7 +233,7 @@ pub const Recorder = struct {
 
     pub fn demand(r: *Recorder, decl: Files.Decl, quota: u32) void {
         if (r.failed) return;
-        if (import_path.stdRelative(decl.file.path) == null or r.demands.items.len >= Writer.limit / @sizeOf(Demand)) {
+        if (!r.covered(decl.file.path) or r.demands.items.len >= Writer.limit / @sizeOf(Demand)) {
             r.failed = true;
             return;
         }
