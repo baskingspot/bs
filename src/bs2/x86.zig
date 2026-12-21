@@ -1477,6 +1477,21 @@ const Emitter = struct {
     }
 };
 
+// Scalar loads and stores leave their low bytes in RAX, even after a spill.
+// Only inspect the immediate predecessor in this block: no intervening
+// write, synchronization, trap or register clobber can invalidate the proof.
+fn loadedInRax(block: []const ir.Value, index: usize) bool {
+    const v = &block[index];
+    const l = v.kind.load;
+    if (index == 0 or l.is_volatile) return false;
+    const prev = &block[index - 1];
+    if (prev.width != v.width) return false;
+    return switch (prev.kind) {
+        inline .load, .store => |p| !p.is_volatile and p.ptr == l.ptr and p.offset == l.offset,
+        else => false,
+    };
+}
+
 pub fn emit(arena: Allocator, input: ir.Function) !Code {
     var e: Emitter = .{ .arena = arena, .frame = .{
         .values = input.values,
@@ -1635,9 +1650,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                 },
                 inline .load, .atomic_load => |l, tag| {
-                    try e.load(if (tag == .load) l.ptr else l);
-                    const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
-                    try e.loadScalar(v.width, offset);
+                    if (tag == .load and loadedInRax(input.values[start..block.end], i - start)) {
+                        // A store, unlike a load, can leave dirty upper bits.
+                        if (v.width != .qword and input.values[i - 1].kind == .store) try e.widen(v.width);
+                    } else {
+                        try e.load(if (tag == .load) l.ptr else l);
+                        const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
+                        try e.loadScalar(v.width, offset);
+                    }
                 },
                 .poison => |r| {
                     try e.load(r.dst);
@@ -2863,6 +2883,73 @@ pub fn testWrapper(code: Code, callee: usize) ![]align(std.heap.page_size_min) u
     std.mem.writeInt(i32, page[at..][0..4], @intCast(end - at - 4), .little);
     try std.process.protectMemory(page, .{ .read = true, .execute = true });
     return page;
+}
+
+test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Probe = struct {
+        fn change(p: *u64) callconv(.c) u64 {
+            p.* = 0x1234_5678_9abc_def0;
+            return 42;
+        }
+    };
+    const load: ir.Value = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } };
+    const store: ir.Value = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 2 } } };
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 99 } },
+        load,
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        load,
+        store,
+        load,
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{0},
+        .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 7 } }},
+        .result = .qword,
+    };
+    const Case = enum { forward, repeat, other_ptr, other_field, volatile_store, volatile_load, atomic, partial };
+    for (std.enums.values(Case)) |case| {
+        values[6] = store;
+        values[7] = load;
+        switch (case) {
+            .forward => {},
+            .repeat => values[6] = load,
+            .other_ptr => values[6].kind.store.ptr = 1,
+            .other_field => values[6].kind.store.offset = 8,
+            .volatile_store => values[6].kind.store.is_volatile = true,
+            .volatile_load => values[7].kind.load.is_volatile = true,
+            .atomic => values[7].kind = .{ .atomic_load = 0 },
+            .partial => values[6] = .{ .width = .byte, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        }
+        try input.validate();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const code = try emit(arena.allocator(), input);
+        const page = try testWrapper(code, @intFromPtr(&Probe.change));
+        defer std.posix.munmap(page);
+        const run: *const fn (*u64, *u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        for ([_]bool{ false, true }) |alias| {
+            var words = [2]u64{ 1, 2 };
+            const result = run(&words[0], &words[@intFromBool(!alias)]);
+            var expected = [2]u64{ 0x1234_5678_9abc_def0, 2 };
+            switch (case) {
+                .repeat, .partial => {},
+                .other_field => expected[1] = 99,
+                .other_ptr => expected[@intFromBool(!alias)] = 99,
+                else => expected[0] = 99,
+            }
+            try testing.expectEqual(expected[0], result);
+            try testing.expectEqual(expected, words);
+        }
+        // mov (%rax),%rax: both sides of the call must read memory.
+        const reads: usize = if (case == .forward or case == .repeat) 2 else 3;
+        try testing.expectEqual(reads, std.mem.count(u8, code.bytes, "\x48\x8b\x00"));
+    }
 }
 
 test "native scalar copies keep both stack objects and loaded values live across loop calls" {
