@@ -11,6 +11,36 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional field literal resolves in the imported nested factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { x: u8 };
+        \\const State = struct { list: lib.List(Item).Slice };
+        \\fn make(flag: bool, other: State) State {
+        \\    return .{ .list = if (flag) .empty else other.list };
+        \\}
+        \\export fn start() usize {
+        \\    const other: State = .{ .list = .{ .len = 42 } };
+        \\    return 2 * make(true, other).list.len + make(false, other).list.len;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Slice = struct {
+        \\            len: usize,
+        \\            const Child = T;
+        \\            pub const empty: Slice = .{ .len = 0 };
+        \\        };
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a pointer field preserves a forwarded factory's enum argument" {
     var s = Session.init(gpa);
     defer s.deinit();
