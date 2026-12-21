@@ -53,6 +53,22 @@ test "nested callback table borrows the enclosing local context" {
     , "start"));
 }
 
+test "runtime calls can pass undefined record pointers without reading them" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Pair = struct { a: *Item, b: *const Item, count: u8 };
+        \\fn init(a: *Item, b: *const Item, count: u8) Pair {
+        \\    return .{ .a = a, .b = b, .count = count };
+        \\}
+        \\export fn start() u8 {
+        \\    const pair = init(undefined, undefined, 42);
+        \\    return pair.count;
+        \\}
+    , "start", 42);
+}
+
 test "a dereferenced record pointer argument retains const and can forward a local address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

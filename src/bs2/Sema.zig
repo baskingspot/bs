@@ -23419,6 +23419,13 @@ pub const NamedParams = struct {
 
     pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field, self: *const Program.Record) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
+        if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type and LayoutQuery.optionalFactory(p, i) != null) {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var info: PointerLayout.Field = .{ .raw = &field };
+            _ = try PointerLayout.fieldStorage(params.sema, params.file, .{ .owner = f.owner, .scope = f.scope }, f, field.ty, &info, 0, params.call orelse &reached);
+            if (params.call == null) try params.sema.visit(reached.items);
+            return info.value;
+        };
         if (try pointer.decode(&p.zir, field.ty)) |ptr| {
             const body = field.type_body;
             if (field.default_body != null or (ptr.passing != .writable and ptr.passing != .read_only) or ptr.elem != body[3].toRef()) return error.UnsupportedSignature;
@@ -23531,6 +23538,10 @@ pub const NamedParams = struct {
             if (i) |inst| if (Program.generic.captureSlot(p.zir, inst)) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg.packedDeclaration()) break :blk try params.capturedPackedElement(arg.inline_struct.declared);
+                if (arg == .inline_union) {
+                    const u = arg.inline_union;
+                    break :blk try params.unionElementType(u.file, u.index);
+                }
             };
             if (i != null and p.tag(i.?) == .array_type) break :blk try query.element(array.elem_type);
             const element_type = try query.resolveType(array.elem_type, 0);
@@ -85498,6 +85509,8 @@ const CallArguments = struct {
                     }
                 },
                 .record, .incomplete => {
+                    if (arg == .undef and op.value == null and op.inferred == .none and !sig.c_abi and s.evaluation.depth == 0)
+                        return a.undefinedInput(s, slot, .{ .word = .{ .integer = usize_type } });
                     const address: RecordAddress = if (op.inferred == .erased) op.inferred.erased else if (op.value) |v| try s.borrowedAddress(v.*, ty.elem, writable, ty.alignment) else if (ty.elem.isOpaque()) blk: {
                         const value = try s.opaqueValue(ty.singleType(), arg, depth);
                         const ptr = value.incomplete_pointer;

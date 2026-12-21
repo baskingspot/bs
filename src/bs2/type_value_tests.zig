@@ -8569,6 +8569,36 @@ test "a queued union slice supplies its address to local and global entries" {
     try tests.checkSource(&s, local ++ "}", "start", 42);
 }
 
+test "a factory initializes an optional field from a second factory" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Future(T: type) type { return struct { id: usize, result: T }; }
+        \\fn Loop(T: type) type {
+        \\    return struct { event: T, thread: ?Future(void) = null };
+        \\}
+        \\export fn start() usize {
+        \\    const loop: Loop(u8) = .{ .event = 18 };
+        \\    return @sizeOf(@TypeOf(loop)) + loop.event;
+        \\}
+    , "start", 42);
+}
+
+test "a queue captures both the union element and its buffer length" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Event = union(enum) { key: u32, ready };
+        \\fn Queue(comptime T: type, comptime n: usize) type {
+        \\    return struct { buf: [n]T = undefined, closed: ?anyerror = null };
+        \\}
+        \\export fn start() usize {
+        \\    const q: Queue(Event, 3) = .{};
+        \\    return if (q.closed == null) @sizeOf(@TypeOf(q)) else 0;
+        \\}
+    , "start", 28);
+}
+
 test "a queue method returns the byte count of its captured union slice" {
     var session = Session.init(gpa);
     defer session.deinit();
