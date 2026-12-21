@@ -7669,6 +7669,28 @@ test "fallible factory slice return resolves the reflected record declaration" {
     , "start", 42);
 }
 
+test "fallible factory slice return resolves the caller's named record declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { code: u16 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn take(self: *@This()) error{Bad}![]T { return self.items; }
+        \\    };
+        \\}
+        \\fn get() ![]R {
+        \\    var list: List(R) = .{ .items = &.{} };
+        \\    return list.take();
+        \\}
+        \\export fn start() u8 {
+        \\    const list = get() catch return 1;
+        \\    return if (list.len == 0) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "try assigns an optional slice of anonymous records and propagates errors" {
     var s = Session.init(gpa);
     defer s.deinit();

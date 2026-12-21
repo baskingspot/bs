@@ -78668,10 +78668,10 @@ fn checkSliceReturn(s: *Sema, result: Program.Result, call: Emitted) !void {
     if (src.passing.isMany() != dest.passing.isMany() or (src.passing.isC() and !dest.passing.isC())) return error.TypeMismatch;
     if (src.passing.allowZero() and !dest.passing.allowZero() and !dest.passing.isC()) return error.TypeMismatch;
     try checkAlignment(dest.elem, src.alignment, dest.alignment);
-    // A factory method can return the declaration alone while the caller
-    // has already resolved the record behind its reflected slice.
-    const elem = if (dest.elem == .record) try s.sliceElement(src.elem) else src.elem;
-    try checkSlice(elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
+    // A factory method and its caller can resolve the same record at different times.
+    const from = if (dest.elem == .record) try s.sliceElement(src.elem) else src.elem;
+    const to = if (src.elem == .record) try s.sliceElement(dest.elem) else dest.elem;
+    try checkSlice(from, src.passing.isMutableSlice() or src.passing.isMutableMany(), to, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
     if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
     if (call.borrows_local and s.interpretedReturn()) return error.UnsupportedBody;
 }
