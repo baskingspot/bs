@@ -456,7 +456,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .wide_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .row => |ty| try writeRow(p, row, ty, operand),
             .wide_optional => |payload| try writeOptional(p, row, payload, operand),
             .optional_vector => |v| if (operand != .null_value) {
@@ -596,17 +596,21 @@ pub fn factoryWord(s: *Sema, child: *const Program.Record, name: []const u8, cal
     return std.mem.readInt(u64, &bytes, .little);
 }
 
-pub fn recordDefault(s: *Sema, record: *const Program.Record, child: *const Program.Record, body: []const Inst.Index, bytes: []u8) ![]const Address {
+const Poison = struct { offset: u32, size: u32 };
+
+pub fn recordDefault(s: *Sema, record: *const Program.Record, child: *const Program.Record, body: []const Inst.Index, bytes: []u8) !struct { []const Address, []const Poison } {
     var addresses: std.ArrayList(Address) = .empty;
     var tables: std.ArrayList(GlobalTable) = .empty;
-    const writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = record.inst } };
+    var poison: std.ArrayList(Poison) = .empty;
+    const writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = record.inst }, .poison = &poison };
     @memset(bytes, 0);
     try writer.nestedDefault(s.arena, bytes, record, child, body, 0);
     if (tables.items.len != 0) return error.UnsupportedExpression;
-    return addresses.items;
+    return .{ addresses.items, poison.items };
 }
 
 const GlobalWriter = struct {
+    poison: ?*std.ArrayList(Poison) = null,
     files: *Files,
     decl: Files.Decl,
     sema: ?*Sema,
@@ -729,6 +733,8 @@ const GlobalWriter = struct {
         const source = &file.program;
         var value = try source.globalOperand(operand);
         if (value == .undef) {
+            // The interpreter must not treat the Debug fill pattern as a pointer.
+            if (w.poison) |ranges| try ranges.append(scratch, .{ .offset = next.offset, .size = child.layout.size });
             @memset(bytes, 0xaa);
             return;
         }

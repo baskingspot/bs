@@ -6,6 +6,157 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a frozen conditional void default occupies no storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const disabled = false;
+        \\const T = struct {
+        \\    m: if (disabled) u8 else void = if (disabled) 2 else {},
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = 42;
+        \\        break :init .{ .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 { const t: T = .initial; return t.n; }
+    , "start", 42);
+}
+
+test "a frozen nested view relocates the named array even at an empty interior range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const data = [_]u8{ 11, 39, 13, 8 };
+        \\const View = struct { bytes: []const u8 };
+        \\const T = struct {
+        \\    view: View,
+        \\    pub const initial: T = init: {
+        \\        const buf: []const u8 = &data;
+        \\        break :init .{ .view = .{ .bytes = buf[1..
+    ;
+    const tail =
+        \\] } };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const t: T = .initial;
+        \\    if (@intFromPtr(t.view.bytes.ptr) != @intFromPtr(&data[1])) return 1;
+        \\    return 39 + @as(u8, @intCast(t.view.bytes.len));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 39);
+}
+
+test "a frozen default keeps undefined subrecords distinct from pointer values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Child = @import("child.zig");
+        \\const T = struct {
+        \\    child: Child = .{ .ctx = undefined, .a = Child.number(), .b = 3 },
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = 1;
+        \\        break :init .{ .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 { const t: T = .initial; return t.child.a + t.child.b; }
+        },
+        .{ .path = "child.zig", .bytes =
+        \\a: u8,
+        \\b: u8,
+        \\ctx: Context,
+        \\pub const Context = struct { userdata: ?*anyopaque, vtable: *const u8 };
+        \\pub fn number() u8 { return 39; }
+        },
+    }, "start", 42);
+}
+
+test "a frozen error default has no live payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { a: u8, b: usize };
+        \\const T = struct {
+        \\    item: error{Bad}!Item = error.Bad,
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = 42;
+        \\        break :init .{ .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 { const t: T = .initial; return t.n; }
+    , "start", 42);
+}
+
+test "a frozen empty pointer slice retains its readable null sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
+        \\const T = struct {
+        \\    block: Block,
+        \\    pub const initial: T = init: {
+        \\        const b: Block = .{ .slice = &.{} };
+        \\        break :init .{ .block = b };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const t: T = .initial;
+        \\    return if (t.block.slice.len == 0 and t.block.slice[0] == null) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a frozen extern wrapper can hold an absent captured pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Node = struct { n: u8 };
+        \\const T = struct {
+        \\    head: lib.Value(?*Node),
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = 42;
+        \\        break :init .{ .head = .init(null), .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 { const t: T = .initial; return t.n; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct { raw: T, pub fn init(n: T) @This() { return .{ .raw = n }; } };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a frozen undefined record does not require an active extern union member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    const Handler = *const fn() callconv(.c) void;
+        \\    handler: extern union { one: ?Handler, two: ?Handler },
+        \\    flags: usize,
+        \\};
+        \\const T = struct {
+        \\    old: S,
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = 42;
+        \\        break :init .{ .old = undefined, .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 { const t: T = .initial; return t.n; }
+    , "start", 42);
+}
+
 test "a contextual record constant evaluates its labeled block in declaration scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -230,6 +381,28 @@ test "a static pointer can borrow a record with an imported field type" {
         },
         .{ .path = "lib.zig", .bytes = "pub const Cell = struct { n: u8 };" },
     }, "start", 42);
+}
+
+test "a contextual block preserves the offset and identity of a nested global view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: []u8 };
+        \\const Store = struct { pad: u32, buf: [4]u8 };
+        \\var store: Store = .{ .pad = 11, .buf = undefined };
+        \\const T = struct {
+        \\    view: View,
+        \\    pub const initial: T = init: {
+        \\        const buf: []u8 = &store.buf;
+        \\        break :init .{ .view = .{ .bytes = buf[1..] } };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const t: T = .initial;
+        \\    t.view.bytes[1] = 39;
+        \\    return store.buf[2] + @as(u8, @intCast(t.view.bytes.len));
+        \\}
+    , "start", 42);
 }
 
 test "a nested constructor preserves a mutable slice of its enclosing global" {

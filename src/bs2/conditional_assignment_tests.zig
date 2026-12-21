@@ -3906,6 +3906,35 @@ test "a slice arm can fill and borrow an array after a side effect" {
     , "start", 42);
 }
 
+test "a conditional record joins a copied parameter with a fallible union field switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = union(enum) { ptr: u32, ty: u32, none };
+        \\const Info = struct { rl: Loc, ctx: u32 };
+        \\fn plus(n: u32) !u32 { if (n == 0) return error.Zero; return n + 1; }
+        \\inline fn run(ri: Info, keep: bool) !u32 {
+        \\    const result: Info = if (keep) ri else .{
+        \\        .rl = switch (ri.rl) {
+        \\            .ptr => |n| .{ .ty = try plus(n) },
+        \\            .none => .none,
+        \\            else => ri.rl,
+        \\        },
+        \\        .ctx = ri.ctx,
+        \\    };
+        \\    return result.ctx + switch (result.rl) { .ty => |n| n, else => 0 };
+        \\}
+        \\fn read(n: u32, keep: bool) u32 {
+        \\    const ri: Info = .{ .rl = .{ .ptr = n }, .ctx = 2 };
+        \\    return run(ri, keep) catch 7;
+        \\}
+        \\export fn start() u32 {
+        \\    if (read(0, true) != 2 or read(0, false) != 7) return 0;
+        \\    return read(39, false);
+        \\}
+    , "start", 42);
+}
+
 test "an optional break value survives an assignment and deferred write" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

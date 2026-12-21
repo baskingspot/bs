@@ -2994,6 +2994,7 @@ pub const Element = union(enum) {
     row: Row,
     vector_row: VectorRow,
     packed_row: struct { elem: PackedElement, len: u32 },
+    enum_row: struct { elem: *const Enum, len: u32 },
     record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
     optional_vector: Vector,
@@ -3278,6 +3279,7 @@ pub const Element = union(enum) {
             .wide_row => |r| .{ .elem = .{ .wide_integer = r.elem }, .len = r.len },
             .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
             .packed_row => |r| .{ .elem = .{ .packed_record = r.elem }, .len = r.len },
+            .enum_row => |r| .{ .elem = .{ .enumeration = r.elem }, .len = r.len },
             .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
             else => null,
         };
@@ -3289,6 +3291,7 @@ pub const Element = union(enum) {
         if (e == .enumeration) return (Scalar{ .integer = e.enumeration.tag }).layout();
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
+        if (e == .enum_row) return (Scalar{ .integer = e.enum_row.elem.tag }).layout().array(e.enum_row.len) catch unreachable;
         if (e == .record_row) return e.record_row.record.layout.array(e.record_row.len) catch unreachable;
         if (e == .packed_row) return e.packed_row.elem.layout.array(e.packed_row.len) catch unreachable;
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
@@ -5377,6 +5380,7 @@ pub const TypeValue = union(enum) {
     array: ArrayType,
     address_array: AddressArray,
     vector_array: VectorArray,
+    enum_row: @FieldType(Element, "enum_row"),
     record_array: struct { file: []const u8, inst: Inst.Index, len: u32 },
     array_pointer: ArrayInfo,
     packed_pointer: PackedPointer,
@@ -5470,7 +5474,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -5532,7 +5536,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .enum_row, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -10560,6 +10564,10 @@ pub const Signature = struct {
                 }
                 if (@TypeOf(resolver) != @TypeOf(null) and child.sentinel == null) if (child.parameter) |param| {
                     const arg = sig.instance[param];
+                    if (arg == .inline_local) break :blk .{
+                        .elem = try resolver.inlineSliceElement(param),
+                        .passing = .forSlice(!child.writable, false),
+                    };
                     if (arg.packedDeclaration()) break :blk .{
                         .elem = try resolver.capturedPackedElement(arg.inline_struct.declared),
                         .passing = .forSlice(!child.writable, false),
@@ -10741,7 +10749,7 @@ pub const Signature = struct {
     }
 
     pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
-        if (elem != .row and elem != .packed_record and elem != .vector and elem != .named_address) return sig.setElement(index, elem);
+        if (elem != .row and elem != .enum_row and elem != .packed_record and elem != .vector and elem != .named_address) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };

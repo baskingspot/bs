@@ -6356,12 +6356,13 @@ test "narrowing try shares the scalar helper and remaps its single inferred fail
     try testing.expect(s.committed.?.units.contains("root.zig:read"));
 }
 
-test "recursive try forwards a record, null and distinct ranked failures" {
+test "recursive return and try forward a record, null and distinct ranked failures" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
         \\const Pair = struct { a: u32, b: u32 };
         \\fn next(n: u32) !?Pair {
+        \\    if (n > 7) return next(n - 4);
         \\    if (n > 3) return try next(n - 4);
         \\    if (n == 0) return error.Empty;
         \\    if (n == 1) return null;
@@ -15876,6 +15877,31 @@ test "generic bare error results preserve the declared set when forwarded" {
     ;
     try tests.checkSource(&s, head ++ ", Lost" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
+}
+
+test "try switch selects the slice descriptor and propagates the chosen error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn a() error{Bad}![]const u8 { return "hello"; }
+        \\fn b() error{Bad}![]const u8 { return error.Bad; }
+        \\fn run(choice: bool) error{Bad}!u8 {
+        \\    const buf = try switch (choice) { true => a(), false => b() };
+        \\    return @intCast(buf.len);
+        \\}
+        \\export fn start() u8 { return (run(true) catch 0) + (run(false) catch 37); }
+    , "start", 42);
+}
+
+test "a captured catch binding calls its fallback only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop(_: anyerror) noreturn { unreachable; }
+        \\fn get(n: u8) error{Bad}!u8 { if (n == 0) return error.Bad; return n; }
+        \\fn read(n: u8) u8 { const v = get(n) catch |err| stop(err); return v; }
+        \\export fn start() u8 { return read(42); }
+    , "start", 42);
 }
 
 test "a captured catch block ending in a noreturn call preserves the switch payload" {

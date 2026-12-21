@@ -26829,6 +26829,44 @@ test "factory Self result stores an imported optional record" {
     }, "start", 42);
 }
 
+test "generic enum array layout uses the tag storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { x = 42, y = 3 };
+        \\fn size(comptime T: type) u8 { return @sizeOf(T) + @alignOf(T); }
+        \\export fn start() u8 { return size([2]E); }
+    , "start", 12);
+}
+
+test "generic aligned slices keep enum row stride and tag identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { x = 42, y = 3 };
+        \\fn view(comptime T: type, bytes: [*]align(4) u8, n: usize) error{Empty}![]align(@alignOf(T)) T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\fn stride(rows: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(rows)).pointer;
+        \\    return @sizeOf(info.child) + @alignOf(info.child);
+        \\}
+        \\inline fn check(bytes: [*]align(4) u8) u8 {
+        \\    const pairs = view([2]E, bytes, 3) catch return 1;
+        \\    if (stride(pairs) != 12) return 2;
+        \\    pairs[2] = .{ .y, .x };
+        \\    const flat = @as([*]E, @ptrCast(pairs))[0..pairs.len * 2];
+        \\    if (flat[4] != .y or flat[5] != .x) return 3;
+        \\    return if (pairs[2][1] == .x) bytes[20] else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [24]u8 align(4) = undefined;
+        \\    return check(&bytes);
+        \\}
+    , "start", 42);
+}
+
 test "a generic slice of nested unions resolves a sibling record payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

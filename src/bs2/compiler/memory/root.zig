@@ -121,6 +121,11 @@ pub const Memory = struct {
         for (try m.range(address, bytes.len), bytes) |cell, *byte| byte.* = cell.value;
     }
 
+    pub fn allUndefined(m: *const Memory, address: u64, len: usize) !bool {
+        for (try m.range(address, len)) |cell| if (cell.value != null) return false;
+        return true;
+    }
+
     fn access(m: *const Memory, address: u64, width: u8) ![]Cell {
         switch (width) {
             1, 2, 4, 8 => {},

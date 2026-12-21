@@ -7154,6 +7154,19 @@ test "a reified file type keeps the caller location after a factory probe" {
     , "start", 1);
 }
 
+test "inline expansions share a file dimension but each spends a branch" {
+    const source =
+        \\const n: usize = size: { const x = 2; break :size x; };
+        \\fn pair(x: u8) [n]u8 { return .{ x, x }; }
+        \\inline fn first(x: u8) u8 { return pair(x)[0]; }
+        \\export fn start() u8 { return first(40) + first(2); }
+    ;
+    try checkLowerings(source, 1, 2);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "nested comptime queries reuse a closed file type initializer" {
     const source =
         \\fn width() usize { return 4; }

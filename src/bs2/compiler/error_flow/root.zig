@@ -547,6 +547,7 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
         .array_access => if (tags[@backingInt(call)] == .elem_ptr_load) .expression else return error.UnsupportedBody,
         .field_access => if (tags[@backingInt(call)] == .field_ptr_load) .expression else return error.UnsupportedBody,
         .@"if", .if_simple => if (tags[@backingInt(call)] == .block) .expression else return error.UnsupportedBody,
+        .@"switch", .switch_comma => if (tags[@backingInt(call)] == .switch_block) .expression else return error.UnsupportedBody,
         .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
         .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {
             .decl_literal, .as_node => .expression,
