@@ -51608,7 +51608,12 @@ fn arraySliceDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body:
     const p = &file.program;
     const ref = try p.result(body);
     if (!p.directAddressBody(body, ref)) return error.UnsupportedBody;
-    const target: names.Path = .decl(try p.declName(ref));
+    const seq = try s.namedArrayDefault(file, owner, ref);
+    return s.coerceSequence(.none, arrayAddress(seq).sequence, dest);
+}
+
+fn namedArrayDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: Inst.Ref) !Sequence {
+    const target: names.Path = .decl(try file.program.declName(ref));
     var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
     const bound = try s.bindConstant(file, target, &walk, null);
     if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return error.UnsupportedBody;
@@ -51616,7 +51621,7 @@ fn arraySliceDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body:
     const binding = try s.dataBinding(target, .lexical, s.next_order, try s.dataDecl(bound), walk.reached, bound.owner) orelse return error.UnsupportedBody;
     const seq = (try s.dataLocal(binding)).sequence;
     if (!seq.array) return error.TypeMismatch;
-    return s.coerceSequence(.none, arrayAddress(seq).sequence, dest);
+    return seq;
 }
 
 fn addressDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !Pointer {
@@ -51974,6 +51979,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 const p = &file.program;
                 const a = field.ty.array;
                 var rhs = body[body.len - 2];
+                if (body.len == 2 and p.tag(rhs) == .decl_val and a.elem == .scalar) {
+                    if (overridden) continue;
+                    const seq = try s.namedArrayDefault(file, record.inst, try p.result(body));
+                    if (!seq.elem.same(a.elem) or seq.sentinel != null or try seq.fixedLen(s) != a.len) return error.TypeMismatch;
+                    try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), seq.ptr, (try a.elem.layout().array(a.len)).size);
+                    initialized += 1;
+                    continue;
+                }
                 if (try aggregate.typedInitializer(&p.zir, rhs)) |literal| {
                     const baseline = p.zir.getStructDecl(record.inst).fields_baseline_src_node;
                     const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;

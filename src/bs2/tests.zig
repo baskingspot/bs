@@ -3954,6 +3954,29 @@ test "terminal break supplies a labeled block value after a loop retry" {
     , "start", 11);
 }
 
+test "record defaults copy a sibling array computed by a labeled block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Kind = enum { a, b, c, d };
+        \\const R = struct {
+        \\    mask: @TypeOf(default) = default,
+        \\    const default: [@typeInfo(Kind).@"enum".field_names.len]bool = b: {
+        \\        var bits: [@typeInfo(Kind).@"enum".field_names.len]bool = @splat(false);
+        \\        bits[@backingInt(Kind.b)] = true;
+        \\        bits[@backingInt(Kind.d)] = true;
+        \\        break :b bits;
+        \\    };
+        \\};
+        \\fn make() R { return .{}; }
+        \\export fn start() u8 {
+        \\    const r = make();
+        \\    if (r.mask[0] or !r.mask[1] or r.mask[2] or !r.mask[3]) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "record defaults initialize fixed rows and the following array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
