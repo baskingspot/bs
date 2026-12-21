@@ -69,6 +69,19 @@ test "pointer capture of an optional record field through a receiver" {
     , "start", 42);
 }
 
+test "optional parameter resolves an imported float alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "precision.zig", .bytes = "pub const Float = f64;" },
+        .{ .path = "root.zig", .bytes =
+        \\const Float = @import("precision.zig").Float;
+        \\fn read(x: ?Float) f64 { return if (x) |v| v else 2; }
+        \\export fn start() u8 { return @intFromFloat(read(40) + read(null)); }
+        },
+    }, "start", 42);
+}
+
 test "an optional record pointer field borrows the unwrapped payload or null" {
     var s = Session.init(gpa);
     defer s.deinit();

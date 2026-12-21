@@ -26366,6 +26366,7 @@ pub const NamedParams = struct {
                 if (int.bits() > 64) return error.UnsupportedSignature;
                 return .{ .scalar = .{ .optional = .{ .integer = int } } };
             },
+            .parameter_scalar => |scalar| return .{ .scalar = .{ .optional = try Program.Payload.fromScalar(scalar) } },
             .union_type => |fields| return params.unionParameter(index, fields, true),
             else => return error.UnsupportedSignature,
         }
