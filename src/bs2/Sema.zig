@@ -106292,8 +106292,10 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
     // AstGen appends a void break even if the fallback's final statement
     // exits on every path. Require statement lowering to prove no fallthrough.
     if (flow.result() == .join and p.tree.nodeTag(node) == .@"orelse" and cond.no.len >= 2 and
-        p.tag(cond.no[cond.no.len - 2]) == .ensure_result_used and try p.result(cond.no) == .void_value)
-        flow.no = .exit;
+        try p.result(cond.no) == .void_value) switch (p.tag(cond.no[cond.no.len - 2])) {
+        .ensure_result_used, .call, .field_call => flow.no = .exit,
+        else => {},
+    };
     switch (flow.result()) {
         .none => {
             if (edge != .known) return error.UnsupportedExpression;

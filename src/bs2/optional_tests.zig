@@ -57,6 +57,20 @@ test "record return copies an optional union alongside a union call" {
     , "start", 42);
 }
 
+test "orelse block ending in a noreturn call preserves a fallible optional enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { _ };
+        \\fn stop() noreturn { unreachable; }
+        \\fn parse() !?Index { return @fromBackingInt(23); }
+        \\export fn start() u32 {
+        \\    const root = (parse() catch return 0) orelse { stop(); };
+        \\    return @backingInt(root);
+        \\}
+    , "start", 23);
+}
+
 test "casts to a reflected optional slice distinguish null from a present payload" {
     var s = Session.init(gpa);
     defer s.deinit();
