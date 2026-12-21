@@ -20635,6 +20635,34 @@ test "whole-record stores preserve a sibling union's pointer and tag across call
     try tests.checkSource(&s, head ++ " *" ++ body, "start", 60);
 }
 
+test "many byte pointers recover records with optional typed and nested slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: usize };
+        \\const Row = struct { items: ?[]Item, names: ?[]const []const u8, id: usize };
+        \\fn view(bytes: [*]u8, n: usize) []Row {
+        \\    const rows: [*]Row = @ptrCast(@alignCast(bytes));
+        \\    return rows[0..n];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() usize {
+        \\    var rows: [2]Row = undefined;
+        \\    rows[1].id = 40;
+        \\    const result = view(@ptrCast(&rows), 2);
+        \\    return result[1].id + result.len;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn escape() []Row {
+        \\    var rows: [2]Row = undefined;
+        \\    return view(@ptrCast(&rows), 2);
+        \\}
+        \\export fn start() usize { return escape().len; }
+    , "start"));
+}
+
 test "many byte pointers can address records with mutable record pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

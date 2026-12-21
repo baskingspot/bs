@@ -2699,12 +2699,9 @@ pub const Record = struct {
                 found = true;
             },
             .slice => |slice| {
-                // Typed copies and allocator remaps preserve an existing
-                // writable descriptor. Arbitrary bytes do not establish one.
-                if (slice.writable and use != .many and use != .relocate) return false;
-                // A recursive slice moves as two words without laying out its elements.
-                if (!slice.elem.same(.byte) and !(use == .relocate and slice.elem == .incomplete and
-                    slice.elem.incomplete != null and slice.elem.incomplete.?.extended.opcode == .struct_decl)) return false;
+                // External many pointers and whole-record relocations stride
+                // over the descriptor, independent of its element layout.
+                if (use != .many and use != .relocate and (slice.writable or !slice.elem.same(.byte))) return false;
                 found = true;
             },
             .optional_storage => |opt| {

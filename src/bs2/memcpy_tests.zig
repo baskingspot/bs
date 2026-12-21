@@ -209,6 +209,42 @@ test "copying typed records preserves a nested writable byte slice" {
     , "start", 42);
 }
 
+test "record copies preserve nested slice descriptors without publishing local tables" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { names: [][]const u8 };
+        \\fn copy(dst: []Row, src: []const Row) void {
+        \\    @memcpy(dst[0..src.len], src);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() usize {
+        \\    var names = [_][]const u8{ "a", "xyz" };
+        \\    const src = [_]Row{.{ .names = &names }};
+        \\    var dst: [1]Row = undefined;
+        \\    copy(&dst, &src);
+        \\    dst[0].names[1] = "four";
+        \\    return dst[0].names.len + names[1].len;
+        \\}
+    , "start", 6);
+    const escape =
+        \\fn escape(dst: []Row) void {
+        \\    var names = [_][]const u8{"a"};
+        \\    const src = [_]Row{.{ .names = &names }};
+    ;
+    const tail =
+        \\}
+        \\export fn start() usize {
+        \\    var dst: [1]Row = undefined;
+        \\    escape(&dst);
+        \\    return dst[0].names.len;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ escape ++ "copy(dst, &src);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ escape ++ "@memcpy(dst[0..1], &src);" ++ tail, "start"));
+}
+
 test "record copies preserve optional byte views and cannot publish a caller's stack" {
     var s = Session.init(gpa);
     defer s.deinit();
