@@ -38320,6 +38320,14 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     return .{ .enum_slot = .{ .ty = e, .ptr = try s.fieldPtr(ptr.ptr, f.offset), .writable = ptr.writable } };
                 }
                 if (try f.loadSlice(s, ptr, base)) |slice| return slice;
+                const raw = f.field.raw;
+                const zir = &f.file.program.zir;
+                if (f.value == .layout_only and raw.type_body.len != 0 and try Program.generic.Callback.factoryPointer(zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) {
+                    if (ptr.optional or ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
+                    const link = try s.resolveFactoryPointer(f.file, f.owner.container, f.owner.name orelse "", raw, .identity);
+                    const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+                    return recordBorrow(link.elem, addr, link.writable, ptr.local);
+                }
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
@@ -63769,27 +63777,32 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     return .{ .record = .{ .ptr = try s.dataAddress(binding), .ty = g.ty.record, .borrow = .writable } };
 }
 
-fn factoryFieldPointer(s: *Sema, record: *const Program.Record, index: usize, use: enum { identity, layout }) !AddressType {
+const FactoryPointerUse = enum { identity, layout };
+
+fn factoryFieldPointer(s: *Sema, record: *const Program.Record, index: usize, use: FactoryPointerUse) !AddressType {
     if (record.factory != null) return error.UnsupportedBody;
     const field = try PointerLayout.recordMember(s, record, index);
     const owner = s.files.by_path.get(record.file).?;
     const zir = &owner.program.zir;
     const raw = field.raw;
-    const ptr = try pointer.decode(zir, raw.ty) orelse return error.UnsupportedBody;
-    if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
     if (!try Program.generic.Callback.factoryPointer(zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) return error.UnsupportedBody;
+    return s.resolveFactoryPointer(owner, record.inst, record.name, raw, use);
+}
 
+fn resolveFactoryPointer(s: *Sema, owner: *const Files.File, inst: Inst.Index, name: []const u8, raw: *const aggregate.Field, use: FactoryPointerUse) !AddressType {
+    const ptr = try pointer.decode(&owner.program.zir, raw.ty) orelse return error.UnsupportedBody;
+    if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
     const elem: Program.Element = if (use == .layout) blk: {
         var child = raw.*;
         child.ty = ptr.elem;
         child.type_body = raw.type_body[0 .. raw.type_body.len - 1];
         var reached: std.ArrayList(Files.Namespace) = .empty;
         // A method queued through the loaded pointer retains its factory arguments.
-        const expected = try PointerLayout.factoryRecord(s, s.evaluation.symbols, owner, record.inst, null, child, &reached);
+        const expected = try PointerLayout.factoryRecord(s, s.evaluation.symbols, owner, inst, null, child, &reached);
         try s.visit(reached.items);
         break :blk .{ .record = expected };
     } else blk: {
-        var params: NamedParams = .{ .sema = s, .file = owner, .enclosing = .{ .owner = record.inst, .source = null, .prefix = record.name, .factory = null } };
+        var params: NamedParams = .{ .sema = s, .file = owner, .enclosing = .{ .owner = inst, .source = null, .prefix = name, .factory = null } };
         break :blk try params.factoryPointee(ptr.elem.toIndex().?);
     };
     return .{ .elem = elem, .writable = ptr.passing == .writable };
