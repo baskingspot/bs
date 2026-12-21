@@ -66424,7 +66424,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     if (p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedBody;
     if (unwrap.source == .stored) try s.bindCatchOperand(unwrap.operand, depth);
     const call, const codes = if (unwrap.source == .stored) try s.savedWithErrorNames(unwrap.operand) else try s.callWithErrorNames(unwrap.operand, depth);
-    if (is_statement and call.ty != .error_void) return error.TypeMismatch;
+    if (is_statement) try s.requireVoidPayload(node, call.ty);
     const status = try s.errorStatus(call);
     const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
@@ -67746,6 +67746,12 @@ fn guardedOptional(s: *Sema, active: ?ir.Ref, source: Inst.Ref, failure: *?[2]ir
     const taken = if (capture) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const empty = if (capture) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
     const absent_tag = if (capture) try s.coerce(.{ .literal = 1 }, usize_type) else undefined;
+    if (capture and s.file.program.tag(source.toIndex().?) == .block) {
+        const p = &s.file.program;
+        const i = source.toIndex().?;
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        if (isCapture(p.tree, node) and try s.capturedCatch(node, source, s.body_result.?, 0, .{ .binding = null })) return error.UnsupportedBody;
+    }
     var value = try s.infer(source, 1, null);
     if (pending != s.early_returns.items.len) {
         if (!capture) return error.UnsupportedBody;
@@ -68823,7 +68829,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 if (s.inline_depth != 0 and p.tag(j) == .@"try") break :poll try s.guardedOptional(null, source, &poll_failure);
                 if (p.tag(j) == .block and !s.locals.contains(source)) {
                     const node = p.data(j).pl_node.src_node.toAbsolute(s.baseline);
-                    if (isCapture(p.tree, node) and try s.capturedCatch(node, source, result, 0, .{ .binding = null })) return error.UnsupportedBody;
+                    if (isCapture(p.tree, node)) {
+                        if (s.inline_depth != 0) break :poll try s.guardedOptional(null, source, &poll_failure);
+                        if (try s.capturedCatch(node, source, result, 0, .{ .binding = null })) return error.UnsupportedBody;
+                    }
                 }
             }
         };

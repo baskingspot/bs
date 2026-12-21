@@ -161,7 +161,14 @@ test "Init startup owns the interfaces through main and unwinds on success and e
             "std:std.zig",
             \\pub const heap = @import("heap.zig");
             \\pub const Io = @import("Io.zig");
+            \\pub const log = @import("log.zig");
             \\pub const process = @import("process.zig");
+        },
+        .{
+            "std:log.zig",
+            \\pub fn err(comptime _: []const u8, args: anytype) void {
+            \\    @import("root").event(@errorName(args[0]));
+            \\}
         },
         .{
             "std:heap.zig",
@@ -248,8 +255,23 @@ test "Init startup owns the interfaces through main and unwinds on success and e
         .{ root ++ "!void" ++ body ++ "}", 0 },
         .{ root ++ "!void" ++ body ++ "}", 0 },
         .{ root ++ "!void" ++ body ++ "return error.Bad; }", 1 },
+        .{
+            root ++ "!void" ++ body ++
+                \\    while (next(init.minimal.args.vector.len) catch |err| {
+                \\        return err;
+                \\    }) |_| unreachable;
+                \\}
+                \\const Item = struct { id: u8 };
+                \\fn next(n: usize) error{Bad,Missing}!?Item {
+                \\    if (n == 0) return error.Missing;
+                \\    return error.Bad;
+                \\}
+            ,
+            1,
+        },
         .{ root ++ "u8" ++ body ++ "return 251; }", 251 },
         .{ root ++ "!u8" ++ body ++ "return 62; }", 62 },
+        .{ root ++ "!u8" ++ body ++ "return error.Bad; }", 1 },
         .{ root ++ "!noreturn" ++ body ++ "return error.Bad; }", 1 },
         .{ root ++ "void" ++ body ++ "}", 0 },
     }, 0..) |edit, i| {
@@ -260,7 +282,7 @@ test "Init startup owns the interfaces through main and unwinds on success and e
         try s.generate();
         const image = try s.finish();
         defer s.gpa.free(image);
-        if (tests.native) try tests.executeOutput(image, .{ .exited = edit[1] }, "MEIAG");
+        if (tests.native) try tests.executeOutput(image, .{ .exited = edit[1] }, if (edit[1] == 1) "MBadEIAG" else "MEIAG");
     }
 
     // The declaration text stays identical while its alias changes ABI.

@@ -39,7 +39,7 @@ pub const usage =
     \\  Supported: -I, -D, -U, -isystem, -idirafter, -include, -std=, -W warnings.
     \\Freestanding C++ only: use extern "C" interfaces. No libc, C++ runtime, exceptions or RTTI.
     \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
-    \\Errors from main exit with status 1 without std logging or a stack trace.
+    \\Errors from main exit with status 1 without a stack trace. Only main with std.process.Init logs the error.
     \\
 ;
 

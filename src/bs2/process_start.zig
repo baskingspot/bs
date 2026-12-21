@@ -43,12 +43,20 @@ pub fn start(minimal: std.process.Init.Minimal) u8 {
 
     // The session supplies these constants from the checked main signature.
     // Convert the result before unwinding the owners, as std.start.wrapMain does.
-    if (fallible) {
-        if (status) return root.main(init) catch return 1;
-        root.main(init) catch return 1;
-    } else {
-        if (status) return root.main(init);
-        root.main(init);
-    }
+    if (fallible) return callMain(init);
+    if (status) return root.main(init);
+    root.main(init);
+    return 0;
+}
+
+fn callMain(init: std.process.Init) u8 {
+    if (status) return root.main(init) catch |err| {
+        std.log.err("{t}", .{err});
+        return 1;
+    };
+    root.main(init) catch |err| {
+        std.log.err("{t}", .{err});
+        return 1;
+    };
     return 0;
 }
