@@ -8,6 +8,106 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed factory Self result feeds another method through a type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Set(comptime bits: u16) type {
+        \\    return packed struct {
+        \\        const Self = @This();
+        \\        mask: @Int(.unsigned, bits),
+        \\        const empty: Self = .{ .mask = 0 };
+        \\        const full: Self = .{ .mask = 31 };
+        \\        fn complement(self: Self) Self { return .{ .mask = ~self.mask }; }
+        \\        fn eql(self: Self, other: Self) bool { return self.mask == other.mask; }
+        \\    };
+        \\}
+        \\fn check(comptime T: type) bool {
+        \\    const empty = T.empty;
+        \\    const full = T.full;
+        \\    return empty.complement().eql(full);
+        \\}
+        \\export fn start() u8 { return @intFromBool(check(Set(5))); }
+    , "start", 1);
+}
+
+test "repeated slice signatures share closed field factories" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn width(comptime T: type) comptime_int { return @bitSizeOf(T); }
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const n = width(Elem) + width(Elem) + width(Elem) + width(Elem) + width(Elem);
+        \\    return packed struct(u0) {
+        \\        pub fn size() usize { return @sizeOf(Owner) + n; }
+        \\    };
+        \\}
+    ;
+    const suffix =
+        \\fn empty(comptime T: type) error{Empty}![]T { return error.Empty; }
+        \\export fn start() u8 {
+    ++ tests.repeat("if (empty(P)) |_| return 1 else |_| {}", 220) ++
+        \\    return 42;
+        \\}
+    ;
+    testing.allocator.free(try s.compile(prefix ++
+        \\const P = packed struct { methods: Methods(@This(), u3) = .{}, x: u3, y: u5 };
+        \\fn view(comptime T: type, src: [*]u8, n: usize) error{Empty}![]T {
+        \\    if (n == 0) return error.Empty;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(src);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() u8 { var a = [_]u8{ 1, 42 };
+    ++ tests.repeat("_ = view(P, &a, 2) catch return 1;", 220) ++ "return 42; }", "start"));
+    testing.allocator.free(try s.compile(prefix ++
+        \\fn Pair(comptime T: type) type { return extern struct { methods: Methods(@This(), T) = .{}, a: T, b: T }; }
+        \\const P = Pair(u8);
+    ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++
+        \\fn Pair(comptime T: type) type { return extern struct { methods: Methods(@This(), T) = .{}, a: T, b: T }; }
+        \\const P = Pair(u8);
+        \\fn make(a: u8) P { return .{ .a = a, .b = 35 }; }
+        \\export fn start() u8 {
+        \\    if (@sizeOf(P) != 2) return 1;
+        \\    const v = make(7);
+        \\    return v.a + v.b;
+        \\}
+    , "start", 42);
+    const fields = comptime blk: {
+        var text: []const u8 = "";
+        for (0..105) |i| text = text ++ std.fmt.comptimePrint("m{d}: Methods(@This(), u3) = .{{}},", .{i});
+        break :blk text;
+    };
+    try tests.checkSource(&s, prefix ++ "const P = packed struct {" ++ fields ++ "x: u8 };" ++
+        "const Q = packed struct {" ++ fields ++ "x: u16 };" ++
+        "export fn start() u8 { return @bitSizeOf(P) + @bitSizeOf(Q) + 18; }", "start", 42);
+}
+
+test "a fallible generic slice result accepts a packed child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn view(comptime T: type, src: [*]u8, n: usize) error{Empty}![]T {
+        \\    if (n == 0) return error.Empty;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(src);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 42 };
+        \\    if (view(P, &a, 0)) |_| return 2 else |_| {}
+        \\    const b = view(P, &a, 2) catch return 1;
+        \\    if (@as(u8, @bitCast(b[1])) != 42) return 0;
+        \\    return b[1].y;
+        \\}
+    ;
+    // The stride and carrier stay the same when y moves from bit 3 to bit 0.
+    const high = "const P = packed struct { x: u3, y: u5 };\n" ++ body;
+    const low = "const P = packed struct { y: u5, x: u3 };\n" ++ body;
+    try tests.checkSource(&s, high, "start", 5);
+    try tests.checkSource(&s, low, "start", 10);
+    try tests.checkSource(&s, high, "start", 5);
+}
+
 test "mutable local packed struct in a loop keeps its conditional initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -65,6 +165,128 @@ test "comptime packed parameter supplies bits to a local variable" {
         \\    return h.bits();
         \\}
     , "start", 3702);
+}
+
+test "memset writes whole packed values through a factory's slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pixel = packed struct { r: u8, b: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn set(buf: []T, v: T) void { @memset(buf, v); }
+        \\        pub fn sum(buf: []const T) u8 {
+        \\            var n: u8 = 0;
+        \\            for (buf) |p| n += p.r;
+        \\            return n;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [3]Pixel = undefined;
+        \\    Box(Pixel).set(&a, .{ .r = 13, .b = 3 });
+        \\    return Box(Pixel).sum(&a) + a[2].b;
+        \\}
+    , "start", 42);
+}
+
+test "file-level packed array elements support initializers and indexed stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pixel = packed struct { r: u8, b: u8 };
+        \\export fn start() u8 {
+        \\    var a = [_]Pixel{ .{ .r = 40, .b = 1 }, undefined };
+        \\    a[1] = .{ .r = 3, .b = 2 };
+        \\    return a[0].r + a[1].b;
+        \\}
+    , "start", 42);
+}
+
+test "a factory checks the bit width of a specialized packed argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime bits: usize) type {
+        \\    return packed struct {
+        \\        x: @Int(.unsigned, bits),
+        \\        const Self = @This();
+        \\        pub fn init() Self { return .{ .x = 2 }; }
+        \\    };
+        \\}
+        \\const A = Cell(4);
+        \\const B = Cell(2);
+        \\const Kind = enum { many, small };
+        \\const Span = union(Kind) { many: []A, small: u8 };
+        \\fn make(n: u8) Span { return .{ .small = n }; }
+        \\fn Buffer(comptime T: type) type {
+        \\    comptime if (@bitSizeOf(T) >= 8) @compileError("too wide");
+        \\    return struct {
+        \\        pub fn width() u8 {
+        \\            const U = @typeInfo(T).@"struct".backing_integer.?;
+        \\            return @bitSizeOf(U);
+        \\        }
+        \\        pub fn bits(x: T) u8 {
+        \\            const U = @typeInfo(T).@"struct".backing_integer.?;
+        \\            return @as(U, @bitCast(x));
+        \\        }
+        \\        pub fn read(x: ?T) u8 { if (x) |v| return v.x; return 1; }
+        \\        pub fn initial() u8 { return bits(T.init()); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Buffer(A).read(.{ .x = 13 }) + Buffer(B).read(null) != 14) return 0;
+        \\    if (Buffer(A).bits(.{ .x = 10 }) + Buffer(B).bits(.{ .x = 3 }) != 13) return 0;
+        \\    if (Buffer(B).initial() != 2) return 0;
+        \\    return make(Buffer(A).width() * 10 + Buffer(B).width()).small;
+        \\}
+    , "start", 42);
+}
+
+test "optional packed factory parameter forwards a literal or null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pixel = packed struct { r: u8, b: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn read(v: ?T) u8 { return get(v); }
+        \\        fn get(v: ?T) u8 { if (v) |x| return x.r; return 2; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box(Pixel).read(.{ .r = 40, .b = 9 }) + Box(Pixel).read(null); }
+    , "start", 42);
+}
+
+test "inline for selects the packed literal layout per iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = packed struct(u16) { r: u8, b: u8 };
+        \\const B = packed struct(u16) { b: u8, r: u8 };
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for (.{ A, B }) |T| {
+        \\        const v = T{ .r = 21, .b = 1 };
+        \\        const expected: T = .{ .r = 20, .b = 1 };
+        \\        sum += v.b + expected.r;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
+test "packed literals in a factory method use the captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = packed struct(u16) { r: u8, b: u8 };
+        \\const B = packed struct(u16) { b: u8, r: u8 };
+        \\fn Make(T: type) type {
+        \\    return struct { fn run(x: u8) T { const v: T = .{ .r = x, .b = 2 }; return v; } };
+        \\}
+        \\export fn start() u8 { return Make(A).run(40).r + Make(B).run(1).b; }
+    , "start", 42);
 }
 
 test "aligned generic slice results retain packed elements" {
@@ -132,11 +354,44 @@ test "packed field widths switch on the factory's captured enum" {
         \\        };
         \\        pub const Value = @Int(.unsigned, bits);
         \\        x: Value,
+        \\        const Self = @This();
+        \\        pub fn choice(self: Self) Choice { return @unionInit(Choice, @tagName(mode), self); }
+        \\        pub fn first(values: []const Self) Self { return values[0]; }
+        \\        const initial: Value = 40;
+        \\        const max: Value = @intCast((1 << bits) - 1);
+        \\        pub fn maximum() Self { return .{ .x = max }; }
+        \\        pub fn value() Self { return .{ .x = initial }; }
+        \\        pub fn convert(c: Choice) Self {
+        \\            return switch (c) { .small, .invalid => .{ .x = 2 }, inline else => |v| .{ .x = v.x } };
+        \\        }
         \\    };
         \\}
         \\const A = Box(.small);
         \\const B = Box(.large);
-        \\export fn start() u8 { return @bitSizeOf(A) * 10 + @bitSizeOf(B); }
+        \\const Choice = union(Mode) { small: A, large: B, invalid: void };
+        \\const Item = struct { c: Choice };
+        \\fn read(item: Item) u8 { return B.convert(item.c).x; }
+        \\fn width(comptime T: type, v: T) u8 { return @bitSizeOf(T) + @as(u8, v.x); }
+        \\fn selected(comptime use: bool) u8 {
+        \\    const b: B = if (use) B.value() else undefined;
+        \\    return if (use) b.x else 2;
+        \\}
+        \\fn get(c: Choice) u8 {
+        \\    return switch (c) { .small => |a| a.x, .large => |b| b.x, .invalid => 0 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a: A = .{ .x = 2 };
+        \\    const b: B = .{ .x = 40 };
+        \\    const pair = [_]B{ b, .{ .x = 2 } };
+        \\    if (B.first(&pair).x + pair[1].x != 42) return 0;
+        \\    if (selected(true) + selected(false) != 42) return 0;
+        \\    if (A.maximum().x != 3 or B.maximum().x != 255) return 0;
+        \\    if (B.convert(.{ .large = b }).x != 40) return 0;
+        \\    if (read(.{ .c = .{ .small = a } }) + read(.{ .c = .{ .large = b } }) != 42) return 0;
+        \\    if (get(a.choice()) + get(b.choice()) != 42) return 0;
+        \\    if (width(@TypeOf(a), a) != 4 or width(@TypeOf(b), b) != 48) return 0;
+        \\    return @bitSizeOf(A) * 10 + @bitSizeOf(B);
+        \\}
     , "start", 28);
 }
 
@@ -149,6 +404,8 @@ test "comptime initializer inherits an imported packed type" {
         \\fn kind() lib.Kind { return .second; }
         \\export fn start() u8 {
         \\    const header: lib.Header = comptime .{ .kind = kind(), .count = 5 };
+        \\    const items: [3]lib.Header = @splat(.{ .kind = .first, .count = 7 });
+        \\    if (items[2].count != 7) return 0;
         \\    return header.bits();
         \\}
         },

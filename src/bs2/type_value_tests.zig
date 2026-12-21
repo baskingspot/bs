@@ -28,6 +28,157 @@ test "local method parameter selects a nested record from a captured factory" {
     , "start", 42);
 }
 
+test "a file-level tagged union method recurses with a by-value receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    n: u8, empty,
+        \\    fn add(self: U, out: *u8, count: u8) void {
+        \\        if (count == 0) return;
+        \\        switch (self) { .n => |v| out.* += v, .empty => return }
+        \\        self.add(out, count - 1);
+        \\    }
+        \\};
+        \\export fn start() u8 { const u = U{ .n = 7 }; var out: u8 = 0; u.add(&out, 6); return out; }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
+        \\const P = Pair(u8);
+        \\const Tag = enum { pair, empty };
+        \\const U = union(Tag) {
+        \\    pair: P, empty: void,
+        \\    fn add(self: U, out: *u8) void { switch (self) { .pair => |v| out.* += v.a + v.b, .empty => {} } }
+        \\};
+        \\export fn start() u8 { const u = U{ .pair = .{ .a = 7, .b = 35 } }; var out: u8 = 0; u.add(&out); return out; }
+    , "start", 42);
+}
+
+test "an imported factory alias retains its identity in a slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { data: []lib.P };
+        \\fn use(data: []lib.P) u8 { const r = Row{ .data = data }; return r.data[0].y; }
+        \\export fn start() u8 { var a = [_]u8{ 1, 42 }; return use(@ptrCast(a[0..])); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Pair(comptime T: type) type { return extern struct { x: T, y: T }; }
+        \\pub const P = Pair(u8);
+        },
+    }, "start", 42);
+}
+
+test "a tagged payload can name an imported record factory alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const U = union(enum) { empty, pair: lib.P };
+        \\export fn start() u8 { const u = U{ .pair = .{ .x = 1, .y = 42 } }; return @intCast(u.pair.y); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Pair(comptime T: type) type { return extern struct { x: T align(1), y: T align(1) }; }
+        \\pub const P = Pair(u16);
+        },
+    }, "start", 42);
+}
+
+test "an optional mutable slice result preserves factory elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return extern struct { x: T, y: T }; }
+        \\const P = Pair(u8);
+        \\fn get(data: []P, yes: bool) ?[]P { return if (yes) data else null; }
+        \\export fn start() u8 {
+        \\    var a = [_]P{.{ .x = 1, .y = 42 }};
+        \\    if (get(&a, false) != null) return 1;
+        \\    const b = get(&a, true) orelse return 2;
+        \\    return b[0].y;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const Word = [2]Elem;
+        \\    return packed struct(u0) {
+        \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
+        \\    };
+        \\}
+        \\fn Pair(comptime T: type) type { return extern struct { methods: Methods(@This(), T) = .{}, x: T, y: T }; }
+        \\const P = Pair(u8);
+        \\fn get() ?[]P { return null; }
+        \\fn sum(data: []P) u8 {
+        \\    var total: u8 = 0;
+        \\    for (data) |v| total += v.x + v.y;
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 4, 8, 10, 20 };
+        \\    return if (get() == null) sum(@ptrCast(bytes[0..])) else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a method borrows an imported union pointer through a layout-only field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const io = @import("stream.zig");
+        \\const Meta = struct { first: usize, second: usize };
+        \\const Data = struct { stream: *io.Stream, length: u32, meta: Meta = undefined };
+        \\fn process(data: *Data) void { data.stream.skip(data.length + 4); }
+        \\export fn start() u8 {
+        \\    var stream = io.Stream{ .pos = 7 };
+        \\    var d = Data{ .stream = &stream, .length = 31 };
+        \\    process(&d);
+        \\    return @intCast(stream.pos);
+        \\}
+        },
+        .{ .path = "stream.zig", .bytes =
+        \\pub const Stream = union(enum) {
+        \\    pos: u32, empty,
+        \\    pub fn skip(self: *Stream, n: u32) void { self.pos += n; }
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "factory field defaults compare a captured type info tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type {
+        \\    return extern struct { value: T, alpha: T = if (@typeInfo(T) == .int) 41 else 1.0 };
+        \\}
+        \\const P = Pair(u8);
+        \\export fn start() u8 { const p: P = .{ .value = 1 }; return p.value + p.alpha; }
+    , "start", 42);
+}
+
+test "a selected default calls a helper in the factory file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.read(); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn limit(comptime T: type) T { return @as(T, 41); }
+        \\fn Pair(comptime T: type) type {
+        \\    return extern struct { value: T, alpha: T = if (@typeInfo(T) == .int) limit(T) else 1.0 };
+        \\}
+        \\const P = Pair(u8);
+        \\pub fn read() u8 { const p: P = .{ .value = 1 }; return p.value + p.alpha; }
+        },
+    }, "start", 42);
+}
+
 test "a computed optional result sees the reflected slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1066,6 +1217,48 @@ test "tagged union payloads pass each outer specialization to a sibling factory"
         }, "start");
         defer gpa.free(image);
     }
+}
+
+test "a captured type supplies the tag name for a union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = enum { a, b };
+        \\const P = struct { pub const format: F = .a; x: u8 };
+        \\const U = union(F) { a: P, b: u8 };
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn get(other: U) u8 {
+        \\            if (other == T.format) {
+        \\                const o = @field(other, @tagName(T.format));
+        \\                return o.x;
+        \\            }
+        \\            return 0;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Reader(P).get(.{ .a = .{ .x = 42 } }); }
+    , "start", 42);
+}
+
+test "imported tagged union resolves a nested enum payload in its own file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("choice.zig").U;
+        \\fn read(u: U) u8 { return switch (u) { .x => |x| if (x == .b) 42 else 0, .y => 1 }; }
+        \\fn unwrap(args: U.Args) u8 { return switch (args) { .item => |u| read(u), .none => 0 }; }
+        \\export fn start() u8 { return unwrap(.{ .item = .{ .x = .b } }); }
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\pub const U = union(enum) {
+        \\    pub const Mode = enum { a, b };
+        \\    pub const Args = union(enum) { item: U, none };
+        \\    x: Mode, y: void,
+        \\};
+        },
+    }, "start", 42);
 }
 
 test "imported tagged union sizes record factory payloads in the declaring file" {
@@ -8117,6 +8310,8 @@ test "slice reflection checks the active payload and computed optional type" {
     try tests.checkFiles(&session, &reflectionFiles(prefix ++
         \\    const Pair = extern struct { x: u8, y: u8 };
         \\    if (end([]Pair) != null) return 4;
+        \\    const Bits = packed struct { x: u3, y: u5 };
+        \\    if (end([]Bits) != null) return 5;
         \\    const a = [_:0]u64{ 7 };
         \\    const x: [:0]const u64 = &a;
         \\    const z = comptime end(@TypeOf(x));
@@ -10672,6 +10867,21 @@ test "mutable imported union result retains its record's slice" {
         \\};
         },
     }, "start", 'b');
+}
+
+test "local table initializes a tagged record payload from a slice constructor" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Row = struct { bytes: []const u8 };
+        \\const U = union(enum) { row: Row, none };
+        \\const Case = struct { expected: U };
+        \\fn make(b: []const u8) Row { return .{ .bytes = b }; }
+        \\export fn start() u8 {
+        \\    const cases = [_]Case{.{ .expected = .{ .row = make("*") } }};
+        \\    return cases[0].expected.row.bytes[0];
+        \\}
+    , "start", 42);
 }
 
 test "copying a projected union keeps the payload's local slice borrow" {
@@ -15425,7 +15635,7 @@ test "an imported extern slice keeps the alignment of captured fields" {
         \\    var items: []pair.Wide = &[_]pair.Wide{};
         \\    items = items[0..];
         \\    if (empty(items).len != 0) return 0;
-        \\    return count(items) + size(pair.Wide);
+        \\    return count(items) + size(pair.Wide) + size(pair.Float);
         \\}
         },
         .{ .path = "pair.zig", .bytes =
@@ -15439,8 +15649,9 @@ test "an imported extern slice keeps the alignment of captured fields" {
         \\    return extern struct { methods: Methods(@This(), T) = .{}, a: T align(1), b: T align(1) };
         \\}
         \\pub const Wide = Pair(u16);
+        \\pub const Float = Pair(f32);
         },
-    }, "start", 47);
+    }, "start", 56);
 }
 
 test "an undefined by-value record can be passed but not read at comptime" {

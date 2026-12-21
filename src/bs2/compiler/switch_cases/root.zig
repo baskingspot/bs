@@ -1789,7 +1789,11 @@ const Reader = struct {
                 const cast = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index).data;
                 if (kind == .name or (cast.lhs == r.target.toRef() and (kind != .integer or inst.toRef() != ref))) return error.UnsupportedExpression;
             },
-            .extended => if (kind == .name or r.zir.instructions.items(.data)[@backingInt(inst)].extended.opcode != .struct_decl) return error.UnsupportedExpression,
+            .extended => switch (r.zir.instructions.items(.data)[@backingInt(inst)].extended.opcode) {
+                .struct_decl => if (kind == .name) return error.UnsupportedExpression,
+                .closure_get => if (kind != .enumeration or inst.toRef() != ref) return error.UnsupportedExpression,
+                else => return error.UnsupportedExpression,
+            },
             .block => if (kind != .integer or inst.toRef() != ref) return error.UnsupportedExpression,
             .call, .field_call => {
                 if (inst.toRef() == ref) continue;

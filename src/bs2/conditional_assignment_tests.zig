@@ -2395,6 +2395,27 @@ test "loop scratch checks enum initialization on the path that reads it" {
     if (tests.native) try tests.execute(image, .{ .signal = .ILL });
 }
 
+test "conditional loop checks scratch after break and exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn find(n: u8) u8 {
+        \\    var left: u8 = 0;
+        \\    var mid: u8 = undefined;
+        \\    while (left < n) {
+        \\        mid = left + (n - left) / 2;
+        \\        if (mid == 5) break;
+        \\        left = mid + 1;
+        \\    }
+        \\    return mid;
+        \\}
+        \\export fn start() u8 { return find(
+    ;
+    try tests.checkSource(&s, source ++ "11); }", "start", 5);
+    try tests.checkSource(&s, source ++ "3); }", "start", 2);
+    try tests.checkSource(&s, source ++ "0); }", "start", error.ReachedUnreachable);
+}
+
 test "loop scratch survives only when every break defines it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "explicit error set wraps a factory result with a captured argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Invalid};
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        x: T,
+        \\        pub fn make(value: T) E!Box(T) {
+        \\            if (value == 0) return error.Invalid;
+        \\            return .{ .x = value };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Box(u8).make(42) catch return 0;
+        \\    return a.x;
+        \\}
+    , "start", 42);
+}
+
 test "a bare error and fallible slice retain the slice payload type" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -117,6 +138,20 @@ test "a generic result selects a literal error set by enum argument" {
         \\        error.Invalid => 1, error.Overflow => 42,
         \\    };
         \\}
+    , "start", 42);
+}
+
+test "a method returns a member of a sibling error set alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Base = struct { pub const Errors = error{Bad} || error{Other}; };
+        \\const R = union(enum) {
+        \\    n: u8, empty,
+        \\    const E = Base.Errors;
+        \\    fn check(self: *R) E!void { switch (self.*) { .empty => return E.Bad, .n => {} } }
+        \\};
+        \\export fn start() u8 { var v: R = .empty; v.check() catch |err| return if (err == error.Bad) 42 else 1; return 0; }
     , "start", 42);
 }
 

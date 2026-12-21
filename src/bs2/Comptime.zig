@@ -776,6 +776,7 @@ pub const Initializer = struct {
 };
 pub const Expression = struct {
     node: Node,
+    field_baseline: ?Node = null,
     dimensions: ?*const Sema.NamedParams = null,
     reify_element: ?Program.Element = null,
     record_default: ?*const Program.Record = null,

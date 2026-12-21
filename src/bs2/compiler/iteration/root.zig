@@ -743,7 +743,6 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 const dest = Stores.destination(&zir, inst).toIndex() orelse return error.UnsupportedBody;
                 if (Stores.isComponent(z.tag(dest))) continue;
                 if (tree.nodeTag(statements[n]) == .simple_var_decl) {
-                    if (scope != .runtime_body) return error.UnsupportedBody;
                     const local = tree.simpleVarDecl(statements[n]);
                     if (local.comptime_token != null) return error.UnsupportedBody;
                     var binding = dest;
@@ -751,7 +750,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         pos += 1;
                         if (pos == body.len or z.tag(body[pos]) != .make_ptr_const) return error.UnsupportedBody;
                         binding = body[pos];
-                    } else if (z.tag(dest) != .alloc_mut) return error.UnsupportedBody;
+                    } else if (scope != .runtime_body or z.tag(dest) != .alloc_mut) return error.UnsupportedBody;
                     pos += 1;
                     if (pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != binding.toRef()) return error.UnsupportedBody;
                 } else if (tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;

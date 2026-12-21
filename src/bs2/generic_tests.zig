@@ -18,6 +18,36 @@ test "generic runtime parameter accepts an optional qualified record" {
     , "start", 42);
 }
 
+test "anonymous array records retain factory aliases with enum arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Profile = enum { rgb, srgb };
+        \\fn Color(p: Profile) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        r: u8,
+        \\        fn init() Self { return .{ .r = if (p == .rgb) 2 else 39 }; }
+        \\        fn convert(src: C) Self {
+        \\            return switch (src) {
+        \\                inline .rgb, .srgb => |v| out: {
+        \\                    if (@TypeOf(v) == Self) break :out v;
+        \\                    break :out Self{ .r = v.r + 1 };
+        \\                },
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\const RGB = Color(.rgb);
+        \\const SRGB = Color(.srgb);
+        \\const C = union(enum) { rgb: RGB, srgb: SRGB };
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { a: RGB, b: SRGB }{ .{ .a = RGB.init(), .b = SRGB.init() } };
+        \\    return RGB.convert(.{ .rgb = cases[0].a }).r + RGB.convert(.{ .srgb = cases[0].b }).r;
+        \\}
+    , "start", 42);
+}
+
 test "tuple argument preserves a factory slice of nested records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -996,6 +1026,7 @@ test "declared and forced inline leaves share the last expansion frame" {
     const leaf = "fn leaf(x: u8) u8 { return x + 1; }";
     try tests.checkSource(&s, prefix ++ "leaf(x + 1); } inline " ++ leaf, "start", 42);
     try tests.checkSource(&s, prefix ++ "@call(.always_inline, leaf, .{x + 1}); } " ++ leaf, "start", 42);
+    try tests.checkSource(&s, prefix ++ "@call(if (debug) .auto else .always_inline, leaf, .{x + 1}); } const debug = false; " ++ leaf, "start", 42);
     try testing.expectError(error.DepthExceeded, s.begin(prefix ++ "extra(x); } inline fn extra(x: u8) u8 { return leaf(x); } inline " ++ leaf, "start"));
 }
 

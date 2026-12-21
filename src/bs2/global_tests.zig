@@ -60,6 +60,16 @@ test "small slice copies after a large inline expansion" {
     , "start"));
 }
 
+test "an undefined pointer default leaves adjacent fields intact" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Meta = struct { a: usize };
+        \\const S = struct { field: *Meta = undefined, n: u8 = 42 };
+        \\export fn start() u8 { const x: S = .{}; return x.n; }
+    , "start", 42);
+}
+
 test "undefined context in a nested default does not replace the supplied record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -5613,6 +5623,54 @@ test "a handle borrows a local callback table" {
         \\const io: Handle = .{ .vtable = &vt };
     ;
     try tests.checkSource(&s, types ++ "export fn start() u32 {" ++ local ++ "return io.vtable.read(); }", "start", 42);
+    try tests.checkSource(&s, types ++
+        \\fn get() Handle {
+        \\    const G = struct { const table = Table{ .read = read }; };
+        \\    return .{ .vtable = &G.table };
+        \\}
+        \\export fn start() u32 { const h = get(); return h.vtable.read(); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\const Handle = struct {
+        \\    const Table = struct { apply: *const fn (u8) u8 };
+        \\    v: *const Table,
+        \\    fn get() Handle { const G = struct { const table = Table{ .apply = inc }; }; return .{ .v = &G.table }; }
+        \\};
+        \\export fn start() u8 { const h = Handle.get(); return h.v.apply(41); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\const Handle = struct {
+        \\    const Table = struct { apply: ?*const fn (u8) u8, skip: ?*const fn (u8) u8 };
+        \\    v: *const Table,
+        \\    fn get(comptime enabled: bool) Handle {
+        \\        const G = struct { const table = Table{ .apply = if (enabled) inc else null, .skip = null }; };
+        \\        return .{ .v = &G.table };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const h = Handle.get(true);
+        \\    const other = Handle.get(false);
+        \\    return if (h.v.skip == null and other.v.apply == null) h.v.apply.?(41) else 1;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\const Handle = struct {
+        \\    const Table = struct { apply: ?*const fn (u8) u8 };
+        \\    v: *const Table,
+        \\    fn get(comptime cb: ?fn (u8) u8) Handle {
+        \\        const G = struct { const table = Table{ .apply = if (cb == null) null else inc }; };
+        \\        return .{ .v = &G.table };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const h = Handle.get(inc);
+        \\    const other = Handle.get(null);
+        \\    return if (other.v.apply == null) h.v.apply.?(41) else 1;
+        \\}
+    , "start", 42);
     try tests.checkSource(&s, types ++
         \\fn other() u32 { return 17; }
         \\export fn start() u32 {

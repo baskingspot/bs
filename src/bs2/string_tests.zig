@@ -19,6 +19,20 @@ test "an inferred root constant keeps a folded array pointer in a tuple" {
     try tests.checkSource(&s, source ++ "fn make() *const [4]u8 { return \"AxzB\"; }", "start", 'z');
 }
 
+test "a typed byte array names a field in an inline loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u8, b: u8 };
+        \\fn sum(r: R) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for ("ab") |field| n += @field(r, &[_]u8{field});
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return sum(.{ .a = 2, .b = 40 }); }
+    , "start", 42);
+}
+
 test "address of concatenated byte splats coerces to a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -22,6 +22,19 @@ test "generic functions take opaque context pointers" {
     , "start", 42);
 }
 
+test "a method stores a borrowed pointer to a qualified record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { const T = struct { x: u8 }; };
+        \\const R = struct {
+        \\    p: *Ns.T = undefined,
+        \\    fn set(self: *R, p: *Ns.T) void { self.p = p; }
+        \\};
+        \\export fn start() u8 { var t = Ns.T{ .x = 42 }; var r = R{}; r.set(&t); return r.p.x; }
+    , "start", 42);
+}
+
 test "nested stores through a tagged field check the active record before writing" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

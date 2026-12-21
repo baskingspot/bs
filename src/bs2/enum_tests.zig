@@ -4432,8 +4432,10 @@ test "target byte order arguments retain std.lang.Endian identity" {
         \\const File = struct { endian: @import("std").lang.Endian };
         \\fn swap(e: *File) bool { return e.endian != @import("builtin").cpu.arch.endian(); }
         \\export fn start() u8 {
+        \\    const native = comptime @import("builtin").cpu.arch.endian();
         \\    var a: File = .{ .endian = .little };
         \\    var b: File = .{ .endian = .big };
+        \\    if (native != a.endian) return 2;
         \\    if (swap(&a) or !swap(&b)) return 1;
         \\    return 42;
         \\}
@@ -4489,6 +4491,22 @@ test "reflected signedness passes only to its nominal enum" {
     try tests.checkFiles(&s, &files, "start", 37);
     files[0].bytes = "const Sign = enum(u1) { signed, unsigned };\n" ++ body;
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "type parameter reads a packed type's enum constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Format = enum { rgb, rgba };
+        \\const Pixel = packed struct(u8) { r: u8, pub const format: Format =
+    ;
+    const tail =
+        \\; };
+        \\fn check(comptime T: type) u8 { return switch (T.format) { .rgba => 42, else => 1 }; }
+        \\export fn start() u8 { return check(Pixel); }
+    ;
+    try tests.checkSource(&s, head ++ ".rgba" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ ".rgb" ++ tail, "start", 1);
 }
 
 test "methods replay selected sibling enum constants in their declaring scope" {

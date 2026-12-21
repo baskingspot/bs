@@ -8,6 +8,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try initializes a returned union record with a slice on success only" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { bytes: []const u8 };
+        \\const U = union(enum) { data: R, empty };
+        \\fn build(fail: bool) error{Bad}!R {
+        \\    if (fail) return error.Bad;
+        \\    return .{ .bytes = "abc" };
+        \\}
+        \\fn make(fail: bool) error{Bad}!U { return .{ .data = try build(fail) }; }
+        \\export fn start() u8 {
+        \\    if (make(true)) |_| return 1 else |_| {}
+        \\    const u = make(false) catch return 2;
+        \\    return @intCast(39 + u.data.bytes.len);
+        \\}
+    , "start", 42);
+}
+
+test "a union slice payload can have packed elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const Word = [2]Elem;
+        \\    return packed struct(u0) {
+        \\        comptime { if (@FieldType(Owner, "methods") != @This()) @compileError("wrong"); }
+        \\        comptime { if (@bitOffsetOf(Owner, "y") != 3) @compileError("offset"); }
+        \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
+        \\    };
+        \\}
+        \\const P = packed struct { methods: Methods(@This(), u3) = .{}, x: u3, y: u5 };
+        \\const U = union(enum) { data: []P, empty };
+        \\fn count(a: anytype) u8 { return @intCast(a.len + @sizeOf(@typeInfo(@TypeOf(a)).pointer.child)); }
+        \\fn read(u: U) u8 { return switch (u) { .data => |data| count(data), .empty => 42 }; }
+        \\fn make() U { return .empty; }
+        \\export fn start() u8 { return read(make()); }
+    , "start", 42);
+}
+
 test "union slice elements select a factory branch by bit width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -130,6 +170,37 @@ test "comptime slice length switch dispatches single, grouped and fallback arms"
         \\    return classify("a") + classify("ab") + classify("abcde") + classify("abc");
         \\}
         \\export fn start() u8 { return comptime run(); }
+    , "start", 42);
+}
+
+test "union case uses the factory's captured tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = enum { a, b };
+        \\const U = union(F) { a: u8, b: u8 };
+        \\fn Reader(comptime f: F) type {
+        \\    return struct {
+        \\        pub fn get(other: U) u8 { return switch (other) { f => |v| v, else => 0 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Reader(.b).get(.{ .b = 42 }) + Reader(.a).get(.{ .b = 1 }); }
+    , "start", 42);
+}
+
+test "nested tagged union array payloads retain scalar type and element count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Holder = struct { const Args = union(enum) { one: [2]f32, two: [3]f32 }; };
+        \\fn sum(a: Holder.Args) f32 { return switch (a) { .one => |v| v[1], .two => |v| v[2] }; }
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { args: Holder.Args }{
+        \\        .{ .args = .{ .one = .{ 1, 2 } } },
+        \\        .{ .args = .{ .two = .{ 3, 4, 40 } } },
+        \\    };
+        \\    return @intFromFloat(sum(cases[0].args) + sum(cases[1].args));
+        \\}
     , "start", 42);
 }
 

@@ -11,6 +11,56 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional type can select a generic function or void" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(v: anytype) u8 { return v + 1; }
+        \\fn apply(comptime enabled: bool) u8 {
+        \\    const f: if (enabled) fn (anytype) u8 else void = if (enabled) add else {};
+        \\    return if (enabled) f(@as(u8, 41)) else 0;
+        \\}
+        \\export fn start() u8 { return apply(true) + apply(false); }
+    , "start", 42);
+}
+
+test "a nested namespace reads the specialized fields of @This" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.P.from.bits() + 26; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn From(comptime Owner: type) type {
+        \\    const Field: type = @FieldType(Owner, "x");
+        \\    return struct { pub fn bits() u8 { return @bitSizeOf(Field); } };
+        \\}
+        \\fn Pair(comptime T: type) type {
+        \\    return extern struct {
+        \\        pub const from = From(@This());
+        \\        x: T align(1), y: T align(1),
+        \\    };
+        \\}
+        \\pub const P = Pair(u16);
+        },
+    }, "start", 42);
+}
+
+test "an optional callback takes the inferred record pointer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const C = struct { n: u8 };
+        \\fn read(c: *C) u8 { return c.n; }
+        \\fn apply(c: anytype, comptime f: ?fn (@TypeOf(c)) u8) u8 {
+        \\    return f.?(c);
+        \\}
+        \\export fn start() u8 { var c = C{ .n = 42 }; return apply(&c, read); }
+    , "start", 42);
+}
+
 test "a reflected null slice default is present across comptime expressions" {
     var s = Session.init(gpa);
     defer s.deinit();
