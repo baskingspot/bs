@@ -10576,9 +10576,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     const rhs = bin.rhs.toIndex() orelse return unsupported;
                     const tag = p.tag(rhs);
-                    // A prong can store a call's error directly instead of initializing fields.
+                    // A prong can store an error directly instead of initializing fields.
                     const call = (result == .error_record or result == .error_tagged) and error_flow.isCall(tag);
-                    if (call or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block))) {
+                    if (call or (result.fallible() and tag == .error_value) or (result.taggedPayload() != null and (tag == .decl_literal or tag == .enum_literal or tag == .switch_block))) {
                         if (components.values.count() != 0) return unsupported;
                         const expr = if (call or tag == .switch_block) p.data(rhs).pl_node.src_node.toAbsolute(s.baseline) else node;
                         try s.returnExpr(bin.rhs, result, expr, depth + 1);

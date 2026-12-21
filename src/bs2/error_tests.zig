@@ -165,6 +165,26 @@ test "scoped errdefer writes through a comptime field name" {
     , "start", 42);
 }
 
+test "a returned switch stores a record or an error literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\fn make(n: u8) !Pair {
+        \\    return switch (n) {
+        \\        1 => .{ .a = n, .b = 16 },
+        \\        2 => .{ .a = n, .b = 23 },
+        \\        else => error.Bad,
+        \\    };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const p = make(n) catch |e| return if (e == error.Bad) 25 else 0;
+        \\    return p.a + p.b;
+        \\}
+        \\export fn start() u8 { return read(1) + read(3); }
+    , "start", 42);
+}
+
 test "forward an optional anyerror pointer to a generic writer" {
     var s = Session.init(gpa);
     defer s.deinit();
