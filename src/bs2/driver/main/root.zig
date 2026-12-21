@@ -169,16 +169,17 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     session.cpu = opts.cpu orelse platform.cpu.model;
     session.single_threaded = opts.single_threaded;
     session.pie = opts.pie;
+    var cache = caches(init, &session, command) catch null;
+    defer if (cache) |*c| c.syntax.deinit();
     defer session.deinit();
     if (command.listener() != null) {
-        try serve(init, &session, command, root);
+        try serve(init, &session, command, root, if (cache) |*c| c else null);
         return 0;
     }
     var failure_path: [Dir.max_path_bytes]u8 = undefined;
     session.failure_path = &failure_path;
     var revision: Revision = .init(init.arena.allocator(), root);
     const host: Host = .{ .process = init };
-    var cache = caches(init, &session, command) catch null;
     const manifest = if (cache) |c| c.manifest else null;
     const cached = if (manifest) |path| host.reuse(&revision, opts, path) catch null else null;
     if (cached == null) if (cache) |*c| {
@@ -878,8 +879,16 @@ const SyntaxStore = struct {
     arena: Allocator,
     dir: []const u8,
     compiler: std.Build.Cache.BinDigest,
-    // The process arena outlives the session, including any failed updates.
+    // Even a failed listener update can leave the session borrowing syntax.
+    // Each retained slot includes at least 8 KiB of source in this budget.
+    maps: std.ArrayList(Io.File.MemoryMap) = .empty,
     remaining: usize = 64 << 20,
+
+    fn deinit(store: *SyntaxStore) void {
+        for (store.maps.items) |*map| map.destroy(store.io);
+        store.maps.deinit(store.arena);
+        store.* = undefined;
+    }
 
     // A previous watch carries no module identity. Only offer names that
     // map back to that exact path in today's graph. With shared directories
@@ -939,13 +948,22 @@ const SyntaxStore = struct {
 
     fn read(store: *SyntaxStore, path: []const u8, bytes: []const u8, limit: usize) !?Session.Syntax {
         const cwd = Dir.cwd();
-        const stat = try cwd.statFile(store.io, path, .{ .follow_symlinks = false });
-        if (stat.kind != .file or stat.size > limit or stat.size + 1 > store.remaining) return null;
-        const buf = try store.arena.alignedAlloc(u8, .@"8", @intCast(stat.size + 1));
-        store.remaining -= buf.len;
-        const entry = try cwd.readFile(store.io, path, buf);
-        if (entry.len != stat.size) return null;
-        return Session.SyntaxCache.decode(store.compiler, bytes, @alignCast(entry));
+        // Avoid opening special files such as FIFOs. Size only the opened
+        // inode: publish replaces the name, never truncates that inode.
+        if ((try cwd.statFile(store.io, path, .{ .follow_symlinks = false })).kind != .file) return null;
+        const file = try cwd.openFile(store.io, path, .{ .follow_symlinks = false });
+        defer file.close(store.io);
+        const size = try file.length(store.io);
+        if (size <= bytes.len or size > limit or size >= store.remaining) return null;
+        try store.maps.ensureUnusedCapacity(store.arena, 1);
+        var map = try file.createMemoryMap(store.io, .{ .len = @intCast(size), .protection = .{ .read = true } });
+        store.remaining -= map.memory.len + 1;
+        const parsed = Session.SyntaxCache.decode(store.compiler, bytes, map.memory) orelse {
+            map.destroy(store.io);
+            return null;
+        };
+        store.maps.appendAssumeCapacity(map);
+        return parsed;
     }
 
     fn supply(store: *SyntaxStore, session: *Session, name: []const u8, bytes: [:0]const u8, slot: Session.SyntaxCache.Slot) !?[]const u8 {
@@ -963,7 +981,9 @@ const SyntaxStore = struct {
     }
 };
 
-fn caches(init: std.process.Init, session: *const Session, command: cli.Command) !?struct { manifest: []const u8, syntax: SyntaxStore } {
+const Caches = struct { manifest: []const u8, syntax: SyntaxStore };
+
+fn caches(init: std.process.Init, session: *const Session, command: cli.Command) !?Caches {
     if (!reusableExecutable(command)) return null;
     const arena = init.arena.allocator();
     const opts = if (command == .run) &command.run else &command.build_exe;
@@ -983,7 +1003,7 @@ fn caches(init: std.process.Init, session: *const Session, command: cli.Command)
     };
 }
 
-fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
+fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8, cache: ?*Caches) !void {
     const io = init.io;
     var history: c_sources.History = .init(session.gpa);
     defer history.deinit();
@@ -999,7 +1019,6 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
         .pie = session.pie,
     } }, &buf));
     const host: Host = .{ .process = init, .history = &history };
-    var cache = caches(init, session, command) catch null;
     const manifest = if (cache) |c| c.manifest else null;
     var in: [256]u8 = undefined;
     while (true) {
@@ -1013,7 +1032,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
-            if (session.committed == null) if (cache) |*c| {
+            if (session.committed == null) if (cache) |c| {
                 revision.syntax = &c.syntax;
             };
             const result = try host.update(&revision, session, command, manifest);
@@ -1095,6 +1114,7 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
             try tmp.dir.writeFile(io, .{ .sub_path = entry, .data = data });
         }
         var store: SyntaxStore = .{ .io = io, .arena = arena, .dir = dir, .compiler = @splat(if (step == .compiler or step == .budget) 2 else 1) };
+        defer store.deinit();
         if (step == .budget) store.remaining = 1;
         var session = Session.init(testing.allocator);
         defer session.deinit();
@@ -1105,6 +1125,17 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         if (step != .cold) revision.previous_inputs = stale;
         try revision.analyze(host, &session, command);
         try testing.expectEqualStrings(watches, revision.inputs.items);
+        if (step == .repaired) {
+            // Evict a live slot before emission. New readers must miss on a
+            // short record while this session still sees the old contents.
+            const slot = try Dir.path.join(arena, &.{ dir, entry });
+            const data = try tmp.dir.readFileAlloc(io, entry, arena, .limited(1 << 20));
+            const count = store.maps.items.len;
+            try testing.expect(count > 0);
+            try publish(io, slot, &.{data[0 .. data.len - 1]}, .syntax, .Obj);
+            try testing.expect(try store.read(slot, lib, 1 << 20) == null);
+            try testing.expectEqual(count, store.maps.items.len);
+        }
         const image = try revision.emit(&session);
         defer testing.allocator.free(image);
         declarations = revision.declarations;
