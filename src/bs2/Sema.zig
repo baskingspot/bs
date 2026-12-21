@@ -40627,6 +40627,9 @@ fn optionalBits(s: *const Sema, value: Local.Optional) !?u64 {
 fn wideOptionalValue(s: *Sema, payload: Program.Payload, ref: Inst.Ref, depth: u32) anyerror!Local.Optional {
     const p = &s.file.program;
     if (ref.toIndex()) |i| guards: {
+        // A switch joins the presence byte as well as the payload, even
+        // when the first prong is null and no prong has optional type.
+        if (p.tag(i) == .switch_block) return s.splitOptionalOperand(payload, try s.infer(ref, depth, .{ .optional = payload }));
         if (p.tag(i) != .block or s.locals.contains(ref)) break :guards;
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         var buf: [2]Ast.Node.Index = undefined;
@@ -104986,7 +104989,11 @@ const ArmContext = union(enum) {
             return .{ .record = .{ .ty = ctx.record_pointer, .ptr = ptr, .borrow = .immutable_data } };
         }
         if (ctx == .optional_pointer) return .{ .optional_single = try s.optionalSingleValue(ctx.optional_pointer, s.armOperand(ref), depth) };
-        if (ctx == .scalar) return s.conditionalOperand(ref, depth, ctx.scalar, null);
+        if (ctx == .scalar) {
+            if (ctx.scalar) |ty| if (ty.wideOptional())
+                return .{ .optional = try s.wideOptionalValue(ty.optional, s.armOperand(ref), depth) };
+            return s.conditionalOperand(ref, depth, ctx.scalar, null);
+        }
         if (ctx == .slice) {
             const p = &s.file.program;
             if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
@@ -105462,7 +105469,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var error_codes: ?*ErrorNames = null;
     var identities: ?IdentityJoin = null;
     var wide: ?Int = null;
-    var optional: ?Program.Payload = null;
+    var optional: ?Program.Payload = if (arg_type != null and arg_type.?.wideOptional()) arg_type.?.optional else null;
     var peer: Operand = .{ .literal = 0 };
     var word: ?Program.Scalar = null;
     var enumeration: ?*const Enum = null;

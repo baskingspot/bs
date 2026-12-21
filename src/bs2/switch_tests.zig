@@ -8491,3 +8491,26 @@ test "a switch break skips the enclosing arm's tail without returning" {
         try tests.checkSource(&s, prefix ++ arms ++ suffix, "start", 5);
     }
 }
+
+test "optional field from a switch checks only the labeled prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Encoding = enum { chunked, none };
+        \\const Options = struct { length: ?u64 };
+        \\fn check(n: u64) !void { if (n != 14) return error.BadLength; }
+        \\fn read(opts: Options) u8 { return @intCast(opts.length orelse 9); }
+        \\fn run(enc: Encoding, n: u64) !u8 {
+        \\    return read(.{ .length = switch (enc) {
+        \\        .chunked => null,
+        \\        .none => len: { try check(n); break :len 14; },
+        \\    } });
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run(.chunked, 3) catch return 1) != 9) return 2;
+        \\    if ((run(.none, 14) catch return 3) != 14) return 4;
+        \\    _ = run(.none, 3) catch return 42;
+        \\    return 5;
+        \\}
+    , "start", 42);
+}

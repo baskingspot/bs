@@ -1343,7 +1343,7 @@ const Reader = struct {
             var discard = false;
             if ((r.mode == .initializer or r.mode == .inferred) and outer) for (nested) |stmt| {
                 const tag = r.zir.instructions.items(.tag)[@backingInt(stmt)];
-                if (tag == .ensure_result_non_error) discard = true;
+                if (tag == .ensure_result_non_error or tag == .ensure_result_used) discard = true;
                 if (tag != .store_node) continue;
                 var a: Arm = .init(body, try reader.result(nested, .@"break"), index);
                 a.value_block = i;
