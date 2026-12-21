@@ -2019,6 +2019,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
             .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .address_ptr, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
+            .reified_union => |u| u.storage.layout,
             .wide, .extended => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
             .vector => |v| try v.layout(),
@@ -2462,6 +2463,7 @@ pub const Record = struct {
 
     pub const FieldType = union(enum) {
         tagged: *const Tagged,
+        reified_union: struct { schema: *const UnionInfo.Frozen, storage: Layout.Union },
         record: *const Record,
         packed_record: PackedRecord,
         indirect_optional: Element,
@@ -2593,6 +2595,8 @@ pub const Record = struct {
 
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .type_fields) return b == .type_fields and (a.type_fields.sameType(b.type_fields.*) catch false);
+            if (a == .reified_union) return b == .reified_union and std.meta.eql(a.reified_union.storage, b.reified_union.storage) and
+                std.mem.eql(u8, a.reified_union.schema.symbol, b.reified_union.schema.symbol);
             if (a == .tagged) {
                 return b == .tagged and std.mem.eql(u8, a.tagged.file, b.tagged.file) and
                     std.mem.eql(u8, a.tagged.name, b.tagged.name) and a.tagged.sameStorage(b.tagged);
@@ -2669,7 +2673,7 @@ pub const Record = struct {
                 .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .address_ptr, .descriptor_ptr, .record_many => .qword,
                 .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_void_storage => .word,
                 .tag => |backing| ir.Width.forBits(backing.ty.bits()) orelse error.UnsupportedBody,
-                .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
+                .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records, .reified_union => error.UnsupportedBody,
                 .wide, .extended, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
@@ -2757,6 +2761,7 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
+            .reified_union => if (use != .read_only) return false,
             .anyerror_value => if (use != .relocate) return false,
             .void_value => if (use != .many) return false,
             // An optional scalar moves with the record and carries no loan.
@@ -2818,6 +2823,13 @@ pub const Record = struct {
                 found = true;
             },
             .tagged => |tagged| {
+                // Scalar alternatives neither supply a byte view nor invalidate a sibling's.
+                if (use == .read_only and !tagged.has_slice and !tagged.mayBorrowPointer()) {
+                    for (tagged.variants) |variant| {
+                        if (variant.layout_only != null or variant.resolved != null) break;
+                        if (variant.ty != .void_type and variant.ty != .noreturn_type) _ = Scalar.fromElementRef(variant.ty) catch break;
+                    } else continue;
+                }
                 // A many pointer into external storage needs the union's
                 // stride. It neither reads nor relocates an active payload.
                 const opaque_record = view == .external_many and tagged.has_record_pointer and !tagged.has_pointer;
@@ -4092,8 +4104,13 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 if (annotation.len != 2) return error.UnsupportedDeclaration;
                 break :scalar .{ .scalar = .{ .integer = try intType(child) } };
             } else named: {
+                if (@TypeOf(resolver) != @TypeOf(null)) {
+                    if ((try names.setPrefix(&p.zir, annotation, child)).len != 2) return error.UnsupportedDeclaration;
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = try names.read(&p.zir, child, null, &fields);
+                    break :named try resolver.globalPayload(path, owner);
+                }
                 if (annotation.len != 3 or child != annotation[0].toRef() or p.tag(annotation[0]) != .decl_val) return error.UnsupportedDeclaration;
-                if (@TypeOf(resolver) != @TypeOf(null)) break :named try resolver.globalPayload(try p.declName(child), owner);
                 break :named .{ .record = try p.storageRecord(child, owner) };
             };
             if (payload == .record and payload.record.layout.size == 0) return error.UnsupportedSignature;
@@ -7394,6 +7411,8 @@ pub const Factory = struct {
                     const u = arg.inline_union;
                     return .{ .tagged = try resolver.declaredTagged(u.file, "", u.index) };
                 }
+                if (@TypeOf(resolver) != @TypeOf(null) and arg == .frozen_union and field.ty == body[0].toRef() and field.default_body == null)
+                    return resolver.reifiedUnionField(arg.frozen_union);
                 if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
@@ -7466,6 +7485,12 @@ pub const Factory = struct {
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.platform());
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
+                if (expr.len == 2 and generic.captureSlot(p.zir, expr[0]) != null and try p.result(expr) == expr[0].toRef()) {
+                    var direct = field;
+                    direct.type_body = expr;
+                    direct.ty = expr[0].toRef();
+                    return f.fieldType(p, arena, direct, resolver);
+                }
                 if (try resolver.memberSignatureType(f, field.ty, .result)) |ty| {
                     if (ty == .array) return ty.array.asField();
                     if (ty.wordPair()) |int| return .{ .wide = int };
@@ -12637,9 +12662,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const optional = p.tag(outer) == .optional_type;
             const bare = if (optional) p.data(outer).un_node.operand else ty.payload;
             if (bare.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
-                .tuple_decl => if (!optional) {
+                .tuple_decl => {
                     const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, null, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node, 0);
-                    break :blk .{ .error_record = .{ .payload = tuple, .errors = set } };
+                    break :blk .{ .error_record = .{ .payload = tuple, .errors = set, .wrapper = if (optional) .optional else .plain } };
                 },
                 .struct_decl => {
                     const record = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.signatureRecord(decl, i, &.{}) else try p.namedRecord("", i) orelse return error.UnsupportedSignature;

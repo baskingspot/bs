@@ -11,6 +11,87 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reified factory field reads its payload from the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { n: T };
+        \\        pub fn get(n: u8) error{Bad}!@This() {
+        \\            return .{ .request = .{ .n = .{ .num = .{ .value = n } } } };
+        \\        }
+        \\    };
+        \\}
+        \\fn make() type {
+        \\    var fields: [2]type = undefined;
+        \\    fields[0] = @import("row.zig").Row;
+        \\    fields[1] = void;
+        \\    return @Union(.auto, enum { num, other }, &.{"num", "other"}, &fields, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(make()).get(42) catch return 1;
+        \\    return msg.request.n.num.value;
+        \\}
+        },
+        .{ .path = "row.zig", .bytes = "pub const Row = struct { value: u8 };" },
+    }, "start", 42);
+}
+
+test "a reified union field retains its tag values through a factory result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        pub fn get(n: u8) error{Bad}!@This() {
+        \\            return .{ .request = .{ .n = .{ .num = n } } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &.{u32, void}, &@splat(.{}));
+        \\    const msg = Message(U).get(42) catch return 1;
+        \\    if (msg.request.n != .num) return 2;
+        \\    return @intCast(msg.request.n.num);
+        \\}
+    , "start", 42);
+}
+
+test "a captured union alias preserves the byte view in a sibling tagged field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rpc = struct { pub const ID = union(enum) { number: i64, text: []const u8 }; };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct {
+        \\            id: Rpc.ID,
+        \\            n: Params,
+        \\            pub const Params = Inner;
+        \\            const Inner = T;
+        \\        };
+        \\        pub fn get(n: T) error{Bad}!@This() {
+        \\            return .{ .request = .{ .id = .{ .text = "abc" }, .n = n } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(union(enum) { num: u8, other }).get(.{ .num = 42 }) catch return 1;
+        \\    if (msg.request.id.text[1] != 'b') return 2;
+        \\    return msg.request.n.num;
+        \\}
+    , "start", 42);
+}
+
 test "a factory union payload resolves qualified fields through a file alias" {
     var s = Session.init(gpa);
     defer s.deinit();

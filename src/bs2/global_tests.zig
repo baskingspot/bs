@@ -1547,6 +1547,29 @@ test "factory globals copy a named initializer into independent writable cells" 
     }, "start", 42);
 }
 
+test "a global factory method sees the configuration from its type annotation across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Config = struct { n: u8 = 17 };
+        \\fn Box(comptime config: Config) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        bytes: [3]u8,
+        \\        empty: void,
+        \\        pub const init: @This() = .{ .value = 20, .bytes = undefined, .empty = {} };
+        \\        pub fn get(self: *@This()) u8 {
+        \\            self.bytes[2] = config.n;
+        \\            return self.value + self.bytes[2];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return box.get(); }
+    ;
+    try tests.checkSource(&s, source ++ "var box: Box(.{}) = .init;", "start", 37);
+    try tests.checkSource(&s, source ++ "var box: Box(.{ .n = 22 }) = .init;", "start", 42);
+}
+
 test "inferred globals use the factory constructor and rebind its argument across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3248,6 +3271,16 @@ test "nested functions check the whole address space before runtime and comptime
 test "an optional global resolves the selected record alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct { const Inner = struct { const R = struct { n: u8 }; }; };
+        \\var file: ?Outer.Inner.R = null;
+        \\export fn start() u8 {
+        \\    if (file != null) return 1;
+        \\    const f: Outer.Inner.R = .{ .n = 42 };
+        \\    file = f;
+        \\    return file.?.n;
+        \\}
+    , "start", 42);
     try tests.checkSource(&s,
         \\const A = struct { value: u32 };
         \\const B = struct { other: u8 };

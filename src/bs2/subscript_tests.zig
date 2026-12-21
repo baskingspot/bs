@@ -7822,9 +7822,80 @@ test "orelse destructures an optional tuple only on the live edge" {
         \\}
         \\export fn start() u8 { return read(38) + read(0) + calls; }
     , "start", 42);
+    try tests.checkSource(&s, pair ++
+        \\fn fallback() u8 { calls += 4; return 12; }
+        \\fn read(n: u8) u8 {
+        \\    const a, const b = pair(n) orelse .{ fallback(), 4 };
+        \\    return a - b;
+        \\}
+        \\export fn start() u8 { return read(31) + read(0) + calls; }
+    , "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(pair ++
         \\export fn start() u8 { const a, _, _ = pair(1) orelse return 0; return a; }
     , "start"));
+}
+
+test "a conditional fallible optional tuple joins a literal fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(present: bool) error{Bad}!?struct { u8, u8 } {
+        \\    return if (present) .{ 12, 13 } else null;
+        \\}
+        \\fn run(present: bool) !u8 {
+        \\    const a, const b = try pair(present) orelse .{ 1, 16 };
+        \\    return a + b;
+        \\}
+        \\export fn start() u8 { return (run(true) catch return 1) + (run(false) catch return 2); }
+    , "start", 42);
+}
+
+test "tuple fallback clears the global and binds a null slice only on absence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { id: u8 };
+        \\var saved: ?Item = null;
+        \\fn pair(id: u8) error{Bad}!?struct { Item, []const u8 } {
+        \\    if (id == 0) return null;
+        \\    if (id == 1) return error.Bad;
+        \\    return .{ .{ .id = id }, "abcde" };
+        \\}
+        \\fn run(id: u8) !u8 {
+        \\    saved, const name = try pair(id) orelse .{ null, null };
+        \\    if (name) |bytes| return saved.?.id + @as(u8, @intCast(bytes.len));
+        \\    return if (saved == null) 0 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = run(37) catch return 2;
+        \\    const failed = run(1) catch 99;
+        \\    if (failed != 99 or saved == null or saved.?.id != 37) return 4;
+        \\    return n + (run(0) catch return 3);
+        \\}
+    , "start", 42);
+}
+
+test "a fallible optional tuple returns a qualified record and a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct { const Inner = struct { const R = struct { n: u8 }; }; };
+        \\fn pair(n: u8) error{Bad}!?struct { Outer.Inner.R, []const u8 } {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .{ .n = n }, "abcde" };
+        \\}
+        \\fn run(n: u8) !u8 {
+        \\    const item, const text = try pair(n) orelse return 2;
+        \\    return item.n + @as(u8, @intCast(text.len));
+        \\}
+        \\export fn start() u8 {
+        \\    const a = run(32) catch return 0;
+        \\    const b = run(0) catch return 1;
+        \\    const c = run(1) catch 3;
+        \\    return a + b + c;
+        \\}
+    , "start", 42);
 }
 
 test "a named tuple result preserves field order" {

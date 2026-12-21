@@ -495,6 +495,7 @@ test "contextual constructor and options take both startup tables by value" {
     try testing.expectEqualStrings("std:std.zig", (try s.supply(
         \\const process = @import("std").process;
         \\pub fn main(ctx: process.Init.Minimal) u8 {
+        \\    if (ctx.environ.count() != 1) return 2;
         \\    return process.read(.{ .item = .make(ctx.args), .env = ctx.environ });
         \\}
     )).?);
@@ -518,8 +519,10 @@ test "contextual constructor and options take both startup tables by value" {
         \\}
     )).?);
     try testing.expectEqualStrings("std:table.zig", (try s.supply(
+        \\const Env = @This();
         \\block: Block,
         \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
+        \\pub fn count(self: Env) usize { return self.block.slice.len; }
     )).?);
     try testing.expectEqual(null, try s.supply(
         \\items: []const [*:0]const u8,

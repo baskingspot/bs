@@ -217,7 +217,7 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
         .extended => switch (ty.data.extended.opcode) {
             .this, .union_decl, .struct_decl, .closure_get => if (body.len != 1) return error.UnsupportedSignature,
             .tuple_decl => for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
-                .decl_val, .ptr_type => {},
+                .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type => {},
                 else => return error.UnsupportedSignature,
             },
             else => return error.UnsupportedSignature,
@@ -234,6 +234,12 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
         .optional_type => {
             const child = ty.data.un_node.operand;
             const prefix = body[0 .. body.len - 1];
+            if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .extended and
+                zir.instructions.items(.data)[@backingInt(i)].extended.opcode == .tuple_decl)
+            {
+                _ = try checkedResult(zir, prefix, child, set);
+                return result;
+            };
             if (prefix.len == 1 and prefix[0].toRef() == child) {
                 const inner = zir.instructions.get(@backingInt(prefix[0]));
                 if (inner.tag == .extended and inner.data.extended.opcode == .struct_decl) return result;
