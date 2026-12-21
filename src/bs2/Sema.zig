@@ -68106,8 +68106,6 @@ const LoopValue = struct {
         if (v.wide != null) return error.TypeMismatch;
         if (local == .record and (v.outer != null or v.allow_descriptor)) {
             const src = local.record;
-            // Only the snapshot address survives the loop, not the source's borrow metadata.
-            if (src.ty.publishesBorrow() and (!src.ty.readOnlyBytes() or src.borrows_local)) return error.UnsupportedBody;
             if (v.aggregate) |prior| {
                 if (!prior.sameType(src.ty)) return error.TypeMismatch;
             } else {

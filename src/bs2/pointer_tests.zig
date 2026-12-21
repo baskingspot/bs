@@ -3041,6 +3041,28 @@ test "aggregate pointer fields check comptime initialization and accept runtime 
     , "start");
 }
 
+test "loop results copy records but retain pointers to mutable locals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { ptr: *u8, n: u8 };
+        \\fn pick(count: usize) u8 {
+        \\    var a: u8 = 2;
+        \\    var b: u8 = 5;
+        \\    var first = Box{ .ptr = &a, .n = 3 };
+        \\    const last = Box{ .ptr = &b, .n = 7 };
+        \\    const box = found: {
+        \\        for (0..count) |_| break :found first;
+        \\        break :found last;
+        \\    };
+        \\    first.n = 9;
+        \\    box.ptr.* += box.n;
+        \\    return a * 10 + b;
+        \\}
+        \\export fn start() u8 { return pick(1) + pick(0); }
+    , "start", 87);
+}
+
 test "a callback can save a local context erased to bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
