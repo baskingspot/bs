@@ -67632,7 +67632,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, destination: SwitchDestination, tuple, attempt: *Attempt };
+const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, payload, stored: ErrorDestination, destination: SwitchDestination, tuple, attempt: *Attempt };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
@@ -67863,7 +67863,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
             .returned => if (labeled_return) .{ .catch_label = s.catch_label.?.target } else if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
             .stored => .catch_return,
-            .slice => unreachable,
+            .payload => unreachable,
             .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
             .attempt => .error_statement,
             .tuple => .{ .catch_record = if (s.loop_continue) |l| l.targets else null },
@@ -68122,6 +68122,24 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     if (p.tag(block) != .block) return error.UnsupportedBody;
     const cond = try p.conditional(block);
     try s.checkPayloadTest(cond.condition);
+    if (use == .statement and isCapture(p.tree, node)) {
+        const lhs = ungroup(p.tree, p.tree.nodeData(node).node_and_node[0]);
+        var buf: [2]Ast.Node.Index = undefined;
+        if (p.tree.blockStatements(&buf, lhs)) |stmts| {
+            const test_op = error_flow.PayloadTest.read(p.tree, p.zir, s.baseline, cond.condition) orelse return error.UnsupportedBody;
+            const operand = test_op.operand.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(operand) != .block or p.data(operand).pl_node.src_node.toAbsolute(s.baseline) != lhs) return error.UnsupportedBody;
+            const inner = p.blockBody(operand);
+            if (valueTarget(p, inner) != @backingInt(operand) or try p.result(inner) != .void_value) return error.UnsupportedBody;
+            const outer = s.variables.count();
+            defer s.variables.shrinkRetainingCapacity(outer);
+            const previous = s.catch_label;
+            defer s.catch_label = previous;
+            var label: CatchLabel = .{ .target = operand, .loop = s.loop_continue, .base = s.deferred.items.len, .depth = s.runtime_depth, .handler = block };
+            s.catch_label = &label;
+            return s.scopedStatements(stmts, inner, result, depth + 1, null);
+        }
+    }
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     if (unwrap.source == .expression) return error.UnsupportedExpression;
     var body = cond.no;
@@ -68197,7 +68215,21 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // success edge. Leave the break pending until the label closes.
         const error_break = is_statement and s.catch_label != null and s.catch_label.?.errors_only;
         const label = if ((use == .binding or error_break) and edge == .runtime) s.catch_label else null;
-        if (label != null and valueTarget(p, body) == @backingInt(label.?.target)) {
+        // A direct error break can enter a terminating outer handler on
+        // this edge. No payload store or subsequent statement runs on failure.
+        const forwarded = if (s.catch_label) |scope| if (valueTarget(p, body) == @backingInt(scope.target)) scope.handler else null else null;
+        if (forwarded) |handler| {
+            const scope = s.catch_label.?;
+            if (scope.base != s.deferred.items.len or fallbackTag(p.tree, node) != .@"break" or try p.result(body) != body[0].toRef()) return error.UnsupportedBody;
+            var failed = (try p.conditional(handler)).no;
+            if (p.tag(failed[0]) == .save_err_ret_index) failed = failed[1..];
+            if (failed.len < 2 or p.tag(failed[0]) != .err_union_code or p.data(failed[0]).un_node.operand != scope.target.toRef()) return error.UnsupportedBody;
+            const locals = s.locals;
+            s.locals = try locals.clone(s.arena);
+            defer s.restoreLocals(locals);
+            try s.bindConst(failed[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
+            if (try s.catchArm(handler, edge, failed[1..], result, depth, false)) return true;
+        } else if (label != null and valueTarget(p, body) == @backingInt(label.?.target)) {
             const handler = p.tree.nodeData(node).node_and_node[1];
             try label.?.breakArm(s, edge.runtime, handler, body[1..], result, depth);
         } else if (try s.catchArm(block, edge, body[1..], result, depth, is_statement or use == .discard)) return true;
@@ -68207,8 +68239,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         try s.returnArm(cond.yes, result, p.tree.nodeData(node).node_and_node[0], depth + 1);
         return true;
     }
-    if (use == .slice) {
-        // sequenceWithLength coerces the payload to the destination slice.
+    if (use == .payload) {
+        // The enclosing store or slice conversion checks the destination type.
         const value = try p.result(cond.yes);
         if (value != unwrap.payload) {
             const cast = value.toIndex() orelse return error.UnsupportedBody;
@@ -73864,6 +73896,7 @@ const SliceExit = struct {
 // enclosing conditionals and reopen the exit to bypass each outer tail.
 const CatchLabel = struct {
     const RecordExit = struct { ref: Inst.Ref, value: RecordValue, optional: bool = false };
+    handler: ?Inst.Index = null,
     record_exit: ?RecordExit = null,
     errors_only: bool = false,
     target: Inst.Index,
@@ -104853,8 +104886,9 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return (try s.findLocal(i.toRef())).?;
         }
     }
-    if (slice != null and isCapture(p.tree, node)) {
-        if (try s.capturedCatch(node, i.toRef(), s.body_result orelse return error.UnsupportedBody, depth, .slice)) return error.UnsupportedBody;
+    const forwards_error = if (s.catch_label) |label| label.handler != null and valueTarget(p, cond.no) == @backingInt(label.target) else false;
+    if ((slice != null or forwards_error) and isCapture(p.tree, node)) {
+        if (try s.capturedCatch(node, i.toRef(), s.body_result orelse return error.UnsupportedBody, depth, .payload)) return error.UnsupportedBody;
         return (try s.findLocal(i.toRef())).?;
     }
     if (cond.condition.toIndex()) |test_inst| if (p.tag(test_inst) == .is_non_err_ptr and fallbackTag(p.tree, node) == .unreachable_literal) {

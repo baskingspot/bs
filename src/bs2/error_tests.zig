@@ -933,6 +933,40 @@ test "fallible type parameter returns a nullable pointer to a local record" {
     , "start", 42);
 }
 
+test "catch on a fallthrough labeled block forwards errors before a payload store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: u8 };
+        \\const E = error{ A, B };
+        \\fn make(n: u8) E!S { if (n == 0) return error.B; return .{ .n = n }; }
+        \\fn check(n: u8) E!void { if (n == 0) return error.A; }
+        \\fn go(n: u8, s: *S, out: *?E) void {
+        \\    (attempt: {
+        \\        if (n < 2) {
+        \\            s.* = make(n) catch |e| break :attempt e;
+        \\        } else {
+        \\            check(n - 2) catch |e| break :attempt e;
+        \\        }
+        \\    } catch |e| {
+        \\        out.* = e;
+        \\        return;
+        \\    });
+        \\    out.* = null;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: ?E = null;
+        \\    var s = S{ .n = 40 };
+        \\    go(0, &s, &out);
+        \\    if (out.? != error.B or s.n != 40) return 0;
+        \\    go(2, &s, &out);
+        \\    if (out.? != error.A) return 1;
+        \\    go(1, &s, &out);
+        \\    return if (out == null) 41 + s.n else 2;
+        \\}
+    , "start", 42);
+}
+
 test "catch on a labeled block joins error breaks but skips a successful return" {
     var s = Session.init(gpa);
     defer s.deinit();
