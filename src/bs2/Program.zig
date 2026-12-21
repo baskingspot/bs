@@ -6879,6 +6879,8 @@ pub const Factory = struct {
             break :blk try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
         };
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
+            if (arg == .type_arg and arg.type_arg == .single_pointer and !arg.type_arg.single_pointer.optional)
+                return .{ .slice = .{ .elem = .{ .address = try arg.type_arg.single_pointer.address() }, .passing = ptr.passing } };
             const child: Element = if (try Factory.resultRecord(arg, resolver)) |record| .{ .record = record } else try capturedElement(arg);
             return .{ .slice = .{ .elem = child, .passing = ptr.passing } };
         }

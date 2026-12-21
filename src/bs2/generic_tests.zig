@@ -4909,6 +4909,29 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "a captured many pointer to single pointers preserves aliases and local borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const list =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        data: [*]T,
+        \\        const View = struct { ptr: [*]T };
+        \\        fn view(self: @This()) View { return .{ .ptr = self.data }; }
+        \\    };
+        \\}
+    ;
+    const body =
+        \\    var item: u8 = 41;
+        \\    var items = [_]*u8{&item};
+        \\    const list: List(*u8) = .{ .data = &items };
+        \\    const v = list.view();
+    ;
+    try tests.checkSource(&s, list ++ "export fn start() u8 {" ++ body ++ "v.ptr[0].* += 1; return item; }", "start", 42);
+    const escape = list ++ "fn leak() *u8 {" ++ body ++ "return v.ptr[0]; } export fn start() u8 { return leak().*; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+}
+
 test "selected local record methods take captured enum and record parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
