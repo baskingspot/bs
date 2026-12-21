@@ -1,0 +1,123 @@
+//! A successful Maker executable can outlive its compiler session. The driver
+//! checks the current source bytes and executable against these two digests.
+//! Damage, a different invocation or an oversized record means a cache miss.
+
+const std = @import("std");
+const Cache = std.Build.Cache;
+const Digest = Cache.BinDigest;
+const testing = std.testing;
+
+pub const max_size = 1 << 20;
+pub const cwd_prefix = @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1;
+
+pub const Invocation = struct {
+    compiler: Digest,
+    args: []const []const u8,
+    cwd: []const u8,
+    cpu: []const u8,
+    abi: std.Target.Abi,
+    linux_range: std.SemanticVersion.Range,
+
+    pub fn key(inv: Invocation) Cache.HexDigest {
+        var hash: Cache.HashHelper = .{};
+        hash.add(inv.compiler);
+        hash.addListOfBytes(inv.args);
+        hash.addBytes(inv.cwd);
+        hash.addBytes(inv.cpu);
+        hash.add(inv.abi);
+        hash.add(inv.linux_range.min);
+        hash.add(inv.linux_range.max);
+        return hash.final();
+    }
+};
+
+pub const Entry = struct {
+    output: Digest,
+    sources: Digest,
+    /// Maker's NUL-separated watch list, borrowed from the encoded entry.
+    inputs: []const u8,
+
+    const size = Cache.bin_digest_len;
+    const header = 3 * size;
+
+    fn checksum(e: Entry, path: []const u8) Digest {
+        var hash: Cache.HashHelper = .{};
+        hash.addBytes(path);
+        hash.add(e.output);
+        hash.add(e.sources);
+        hash.addBytes(e.inputs);
+        return hash.peekBin();
+    }
+
+    pub fn encode(e: Entry, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+        if (e.inputs.len > max_size - header) return error.RecordTooLarge;
+        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), e.inputs });
+    }
+
+    pub fn decode(path: []const u8, bytes: []const u8) ?Entry {
+        if (bytes.len <= header or bytes.len > max_size) return null;
+        const entry: Entry = .{
+            .output = bytes[0..size].*,
+            .sources = bytes[size..][0..size].*,
+            .inputs = bytes[header..],
+        };
+        if (!std.mem.eql(u8, &entry.checksum(path), bytes[2 * size .. header])) return null;
+        var paths = std.mem.splitScalar(u8, entry.inputs, 0);
+        while (paths.next()) |input| {
+            if (input.len < 2 or input[0] != cwd_prefix) return null;
+        }
+        return entry;
+    }
+};
+
+test "each resolved input and argument boundary contributes to the invocation" {
+    const inv: Invocation = .{
+        .compiler = @splat(1),
+        .args = &.{ "build-exe", "a", "bc" },
+        .cwd = "/work",
+        .cpu = "x86_64",
+        .abi = .musl,
+        .linux_range = .{
+            .min = .{ .major = 5, .minor = 4, .patch = 0 },
+            .max = .{ .major = 6, .minor = 1, .patch = 2 },
+        },
+    };
+    var keys: [8]Cache.HexDigest = undefined;
+    for (&keys, 0..) |*key, i| {
+        var changed = inv;
+        switch (i) {
+            0 => {},
+            1 => changed.compiler[0] += 1,
+            2 => changed.args = &.{ "build-exe", "ab", "c" },
+            3 => changed.cwd = "/elsewhere",
+            4 => changed.cpu = "x86_64_v2",
+            5 => changed.abi = .gnu,
+            6 => changed.linux_range.min.minor += 1,
+            7 => changed.linux_range.max.patch += 1,
+            else => unreachable,
+        }
+        key.* = changed.key();
+        for (keys[0..i]) |other| try testing.expect(!std.mem.eql(u8, key, &other));
+    }
+}
+
+test "a manifest belongs to one invocation and rejects truncation and damaged fields" {
+    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .inputs = "\x01app.zig\x00\x01src/two words.zig" };
+    const bytes = try entry.encode(testing.allocator, "one");
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualDeep(entry, Entry.decode("one", bytes).?);
+    try testing.expect(Entry.decode("two", bytes) == null);
+    for (bytes, 0..) |*b, i| {
+        try testing.expect(Entry.decode("one", bytes[0..i]) == null);
+        b.* ^= 1;
+        try testing.expect(Entry.decode("one", bytes) == null);
+        b.* ^= 1;
+    }
+    for ([_][]const u8{ "", "\x01", "\x02other", "\x01first\x00", "\x01first\x00\x00\x01second" }) |paths| {
+        var invalid = entry;
+        invalid.inputs = paths;
+        const encoded = try invalid.encode(testing.allocator, "one");
+        defer testing.allocator.free(encoded);
+        try testing.expect(Entry.decode("one", encoded) == null);
+    }
+}

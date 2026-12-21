@@ -140,6 +140,7 @@ pub fn build(b: *std.Build) void {
     const depfile = domains.add("interop/depfile");
     cli.addImport("translate_c", domains.add("interop/translate_c"));
     const protocol = domains.add("build/protocol");
+    const executable_cache = domains.add("build/executable_cache");
     const runner = domains.add("tooling/test_runner");
     runner.addImport(frontend.name, frontend.module);
     bs2.addImport("test_runner", runner);
@@ -312,6 +313,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "target", .module = platform },
             .{ .name = "cli", .module = cli },
             .{ .name = "protocol", .module = protocol },
+            .{ .name = "executable_cache", .module = executable_cache },
             .{ .name = "c_sources", .module = c_sources },
             .{ .name = "toolchain", .module = toolchain },
         },

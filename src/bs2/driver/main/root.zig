@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const c_sources = @import("c_sources");
 const cli = @import("cli");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const executable_cache = @import("executable_cache");
 const protocol = @import("protocol");
 const Session = @import("session").Session;
 const target = @import("target");
@@ -267,7 +268,7 @@ const Revision = struct {
     zig_lib_dir: ?[]const u8 = null,
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
-    check_hash: ?std.Build.Cache.HashHelper = null,
+    input_hash: ?std.Build.Cache.HashHelper = null,
     cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
     archives: []const Session.LinkInput = &.{},
@@ -312,7 +313,7 @@ const Revision = struct {
 
     fn watch(r: *Revision, input: []const u8) !void {
         if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
-        try r.inputs.append(r.arena, @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1);
+        try r.inputs.append(r.arena, executable_cache.cwd_prefix);
         try r.inputs.appendSlice(r.arena, input);
     }
 
@@ -380,7 +381,7 @@ const Revision = struct {
                 return err;
             };
             defer session.gpa.free(bytes);
-            if (r.check_hash) |*hash| {
+            if (r.input_hash) |*hash| {
                 hash.addBytes(input);
                 hash.addBytes(bytes);
             }
@@ -411,8 +412,8 @@ const Revision = struct {
         // Zig reports a digest even for a successful check with no output file.
         const opts = command.listener().?;
         if (command.checkOnly()) {
-            r.check_hash = .{};
-            const hash = &r.check_hash.?;
+            r.input_hash = .{};
+            const hash = &r.input_hash.?;
             hash.addBytes(@tagName(command));
             hash.addBytes(opts.name);
             hash.addBytes(session.cpu.name);
@@ -430,7 +431,8 @@ const Revision = struct {
         }
         try r.analyze(host, session, command);
         errdefer if (session.state != .idle) session.cancel();
-        if (r.check_hash) |*hash| {
+        if (command.checkOnly()) {
+            const hash = &r.input_hash.?;
             session.cancel();
             for ([_][]const Session.LinkInput{ r.objects, r.archives }) |inputs| {
                 for (inputs) |input| {
@@ -445,7 +447,7 @@ const Revision = struct {
         defer session.gpa.free(image);
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
-        const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
+        const output = try cacheOutput(r.arena, opts, digest);
         // Linking committed reusable work, but Maker may only see a digest
         // after publication. Even an unchanged retry must publish again.
         try host.publishCache(output, image, outputMode(command));
@@ -551,7 +553,97 @@ const Host = struct {
     fn publishCache(h: Host, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
         try publish(h.process.io, path, image, .cache, output);
     }
+
+    fn reuse(h: Host, arena: Allocator, opts: cli.Listen, path: []const u8) !?protocol.Result {
+        const io = h.process.io;
+        const cwd = Dir.cwd();
+        if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return null;
+        const data = try cwd.readFileAlloc(io, path, arena, .limited(executable_cache.max_size));
+        const entry = executable_cache.Entry.decode(path, data) orelse return null;
+        var hash: std.Build.Cache.HashHelper = .{};
+        var paths = std.mem.splitScalar(u8, entry.inputs, 0);
+        while (paths.next()) |input| {
+            // An old import may no longer be needed. Never wait for a pipe
+            // or consume a device just to check the previous watch list.
+            if ((try cwd.statFile(io, input[1..], .{})).kind != .file) return null;
+            const bytes = try h.readSource(h.process.gpa, input[1..]);
+            defer h.process.gpa.free(bytes);
+            hash.addBytes(input[1..]);
+            hash.addBytes(bytes);
+        }
+        if (!std.mem.eql(u8, &hash.peekBin(), &entry.sources)) return null;
+        const output = try cacheOutput(arena, opts, entry.output);
+        if ((try cwd.statFile(io, output, .{ .follow_symlinks = false })).kind != .file) return null;
+        try cwd.access(io, output, .{ .execute = true });
+        const exe = try cwd.openFile(io, output, .{});
+        defer exe.close(io);
+        const actual = try digestFile(io, exe, std.crypto.hash.Blake3.init(.{}));
+        if (!std.mem.eql(u8, &actual, &entry.output)) return null;
+        return .{ .file_system_inputs = entry.inputs, .errors = .empty, .artifact = .{ .digest = entry.output, .cache_hit = true } };
+    }
+
+    /// The manifest is an optional hint. Only the bytes supplied to a successful
+    /// build describe its image, even if a source changed during publication.
+    fn update(h: Host, r: *Revision, session: *Session, command: cli.Command, manifest: ?[]const u8) !protocol.Result {
+        const path = manifest orelse return r.update(h, session, command);
+        if (h.reuse(r.arena, command.listener().?, path) catch null) |hit| return hit;
+        r.input_hash = .{};
+        const result = try r.update(h, session, command);
+        const artifact = result.artifact orelse return result;
+        const entry: executable_cache.Entry = .{
+            .output = artifact.digest,
+            .sources = r.input_hash.?.peekBin(),
+            .inputs = result.file_system_inputs,
+        };
+        const data = entry.encode(r.arena, path) catch return result;
+        publish(h.process.io, path, data, .cache, .Obj) catch return result;
+        return result;
+    }
 };
+
+fn cacheOutput(arena: Allocator, opts: cli.Listen, digest: std.Build.Cache.BinDigest) ![]const u8 {
+    return arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
+}
+
+fn digestFile(io: Io, file: Io.File, initial: anytype) !std.Build.Cache.BinDigest {
+    var hash = initial;
+    var buffer: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        hash.update(buffer[0..n]);
+    }
+    var digest: std.Build.Cache.BinDigest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+// Maker supplies the library explicitly. Discovery, foreign toolchains and
+// linked objects would introduce dependencies outside the Zig read set.
+fn reusableExecutable(command: cli.Command) bool {
+    if (command != .build_exe or command.checkOnly()) return false;
+    const b = command.build_exe;
+    return b.listen != null and b.zig_lib_dir != null and b.c_sources.len + b.objects.len + b.archives.len == 0;
+}
+
+fn manifestPath(init: std.process.Init, session: *const Session, command: cli.Command) !?[]const u8 {
+    if (!reusableExecutable(command)) return null;
+    const arena = init.arena.allocator();
+    const exe = try std.process.openExecutable(init.io, .{});
+    defer exe.close(init.io);
+    const invocation: executable_cache.Invocation = .{
+        .compiler = try digestFile(init.io, exe, std.Build.Cache.hasher_init),
+        .args = try init.minimal.args.toSlice(arena),
+        .cwd = try std.process.currentPathAlloc(init.io, arena),
+        .cpu = session.cpu.name,
+        .abi = session.abi,
+        .linux_range = session.linux_range,
+    };
+    const path = try arena.print("{s}/bs2/{s}", .{ command.build_exe.listen.?.cache_dir, invocation.key() });
+    return path;
+}
 
 fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
     const io = init.io;
@@ -568,6 +660,8 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
         .link_libunwind = false,
         .pie = false,
     } }, &buf));
+    const host: Host = .{ .process = init, .history = &history };
+    const manifest = manifestPath(init, session, command) catch null;
     var in: [256]u8 = undefined;
     while (true) {
         const n = Io.File.stdin().readStreaming(io, &.{&in}) catch |err| switch (err) {
@@ -580,7 +674,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
-            const result = try revision.update(Host{ .process = init, .history = &history }, session, command);
+            const result = try host.update(&revision, session, command, manifest);
             var storage: []u8 = &buf;
             while (true) {
                 const response = wire.respond(result, storage) catch |err| switch (err) {
@@ -594,6 +688,78 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
                 break;
             }
         }
+    }
+}
+
+test "only Maker executables with explicit Zig inputs can reuse a manifest" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const serve_args = [_][]const u8{ "app.zig", "--zig-lib-dir", "lib", "--listen=-" };
+    inline for (.{ "build-exe", "build-obj", "build-lib", "test" }) |cmd| {
+        const command = try cli.parse(arena, &(.{cmd} ++ serve_args));
+        try std.testing.expectEqual(command == .build_exe, reusableExecutable(command));
+    }
+    inline for (.{ "-fno-emit-bin", "helper.c", "helper.o", "libhelper.a" }) |extra| {
+        try std.testing.expect(!reusableExecutable(try cli.parse(arena, &(.{ "build-exe", extra } ++ serve_args))));
+    }
+    try std.testing.expect(!reusableExecutable(try cli.parse(arena, &.{ "build-exe", "app.zig", "--listen=-" })));
+    try std.testing.expect(!reusableExecutable(try cli.parse(arena, &.{ "build-exe", "app.zig", "--zig-lib-dir", "lib" })));
+}
+
+test "fresh Maker sessions revalidate the watched files and the published executable" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try Dir.path.join(arena, &.{ dir, "app.zig" });
+    const manifest = try Dir.path.join(arena, &.{ dir, "manifest" });
+    const command = try cli.parse(arena, &.{ "build-exe", root, "--listen=-", "--cache-dir", dir, "--zig-lib-dir", dir });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.gpa = testing.allocator;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    const host: Host = .{ .process = process };
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub fn main() u8 { return @import(\"lib.zig\").value; }" });
+    const leaf = "pub const value = 42;";
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.zig", .data = leaf });
+    const Change = enum { initial, unchanged, edit, missing, restore, corrupt, remove, permissions, manifest };
+    var output: []const u8 = undefined;
+    var original: std.Build.Cache.BinDigest = undefined;
+    const watches = try arena.print("\x01{s}\x00\x01{s}/lib.zig", .{ root, dir });
+    for ([_]Change{ .initial, .unchanged, .edit, .unchanged, .missing, .restore, .corrupt, .remove, .permissions, .manifest, .unchanged }) |change| {
+        switch (change) {
+            .initial, .unchanged => {},
+            .edit => try tmp.dir.writeFile(io, .{ .sub_path = "lib.zig", .data = "pub const value = 12;" }),
+            .missing => try tmp.dir.deleteFile(io, "lib.zig"),
+            .restore => try tmp.dir.writeFile(io, .{ .sub_path = "lib.zig", .data = leaf }),
+            .corrupt => try tmp.dir.writeFile(io, .{ .sub_path = output, .data = "damaged" }),
+            .remove => try tmp.dir.deleteFile(io, output),
+            .permissions => try tmp.dir.setFilePermissions(io, output, .default_file, .{}),
+            .manifest => try tmp.dir.writeFile(io, .{ .sub_path = "manifest", .data = "partial" }),
+        }
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        var revision: Revision = .init(arena, root);
+        const result = try host.update(&revision, &session, command, manifest);
+        try testing.expectEqualStrings(watches, result.file_system_inputs);
+        if (change == .missing) {
+            try testing.expect(result.artifact == null and result.errors.errorMessageCount() == 1);
+            continue;
+        }
+        const artifact = result.artifact orelse return error.MissingArtifact;
+        try testing.expectEqual(change == .unchanged, artifact.cache_hit);
+        try testing.expectEqual(artifact.cache_hit, session.committed == null);
+        if (change == .initial) original = artifact.digest;
+        if (change == .edit) try testing.expect(!std.mem.eql(u8, &original, &artifact.digest));
+        if (change == .restore) try testing.expectEqual(original, artifact.digest);
+        output = try arena.print("o/{x}/app", .{&artifact.digest});
+        try tmp.dir.access(io, output, .{ .execute = true });
     }
 }
 
