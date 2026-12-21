@@ -55,8 +55,12 @@ test "nested union field addresses retain the enclosing factory's array length" 
     var s = Session.init(gpa);
     defer s.deinit();
     const boxes =
+        \\fn Options(comptime n: comptime_int) type {
+        \\    return struct { pub const size = n; };
+        \\}
         \\fn Box(comptime n: comptime_int) type {
         \\    return struct {
+        \\        pub const Config = Options(n);
         \\        prefix: u32,
         \\        choice: union {
         \\            small: struct { x: [n]u8 },
@@ -73,6 +77,8 @@ test "nested union field addresses retain the enclosing factory's array length" 
         \\    switch (item) {
         \\        inline else => |*p| {
         \\            const ptr = &p.choice.small;
+        \\            const C = @TypeOf(p.*).Config;
+        \\            if (ptr.x.len != C.size) return 0;
         \\            ptr.x[1] = 40;
         \\            return @intCast(ptr.x[1] + ptr.x.len);
         \\        },

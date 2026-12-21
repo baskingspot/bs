@@ -76204,7 +76204,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
         };
         var loaded_error: ?Local = null;
         if (args.len == 1) if (arg.toIndex()) |load| if (p.tag(load) == .load or p.tag(load) == .deref) {
-            if (s.typeCellAt(s.pointerBase(p.data(load).un_node.operand)) != null) return .{ .type_value = .{ .ref = .type_type } };
+            const ptr = p.data(load).un_node.operand;
+            if (s.typeCellAt(s.pointerBase(ptr)) != null) return .{ .type_value = .{ .ref = .type_type } };
+            // @TypeOf(p.*) needs the pointee's type even when its fields
+            // have layout only and cannot be copied as runtime values.
+            if (p.tag(load) == .deref) if (s.locals.get(ptr)) |local| {
+                if (local == .record and local.record.borrow != .none) return s.recordValueShape(local.record.ty);
+            };
         };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
@@ -77009,11 +77015,17 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .tuple_storage) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple_storage.fields.len, .fields = local.tuple_storage.fields } } };
     if (local != .record) return null;
     const record = local.record.ty;
-    if (record.reified) |r| return if (local.record.borrow == .none) .{ .struct_type = .{ .reified = r } } else error.UnsupportedExpression;
-    if (local.record.borrow != .none) {
-        if (record.factory != null) return null;
-        return .{ .nominal_type = .{ .file = s.files.by_path.get(record.file).?, .index = record.inst, .pointer_mutable = local.record.borrow == .writable, .alignment = local.record.field_alignment } };
+    if (local.record.borrow == .none) {
+        const shape = try s.recordValueShape(record);
+        return shape;
     }
+    if (record.reified != null) return error.UnsupportedExpression;
+    if (record.factory != null) return null;
+    return .{ .nominal_type = .{ .file = s.files.by_path.get(record.file).?, .index = record.inst, .pointer_mutable = local.record.borrow == .writable, .alignment = local.record.field_alignment } };
+}
+
+fn recordValueShape(s: *Sema, record: *const Program.Record) !Local {
+    if (record.reified) |r| return .{ .struct_type = .{ .reified = r } };
     if (record.fileOwned() and record.name.len != 0) {
         const file = s.files.by_path.get(record.file).?;
         if (file.program.zir.getStructDecl(record.inst).layout == .@"extern") {
