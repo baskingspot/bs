@@ -10526,6 +10526,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (store == null and !components.values.contains(ret.operand)) {
                     if (p.tree.nodeTag(node) != .@"return") return unsupported;
                     const expr = ungroup(p.tree, p.tree.nodeData(node).opt_node.unwrap() orelse return unsupported);
+                    if (result == .optional_record and s.return_ptr != null and components.values.count() == 0 and p.tree.fullWhile(expr) != null) {
+                        for (body[0..index]) |b| if (p.tag(b) == .loop and p.data(b).pl_node.src_node.toAbsolute(s.baseline) == expr) {
+                            try s.returnOptionalLoop(expr, b, ret.operand, result);
+                            return true;
+                        };
+                    }
                     // Each conditional arm initializes its own payload through ret_ptr.
                     if (s.hasReturnInitializer(result) and components.values.count() == 0 and p.tree.fullIf(expr) != null) {
                         for (body[0..index]) |b| if (p.tag(b) == .block and p.data(b).pl_node.src_node.toAbsolute(s.baseline) == expr) {
@@ -57150,6 +57156,33 @@ fn bindConstAggregate(s: *Sema, inst: Inst.Index, rest: []const Inst.Index, stor
 // Result-pointer arms break with void. Known arms supply stores, local
 // aggregates join addresses, and a return switch writes on each exit edge.
 const SelectedInit = union(enum) { stores, local: Local, runtime_switch: Inst.Index };
+
+// AstGen writes through ret_ptr and breaks with void. The loop itself
+// owns the record exits that a labeled block would otherwise collect.
+fn returnOptionalLoop(s: *Sema, expr: Ast.Node.Index, block: Inst.Index, dest: Inst.Ref, result: Program.Result) anyerror!void {
+    const ty = result.optional_record;
+    const slot: RecordValue = .{ .ty = ty, .ptr = try s.stackSpace(try ty.layout.withPresence(true)) };
+    try s.storePresence(slot.ptr, ty.layout, .{ .known = false });
+    const previous = s.catch_label;
+    var label: CatchLabel = .{
+        .target = block,
+        .base = s.deferred.items.len,
+        .depth = s.runtime_depth,
+        .record_exit = .{ .ref = dest, .value = slot, .optional = true },
+    };
+    s.catch_label = &label;
+    defer s.catch_label = previous;
+    if (try s.lowerLoop(expr, block, result, .{ .void_label = block })) return;
+
+    // The caller has room for the payload alone. Return its address on
+    // a payload break and zero on exhaustion, without reading absent fields.
+    const split = (try s.optionalPresent(slot.ptr, ty.layout.size)).runtime;
+    try s.copyRecordFields(s.return_ptr.?, slot);
+    const yes = try s.endArm(s.return_ptr.?);
+    try s.beginElse(split);
+    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
+    try s.endReturn(try s.merge(split, yes, no, .qword));
+}
 
 // A result-pointer block can store null on several exits. Only the last
 // path runs the declarations and fills the record. Join its address with

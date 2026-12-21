@@ -3459,6 +3459,43 @@ test "a record constant distinguishes a null byte slice from an empty one beside
     }
 }
 
+test "return while captures an iterator result and breaks with an optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Range = struct { start: usize, end: usize };
+        \\const Point = struct { is_break: bool };
+        \\const Iterator = struct {
+        \\    i: usize,
+        \\    limit: usize,
+        \\    stop: usize,
+        \\    fn nextCodePoint(self: *Iterator) ?Point {
+        \\        if (self.i == self.limit) return null;
+        \\        self.i += 1;
+        \\        return .{ .is_break = self.i == self.stop };
+        \\    }
+        \\    fn next(self: *Iterator) ?Range {
+        \\        const start = self.i;
+        \\        return while (self.nextCodePoint()) |result| {
+        \\            if (result.is_break) break .{ .start = start, .end = self.i };
+        \\        } else null;
+        \\    }
+        \\};
+        \\export fn run() u8 {
+        \\    var it = Iterator{ .i = 2, .limit = 2, .stop = 3 };
+        \\    if (it.next() != null or it.i != 2) return 1;
+        \\    it.limit = 8;
+        \\    const a = it.next() orelse return 2;
+        \\    if (a.start != 2 or a.end != 3 or it.i != 3) return 3;
+        \\    it.stop = 6;
+        \\    const b = it.next() orelse return 4;
+        \\    if (b.start != 3 or b.end != 6 or it.i != 6) return 5;
+        \\    if (it.next() != null or it.i != 8) return 6;
+        \\    return 0;
+        \\}
+    , "run", 0);
+}
+
 test "while else breaks from a labeled block with an optional anonymous record" {
     var s = Session.init(gpa);
     defer s.deinit();
