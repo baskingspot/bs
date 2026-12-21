@@ -86679,12 +86679,16 @@ const CallArguments = struct {
         return .{ .handles = handles, .writer = writer orelse return null };
     }
 
+    fn nonlocalRecord(a: *const CallArguments, s: *const Sema) bool {
+        if (s.in_loop or a.layout.count != 4 or a.records.items.len != 1) return false;
+        const record = a.records.items[0];
+        return record.value_slot == 0 and !record.local;
+    }
+
     // A by-value input record predates this frame. Proving the only other
     // input is read covers publication through the record's erased context.
     fn inputRecord(a: *const CallArguments, s: *const Sema) bool {
-        if (s.in_loop or a.layout.count != 4 or a.records.items.len != 1) return false;
-        const record = a.records.items[0];
-        return record.value_slot == 0 and !record.local and s.values.items[a.inputs[0]].kind == .parameter;
+        return a.nonlocalRecord(s) and s.values.items[a.inputs[0]].kind == .parameter;
     }
 
     fn byteCopyReads(a: *const CallArguments, s: *const Sema) ?call_borrow.Inputs {
@@ -87697,8 +87701,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // also borrows storage, check the entire frame on every revision.
         if (sig.result == .error_slice and sig.count == 2 and sig.nested_slices.isSet(1) and sig.passing[1] == .slice and
             (frame.local.table or frame.local.data) and !frame.local.writable_table and
-            frame.inputRecord(s) and s.values.items[frame.inputs[1]].kind == .alloc and proof.readsAddress(1))
+            frame.nonlocalRecord(s) and s.values.items[frame.inputs[1]].kind == .alloc and proof.readsAddress(1))
         table: {
+            // A factory result also suffices when only the table is local:
+            // the expansion cannot pass its address to the handle.
+            const handle = s.values.items[frame.inputs[0]].kind;
+            if (handle != .parameter and (handle != .call or frame.local.data)) break :table;
             if (frame.local.data) {
                 const arg = args.operand(i, 1, pending.skip).ref.toIndex() orelse break :table;
                 if (args.tuple != null or s.file.program.tag(arg) != .array_init_ref) break :table;

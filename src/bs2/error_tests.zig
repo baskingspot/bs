@@ -13042,6 +13042,10 @@ test "an expanded copy may read a temporary slice table but cannot publish its d
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @as([*]const u8, @ptrCast(paths[1..].ptr))[0..16]; return dst; }", "start"));
     try tests.checkSource(&s, head ++ "return src; }", "start", 42);
 
+    const factory = "fn handle(h: Handle) Handle { return h; }" ++ prefix ++ "const result = try join(handle(h), &.{ x, y });" ++ body;
+    try tests.checkSource(&s, factory ++ "return dst; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(factory ++ "saved = @as([*]const u8, @ptrCast(paths.ptr))[0..16]; return dst; }", "start"));
+
     const local = prefix ++ "var buf = [_]u8{ 1, 43 }; const result = try join(h, &.{ x, buf[0..y.len] });" ++ body;
     try tests.checkSource(&s, local ++ "return dst; }", "start", 43);
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return src; }", "start"));
