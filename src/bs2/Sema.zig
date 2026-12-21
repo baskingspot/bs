@@ -49527,16 +49527,27 @@ fn voidFieldErrors(s: *Sema, record: *const Program.Record, slot: u16) !?Program
     return s.capturedVoidErrors(try factory.capture(p, slot));
 }
 
+fn nullableErrorBits(s: *Sema, address: ir.Ref) !ir.Ref {
+    const code = try s.errorOffset(.{ .error_identity = address });
+    const masked = try s.wordOp(.bit_and, code.value.ref, try s.nonzeroMask(address));
+    return s.intCast(.typed(usize_type, masked), error_int, false);
+}
+
 fn storeVoidResult(s: *Sema, ptr: ir.Ref, offset: u32, errors: ?Program.ErrorSet, operand: Inst.Ref, depth: u32) !void {
-    const set = errors orelse {
-        if (operand != .void_value) return s.storeField(ptr, offset, null, .anyerror_value, operand, depth);
-        const zero = try s.coerce(.{ .literal = 0 }, error_int);
-        _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = zero } } });
-        return;
+    const bits = if (errors) |set| blk: {
+        const value = try s.convertUnion(.{ .ty = .{ .error_void = set } }, operand, depth, null);
+        const status = try s.translateErrors(value.fallible.ty, value.fallible.value, .byte, .{ .names = try set.fieldCodes(s.arena) });
+        break :blk try s.coerce(.typed(byte, status), error_int);
+    } else blk: {
+        if (operand == .void_value) break :blk try s.coerce(.{ .literal = 0 }, error_int);
+        if (operand.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i)) and !s.locals.contains(operand)) {
+            const call, const codes = try s.callWithErrorNames(i, depth);
+            if (call.ty != .error_void) return error.TypeMismatch;
+            const address = try s.captureIdentity(.{ .names = codes, .ref = call.value });
+            break :blk try s.nullableErrorBits(address);
+        };
+        return s.storeField(ptr, offset, null, .anyerror_value, operand, depth);
     };
-    const value = try s.convertUnion(.{ .ty = .{ .error_void = set } }, operand, depth, null);
-    const status = try s.translateErrors(value.fallible.ty, value.fallible.value, .byte, .{ .names = try set.fieldCodes(s.arena) });
-    const bits = try s.coerce(.typed(byte, status), ir.Width.word.integer());
     _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
 }
 
@@ -49667,12 +49678,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             const value = try s.infer(operand, depth + 1, null);
             const bits = if (ty == .anyerror_value) (try s.intFromError(value)).value.ref else switch (value) {
                 .null_value => try s.coerce(.{ .literal = 0 }, error_int),
-                .optional_error, .optional_identity => blk: {
-                    const address = try s.optionalErrorWord(null, value);
-                    const code = try s.errorOffset(.{ .error_identity = address });
-                    const masked = try s.wordOp(.bit_and, code.value.ref, try s.nonzeroMask(address));
-                    break :blk try s.intCast(.typed(usize_type, masked), error_int, false);
-                },
+                .optional_error, .optional_identity => try s.nullableErrorBits(try s.optionalErrorWord(null, value)),
                 else => (try s.intFromError(value)).value.ref,
             };
             _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });

@@ -137,15 +137,21 @@ test "reflected open error union field preserves success and failure" {
     try tests.checkSource(&s,
         \\const Job = struct { reason: ?anyerror };
         \\fn work(job: *Job) !void { if (job.reason) |err| return err; }
+        \\fn fixed() error{Other}!void { return error.Other; }
         \\fn Slot(comptime T: type) type { return struct {
         \\    result: T,
         \\    fn get(self: *@This()) T { return self.result; }
         \\}; }
         \\export fn start() u8 {
+        \\    var job = Job{ .reason = null };
         \\    var s = Slot(@typeInfo(@TypeOf(work)).@"fn".return_type.?){ .result = {} };
+        \\    s.result = fixed();
+        \\    if (s.get()) return 3 else |err| if (err != error.Other) return 4;
+        \\    s.result = work(&job);
         \\    s.get() catch return 1;
-        \\    s.result = error.Closed;
-        \\    s.get() catch return 42;
+        \\    job.reason = error.Closed;
+        \\    s.result = work(&job);
+        \\    s.get() catch |err| return if (err == error.Closed) 42 else 5;
         \\    return 2;
         \\}
     , "start", 42);
