@@ -72144,6 +72144,10 @@ fn deferredPointerStore(s: *Sema, stmt: Ast.Node.Index) !bool {
 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
     const action = tree.nodeData(stmt).node;
+    return scopedEffect(tree, action, if (tree.nodeTag(stmt) == .@"defer") .cleanup else .restricted);
+}
+
+fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cleanup, loop_body }) bool {
     if (tree.fullSwitch(action)) |sw| {
         for (sw.ast.cases) |case| {
             const target = tree.fullSwitchCase(case).?.ast.target_expr;
@@ -72151,10 +72155,7 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
         }
         return true;
     }
-    return scopedEffect(tree, action, if (tree.nodeTag(stmt) == .@"defer") .cleanup else .restricted);
-}
-
-fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cleanup, loop_body }) bool {
+    if (tree.fullVarDecl(action)) |decl| return scope != .restricted or tree.tokenTag(decl.ast.mut_token) == .keyword_const;
     // LoopWrites follows local assignments in defer bodies. Stores through
     // an alias still require a separate frame check.
     if (scope != .restricted) {
@@ -72163,7 +72164,6 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cle
             return label == .none and value == .none;
         }
         if (iteration.assignment(tree, action) and tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
-        if (tree.fullVarDecl(action) != null) return true;
         if (tree.fullWhile(action)) |loop| {
             if (loop.ast.cont_expr.unwrap()) |step| if (!scopedEffect(tree, step, .cleanup)) return false;
             return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, .loop_body);
@@ -72192,6 +72192,7 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cle
         return true;
     }
     if (discardRhs(tree, action)) |rhs| {
+        if (tree.nodeTag(rhs) == .identifier) return true;
         const call = if (tree.nodeTag(rhs) == .unwrap_optional) tree.nodeData(rhs).node_and_token[0] else rhs;
         return error_flow.callSyntax(tree, call);
     }

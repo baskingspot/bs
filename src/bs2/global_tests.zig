@@ -3054,6 +3054,34 @@ test "block exits publish deferred assignments in reverse order" {
     , "start", 9);
 }
 
+test "scoped errdefer selects a switch arm using a cleanup local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn note(x: u8) void { n += x; }
+        \\fn work(x: u8) !void {
+        \\    if (x != 0) {
+        \\        errdefer {
+        \\            const v = x + 2;
+        \\            switch (v) {
+        \\                3 => note(17),
+        \\                else => note(v),
+        \\            }
+        \\        }
+        \\        if (x != 2) return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    work(2) catch return 1;
+        \\    if (n != 0) return 2;
+        \\    work(1) catch {};
+        \\    work(23) catch {};
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "scoped errdefer blocks call in source order only on escaping errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
