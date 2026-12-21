@@ -5332,6 +5332,27 @@ test "inline for writes named fields of a local record across runtime iterations
     , "start", 61);
 }
 
+test "inline for writes named fields through a pointer in a runtime loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { a: usize, b: usize };
+        \\fn fill(r: *R, limit: usize) void {
+        \\    var i: usize = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        inline for (@typeInfo(R).@"struct".field_names, 0..) |name, j| {
+        \\            if (i == j) @field(r, name) = 10 + i;
+        \\        }
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var r: R = .{ .a = 3, .b = 7 };
+        \\    fill(&r, 2);
+        \\    return r.a * 2 + r.b;
+        \\}
+    , "start", 31);
+}
+
 test "inline ranges rebind captures and locals, carrying only outer effects" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
