@@ -87599,7 +87599,9 @@ const ArgumentBinding = struct {
                 break :use if (callee.zir.getStructDecl(owner).field_names.len == 0) .namespace else .ordinary;
             };
             const ref = try Program.generic.castTarget(p.zir, arg);
-            if (ref.toIndex()) |block| if (p.tag(block) == .block) {
+            // A bound conditional type already selected its arm in the owning
+            // frame. Replaying it can capture a runtime operand of @TypeOf.
+            if (ref.toIndex()) |block| if (p.tag(block) == .block and try s.findLocal(ref) == null) {
                 const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
                 if (p.tree.fullIf(node)) |syntax| {
                     // Only an explicit comptime parameter forces evaluation.

@@ -11,6 +11,21 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime call reuses a conditional type derived from a runtime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: u32 };
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\fn inspect(root: anytype) usize {
+        \\    const Root = if (comptime @typeInfo(@TypeOf(root)) == .pointer) @typeInfo(@TypeOf(root)).pointer.child else @TypeOf(root);
+        \\    const n = comptime size(Root);
+        \\    return n;
+        \\}
+        \\export fn start() usize { var row: Row = .{ .a = 42 }; return inspect(&row); }
+    , "start", 4);
+}
+
 test "typeOf a generic record result parameter is type" {
     var s = Session.init(gpa);
     defer s.deinit();
