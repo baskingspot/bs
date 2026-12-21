@@ -647,6 +647,39 @@ test "memset copies an immutable default record with static slices" {
     , "start", 128);
 }
 
+test "memset of a by-value record publishes nested slices to the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Char = struct { text: []const u8 = "!" };
+        \\const Cell = struct { ch: Char = .{}, n: u8 };
+        \\const Screen = struct { buf: []Cell, width: u16 };
+        \\fn fill(screen: *Screen, cell:
+    ;
+    const body =
+        \\) void {
+        \\    const end = @min(screen.width, screen.buf.len);
+        \\    @memset(screen.buf[1..end], cell);
+        \\}
+        \\export fn start() u8 {
+        \\    var rows: [3]Cell = undefined;
+        \\    var screen = Screen{ .buf = &rows, .width = 3 };
+        \\    set(&screen);
+        \\    return rows[1].n + rows[2].ch.text[0];
+        \\}
+        \\fn set(screen: *Screen) void {
+    ;
+    inline for (.{ "Cell", "anytype" }) |ty| {
+        const prefix = head ++ ty ++ body;
+        try tests.checkSource(&s, prefix ++ "fill(screen, Cell{ .n = 9 }); }", "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+            \\    var text = [_]u8{33};
+            \\    fill(screen, Cell{ .ch = .{ .text = &text }, .n = 9 });
+            \\}
+        , "start"));
+    }
+}
+
 test "memset accepts a declaration literal but not a local loan for records with slices" {
     var s = Session.init(gpa);
     defer s.deinit();

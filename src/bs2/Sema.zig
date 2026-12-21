@@ -56597,9 +56597,12 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         const source = s.recordSource(bin.rhs);
         switch (p.tag(source.toIndex() orelse return error.UnsupportedBody)) {
             .decl_literal => {},
-            .make_ptr_const => {
+            .make_ptr_const, .param, .param_anytype => |tag| {
                 const local = s.locals.get(source) orelse return error.UnsupportedBody;
                 if (local != .record or local.record.writer != null or local.record.context_owner != null) return error.UnsupportedBody;
+                // By-value arguments already have a snapshot. The caller
+                // must still account for any descriptors stored by the fill.
+                if (tag != .make_ptr_const and !local.record.whole_parameter) return error.UnsupportedBody;
                 s.retention.stores_descriptor = true;
             },
             else => return error.UnsupportedBody,
