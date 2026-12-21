@@ -146,6 +146,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type, .error_set_decl => if (kind == .value) return unsupported,
+        .import, .ref => if (kind != .payload) return unsupported,
         .vector_type, .optional_type, .error_union_type => if (kind != .payload) return unsupported,
         .decl_literal, .reify_int => if (kind != .payload) return unsupported,
         .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,

@@ -5,6 +5,30 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union payload named through a direct import follows record edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Event = union(enum) { idle, position: @import("cursor.zig").Cursor };
+        \\const Result = struct { event: ?Event };
+        \\fn parse(row: u16) Result {
+        \\    return .{ .event = .{ .position = .{ .row = row, .col = 7 } } };
+        \\}
+        \\export fn start() usize {
+        \\    const r = parse(35);
+        \\    const event = r.event.?;
+        \\    const pos = event.position;
+        \\    return pos.row + @sizeOf(@TypeOf(pos));
+        \\}
+        },
+        .{ .path = "cursor.zig", .bytes = "pub const Cursor = struct { row: u16, col: u16 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 39);
+    files[1].bytes = "pub const Cursor = struct { row: u16, col: u32 };";
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
 test "constant rows select a constructed method receiver through a namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
