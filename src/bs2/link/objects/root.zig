@@ -92,6 +92,7 @@ pub fn resolveWithData(gpa: Allocator, initial: []const atom.Atom, data: []const
     defer r.groups.deinit(gpa);
     defer r.local_labels.deinit(gpa);
     defer r.pending.deinit(gpa);
+    try r.symbols.ensureTotalCapacity(gpa, @intCast(initial.len));
     for (initial) |a| {
         if (a.weak != null) return error.UnsupportedObject;
         try r.define(a.name, .code);
@@ -119,7 +120,9 @@ pub fn resolveWithData(gpa: Allocator, initial: []const atom.Atom, data: []const
                     .kind = .data,
                 });
             }
-            if (call.weak_addend == null) try r.demand(call.target);
+            // Demand only drives archive extraction. The final lookups below
+            // still check the selected definitions after weak resolution.
+            if (archives.len != 0 and call.weak_addend == null) try r.demand(call.target);
         }
         if (copy) |calls| r.atoms.items[index].calls = calls;
     }
