@@ -9807,6 +9807,25 @@ test "a context cast borrows a defaulted embedded record across layout edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a generic pointer parameter writes through a layout-only field address" {
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("Item.zig");
+        \\const Box = struct { pad: u32, item: Item };
+        \\fn set(comptime T: type, p: *T) void { p.x = 42; }
+        \\fn change(b: *Box) void { set(Item, &b.item); }
+        \\export fn start() u8 { var b: Box = undefined; change(&b); return b.item.x; }
+        },
+        .{ .path = "Item.zig", .bytes = "x: u8, other: @import(\"Other.zig\")," },
+        .{ .path = "Other.zig", .bytes = "y: u32," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "a nested address follows the stored pointer and edits the embedded record in place" {
     const handle = "stamp: i96, target: *@import(\"state.zig\"),";
     var files = [_]Session.Source{
