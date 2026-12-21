@@ -992,6 +992,17 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "session", .module = bs2 }},
     }) });
     b.step("bench-bs2", "Measure in-memory Debug revision throughput").dependOn(&b.addRunArtifact(bench_bs2).step);
+    // Only the standalone benchmark driver invokes LLVM, never the build.
+    const reduction_tool = b.createModule(.{
+        .root_source_file = b.path("tools/llvm_reduction/main.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{ .{ .name = "session", .module = bs2 }, .{ .name = "ir", .module = ir } },
+    });
+    const emit_reduction = b.addExecutable(.{ .name = "emit-reduction", .root_module = reduction_tool });
+    const reductions = b.step("test-bs2-reduction", "Test and install the Debug reduction emitter without LLVM");
+    reductions.dependOn(&b.addInstallArtifact(emit_reduction, .{}).step);
+    reductions.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reduction_tool })).step);
     const run_step = b.step("test-run", "Build and run test/run's programs and test/language/zig016.zig");
     const edit_step = b.step("test-edit", "Edit and donor builds: test/run's programs with those headers, test/run's scripts, test/diag's edit builds");
     const cache_step = b.step("test-cache", "Link inputs, objects, lint configs and languages through the cache");
