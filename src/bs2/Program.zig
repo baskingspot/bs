@@ -1180,10 +1180,10 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
                 (p.tag(idx) == .decl_val and try names.findMember(&p.zir, .file, p.zir.typeDecls(inst), try p.declName(field.payload)) != null))
             {
                 variant.ty = try resolver.siblingPayload(inst, field.payload);
-                continue;
+                if (namespace.structIndex(&p.zir, variant.ty) == null) continue;
             }
             const resolved = try arena.create(Record.FieldType);
-            resolved.* = try resolver.variantType(arena, inst, field.payload);
+            resolved.* = try resolver.variantType(arena, inst, variant.ty);
             variant.resolved = resolved;
         }
     }
@@ -1688,8 +1688,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (f.default_body) |body| {
                 if (slice == .slice and context == null and try p.undefinedDefault(body)) break :blk slice;
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
-                    if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
-                    if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
+                    if (slice == .slice and body.len == 3 and p.tag(body[1]) == .field_ptr_load) {
+                        try Files.checkAlias(p, body[0..2], try p.result(body));
+                    } else {
+                        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+                        if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
+                    }
                     observe_source = true;
                 } else if (slice == .slice and !slice.slice.writable and slice.slice.elem == .slice and context == null) {
                     if (!p.directAddressBody(body, try p.result(body))) return null;
@@ -1884,10 +1888,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
-        } else if (context != null and f.default_body != null and ty == .tag) {
+        } else if (context != null and f.default_body != null and (ty == .tag or ty == .tagged)) {
             const body = f.default_body.?;
             if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
             observe_source = true;
+        } else if (context != null and f.default_body != null and ty == .slice) {
+            if (ty.slice.writable or !ty.slice.elem.same(.byte)) return null;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
@@ -6804,10 +6810,26 @@ pub const Factory = struct {
         const body = field.type_body;
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
-        if (body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef()) {
+        const optional_ptr = body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef();
+        if (optional_ptr or (body.len == 5 and field.ty == body[3].toRef() and p.tag(body[3]) == .ptr_type)) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
-            if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.forwardsCall(f, p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
-            return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
+            if (ptr.passing == .read_only or ptr.passing == .writable) {
+                const target = if (optional_ptr) f else f.parent;
+                if (target) |t| if (try f.forwardsCall(t, p, body[0..3], ptr.elem))
+                    return .{ .record_pointer = .{
+                        .target = null,
+                        .captured = if (optional_ptr) null else t.record orelse return error.UnsupportedSignature,
+                        .writable = ptr.passing == .writable,
+                        .optional = optional_ptr,
+                    } };
+            }
+            if (@TypeOf(resolver) == @TypeOf(null) or f.origin != .file or ptr.elem != body[2].toRef() or
+                p.tag(body[1]) != .dbg_stmt or
+                (p.tag(body[2]) != .field_call and p.tag(body[2]) != .call) or
+                (ptr.passing != .read_only and (optional_ptr or ptr.passing != .slice))) return error.UnsupportedSignature;
+            const child = try resolver.generatedRecord(p.decls.values()[f.origin.file], body[2], f, null);
+            if (ptr.passing == .slice) return .{ .slice = .{ .elem = .{ .record = child }, .writable = false } };
+            return .{ .record_pointer = .{ .target = null, .captured = child, .writable = false, .optional = optional_ptr } };
         }
         if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and field.ty == body[0].toRef()) {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
@@ -6853,6 +6875,8 @@ pub const Factory = struct {
             return .{ .scalar = try value.type_arg.scalar() };
         }
         if (body.len == 2) {
+            if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl and field.ty == body[0].toRef())
+                return p.enumField("", body[0]);
             if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl and field.ty == body[0].toRef()) {
                 const owner = body[0];
                 const decl = p.zir.getUnionDecl(owner);
@@ -6938,6 +6962,9 @@ pub const Factory = struct {
                 if (f.members.get(key)) |r| return .{ .record = r };
                 if (try f.memberRecord(arena, p, key, resolver)) |r| return .{ .record = r };
                 const rhs = try p.result(expr);
+                if (expr.len == 2 and rhs == expr[0].toRef() and p.tag(expr[0]) == .extended and
+                    p.data(expr[0]).extended.opcode == .union_decl and p.zir.getUnionDecl(expr[0]).kind == .tagged_enum)
+                    return .{ .tagged = try resolver.specializedTagged(key, expr[0], f) };
                 const record = if (expr.len == 3 and rhs == expr[1].toRef() and p.tag(expr[1]) == .field_ptr_load)
                     try resolver.projectedMemberRecord(f, rhs) orelse return error.UnsupportedSignature
                 else blk: {
@@ -6949,12 +6976,8 @@ pub const Factory = struct {
             }
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
-        if (body.len == 5 and p.tag(body[3]) == .ptr_type) {
-            const parent = f.parent orelse return error.UnsupportedSignature;
-            const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
-            if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.forwardsCall(parent, p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
-            return .{ .record_pointer = .{ .target = null, .captured = parent.record orelse return error.UnsupportedSignature, .writable = ptr.passing == .writable } };
-        }
+        if (body.len == 5 and p.tag(body[3]) == .optional_type and p.tag(body[1]) == .field_ptr_load)
+            return try p.optionalRecordPointer(arena, field, f.owner, resolver) orelse error.UnsupportedSignature;
         if ((body.len == 3 or body.len == 4) and p.tag(body[body.len - 2]) == .ptr_type) {
             const ty = p.data(body[body.len - 2]).ptr_type;
             if (ty.size == .slice and ty.flags.has_align) {
@@ -11570,13 +11593,17 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.factoryRecordExpr(decl, expr, payload, resolver)) |record|
             return .{ .error_record = .{ .payload = record, .errors = null } };
         const child = expr[0 .. expr.len - 1];
+        const last = expr[expr.len - 1];
         const child_tag = p.tag(child[child.len - 1]);
-        if (expr[expr.len - 1].toRef() == payload and (child_tag == .call or child_tag == .field_call)) {
-            if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSlice()) {
-                if (try p.factoryRecordExpr(decl, child, ptr.elem, resolver)) |record|
+        if (last.toRef() == payload and (child_tag == .call or child_tag == .field_call)) switch (p.tag(last)) {
+            .optional_type => if (try p.factoryRecordExpr(decl, child, p.data(last).un_node.operand, resolver)) |record|
+                return .{ .error_record = .{ .payload = record, .errors = null, .wrapper = .optional } },
+            .ptr_type => if (try pointer.decode(&p.zir, payload)) |ptr| {
+                if (ptr.passing.isSlice()) if (try p.factoryRecordExpr(decl, child, ptr.elem, resolver)) |record|
                     return .{ .error_slice = .{ .payload = .{ .elem = .{ .record = record }, .passing = ptr.passing }, .errors = null } };
-            };
-        }
+            },
+            else => {},
+        };
     }
     const plain = if (info.inferred_error_set) null else try p.privateScalar(result_ref);
     return if (plain) |scalar| blk: {

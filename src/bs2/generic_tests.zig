@@ -23963,3 +23963,83 @@ test "factory scalar initializer selects on a sibling constant" {
         \\export fn start() u8 { return @intCast(Table(true).next(1) * 4 + Table(false).next(2)); }
     , "start", 37);
 }
+
+test "factory field defaults to a sibling union with a nested record payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Queue(comptime T: type) type {
+        \\    return struct {
+        \\        const State = union(enum) {
+        \\            ready,
+        \\            reading: Cursor,
+        \\            const Cursor = struct { text: []const u8, index: usize };
+        \\        };
+        \\        state: State = .ready,
+        \\        value: T,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Queue(u8){ .value = 7 };
+        \\    const b = Queue(u8){ .state = .{ .reading = .{ .text = "#A", .index = 0 } }, .value = 2 };
+        \\    return switch (a.state) { .ready => a.value + b.state.reading.text[0], .reading => 1 };
+        \\}
+    , "start", 42);
+}
+
+test "factory fields reference imported generated records and string defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        rows: []const lib.Entry(T),
+        \\        current: ?*const lib.Entry(T) = null,
+        \\        info: ?*lib.Info = null,
+        \\        prefix: []const u8 = lib.prefix,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]lib.Entry(u8){ .{ .value = 7 } };
+        \\    const t = Table(u8){ .rows = &items };
+        \\    if (t.current != null or t.info != null) return 1;
+        \\    return t.rows[0].value + t.prefix[0];
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = undefined },
+    };
+    const lib =
+        \\pub fn Entry(comptime T: type) type { return struct { value: T }; }
+        \\pub const Info = struct { count: u8 };
+        \\pub const prefix =
+    ;
+    files[1].bytes = lib ++ "\"#@\";";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ "\"A@\";";
+    try tests.checkFiles(&s, &files, "start", 72);
+}
+
+test "factory method returns an optional generated record with an inline enum and inferred errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Item(comptime T: type) type {
+        \\    return struct { value: T, kind: enum { short, long } };
+        \\}
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        fn next(v: T) !?Item(T) {
+        \\            if (v == 0) return null;
+        \\            return Item(T){ .value = v, .kind = .long };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Reader(u8).next(0) catch return 2) |_| return 1;
+        \\    const info = (Reader(u8).next(43) catch return 3).?;
+        \\    return if (info.kind == .long) info.value else 4;
+        \\}
+    , "start", 43);
+}

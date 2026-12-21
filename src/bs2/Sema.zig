@@ -50436,13 +50436,17 @@ fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, 
 
 fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, sentinel: bool) !Sequence {
     const p = &file.program;
-    if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedBody;
+    if (body.len != 2 and body.len != 3) return error.UnsupportedBody;
+    const ref = body[body.len - 2];
+    if (try p.result(body) != ref.toRef()) return error.UnsupportedBody;
     // Layout replay cannot detect edits to the literal or the declaration it comes from.
     try s.visit(&.{});
-    const bytes = if (p.tag(body[0]) == .str) p.data(body[0]).str.get(p.zir) else blk: {
-        if (sentinel or p.tag(body[0]) != .decl_val) return error.UnsupportedBody;
+    const bytes = if (p.tag(ref) == .str) p.data(ref).str.get(p.zir) else blk: {
+        if (sentinel) return error.UnsupportedBody;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, ref.toRef(), null, &fields);
         var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
-        const bound = try s.bindConstant(file, .decl(try p.declName(body[0].toRef())), &walk, null);
+        const bound = try s.bindConstant(file, path, &walk, null);
         const str = try bound.file.program.constantString(bound.decl) orelse return error.UnsupportedBody;
         if (str != .literal) return error.UnsupportedBody;
         break :blk str.literal;
