@@ -22882,6 +22882,20 @@ pub const NamedParams = struct {
                 }
                 return error.UnsupportedSignature;
             }
+            const option = try SetWalk.optionTag(params, body, arg, formals, args);
+            const tag = if (option) |value| value.tag.member else if (try p.factoryEnumLiteral(body, i)) |literal| literal.enum_arg else null;
+            if (tag) |member| {
+                var walk: SetWalk = .{ .sema = s };
+                var origin: Files.Origin = .empty;
+                const path = try names.read(&p.zir, call.callee, call.field, &fields);
+                const bound = try s.files.bind(.call, s.arena, params.file, path, &walk.reached, &origin);
+                if (bound.member != null or bound.factory_method != null or bound.receiver != null) return error.UnsupportedSignature;
+                const owner = &bound.file.program;
+                const selected = try walk.selectedOperand(bound.file, owner.decls.values()[bound.index], member, option, &arg_fields);
+                if (selected.body.len != 1 or selected.body[0].toRef() != selected.ref or owner.tag(selected.body[0]) != .error_set_decl) return error.UnsupportedSignature;
+                if (params.call) |reached| try reached.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                return Program.ErrorSet.literal(owner, selected.body[0]);
+            }
             argument = try SetWalk.path(p, body[0 .. body.len - 1], arg, &arg_fields);
             break :blk try names.read(&p.zir, call.callee, call.field, &fields);
         } else try names.read(&p.zir, ref, null, &fields);
@@ -26699,8 +26713,37 @@ const SetWalk = struct {
         };
     }
 
+    fn optionTag(params: *NamedParams, body: []const Inst.Index, arg: Inst.Ref, formals: []const Program.generic.Parameter, args: []const Program.Argument) !?Program.Option.Value {
+        const p = &params.file.program;
+        if (body.len == 1) for (formals, args) |param, actual| {
+            if (param.inst.toRef() != arg or actual != .enum_arg or param.ty != .ref) continue;
+            const s = params.sema;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const ty = try s.typeDefinition(params.file, try names.read(&p.zir, param.ty.ref, null, &fields), &reached);
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .tag = .{ .file = ty.file.path, .owner = ty.enum_name orelse return error.UnsupportedSignature, .member = actual.enum_arg } };
+        };
+        if (body.len != 2 or p.tag(body[0]) != .field_ptr_load or arg != body[0].toRef()) return null;
+        const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+        const ptr = field.lhs.toIndex() orelse return null;
+        if (p.tag(ptr) != .ref) return null;
+        const name = p.zir.nullTerminatedString(field.field_name_start);
+        for (formals, args, 0..) |param, arg_value, idx| {
+            if (param.inst.toRef() != p.data(ptr).un_tok.operand or arg_value != .inline_local) continue;
+            const local = params.inline_locals[idx].*;
+            if (local != .record) return null;
+            const actual = try params.sema.factoryOptions(local.record.frozen orelse return error.RuntimeArgument);
+            for (actual.options.fields) |item| {
+                if (std.mem.eql(u8, item.name, name)) return if (item.value == .tag) item.value else error.UnsupportedSignature;
+            }
+            return error.MissingMember;
+        }
+        return null;
+    }
+
     // Only a direct return switch can be resolved without evaluating a function body.
-    fn selectedPath(w: *SetWalk, file: *const Files.File, decl: Program.Decl, tag: []const u8, fields: [][]const u8) !names.Path {
+    fn selectedOperand(w: *SetWalk, file: *const Files.File, decl: Program.Decl, tag: []const u8, option: ?Program.Option.Value, fields: [][]const u8) !struct { body: []const Inst.Index, ref: Inst.Ref } {
         const s = w.sema;
         const owner = &file.program;
         try owner.checkDecl(decl);
@@ -26717,13 +26760,16 @@ const SetWalk = struct {
         const ty = try s.typeDefinition(file, try names.read(&owner.zir, params[0].ty.ref, null, fields), &w.reached);
         const inst = ty.extended() orelse return error.UnsupportedSignature;
         if (ty.file.program.data(inst).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+        if (option) |value| {
+            if (!std.mem.eql(u8, value.tag.file, ty.file.program.file_path) or !std.mem.eql(u8, value.tag.owner, ty.enum_name orelse return error.UnsupportedSignature)) return error.UnsupportedSignature;
+        }
         const selected = try owner.selectCapturedEnum(s.arena, block, &ty.file.program, inst, tag) orelse return error.UnsupportedSignature;
         const arm = selected.body;
         const cast = (try selected.expression(owner.zir, body[1])).toIndex() orelse return error.UnsupportedSignature;
         if (arm.len < 3 or arm[arm.len - 2] != cast or owner.tag(cast) != .as_node) return error.UnsupportedSignature;
         const as = owner.zir.extraData(Inst.As, owner.data(cast).pl_node.payload_index).data;
         if (as.dest_type != .type_type) return error.UnsupportedSignature;
-        return path(owner, arm[0 .. arm.len - 2], as.operand, fields);
+        return .{ .body = arm[0 .. arm.len - 2], .ref = as.operand };
     }
 
     // Consume Selector(.tag).Nested.Error as one operand, not as a set named Selector.
@@ -26738,7 +26784,8 @@ const SetWalk = struct {
         const target = try names.read(&p.zir, call.callee, null, &fields);
         const bound = try s.files.bindScoped(.call, s.arena, file, scope, target, &w.reached, &origin);
         if (bound.member != null or bound.factory_method != null or bound.receiver != null) return error.UnsupportedSignature;
-        const base = try w.selectedPath(bound.file, bound.file.program.decls.values()[bound.index], literal.enum_arg, &fields);
+        const selected = try w.selectedOperand(bound.file, bound.file.program.decls.values()[bound.index], literal.enum_arg, null, &fields);
+        const base = try path(&bound.file.program, selected.body, selected.ref, &fields);
         var n = base.fields.len;
         @memmove(fields[0..n], base.fields);
         for (steps[4..], 4..) |i, pos| {
@@ -88253,6 +88300,14 @@ const ArgumentBinding = struct {
                 };
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                 const operand, const level = try s.comptimeIfOperand(arg, depth + 1);
+                if (s.lookupLocal(s.recordSource(operand))) |local| if (local.* == .numeric_info) {
+                    const name = if (local.numeric_info.signedness == null) "Float" else "Int";
+                    var reached: std.ArrayList(Files.Namespace) = .empty;
+                    const def = try s.typeDefinition(s.file, .init(.{ .import = "std" }, &.{ "lang", "Type", name }), &reached);
+                    if (def.ref != ty.inst.toRef() or !std.mem.eql(u8, def.file.path, ty.file)) return error.TypeMismatch;
+                    try s.visit(reached.items);
+                    break :blk try named.inlineLocal(index, local.*);
+                };
                 // Counting stores can't distinguish a union's active payload from
                 // padding clears, or relocate a nested string table.
                 for (ty.fields) |field| if (field.ty == .tagged or (field.ty == .slice and field.ty.slice.elem.same(string_element))) {

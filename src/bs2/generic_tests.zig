@@ -211,6 +211,36 @@ test "a generic local callback takes a pointer to its own specialization" {
     , "start", 42);
 }
 
+test "pass reflected integer info to a typed comptime parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn bits(comptime info: std.builtin.Type.Int) u8 { return @intCast(info.bits); }
+        \\fn width(comptime T: type) u8 {
+        \\    const i = switch (@typeInfo(T)) {
+        \\        .int => |info| info,
+        \\        else => @compileError("expected integer"),
+        \\    };
+        \\    return bits(i);
+        \\}
+        \\export fn start() u8 { return width(i32) + 10; }
+        },
+        .{ .path = "std:std.zig", .bytes =
+        \\pub const lang = @import("lang.zig");
+        \\pub const builtin = lang;
+        \\pub const process = struct { pub const Init = struct { pub const Minimal = struct {}; }; };
+        },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    int: Int,
+        \\    pub const Int = struct { bits: u16 };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "switch on the tag of a generic type info value through the builtin alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

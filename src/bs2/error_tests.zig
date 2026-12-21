@@ -9,6 +9,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic result selects a literal error set by enum argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { small, large };
+        \\fn Errors(comptime mode: Mode) type {
+        \\    return switch (mode) {
+        \\        .small => error{Invalid},
+        \\        .large => error{Invalid, Overflow},
+        \\    };
+        \\}
+        \\fn parse(comptime T: type, n: T) Errors(.large)!T {
+        \\    if (n == 0) return error.Overflow;
+        \\    return n;
+        \\}
+        \\const Options = struct { mode: Mode = .small };
+        \\fn forward(comptime T: type, n: T, comptime mode: Mode) Errors(mode)!T {
+        \\    return parse(T, n);
+        \\}
+        \\fn with(comptime T: type, n: T, comptime opts: Options) Errors(opts.mode)!T {
+        \\    return forward(T, n, opts.mode);
+        \\}
+        \\export fn start() u8 {
+        \\    return with(u8, 0, .{ .mode = .large }) catch |err| switch (err) {
+        \\        error.Invalid => 1, error.Overflow => 42,
+        \\    };
+        \\}
+    , "start", 42);
+}
+
 test "a conditional argument joins anyerror and a named error by identity" {
     var s = Session.init(gpa);
     defer s.deinit();
