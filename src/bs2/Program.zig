@@ -6970,7 +6970,8 @@ pub const Factory = struct {
             }
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_struct and arg.inline_struct == .declared) {
                 const t = arg.inline_struct.declared;
-                return .{ .single = .init(try resolver.capturedStruct(t.file, t.inst), ptr.passing) };
+                const child = if (arg.packedDeclaration()) try resolver.capturedPackedElement(t) else try resolver.capturedStruct(t.file, t.inst);
+                return .{ .single = .init(child, ptr.passing) };
             }
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
@@ -10370,6 +10371,13 @@ pub const Signature = struct {
                     if (spec.wrapper != .plain) return error.UnsupportedSignature;
                     break :blk try sig.resolveSlice(child);
                 }
+                if (@TypeOf(resolver) != @TypeOf(null) and child.sentinel == null) if (child.parameter) |param| {
+                    const arg = sig.instance[param];
+                    if (arg.packedDeclaration()) break :blk .{
+                        .elem = try resolver.capturedPackedElement(arg.inline_struct.declared),
+                        .passing = .forSlice(!child.writable, false),
+                    };
+                };
                 if (@TypeOf(resolver) != @TypeOf(null) and child.namedChild() and child.sentinel != null) {
                     const slot = generic.captureSlot(p.zir, child.elem.toIndex().?) orelse return error.UnsupportedSignature;
                     const elem = try resolver.capturedSliceElement(slot);

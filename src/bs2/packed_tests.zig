@@ -67,25 +67,51 @@ test "comptime packed parameter supplies bits to a local variable" {
     , "start", 3702);
 }
 
+test "aligned generic slice results retain packed elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum { one, fn bytes(_: A) usize { return 1; } };
+        \\fn view(comptime T: type, comptime a: ?A, b: []u8) error{Bad}![]align(if (a) |x| x.bytes() else @alignOf(T)) T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(b.ptr);
+        \\    return ptr[0..b.len];
+        \\}
+        \\export fn start() u8 {
+        \\    const Flag = packed struct(u8) { x: bool, n: u7 };
+        \\    var buf = [_]u8{ 2, 84 };
+        \\    const flags = view(Flag, null, &buf) catch return 0;
+        \\    return flags[1].n;
+        \\}
+    , "start", 42);
+}
+
 test "a factory slice alias retains the packed element outside the factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\fn count(items: anytype) usize { return items.len; }
+        \\fn count(items: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(items)).pointer;
+        \\    return if (info.size == .slice) items.len else 0;
+        \\}
         \\fn List(comptime T: type) type {
         \\    return struct {
         \\        const Slice = []T;
         \\        items: Slice,
+        \\        fn reset(self: *@This(), buf: anytype) void { self.items.ptr = buf.ptr; }
+        \\        fn at(self: *@This(), i: usize) *T { return &self.items[i]; }
         \\        fn init(buf: []u8) @This() { return .{ .items = @ptrCast(buf) }; }
         \\    };
         \\}
         \\export fn start() u8 {
         \\    const Flag = packed struct(u8) { x: bool, y: bool, spare: u6 };
         \\    var flags = [_]u8{ 1, 2 };
-        \\    const list = List(Flag).init(&flags);
+        \\    var list = List(Flag).init(&flags);
+        \\    var other = [_]u8{ 2, 1 };
+        \\    const replacement = List(Flag).init(&other);
+        \\    list.reset(replacement.items);
         \\    var n: u8 = 0;
         \\    for (0..count(list.items)) |i| {
-        \\        if (list.items[i].y) n += @intCast(i + 41);
+        \\        if (list.items[i].y and !list.at(i).x) n += @intCast(i + 42);
         \\    }
         \\    return n;
         \\}

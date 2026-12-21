@@ -33864,6 +33864,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         if (s.locals.get(try p.typeOperand(aligned.child))) |child| {
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
+                                if (child == .struct_type and child.struct_type == .declared and child.struct_type.declared.schema().layout == .@"packed") {
+                                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                                    break :aggregate_elem try params.capturedPackedElement(child.struct_type.declared);
+                                }
                                 if (child == .type_value and child.type_value == .array) break :aggregate_elem child.type_value.array.asRow();
                                 if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
                                 if (child == .type_value and child.type_value.is(.bool_type)) break :aggregate_elem .{ .scalar = .boolean };
@@ -41525,7 +41529,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     }
     const operand = try s.expression(target.rhs, depth + 1, usize_type);
     const index = try s.coerce(operand, usize_type);
-    const seq = switch (base) {
+    var seq = switch (base) {
         .slice_ptr => |ptr| blk: {
             switch (ptr.elem) {
                 .address, .row, .record, .packed_record, .slice, .enumeration => {},
@@ -41544,6 +41548,11 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
     if (purpose == .store) try seq.checkAccess(s, null, index);
+    if (seq.elem == .incomplete) if (seq.elem.incomplete) |key| {
+        if (key.extended.opcode == .struct_decl) if (s.instructionOwner(key)) |owner| {
+            if (isPacked(&owner.file.program, owner.index.toRef())) seq.elem = try s.sliceElement(seq.elem);
+        };
+    };
     if (use == .switch_capture or (use == .borrow and seq.elem == .union_storage and seq.elem.union_storage.tagged != null)) {
         const elem = if (seq.elem == .incomplete) try s.sliceUnionElement(seq.elem.incomplete) orelse return error.TypeMismatch else seq.elem;
         if (elem != .union_storage or underaligned(elem, seq.alignment)) return error.TypeMismatch;
@@ -55921,9 +55930,9 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return s.elementValue(try many.indexed(s, lhs, start), start, i.toRef());
         }
         var seq = base.sequence;
-        // Outside the factory a slice alias may carry only its element identity.
+        // A slice alias may carry only its element identity, even in its own factory.
         if (seq.elem == .incomplete) if (seq.elem.incomplete) |key| {
-            if (key.extended.opcode == .struct_decl and !s.incomplete_types.contains(key) and s.caller.context(s.symbols) == null)
+            if (key.extended.opcode == .struct_decl and !s.incomplete_types.contains(key))
                 seq.elem = try s.sliceElement(seq.elem);
         };
         try s.checkBound(start, if (seq.sentinel != null) .lte else .lt, seq.len);
@@ -76205,7 +76214,16 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
                 break :blk src.slot.ptr;
             }
             if (single.child == .record_address or single.child == .packed_record) {
-                const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
+                const cast = PointerCast.read(p, ref) orelse {
+                    if (single.child != .packed_record) return error.UnsupportedBody;
+                    const value = try s.infer(ref, depth + 1, null);
+                    if (value != .packed_ptr) return error.TypeMismatch;
+                    const src = value.packed_ptr;
+                    if (!src.borrowed and s.interpretedReturn()) return error.UnsupportedBody;
+                    const dest = try s.packedAddress(single.child, src.ptr, single.alignment, single.writable, false);
+                    try dest.view().check(s, src, false);
+                    break :blk src.ptr;
+                };
                 const view = (try cast.contextual(s, ref, .{ .elem = single.child, .passing = .forMany(!single.writable, false), .alignment = single.alignment }, depth)).slice_ptr;
                 if (view.local_storage and s.interpretedReturn()) return error.UnsupportedBody;
                 break :blk view.ptr;
@@ -79101,7 +79119,7 @@ const PointerPeer = struct {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk .{ .pointer = try peer.elem.slice.info() };
         } else if (peer.elem == .packed_record) blk: {
-            if (peer.facts.size() != .many or peer.facts.len != null) return error.UnsupportedSignature;
+            if ((peer.facts.size() != .many and peer.facts.size() != .slice) or peer.facts.len != null) return error.UnsupportedSignature;
             break :blk try aggregateChild(peer.elem);
         } else if (row and peer.facts.len == null and !peer.facts.optional) blk: {
             break :blk try aggregateChild(peer.elem);
@@ -93723,6 +93741,8 @@ fn matchElements(s: *Sema, source: *Program.Element, target: Program.Element) !P
         source.wide_integer.ty == target.scalar.integer and target.scalar.integer.isWordPair()) source.* = target;
     if (source.* == .union_storage and target == .incomplete) return s.matchUnionElement(target.incomplete, source.*);
     if (source.* == .incomplete and target == .union_storage) source.* = try s.matchUnionElement(source.incomplete, target);
+    if (source.* == .packed_record and target == .incomplete) return s.sliceElement(target);
+    if (source.* == .incomplete and target == .packed_record) source.* = try s.sliceElement(source.*);
     if (source.* == .incomplete and target == .record) {
         if (!s.identifiesRecord(source.incomplete orelse return error.TypeMismatch, target.record)) return error.TypeMismatch;
         source.* = target;
