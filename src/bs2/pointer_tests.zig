@@ -37,6 +37,26 @@ test "nested stores through a tagged field check the active record before writin
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
 }
 
+test "optional pointer in a signature record follows a qualified alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("child.zig");
+        \\const Child = lib.Child;
+        \\fn read(x: anytype, options: struct { buf: ?*const Child = null }) usize {
+        \\    if (options.buf) |buf| return x + buf.n;
+        \\    return x;
+        \\}
+        \\export fn start() usize {
+        \\    const c: Child = .{ .n = 37 };
+        \\    return read(@as(usize, 5), .{ .buf = &c }) + read(@as(usize, 9), .{});
+        \\}
+        },
+        .{ .path = "child.zig", .bytes = "pub const Child = struct { n: usize };" },
+    }, "start", 51);
+}
+
 test "anonymous signature field holds an optional mutable factory pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -613,6 +613,17 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
             local_child = opaque_owner;
             break :blk null;
         };
+        // Preserve the alias as the lookup root. The pointed-to declaration
+        // belongs to another namespace and has no local container index.
+        if (len == null) {
+            const alias = try p.fieldBody(decl);
+            const ref = try p.result(alias);
+            if (ref.toIndex()) |i_alias| if (p.tag(i_alias) == .field_ptr_load) {
+                try Files.checkAlias(p, alias[0 .. alias.len - 1], ref);
+                if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
+                break :blk .decl(name);
+            };
+        }
         const owner = try p.aggregateDecl(decl);
         // The file queue checks comptime declarations on a named self-reference.
         const scope: names.Scope = if (owner == container) .file else .local;

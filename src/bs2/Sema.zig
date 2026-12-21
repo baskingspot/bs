@@ -50173,7 +50173,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         // Runtime parameters borrow the caller's storage. Comptime can prove
         // a parameter names a global when it freezes the result.
         const runtime_param = s.evaluation.depth == 0 and tag == .param;
-        const local_address = field.target != null and !field.optional and
+        const local_address = field.target != null and
             (tag == .make_ptr_const or tag == .ref) and s.locals.contains(referenceBase(p, operand));
         const projection = tag == .field_ptr and s.localProjection(operand) != null;
         const capture = !field.optional and field.target == null and tag == .optional_payload_unsafe;
