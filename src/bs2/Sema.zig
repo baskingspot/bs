@@ -70622,6 +70622,9 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, loop_writes: bool) bool {
             return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, true);
         }
     }
+    if (tree.fullFor(action)) |loop| {
+        return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, loop_writes);
+    }
     if (tree.fullIf(action)) |guard| {
         if (!scopedEffect(tree, guard.ast.then_expr, loop_writes)) return false;
         const other = guard.ast.else_expr.unwrap() orelse return true;

@@ -9353,6 +9353,33 @@ test "a scoped defer selects a call or field stores on success and early error" 
     , "start", 43);
 }
 
+test "scoped errdefer iterates the filled prefix only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 4 + n; }
+        \\fn run(xs: []const u8, fail: bool) error{Closed}!void {
+        \\    if (xs.len >= 2) {
+        \\        var filled: usize = 0;
+        \\        errdefer {
+        \\            for (xs[0..filled]) |x| mark(x);
+        \\            mark(3);
+        \\        }
+        \\        filled = 2;
+        \\        if (fail) return error.Closed;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const xs = [_]u8{ 1, 2, 1 };
+        \\    run(&xs, false) catch return 1;
+        \\    if (trace != 0) return 2;
+        \\    run(&xs, true) catch return trace;
+        \\    return 3;
+        \\}
+    , "start", 27);
+}
+
 test "errdefer if evaluates the guard on failure in cleanup order" {
     var s = Session.init(gpa);
     defer s.deinit();
