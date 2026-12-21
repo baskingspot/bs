@@ -49353,6 +49353,11 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 }
 
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
+    if (ty == .indirect_optional) {
+        const slot = try indirectFieldSlot(try s.infer(operand, depth, null), ty.indirect_optional);
+        try s.storeAddress(ptr, offset, slot.ptr);
+        return slot.local_storage;
+    }
     if (ty == .single or ty == .enum_pointer) {
         if (operand == .undef) {
             try s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = .{ .integer = usize_type } });
@@ -57704,6 +57709,19 @@ fn requireCallerSlot(s: *Sema, ptr: ir.Ref, rhs: Inst.Ref) !void {
     dep.require_slot = .{ .line = s.debugLine() orelse return error.UnsupportedBody, .column = s.location.column };
 }
 
+fn indirectFieldSlot(value: Local, elem: Program.Element) !OptionalSingle {
+    const slot: OptionalSingle = switch (value) {
+        .borrowed_single_slot => |v| v.slot,
+        .address_slot => |v| if (v.cursor.optional and v.cursor.elem == .slice)
+            .{ .ty = v.cursor.singleType(), .ptr = v.cursor.slot, .local_storage = v.cursor.local_storage or v.owns_slot }
+        else
+            return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    if (!slot.ty.child.same(elem) or slot.ty.passing != .read_only or slot.ty.nested or slot.ty.alignment != null) return error.TypeMismatch;
+    return slot;
+}
+
 fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     const p = &s.file.program;
     const lhs = store.lhs.toIndex() orelse return false;
@@ -57803,16 +57821,7 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     if (target == .indirect_field) {
         const dest = target.indirect_field;
         if (!dest.writable) return error.TypeMismatch;
-        const value = try s.infer(store.rhs, 0, null);
-        const slot: OptionalSingle = switch (value) {
-            .borrowed_single_slot => |v| v.slot,
-            .address_slot => |v| if (v.cursor.optional and v.cursor.elem == .slice)
-                .{ .ty = v.cursor.singleType(), .ptr = v.cursor.slot, .local_storage = v.cursor.local_storage or v.owns_slot }
-            else
-                return error.TypeMismatch,
-            else => return error.TypeMismatch,
-        };
-        if (!slot.ty.child.same(dest.elem) or slot.ty.passing != .read_only or slot.ty.nested or slot.ty.alignment != null) return error.TypeMismatch;
+        const slot = try indirectFieldSlot(try s.infer(store.rhs, 0, null), dest.elem);
         if (slot.local_storage) {
             // A local field may point to static storage or to this frame.
             // Let the reaching stores distinguish them before publication.
@@ -64471,7 +64480,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (field.ty.tagged.has_slice and s.locals.get(field.base).? == .incomplete_pointer) s.retention.stores_descriptor = true;
             return;
         }
-        if ((field.ty == .record_pointer or field.ty == .single or field.ty == .enum_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
+        if ((field.ty == .record_pointer or field.ty == .single or field.ty == .enum_pointer or field.ty == .optional_single or field.ty == .indirect_optional) and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
             const owner = field.record orelse return error.UnsupportedBody;
             const dest = s.locals.get(field.base) orelse return error.UnsupportedBody;

@@ -10,6 +10,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local record stores a returned pointer to an optional slice pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\fn get(T: type) error{Missing}!T {
+        \\    var result: T = undefined;
+        \\    fill(T, &result);
+        \\    return result;
+        \\}
+        \\fn fill(T: type, out: *T) void { out.* = @ptrFromInt(@intFromPtr(&saved)); }
+        \\export fn start() u8 {
+        \\    const p = get(
+    ;
+    const middle =
+        \\) catch return 1;
+        \\    const Box = struct { a:
+    ;
+    const tail =
+        \\ };
+        \\    var box: Box = undefined;
+        \\    box.a = p;
+        \\    if (@intFromPtr(box.a) != @intFromPtr(&saved)) return 2;
+        \\    if (box.a.* != null) return 3;
+        \\    return 42;
+        \\}
+    ;
+    const ty = "*const ?*const []const u8";
+    try tests.checkSource(&s, head ++ ty ++ middle ++ ty ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const ?*const []const u16" ++ middle ++ ty ++ tail, "start"));
+    inline for (.{ "*?*const []const u8", "*const ?*[]const u8", "*const ?*const []u8" }) |dest| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(head ++ ty ++ middle ++ dest ++ tail, "start"));
+    }
+}
+
 test "generic array pointer output slots retain the destination sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
