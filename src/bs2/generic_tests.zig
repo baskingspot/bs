@@ -12051,6 +12051,21 @@ test "comptime alignment takes a file or nested record's own type" {
     try tests.checkSource(&s, source, "start", 32);
 }
 
+test "dependent runtime optional parameters preserve presence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime T: type, value: ?T, fallback: T) T {
+        \\    return value orelse fallback;
+        \\}
+        \\fn run(x: ?u8) u8 { return choose(u8, x, 19); }
+        \\export fn start() u8 {
+        \\    if (choose(bool, false, true)) return 1;
+        \\    return run(0) + run(null) + choose(u8, 23, 9);
+        \\}
+    , "start", 42);
+}
+
 test "dependent comptime defaults distinguish false and zero from absence" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

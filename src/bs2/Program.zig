@@ -9114,7 +9114,7 @@ pub const Signature = struct {
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
-        if (arg == .many_payload or (param.optional and param.ty == .parameter)) {
+        if (arg == .many_payload or (param.is_comptime and param.optional and param.ty == .parameter)) {
             const ptr = sig.comptimeMany(param) orelse return error.UnsupportedSignature;
             if (arg == .singleton and arg.singleton == .null) return;
             if (arg != .many_payload) return error.UnsupportedSignature;
@@ -9561,6 +9561,12 @@ pub const Signature = struct {
         } else {
             if (arg != .fixed) return error.UnsupportedSignature;
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
+        }
+        if (param.optional and param.ty == .parameter) {
+            const child = sig.instance[param.ty.parameter];
+            if (child != .type_arg) return error.UnsupportedSignature;
+            sig.scalars[index] = .{ .optional = try Payload.fromScalar(try child.type_arg.scalar()) };
+            return;
         }
         if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
             if (param.optional) {
