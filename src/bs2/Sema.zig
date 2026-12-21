@@ -61717,7 +61717,7 @@ const PointerLayout = struct {
             };
             if (namespace.containerIndex(&p.zir, ref)) |inst| {
                 record = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
-            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) {
+            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) qualified: {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;
@@ -61727,7 +61727,20 @@ const PointerLayout = struct {
                         error.ExpectedNamespace => walk.container.?,
                         else => return err,
                     };
-                    const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+                    const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |failure| {
+                        if (failure != error.ExpectedNamespace or err != error.ExpectedNamespace) return failure;
+                        // Resolve the call and its arguments in the alias's file.
+                        const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
+                        if (bound.index == null or bound.field != null or bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.type_body != null or bound.decl.linkage != .normal) return failure;
+                        const source = &bound.file.program;
+                        const body = bound.decl.value_body orelse return failure;
+                        const ty = try source.result(body);
+                        const call = ty.toIndex() orelse return failure;
+                        if (source.tag(call) != .call or (try names.setPrefix(&source.zir, body, ty)).len != 1) return failure;
+                        try source.checkDecl(bound.decl);
+                        factory_layout = try forwardedUnionLayout(s, bound.file, call, reached);
+                        break :qualified;
+                    };
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
                     if (member.file.program.data(inst).extended.opcode != .enum_decl) return err;
                     break :enum_member member.container(s.files, inst);

@@ -10441,6 +10441,30 @@ test "record union projections snapshot mutable storage and guard inactive reads
     try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
 }
 
+test "qualified union payload resolves a private factory in the alias file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("qualified.zig");
+        \\export fn start() u8 {
+        \\    const r = lib.read() catch return 1;
+        \\    return if (r.u == .empty) @sizeOf(lib.R) else 2;
+        \\}
+        },
+        .{ .path = "qualified.zig", .bytes =
+        \\const pair = @import("pair.zig");
+        \\const U = union(enum) { empty, data: pair.Wide };
+        \\pub const R = struct { u: U };
+        \\pub fn read() error{Bad}!R { return .{ .u = .empty }; }
+        },
+        .{ .path = "pair.zig", .bytes =
+        \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
+        \\pub const Wide = Pair(u64);
+        },
+    }, "start", 24);
+}
+
 test "imported union layout resolves an alias to a scalar type factory" {
     var session = Session.init(gpa);
     defer session.deinit();
