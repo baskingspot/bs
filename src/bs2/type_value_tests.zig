@@ -11,6 +11,62 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional reflection keeps the identity of a tagged union child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = union(enum) { text: []const u8, number: u32 };
+        \\const Other = union(enum) { text: []const u8, number: u32 };
+        \\fn child(comptime T: type) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .optional => |opt| return if (opt.child == Id) 42 else 2,
+        \\        else => return 3,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (child(?Other) != 2) return 1;
+        \\    return child(?Id);
+        \\}
+    , "start", 42);
+}
+
+test "optional field access preserves a sibling anonymous union's specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Identifier = union(enum) { number: i64, string: []const u8 };
+        \\const Rpc = union(enum) { request: ID, other, pub const ID = Identifier; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct { id: ?Rpc.ID, value: union(enum) { result: T, bad: u8 } };
+        \\}
+        \\fn check(id: ?Rpc.ID) u8 {
+        \\    const b: Box(void) = .{ .id = id, .value = .{ .bad = 2 } };
+        \\    const x = b.id orelse return 0;
+        \\    return @intCast(x.number + b.value.bad);
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(null) != 0) return 1;
+        \\    return check(.{ .number = 40 });
+        \\}
+    , "start", 42);
+}
+
+test "factory fields preserve qualified optional union payloads and offsets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Identifier = union(enum) { number: i64, string: []const u8 };
+        \\const Rpc = union(enum) { request: ID, other, pub const ID = Identifier; };
+        \\fn Box(comptime T: type) type { return struct { id: ?Rpc.ID, value: T }; }
+        \\export fn start() u8 {
+        \\    if (@sizeOf(Box(u32)) != 40) return 1;
+        \\    const b: Box(u32) = .{ .id = .{ .number = 40 }, .value = 2 };
+        \\    const id = b.id orelse return 0;
+        \\    return @intCast(id.number + b.value);
+        \\}
+    , "start", 42);
+}
+
 test "try assigns an optional tagged type argument without reading absent payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1416,6 +1416,12 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
     return std.math.cast(u32, Signature.dimension(&.{}, p, &.{}, ref, depth) catch return null);
 }
 
+pub fn optionalProjection(p: *const Program, field: aggregate.Field) bool {
+    const body = field.type_body;
+    return body.len == 4 and p.tag(body[0]) == .decl_ref and p.tag(body[1]) == .field_ptr_load and
+        p.tag(body[2]) == .optional_type and p.data(body[2]).un_node.operand == body[1].toRef();
+}
+
 fn dependentField(p: *const Program, field: aggregate.Field) bool {
     const ty = field.ty.toIndex() orelse return false;
     switch (p.tag(ty)) {
@@ -1423,6 +1429,7 @@ fn dependentField(p: *const Program, field: aggregate.Field) bool {
         .optional_type => {
             const child = p.data(ty).un_node.operand.toIndex() orelse return false;
             if (p.tag(child) == .field_call or p.tag(child) == .call) return true;
+            if (p.optionalProjection(field)) return true;
             if (p.tag(child) != .array_type) return false;
         },
         .ptr_type => {

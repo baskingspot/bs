@@ -2114,6 +2114,7 @@ const Local = union(enum) {
     record_array_info: @FieldType(Program.TypeValue, "record_array"),
     optional_info: Program.TypeValue,
     optional_reified_info: *const Reified,
+    optional_tagged_info: *const UnionType,
     sentinel_ptr: ?TupleField,
     pointer_attrs: pointer.Attributes,
     pointer_size: pointer.Size,
@@ -5399,7 +5400,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
-    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .optional_reified_info or local == .optional_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
+    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .optional_reified_info or local == .optional_tagged_info or local == .optional_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .inline_array_type or local == .enum_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple or local == .anonymous or local == .tuple_ref or local == .record_list) {
         var remaining: usize = Comptime.max_values;
@@ -25256,7 +25257,9 @@ pub const NamedParams = struct {
             const payload = try a.elem.layout().array(a.len);
             return .{ .optional_storage = .{ .layout = try payload.withPresence(true), .presence = payload.size, .array = a, .has_slice = a.elem.record.hasBorrow(.any) } };
         };
-        if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type and LayoutQuery.optionalFactory(p, i) != null) {
+        const projected_optional = p.optionalProjection(field);
+        if (field.ty.toIndex()) |i| if (projected_optional or (p.tag(i) == .optional_type and LayoutQuery.optionalFactory(p, i) != null)) {
+            if (projected_optional) if (field.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             var info: PointerLayout.Field = .{ .raw = &field };
             _ = try PointerLayout.fieldStorage(params.sema, params.file, .{ .owner = f.owner, .scope = f.scope }, f, field.ty, &info, 0, params.call orelse &reached);
@@ -64146,6 +64149,24 @@ const PointerLayout = struct {
     fn recordMember(s: *Sema, ty: *const Program.Record, index: usize) !Field {
         const file = s.files.by_path.getIndex(ty.file).?;
         const ns: Files.Namespace = .init(file, ty.inst, ty.name);
+        // A completed specialization already owns the offsets. Replaying its
+        // siblings here can lose captures of an unrelated anonymous union.
+        if (ty.factory) |factory| if (ty.fields[index].ty == .optional_storage and factory.record == ty) {
+            const owner = s.files.by_path.values()[file];
+            const p = &owner.program;
+            const decl = p.zir.getStructDecl(ty.inst);
+            if (decl.layout == .auto and decl.field_align_body_lens == null) {
+                const raw = try aggregate.structFields(&p.zir, ty.inst, try s.arena.alloc(aggregate.Field, decl.field_names.len), true);
+                const member = &raw[index];
+                if (p.optionalProjection(member.*)) {
+                    var info: Field = .{ .raw = member };
+                    var reached: std.ArrayList(Files.Namespace) = .empty;
+                    _ = try fieldStorage(s, owner, .{ .owner = factory.owner, .scope = factory.scope }, factory, member.ty, &info, 0, &reached);
+                    try s.visit(reached.items);
+                    return info;
+                }
+            }
+        };
         const layout = if (ty.factory) |factory| try factoryFields(s, ns, factory, null) else try PointerLayout.resolve(s, ns, 0);
         try s.visit(layout.reached);
         return layout.fields[index];
@@ -101410,6 +101431,7 @@ fn structSchema(s: *Sema, fields: Program.StructFields) !Program.StructFields {
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
     if (try s.resolveErrorSet(binding)) |set| return .{ .error_set_info = set };
+    if (binding == .optional_tagged_type) return .{ .optional_tagged_info = binding.optional_tagged_type };
     if (binding == .optional_record_type) {
         if (binding.optional_record_type.reified) |r| return .{ .optional_reified_info = r };
         return .{ .optional_info = s.optionalRecordSchema(binding.optional_record_type) orelse return error.UnsupportedExpression };
@@ -102202,7 +102224,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
         .nominal_type => if (value.nominal_type.pointer_mutable != null) value else null,
-        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .optional_reified_info, .optional_pointer_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .optional_reified_info, .optional_tagged_info, .optional_pointer_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -103019,8 +103041,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return s.structInfoList(info.struct_info, name);
         }
-        if (info == .optional_info or info == .optional_pointer_info or info == .optional_reified_info) {
+        if (info == .optional_info or info == .optional_pointer_info or info == .optional_reified_info or info == .optional_tagged_info) {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            if (info == .optional_tagged_info) return .{ .union_type = info.optional_tagged_info };
             if (info == .optional_reified_info) return .{ .struct_type = .{ .reified = info.optional_reified_info } };
             if (info == .optional_pointer_info) return pointerTypeValue(info.optional_pointer_info);
             if (info.optional_info == .optional_schema) return s.schemaChild(info.optional_info.optional_schema);
