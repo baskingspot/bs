@@ -11,6 +11,18 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an empty slice of qualified packed elements initializes a record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Code = struct { const Entry = packed struct(u32) { kind: u3, data: u29 }; };
+        \\fn read(args: struct { entries: []const Code.Entry }) usize {
+        \\    return args.entries.len;
+        \\}
+        \\export fn start() usize { return read(.{ .entries = &.{} }); }
+    , "start", 0);
+}
+
 test "an anonymous parameter resolves a qualified enum field in its declaring file" {
     var s = Session.init(gpa);
     defer s.deinit();

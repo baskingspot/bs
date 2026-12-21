@@ -43438,7 +43438,13 @@ fn fieldElementType(s: *Sema, file: *const Files.File, owner: Inst.Index, path: 
 
 fn recordSliceElement(s: *Sema, member: Files.MemberType, reached: *std.ArrayList(Files.Namespace)) !Program.Element {
     const index = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
-    const record = try member.file.program.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), reached) orelse return error.UnsupportedSignature;
+    const ns = member.container(s.files, index);
+    if (try s.packedNamespace(ns)) |ty| {
+        try s.visit(reached.items);
+        var params: NamedParams = .{ .sema = s, .file = member.file, .enclosing = null };
+        return params.packedStorage(ty);
+    }
+    const record = try member.file.program.recordType(index) orelse try PointerLayout.valueRecord(s, ns, reached) orelse return error.UnsupportedSignature;
     try s.visit(reached.items);
     return .{ .record = record };
 }
@@ -63053,7 +63059,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     const index = namespace.containerIndex(&child.zir, member.ref) orelse return null;
     const opcode = child.data(index).extended.opcode;
     if (opcode == .opaque_decl or (many and opcode == .enum_decl)) return null;
-    if (isPacked(child, member.ref)) return error.UnsupportedSignature;
+    if (isPacked(child, member.ref) and (many or opcode != .struct_decl)) return error.UnsupportedSignature;
     if (many and opcode != .struct_decl) return error.UnsupportedSignature;
     const writable = ptr.passing == .mutable_slice;
     const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
@@ -63066,11 +63072,11 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         slot.storage_local = local;
         return .{ .union_array = .{ .first = slot, .len = len.?, .view = true } };
     }
-    const elem: Program.Element = if (opcode == .enum_decl)
-        try s.enumSliceElement(file, scope, member, index)
-    else
-        .{ .record = try child.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return error.UnsupportedSignature };
-    try s.visit(reached.items);
+    const elem: Program.Element = if (opcode == .enum_decl) blk: {
+        const elem = try s.enumSliceElement(file, scope, member, index);
+        try s.visit(reached.items);
+        break :blk elem;
+    } else try s.recordSliceElement(member, &reached);
     if (underaligned(elem, alignment)) return error.TypeMismatch;
     if (many) return .{ .slice_ptr = .{ .elem = elem, .ptr = addr, .writable = ptr.passing.isMutableMany(), .local_storage = local } };
     return .{ .sequence = .{
