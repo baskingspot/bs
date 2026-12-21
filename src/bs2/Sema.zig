@@ -91803,11 +91803,7 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
             return base.sequence;
         },
         .decl_val, .field_ptr_load, .field_ptr_named_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
-        .negate, .negate_wrap, .bit_not, .bool_not, .bit_and, .bit_or, .xor => {
-            const v = try s.infer(arg, depth, null);
-            if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;
-            return s.vectorArray(v);
-        },
+        .negate, .negate_wrap, .bit_not, .bool_not, .bit_and, .bit_or, .xor => try s.infer(arg, depth, null),
         .bitcast => blk: {
             const cast = p.storeOperands(i);
             if (call == null or !argumentType(p, call.?, cast.lhs)) return error.TypeMismatch;
@@ -91830,6 +91826,11 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
         .struct_init_empty_result => try s.initArray(.literal(elem, &.{}, sentinel), null, depth),
         else => try s.localAt(arg, depth) orelse return error.TypeMismatch,
     };
+    if (value.vectorValue()) {
+        const seq = try s.arrayStorage(elem, len, sentinel);
+        try s.storeVector(seq, value);
+        return seq;
+    }
     if (value == .optional_array) {
         var seq = value.optional_array.payload;
         if (!seq.elem.same(elem)) return error.TypeMismatch;

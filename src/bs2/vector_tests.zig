@@ -11,6 +11,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a named vector coerces to a by-value array argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn run(x: u8) u8 {
+        \\    const V = @Vector(4, u8);
+        \\    const a: V = .{ x, 2, 7, 17 };
+        \\    const b: V = .{ 1, 3, 4, 2 };
+        \\    const result = a ^ b;
+        \\    return score(result);
+        \\}
+        \\export fn start() u8 { return run(22); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "fn score(a: [4]u8) u8 { return a[0] + a[3]; }", "start", 42);
+    inline for (.{ "[5]u8", "[4]i8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn score(a: " ++ ty ++ ") u8 { _ = a; return 0; }", "start"));
+    }
+}
+
 test "a folded array or vector result can select a block with a local array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
