@@ -4973,6 +4973,10 @@ fn capturedFactory(source: *const Program.Factory) ?Program.Factory {
 // Only rebase a found value on the way back out of the scope walk. Debug
 // otherwise reserves the scratch for every capture kind at every level.
 fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
+    // A ?type parameter wraps a type binding, never a caller IR operand.
+    if (local == .optional_present) if (ref.toIndex()) |i| {
+        if (try outer.file.program.optionalTypeParameter(i)) return local;
+    };
     if (local == .type_record) {
         const output = local.type_record;
         const factory = capturedFactory(output.ty.factory orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;

@@ -145,6 +145,29 @@ test "factory method returns another specialization of its factory" {
     , "start", 42);
 }
 
+test "a comptime call reflects the payload captured from an optional type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: u8, bee: bool };
+        \\fn labels(comptime T: type) []const [:0]const u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"union" => |u| u.field_names,
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\fn read(comptime T: ?type) u8 {
+        \\    if (T) |V| {
+        \\        inline for (comptime labels(V)) |name| {
+        \\            if (name.len == 3) return name[0];
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read(Choice); }
+    , "start", 'b');
+}
+
 test "conditional null initializes an optional union selected by a type factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
