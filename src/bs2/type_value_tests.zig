@@ -82,6 +82,7 @@ test "reflected optional fields retain the identity of an enum with methods" {
         \\fn read(v: anytype) u8 {
         \\    const T = @typeInfo(@TypeOf(v)).@"struct".field_types[0];
         \\    if (T == void) return 1;
+        \\    if (T == R or R == T) return 4;
         \\    if (T != ?E or T == ?Other) return 3;
         \\    return if (@typeInfo(T).optional.child == E) 42 else 2;
         \\}

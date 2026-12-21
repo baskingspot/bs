@@ -77798,7 +77798,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .optional_enum_type or right == .optional_enum_type) {
             const peer = if (left == .optional_enum_type) right else left;
             if (peer == .optional_enum_type) return .{ .known = left.optional_enum_type.sameType(right.optional_enum_type) == (op == .eq) };
-            if (peer == .type_value or peer == .enum_type) return .{ .known = op == .neq };
+            if (peer == .type_value or peer == .enum_type or peer == .nominal_type) return .{ .known = op == .neq };
         }
         if (left == .optional_pointer_type or right == .optional_pointer_type) {
             const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
