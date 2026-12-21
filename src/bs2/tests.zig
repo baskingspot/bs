@@ -3940,6 +3940,21 @@ test "terminal break supplies a labeled block value after a loop retry" {
     , "start", 11);
 }
 
+test "record defaults initialize fixed rows and the following array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Grid = struct {
+        \\    cells: [2][3]u32 = [2][3]u32{ .{ 2, 3, 5 }, .{ 7, 11, 13 } },
+        \\    labels: [2]u32 = [2]u32{ 17, 19 },
+        \\};
+        \\export fn start() u8 {
+        \\    const grid = Grid{};
+        \\    return @intCast(grid.cells[0][2] + grid.cells[1][0] + grid.cells[1][2] + grid.labels[1]);
+        \\}
+    , "start", 44);
+}
+
 test "an empty assignment restores the defaults of a local record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -51028,6 +51028,18 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;
                     const q: LayoutQuery = .{ .sema = s, .file = file };
                     try q.checkInit(offset_node.toAbsolute(baseline), .{ .array = a.len }, literal.operands.len);
+                    if (a.elem == .row and a.elem.row.sentinel == null) {
+                        if (literal.ty != record.inst.toRef()) {
+                            const spec = try q.arraySpec(literal.ty);
+                            if (spec.len != a.len or spec.sentinel != null or !spec.elem.same(a.elem)) return error.TypeMismatch;
+                        }
+                        if (overridden) continue;
+                        initialized += 1;
+                        const bytes = (try a.elem.layout().array(a.len)).size;
+                        const data = try constant_data.encode(s.arena, s.arena, p, "", .rodata, .literal(a.elem, literal.operands, null));
+                        if (bytes != 0) try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), try s.frozenArrayAddress(a.elem, data.bytes), bytes);
+                        continue;
+                    }
                 }
                 if (p.tag(rhs) == .splat and a.elem == .optional_record_address) {
                     if (overridden) continue;
