@@ -5,6 +5,24 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global initialized from an imported member reads the defining file's literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\var c: @import("lib.zig").Counter = .init;
+        \\export fn start() u8 { c.increment(); return c.n; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Counter = struct {
+        \\    n: u8,
+        \\    pub fn increment(c: *Counter) void { c.n += 1; }
+        \\    pub const init: Counter = .{ .n = 41 };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "a union payload uses the same forwarded factory for layout and initialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -14,11 +32,14 @@ test "a union payload uses the same forwarded factory for layout and initializat
         \\const Match = struct { n: u8 };
         \\const Mode = union(enum) { given: u8, search: lib.Map(?Match) };
         \\const Cmd = struct { mode: Mode, flag: bool };
+        \\fn size(map: *const lib.Map(?Match)) u8 { return map.size; }
         \\fn run(enabled: bool) u8 {
         \\    var mode: ?Mode = null;
         \\    if (enabled) mode = .{ .given = 1 };
         \\    const cmd: Cmd = .{ .mode = mode orelse .{ .search = .empty }, .flag = enabled };
-        \\    return if (cmd.flag) cmd.mode.given else cmd.mode.search.size;
+        \\    if (cmd.flag) return cmd.mode.given;
+        \\    if (cmd.mode.search.size != 41) return 0;
+        \\    return size(&cmd.mode.search);
         \\}
         \\export fn start() u8 { return run(true) + run(false); }
         },

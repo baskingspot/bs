@@ -3435,6 +3435,32 @@ test "aggregate pointer fields check comptime initialization and accept runtime 
     , "start");
 }
 
+test "loop break to an outer label retains the receiver's address and mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const M = struct {
+        \\    value: u32,
+        \\    fn set(self: *M, x: u32) void { self.value = x; }
+        \\};
+        \\const N = struct { m: M };
+        \\fn run(v: *
+    ;
+    const tail =
+        \\N) void {
+        \\    const n = ns: { while (true) { break :ns v; } };
+        \\    n.m.set(42);
+        \\}
+        \\export fn start() u32 {
+        \\    var n: N = .{ .m = .{ .value = 2 } };
+        \\    run(&n);
+        \\    return n.m.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "loop results copy records but retain pointers to mutable locals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

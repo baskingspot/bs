@@ -116,6 +116,26 @@ pub const Cell = struct {
     global: Program.Global,
     sema: ?*Sema = null,
 
+    // The destination owns the symbol and storage class, but the initializer
+    // owns the ZIR, source locations and names used by its relocations.
+    pub fn initializer(cell: Cell, files: *Files) Cell {
+        const source = cell.global.initializer orelse return cell;
+        const record = cell.global.ty.record;
+        const file = files.by_path.get(record.file).?;
+        var result = cell;
+        switch (source) {
+            .file => |index| {
+                result.decl = file.declaration(index);
+                result.global.owner = null;
+            },
+            .member => |index| {
+                result.decl.file = file;
+                result.decl.decl = file.program.zir.getDeclaration(index);
+            },
+        }
+        return result;
+    }
+
     fn resolve(cell: Cell, arena: Allocator, address: NamedAddress) !Cell {
         const file = cell.decl.file;
         const p = &file.program;
@@ -184,19 +204,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             }
             continue;
         }
-        // Resolve both the value and its relocations in the initializer's
-        // namespace. Only the destination owns the symbol and storage class.
-        var initializer = current;
-        if (current.global.initializer) |source| switch (source) {
-            .file => |index| {
-                initializer.decl = files.by_path.get(current.global.ty.record.file).?.declaration(index);
-                initializer.global.owner = null;
-            },
-            .member => |index| {
-                initializer.decl.file = files.by_path.get(current.global.ty.record.file).?;
-                initializer.decl.decl = initializer.decl.file.program.zir.getDeclaration(index);
-            },
-        };
+        const initializer = current.initializer(files);
         var data = try storage(arena, scratch, files, initializer, symbol, kind, &addresses, tables);
         data.is_tls = files.usesTls(current.decl.decl.is_threadlocal);
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();

@@ -9967,6 +9967,45 @@ test "a tagged field switch destructures into a union and an enum" {
     , "start", 42);
 }
 
+test "a switch on a union pointee joins a sentinel slice and record across a catch break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Pair = struct { src: [:0]const u8, item: Item };
+        \\const Mode = union(enum) { given: Pair, other: u8 };
+        \\fn read(n: u8) error{Missing, Bad}![:0]const u8 {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 100) return error.Bad;
+        \\    return "\x0a";
+        \\}
+        \\fn get(n: u8) !Pair { return .{ .src = "\x10", .item = .{ .n = n + 4 } }; }
+        \\fn run(m: *Mode) !u8 {
+        \\    const src, const item = switch (m.*) {
+        \\        .given => |p| .{ p.src, p.item },
+        \\        .other => |*v| blk: {
+        \\            const b = read(v.*) catch |err| switch (err) {
+        \\                error.Missing => {
+        \\                    const p = try get(v.*);
+        \\                    break :blk .{ p.src, p.item };
+        \\                },
+        \\                else => unreachable,
+        \\            };
+        \\            const a: Item = .{ .n = v.* };
+        \\            break :blk .{ b, a };
+        \\        },
+        \\    };
+        \\    return src[0] + item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Mode = .{ .other = 0 };
+        \\    var b: Mode = .{ .other = 7 };
+        \\    var c: Mode = .{ .given = .{ .src = "\x02", .item = .{ .n = 3 } } };
+        \\    return (run(&a) catch 0) + (run(&b) catch 0) + (run(&c) catch 0);
+        \\}
+    , "start", 42);
+}
+
 test "a scalar switch carries an initially undefined byte across continue" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

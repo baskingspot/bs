@@ -10049,6 +10049,7 @@ pub const Signature = struct {
                             break :blk try captured.type_arg.scalar();
                         if (captured == .inline_struct and captured.inline_struct == .declared) {
                             const t = captured.inline_struct.declared;
+                            if (captured.packedDeclaration()) return sig.setElement(index, try resolver.capturedPackedParameter(index, t));
                             return sig.setElement(index, try resolver.capturedStruct(t.file, t.inst));
                         }
                     };

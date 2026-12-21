@@ -9508,6 +9508,23 @@ test "an argument tuple preserves a nullable wide integer in expansion" {
     , "start", 42);
 }
 
+test "orelse return assigns only the present slice to an inferred variable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn parent(path: []const u8) ?[]const u8 {
+        \\    if (path.len < 2) return null;
+        \\    return path[1..];
+        \\}
+        \\fn run(path: []const u8) !u8 {
+        \\    var dir = path;
+        \\    dir = parent(dir) orelse return error.Missing;
+        \\    return dir[0];
+        \\}
+        \\export fn start() u8 { return (run("x!") catch 0) + (run("") catch 9); }
+    , "start", 42);
+}
+
 test "a boolean field supplies the type of the orelse fallback" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -4200,6 +4200,82 @@ test "bitcast assignment to a packed record field uses the field width" {
     try testing.expectError(error.InvalidBitCast, s.begin(head ++ "@as(u16, mask)" ++ tail, "start"));
 }
 
+test "factory result borrows a packed slice element at its backing stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct(u32) { data: u32 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { ptr: *T };
+        \\        fn get(items: []T) error{Bad}!Entry { return .{ .ptr = &items[1] }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var p: [1][2]P = undefined;
+        \\    p[0][0] = .{ .data = 7 };
+        \\    p[0][1] = .{ .data = 42 };
+        \\    const e = Box(P).get(&p[0]) catch unreachable;
+        \\    return e.ptr.data;
+        \\}
+    , "start", 42);
+}
+
+test "generic method takes a captured packed parameter beside anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct(u32) { data: u32 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        fn read(a: anytype, b: T) u32 { return a + b.data; }
+        \\    };
+        \\}
+        \\export fn start() u32 { return Box(P).read(@as(u32, 3), P{ .data = 39 }); }
+    , "start", 42);
+}
+
+test "factory callback alias checks packed parameter identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u32) { data: u32 };
+        \\const Q = packed struct(u32) { data: u32 };
+        \\fn get(comptime T: type, comptime C: type) fn (C, T) u32 {
+        \\    return struct { fn read(_: C, x:
+    ;
+    const tail =
+        \\) u32 { return x.data; } }.read;
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct { const read = get(T, @This()); };
+        \\}
+        \\export fn start() u32 {
+        \\    const ctx: Box(P) = .{};
+        \\    const p = P{ .data = 42 };
+        \\    return ctx.read(p);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " T" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Q" ++ tail, "start"));
+}
+
+test "factory constants distinguish packed bit count from storage size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct(u24) { data: u24 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const bits = @bitSizeOf(T);
+        \\        const count = 64 / @as(comptime_int, @max(1, @sizeOf(T)));
+        \\        fn get() usize { return count + bits; }
+        \\    };
+        \\}
+        \\export fn start() usize { return Box(P).get(); }
+    , "start", 40);
+}
+
 test "factory result retains packed pointer type and mutability" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
