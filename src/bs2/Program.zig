@@ -1416,7 +1416,7 @@ fn tupleParameter(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const 
             if (p.tag(inst) != .ptr_type) continue;
             const ptr = try pointer.decode(&p.zir, inst.toRef()) orelse continue;
             if (ptr.passing == .slice and p.tag(ptr.elem.toIndex() orelse continue) == .decl_val) {
-                const tuple = try resolver.tupleResult(i, &.{}, &.{});
+                const tuple = try resolver.tupleResult(i, null, &.{}, &.{});
                 return tuple;
             }
         };
@@ -10269,9 +10269,13 @@ pub const Signature = struct {
                 sig.result = .{ .bare_error = try ErrorSet.literal(p, i) };
                 return;
             };
-            if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper != .fallible) if (spec.result.ref.toIndex()) |i| if (p.isTupleDecl(i)) {
-                const tuple = try resolver.tupleResult(i, spec.params, sig.instance);
-                sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
+            if (@TypeOf(resolver) != @TypeOf(null)) if (spec.result.ref.toIndex()) |i| if (p.isTupleDecl(i)) {
+                const tuple = try resolver.tupleResult(i, decl, spec.params, sig.instance);
+                sig.result = switch (spec.wrapper) {
+                    .plain => .{ .record = tuple },
+                    .optional => .{ .optional_record = tuple },
+                    .fallible => .{ .error_record = .{ .payload = tuple, .errors = set, .wrapper = .plain } },
+                };
                 return;
             };
             if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe or p.tag(i) == .array_type or p.isTypeParameterMember(i, spec.params)) {
@@ -11809,7 +11813,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and p.data(last).un_node.operand == body[0].toRef() and p.isTupleDecl(body[0]))
-                return .{ .optional_record = try resolver.tupleResult(body[0], &.{}, &.{}) };
+                return .{ .optional_record = try resolver.tupleResult(body[0], null, &.{}, &.{}) };
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi)
                 if (try p.optionalFactoryPointer(decl, body, p.data(last).un_node.operand, resolver)) |ptr| return ptr;
             const ty = try p.optionalResult(last, resolver, context);
@@ -11888,7 +11892,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .error_set_decl, .merge_error_sets, .optional_type => {},
                     else => return error.UnsupportedSignature,
                 };
-                return .{ .record = try resolver.tupleResult(last, &.{}, &.{}) };
+                return .{ .record = try resolver.tupleResult(last, null, &.{}, &.{}) };
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .merge_error_sets) {
                 const ref = try generic.Callback.checkType(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
@@ -12075,7 +12079,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const bare = if (optional) p.data(outer).un_node.operand else ty.payload;
             if (bare.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
                 .tuple_decl => if (!optional) {
-                    const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node, 0);
+                    const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, null, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node, 0);
                     break :blk .{ .error_record = .{ .payload = tuple, .errors = set } };
                 },
                 .struct_decl => {

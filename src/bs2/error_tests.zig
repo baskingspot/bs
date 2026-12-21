@@ -6834,6 +6834,24 @@ test "fallible named tuple results specialize the captured element type" {
     , "start", 42);
 }
 
+test "fallible tuple field type calls a comptime enum method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { small, large,
+        \\    fn Type(k: Kind) type { return switch (k) { .small => u8, .large => u32 }; }
+        \\};
+        \\fn read(comptime kind: Kind, n: u8) error{Bad}!struct { kind.Type(), usize } {
+        \\    return .{ n, 5 };
+        \\}
+        \\export fn start() usize {
+        \\    const a, const b = read(.small, 7) catch return 1;
+        \\    const c, const d = read(.large, 25) catch return 2;
+        \\    return a + b + c + d;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results use the bound tuple layout" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -587,6 +587,20 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
     if (body.len >= 2 and body[body.len - 1].toRef() == ref) {
         const last = body[body.len - 1];
         const inst = zir.instructions.get(@backingInt(last));
+        if (!optional and inst.tag == .extended and inst.data.extended.opcode == .tuple_decl) {
+            for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                .dbg_stmt, .decl_val => {},
+                .field_call => {
+                    const field = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(step)].pl_node.payload_index).data;
+                    const receiver = zir.instructions.get(@backingInt(field.obj_ptr.toIndex() orelse return error.UnsupportedSignature));
+                    if (receiver.tag != .ref or field.flags.args_len != 0) return error.UnsupportedSignature;
+                    const slot = try direct(receiver.data.un_tok.operand, params);
+                    if (slot != .parameter or !args[slot.parameter].is_comptime) return error.UnsupportedSignature;
+                },
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .params = args, .result = .{ .ref = ref }, .wrapper = .fallible, .error_set = set, .optional_payload = false };
+        }
         if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_align and inst.data.ptr_type.size != .one) {
             const ptr = inst.data.ptr_type;
             var flags = ptr.flags;

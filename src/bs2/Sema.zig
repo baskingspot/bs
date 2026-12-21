@@ -12685,7 +12685,7 @@ const LayoutQuery = struct {
             const i = ref.toIndex() orelse return err;
             if (q.scalar != null or q.file != q.sema.file or !isTupleDecl(p, i)) return err;
             var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
-            return .{ .record = try params.tupleResult(i, &.{}, &.{}) };
+            return .{ .record = try params.tupleResult(i, null, &.{}, &.{}) };
         };
     }
 
@@ -24829,10 +24829,10 @@ pub const NamedParams = struct {
         return if (builder.open) null else try builder.finish(params.sema.symbols);
     }
 
-    pub fn tupleResult(params: *NamedParams, i: Inst.Index, formals: []const Program.generic.Parameter, args: []const Program.Argument) anyerror!*const Program.Record {
+    pub fn tupleResult(params: *NamedParams, i: Inst.Index, decl: ?Program.Decl, formals: []const Program.generic.Parameter, args: []const Program.Argument) anyerror!*const Program.Record {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const scope = if (params.enclosing) |e| e.container() else null;
-        const tuple = try PointerLayout.resultTuple(params.sema, params.file, scope, i, .{ .resolver = params, .formals = formals, .args = args }, params.call orelse &reached);
+        const tuple = try PointerLayout.resultTuple(params.sema, params.file, scope, i, .{ .resolver = params, .decl = decl, .formals = formals, .args = args }, params.call orelse &reached);
         if (params.call == null) try params.sema.visit(reached.items);
         return tuple.record orelse error.UnsupportedSignature;
     }
@@ -60134,10 +60134,26 @@ const PointerLayout = struct {
 
     const TupleContext = struct {
         resolver: *NamedParams,
+        decl: ?Program.Decl,
         formals: []const Program.generic.Parameter,
         args: []const Program.Argument,
 
         fn typeArgument(ctx: TupleContext, ref: Inst.Ref) !?Program.TypeValue {
+            const p = &ctx.resolver.file.program;
+            if (ref.toIndex()) |i| if (p.tag(i) == .field_call) {
+                const decl = ctx.decl orelse return error.UnsupportedSignature;
+                const func = (try p.result(decl.value_body.?)).toIndex().?;
+                const field = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
+                const value = try ctx.resolver.computedType(decl, .{
+                    .name = p.zir.nullTerminatedString(field.data.field_name_start),
+                    .inst = i,
+                    .start = field.end,
+                    .count = field.data.flags.args_len,
+                    .params = p.zir.getFnInfo(func).param_body[0..ctx.formals.len],
+                }, ctx.args);
+                if (value != .type_value) return error.UnsupportedSignature;
+                return value.type_value;
+            };
             for (ctx.formals, ctx.args) |param, arg| {
                 if (param.inst.toRef() != ref) continue;
                 if (!param.isTypeArgument() or arg != .type_arg) return error.UnsupportedSignature;
