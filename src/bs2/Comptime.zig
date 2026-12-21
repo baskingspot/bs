@@ -565,7 +565,7 @@ pub const RecordOutput = struct {
             const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
             // Mutable receiver snapshots only support whole byte strings,
             // not relocated optional payloads across successive calls.
-            if (ty == .slice and ty.slice.optional and graph.file_initializer == null and graph.outputs.result != .records) return error.UnsupportedBody;
+            if (ty == .slice and ty.slice.optional and !graph.record_argument and graph.file_initializer == null and graph.outputs.result != .records) return error.UnsupportedBody;
             const nullable_slice = if (sentinel) ty.sentinel_slice.optional else ty == .slice and ty.slice.optional;
             if (nullable_slice and try mem.load(address + base, 8) == 0) {
                 // A null slice has no initialized length. Materialize a complete
@@ -635,7 +635,10 @@ pub const RecordOutput = struct {
                 const ptr = try mem.load(address + base, 8);
                 var word = Word.scalar(base, .qword, 0);
                 if (ty.slice.optional) {
-                    const str = try graph.freezeString(arena, ptr, len);
+                    const str: Program.Argument.String = if (graph.record_argument)
+                        .whole(try readBytes(arena, mem, ptr, len))
+                    else
+                        try graph.freezeString(arena, ptr, len);
                     const binding = try arena.create(Sema.Binding);
                     binding.* = parent.inlineData(.{ .string = .{ .literal = str.base } });
                     word.global = binding;
@@ -793,7 +796,14 @@ pub fn finishType(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!void {
     _ = try ctx.runPrefix(s, s, result, .finish_type);
 }
 
-const Prefix = union(enum) { word, bytes: []u8, finish_type };
+pub fn prefixRecord(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Record) anyerror!*const RecordOutput {
+    const out = try s.arena.create(RecordOutput);
+    out.* = .{ .ty = ty, .words = .empty };
+    _ = try ctx.runPrefix(s, s, ptr, .{ .record = out });
+    return out;
+}
+
+const Prefix = union(enum) { word, bytes: []u8, record: *RecordOutput, finish_type };
 
 fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Prefix) anyerror!u64 {
     var values = s.values.items;
@@ -854,6 +864,10 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const run = try execute(a, &graph, parent, wrapper, null);
     // The pointer belongs to this execution. Copy before the arena is released.
     if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
+    if (mode == .record) {
+        graph.record_argument = true;
+        try mode.record.read(s.arena, parent, &graph, run.bits);
+    }
     // Keep the active quota on failure for the diagnostic.
     ctx.budget.restore(branches);
     return run.bits;
@@ -1415,6 +1429,7 @@ const Graph = struct {
 
     arena: Allocator,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
+    record_argument: bool = false,
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
     guarded: bool = false,
     stores_descriptor: bool = false,

@@ -13615,6 +13615,40 @@ test "slice reflection preserves the specialized record child" {
     , "start", 4);
 }
 
+test "a computed comptime parameter binds a factory record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { value: T, name: ?[]const u8 = null };
+        \\}
+        \\fn Payload(comptime T: type, comptime box: Box(T)) type {
+        \\    return if (box.value == 7) u32 else u8;
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    const boxes = [_]Box(T){ .{ .value = 1 }, .{ .value = 0 }, .{ .value = 7, .name = "ok" } };
+        \\    var count: usize = 0;
+        \\    for (boxes) |box| {
+        \\        if (box.value == 0) continue;
+        \\        count += 1;
+        \\    }
+        \\    var types: [count]type = undefined;
+        \\    var n: usize = 0;
+        \\    for (boxes) |box| {
+        \\        if (box.value == 0) continue;
+        \\        const V = Payload(u8, box);
+        \\        types[n] = V;
+        \\        if (V == u32) return [n + 3]u8;
+        \\        n += 1;
+        \\    }
+        \\    return [n]u8;
+        \\}
+        \\export fn start() u8 {
+        \\    return @sizeOf(Select(u8));
+        \\}
+    , "start", 4);
+}
+
 test "a type factory counts filtered elements for an array dimension" {
     var s = Session.init(gpa);
     defer s.deinit();

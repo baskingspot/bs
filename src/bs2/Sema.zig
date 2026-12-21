@@ -25258,7 +25258,7 @@ pub const NamedParams = struct {
             params.enums[index] = result.enum_type;
             return;
         }
-        if (result == .factory and !param.is_comptime and !param.optional)
+        if (result == .factory and !param.optional)
             return sig.setElement(index, .{ .record = try params.sema.factoryLayout(result.factory) });
         if (result == .struct_type and !param.is_comptime and !param.optional) {
             const record = switch (result.struct_type) {
@@ -69303,6 +69303,9 @@ fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
         const action = if (p.tag(i) == .ensure_result_used) (p.ifStatement(i) catch continue).action else i;
         if (p.tag(action) != .store_node) continue;
         const lhs = p.storeOperands(action).lhs;
+        if (s.type_result) if (s.elementTarget(lhs)) |elem| {
+            if (s.locals.get(elem.lhs)) |base| if (base == .comptime_array) return true;
+        };
         if (s.variables.get(lhs)) |v| if (v.comptime_depth != null) return true;
         const local = s.locals.get(lhs) orelse continue;
         if (local == .comptime_integer or local == .comptime_function or local == .comptime_float_cell or local == .comptime_strings or local == .comptime_slice) return true;
@@ -77162,7 +77165,7 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
 }
 
 fn borrowedLoop(s: *const Sema) bool {
-    return s.borrows_comptime_record and s.inline_loop != null and s.runtime_depth == 0 and s.query_depth == 0 and !s.replaying;
+    return (s.borrows_comptime_record or (s.type_result and s.evaluation.depth != 0)) and s.inline_loop != null and s.runtime_depth == 0 and s.query_depth == 0 and !s.replaying;
 }
 
 fn runtimeCompare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, ty: Int) !Edge {
@@ -90815,6 +90818,17 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     inline_only = true;
                     continue;
                 }
+                if (param.ty == .type_call) if (sig.aggregate_info[index].record) |ty| {
+                    const operand, const level = try s.comptimeIfOperand(arg, depth + 1);
+                    var obj = try s.recordInput(i, operand, .{ .record = ty }, level);
+                    // A by-value loop capture has its own slot, even when
+                    // the source was a frozen table. Snapshot this trip.
+                    if (obj.frozen == null and obj.writer == null and s.type_result and s.borrowedLoop())
+                        obj.frozen = try s.evaluation.prefixRecord(s, obj.ptr, ty);
+                    instance[index] = named.comptimeRecord(index, obj) catch |err| return s.argumentFailure(i, decl, index, skip, err);
+                    inline_only = true;
+                    continue;
+                };
                 // An ordinary comptime parameter can force its expression.
                 // @call takes a tuple evaluated outside that context.
                 const scalar = sig.scalars[index];
