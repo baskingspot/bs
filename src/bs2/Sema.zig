@@ -60781,8 +60781,25 @@ fn recordCopy(s: *Sema, record: RecordValue) !Local {
     // The copy owns its slot. Its fields still borrow the same backing storage.
     copy.local_projection = false;
     copy.field_alignment = null;
-    try s.copyRecordFields(copy.ptr, record);
+    if (s.evaluation.depth == 0 and canSnapshotRecord(record.ty)) {
+        try s.copyToFreshArray(copy.ptr, record.ptr, record.ty.layout.size);
+    } else try s.copyRecordFields(copy.ptr, record);
     return .{ .record = copy };
+}
+
+// Fresh storage cannot overlap the source. Copy even undefined padding
+// without interpreting it, but keep field resolution and borrow checks
+// for opaque members, including those inside nested records.
+fn canSnapshotRecord(record: *const Program.Record) bool {
+    for (record.fields) |field| {
+        if (field.fixed) continue;
+        switch (field.ty) {
+            .layout_only => return false,
+            .record, .record_storage, .optional_record => |child| if (!canSnapshotRecord(child)) return false,
+            else => {},
+        }
+    }
+    return true;
 }
 
 fn copyVariant(s: *Sema, dest: ir.Ref, src: ir.Ref, layout: Layout) !void {

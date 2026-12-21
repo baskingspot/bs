@@ -3466,6 +3466,25 @@ test "an inferred record snapshots the pointee before either local changes" {
     , "start", 20);
 }
 
+test "a fresh nested snapshot keeps both ends, skips undefined fields and shares slice backing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = struct { bytes: []const u8, spare: u32 };
+        \\const Record = struct { part: Part, tail: u8 };
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 2, 3 };
+        \\    var r = Record{ .part = .{ .bytes = &bytes, .spare = undefined }, .tail = 35 };
+        \\    const p = &r;
+        \\    const saved = p.*;
+        \\    p.tail = 1;
+        \\    p.part.bytes = "x";
+        \\    bytes[1] = 7;
+        \\    return saved.tail + saved.part.bytes[1];
+        \\}
+    , "start", 42);
+}
+
 test "comptime casts preserve function identity across declarations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

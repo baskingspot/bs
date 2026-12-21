@@ -88,6 +88,12 @@ const Packet = struct {
         var initialized = start;
         const join = for (f.values[start..f.blocks[success].end], start..) |v, i| switch (v.kind) {
             .alloc, .constant, .data, .tls_address, .load, .binary, .copy => {},
+            .copy_bytes => |copy| {
+                if (copy.src != receiver or copy.bytes != @sizeOf(u64)) return null;
+                if (copy.dst < start or f.values[copy.dst].kind != .alloc or f.values[copy.dst].kind.alloc.size != copy.bytes) return null;
+                receiver = copy.dst;
+                initialized = @intCast(i + 1);
+            },
             .store => |st| {
                 if (st.offset != 0 or v.width != .qword) return null;
                 const source = f.values[st.value].kind;
@@ -173,6 +179,15 @@ test "thread join follows the success edge and private handle copy" {
     values[8] = values[9];
     values[9].kind.store.value = 5;
     try f.validate();
+    try std.testing.expect(Packet.prove(f, &bindings, 0, 4) == null);
+    values[8] = zero;
+    values[9] = .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 6, .bytes = 8 } } };
+    try f.validate();
+    try std.testing.expect(Packet.prove(f, &bindings, 0, 4) != null);
+    values[9].kind.copy_bytes.bytes = 4;
+    try std.testing.expect(Packet.prove(f, &bindings, 0, 4) == null);
+    values[9].kind.copy_bytes.bytes = 8;
+    values[9].kind.copy_bytes.src = 2;
     try std.testing.expect(Packet.prove(f, &bindings, 0, 4) == null);
 }
 
