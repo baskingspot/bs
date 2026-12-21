@@ -20704,6 +20704,20 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            // Keep the active tag of a frozen record selected directly or by @field.
+            if (body.len == 2 or body.len == 4) projection: {
+                const root = body[body.len - 2];
+                if (root.toRef() != result or p.tag(root) != .field_ptr_load) break :projection;
+                const field = p.zir.extraData(Inst.Field, p.data(root).pl_node.payload_index).data;
+                const row = if (body.len == 2) s.locals.get(referenceBase(p, field.lhs)) orelse break :projection else blk: {
+                    if (p.tag(body[0]) != .field_ptr or p.tag(body[1]) != .field_ptr_named) break :projection;
+                    if (field.lhs != body[1].toRef() or (try p.namedField(body[1])).object != body[0].toRef()) break :projection;
+                    break :blk try s.indexedField(body[1], 0);
+                };
+                if (row != .record or row.record.frozen == null or row.record.writer != null or row.record.borrow == .writable) break :projection;
+                const member = row.record.ty.fields[try row.record.ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+                if (member.ty == .tagged) return taggedField(row.record, member);
+            }
             // Reflect the pointer in its owning frame without capturing its address.
             if (body.len == 6 and body[4].toRef() == result and p.tag(body[0]) == .typeof_builtin and
                 Program.generic.typeInfoMember(p.zir, body[4], "pointer", "child") == body[0].toRef())
@@ -25506,10 +25520,14 @@ pub const NamedParams = struct {
         return ty;
     }
 
-    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref, factory: ?*const Program.Factory = null };
+    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref, factory: ?*const Program.Factory = null, slice: ?pointer.Info = null };
 
     pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
         if (@backingInt(ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ref };
+        if (try pointer.decode(&params.file.program.zir, ref)) |ptr| {
+            if (!ptr.passing.isSlice()) return error.UnsupportedExpression;
+            return .{ .ref = .none, .slice = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) };
+        }
         const ty = try params.switchType(ref);
         if (@backingInt(ty.ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ty.ref };
         const zir = &ty.file.program.zir;
@@ -25526,6 +25544,8 @@ pub const NamedParams = struct {
             try s.factoryName(key.file.?, f, try key.file.?.typePrefix(s.arena))
         else if (key.file) |file|
             try s.containerName(file, key.ref.toIndex().?)
+        else if (key.slice) |slice|
+            try s.typeSpelling(.{ .pointer = slice })
         else
             try s.typeSpelling(s.file.program.typeValue(key.ref));
         try s.enumDiagnostic(current, "duplicate switch value '{s}'", .{name});
@@ -48633,7 +48653,8 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
         if (source != .record or source.record.borrow != .none) return error.TypeMismatch;
         const actual = s.recordOwner(source.record.ty) orelse return error.TypeMismatch;
         if (actual.file != s.file or actual.index != owner) return error.TypeMismatch;
-        const copy = try s.recordCopy(source.record);
+        var copy = try s.recordCopy(source.record);
+        if (source.record.writer == null) copy.record.frozen = source.record.frozen;
         return copy;
     }
     const ty = try s.contextRecordType(target) orelse return null;
@@ -94933,7 +94954,10 @@ const RecordAttributes = struct {
                 const bits = if (body) |initializer| blk: {
                     var walk: ScalarWalk = .{};
                     const ref = try p.scalarBody(try p.invariantBody(initializer));
-                    const value = try s.tagInitializer(a.owner.file, e, ref, &walk, a.owner.inst);
+                    const value = if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .from_backing_int)
+                        try s.backingConstant(e, a.owner.file, a.owner.inst, a.owner.schema().fields_baseline_src_node, ref, &walk, 0)
+                    else
+                        try s.tagInitializer(a.owner.file, e, ref, &walk, a.owner.inst);
                     try s.visit(walk.reached.items);
                     break :blk (try s.constant(value, tag)).kind.constant;
                 } else null;
@@ -95346,7 +95370,21 @@ fn anonymousConstant(s: *Sema, bound: Files.ScalarDecl, root: Inst.Index, walk: 
             if (field.operand.toIndex()) |operand| switch (p.tag(operand)) {
                 .str => break :blk try s.inlineString(.{ .literal = p.data(operand).str.get(p.zir) }),
                 .struct_init_anon => break :blk try s.anonymousConstant(bound, operand, walk, depth + 1),
-                .call, .field_call => break :blk try s.constructedRecord(try s.initializerOwner(bound, walk, root), operand),
+                .call, .field_call => {
+                    const owner = try s.initializerOwner(bound, walk, root);
+                    const frozen = try s.frozenReceiver(owner, operand, null);
+                    var row: RecordValue = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty };
+                    // Comptime switches need the active tag before the interpreter
+                    // executes loads. Only publish a fully initialized snapshot.
+                    for (frozen.ty.fields) |member| {
+                        if (member.fixed or (member.ty == .scalar and member.ty.scalar.zeroBit())) break;
+                    } else {
+                        for (frozen.words.items) |word| {
+                            if (word.poison) break;
+                        } else row.frozen = frozen;
+                    }
+                    break :blk .{ .record = row };
+                },
                 else => {},
             };
             break :blk try s.scalarLocal(try s.scalarExpr(file, field.operand, walk, depth, bound.decl.src_node));
@@ -95759,6 +95797,23 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.nestedEnum(field.lhs)) |ty| return s.enumField(i, ty, p.zir.nullTerminatedString(field.field_name_start));
     if (try s.siblingType(i)) |ty| return ty;
+    // Read a frozen child in place. Computing the child pointer would emit
+    // runtime arithmetic inside an otherwise constant argument.
+    if (s.comptime_argument) if (s.localProjection(field.lhs)) |parent| nested: {
+        if (parent.obj != .record) break :nested;
+        const record = parent.obj.record;
+        const output = record.frozen orelse break :nested;
+        if (record.writer != null or record.borrow == .writable) break :nested;
+        const member = record.ty.fields[try record.ty.fieldIndex(parent.name)];
+        if (member.fixed or member.ty != .record) break :nested;
+        const child = member.ty.record;
+        const leaf = child.fields[try child.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
+        if (leaf.fixed or leaf.ty != .scalar or leaf.ty.scalar.zeroBit()) break :nested;
+        const word = output.wordAt(member.offset + leaf.offset);
+        if (word.poison) return error.Uninitialized;
+        if (word.global != null or word.interior != null or word.bytes != null) break :nested;
+        return .typed(leaf.ty.scalar, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
+    };
     // Keep the returned namespace in the evaluation that owns its captures.
     // Only the selected value crosses back into the argument list.
     if (s.comptime_argument) if (field.lhs.toIndex()) |lhs| {
@@ -99890,7 +99945,10 @@ fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Sele
     try s.switchTarget(i, .type, "type");
     const zir = s.file.program.zir;
     const selected = typeArm(&s.file.program, i, ty) catch |err| switch (err) {
-        error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, .{ .ref = primitiveKey(&s.file.program, ty) }),
+        error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, .{
+            .ref = primitiveKey(&s.file.program, ty),
+            .slice = if (ty == .pointer and ty.pointer.size == .slice) ty.pointer else null,
+        }),
         else => return err,
     };
     if (selected.capture != .none) {

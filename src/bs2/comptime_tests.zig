@@ -11,6 +11,142 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime switch captures a union from a record parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { low = 3, high = 40 };
+        \\const Choice = union(enum) { other: void, kind: Kind, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\const Table = struct { const rows = .{ .x = make(.{ .kind = .high }) }; };
+        \\fn add(comptime row: Row, n: u8) u8 {
+        \\    switch (comptime row.choice) {
+        \\        .kind => |k| return n + @backingInt(k),
+        \\        else => @compileError("wrong arm"),
+        \\    }
+        \\}
+        \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    return add(row, n);
+        \\}
+        \\export fn start() u8 { return read(Table, "x", 2); }
+    , "start", 42);
+}
+
+test "selected expression switches on the runtime operand's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn zero(value: anytype) bool {
+        \\    const result = switch (@typeInfo(@TypeOf(value))) {
+        \\        .optional => value == null,
+        \\        else => switch (@TypeOf(value)) {
+        \\            bool => value == false,
+        \\            u32, i32 => value == 0,
+        \\            []const u8 => value.len == 0,
+        \\            else => false,
+        \\        },
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const empty: []const u8 = "";
+        \\    return if (zero(@as(u32, 0)) and !zero(true) and zero(empty)) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "frozen nested field passes a comptime argument at its own offset" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = struct { first: u8 = 3, enabled: bool = true };
+        \\const Row = struct { n: u32, flags: Flags = .{} };
+        \\fn make(comptime n: u32) Row { return Row{ .n = n }; }
+        \\const Table = struct { const rows = .{ .x = make(0) }; };
+        \\fn add(comptime yes: bool, n: u8) u8 { return if (yes) n + 2 else n; }
+        \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    return add(row.flags.enabled, n);
+        \\}
+        \\export fn start() u8 { return read(Table, "x", 40); }
+    , "start", 42);
+}
+
+test "named member record stays constant across a runtime function binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn make(comptime n: u8) Row { return Row{ .n = n }; }
+        \\const Table = struct { const rows = .{ .x = make(5), .y = make(40) }; };
+        \\fn add(comptime row: Row, n: u8) u8 { return row.n + n; }
+        \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    return add(row, n);
+        \\}
+        \\export fn start() u8 { return read(Table, "y", 2); }
+    , "start", 42);
+}
+
+test "reflected enum default uses its backing integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    kind: Row.Kind = @fromBackingInt(42),
+        \\    const Kind = enum(u8) { low = 3, high = 42 };
+        \\};
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Row).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0])) |v| return @backingInt(v);
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
+test "comptime switch projects a union directly from a named member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { low, high };
+        \\const Choice = union(enum) { other: Kind, kind: Kind, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\const Table = struct { const rows = .{ .x = make(.{ .kind = .high }) }; };
+        \\fn read(comptime T: type, comptime name: []const u8, n: u8) u8 {
+        \\    switch (comptime @field(T.rows, name).choice) {
+        \\        .kind => return n + 2,
+        \\        else => @compileError("wrong arm"),
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(Table, "x", 40); }
+    , "start", 42);
+}
+
+test "comptime switch selects the frozen tag of a copied member record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { low, high };
+        \\const Choice = union(enum) { other: Kind, kind: Kind, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\const Table = struct { const rows = .{ .x = make(.{ .kind = .high }) }; };
+        \\fn read(comptime T: type, comptime name: []const u8) u8 {
+        \\    comptime {
+        \\        const row: Row = @field(T.rows, name);
+        \\        switch (row.choice) {
+        \\            .other => |v| switch (v) { .low => return 1, else => return 2 },
+        \\            else => return 42,
+        \\        }
+        \\    }
+        \\}
+        \\export fn start() u8 { return comptime read(Table, "x"); }
+    , "start", 42);
+}
+
 test "comptime switch keeps a locally bound type info payload" {
     var s = Session.init(gpa);
     defer s.deinit();

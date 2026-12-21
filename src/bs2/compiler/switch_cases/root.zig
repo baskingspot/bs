@@ -566,7 +566,7 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                 const first = zir.instructions.get(@backingInt(steps[0]));
                 if (steps.len == 1) {
                     if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
-                } else if (steps.len == 2 and first.tag == .extended and first.data.extended.opcode == .closure_get) {
+                } else if (steps.len == 2 and (first.tag == .ptr_type or (first.tag == .extended and first.data.extended.opcode == .closure_get))) {
                     if (steps[0].toRef() != label) return error.UnsupportedExpression;
                 } else if (first.tag == .decl_val and steps.len >= 3) {
                     const call = steps[steps.len - 2];
@@ -1561,12 +1561,12 @@ const Reader = struct {
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},
-            .typeof_builtin => if (i.toRef() != value) return error.UnsupportedExpression,
-            .type_info => if (i.toRef() != value) {
-                if (r.feedsResult(i.toRef(), body[next..], value)) continue;
+            .typeof_builtin, .type_info => |tag| if (i.toRef() != value) {
                 const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
                 const user = r.zir.instructions.get(@backingInt(result_inst));
                 if (user.tag == .switch_block and r.zir.getSwitchBlock(result_inst).main_operand == i.toRef()) continue;
+                if (tag == .typeof_builtin) return error.UnsupportedExpression;
+                if (r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (user.tag != .field_ptr_load) return error.UnsupportedExpression;
                 const field = r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data;
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
