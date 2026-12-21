@@ -1703,6 +1703,37 @@ test "a reified nested slice retains its element type and empty default" {
     }, "start", 16);
 }
 
+test "a reified optional enum keeps its tag alignment and null default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Choice = enum(u16) { yes, no };
+        \\fn Row(comptime T: type) type {
+        \\    var attrs: [1]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    var types: [1]type = undefined;
+        \\    const value = @as(?T, null);
+        \\    types[0] = @TypeOf(value);
+        \\    attrs[0] = .{ .@"align" = @alignOf(@TypeOf(value)), .default_value_ptr = @ptrCast(&value) };
+        \\    return @Struct(.auto, null, &.{"choice"}, &types, &attrs);
+        \\}
+        \\export fn start() u8 {
+        \\    const R = Row(Choice);
+        \\    const r = R{};
+        \\    if (r.choice != null) return 1;
+        \\    return @sizeOf(R) + @alignOf(R);
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"align": ?u29 = null, default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 6);
+}
+
 test "reflected optional field preserves its reified child's default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

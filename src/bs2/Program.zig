@@ -5709,7 +5709,7 @@ pub const StructFields = union(enum) {
 
         pub const Field = struct {
             name: []const u8,
-            ty: union(enum) { scalar: TypeValue, slice: pointer.Reflection, record: *const Record, type_fields: *const Anonymous },
+            ty: union(enum) { scalar: TypeValue, optional_enum: *const Enum, slice: pointer.Reflection, record: *const Record, type_fields: *const Anonymous },
             alignment: ?std.mem.Alignment = null,
             default: ?Int.Literal = null,
             bytes_default: ?[]const u8 = null,
@@ -5725,6 +5725,8 @@ pub const StructFields = union(enum) {
                 } else if (y.bytes_default != null) return false;
                 if (x.ty == .type_fields) {
                     if (y.ty != .type_fields or !(x.ty.type_fields.sameType(y.ty.type_fields.*) catch false)) return false;
+                } else if (x.ty == .optional_enum) {
+                    if (y.ty != .optional_enum or !x.ty.optional_enum.sameType(y.ty.optional_enum)) return false;
                 } else if (!std.meta.eql(x.ty, y.ty)) return false;
             }
             return true;

@@ -12197,6 +12197,7 @@ const LayoutQuery = struct {
                     for (r.fields) |field| if (std.mem.eql(u8, query.name, field.name)) {
                         if (query.kind == .field) return .{ .present = true };
                         const field_binding: Local = switch (field.ty) {
+                            .optional_enum => |e| .{ .optional_enum_type = e },
                             .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else return .{ .ty = ty },
                             .slice => |ptr| .{ .reflected_pointer = ptr },
                             .type_fields => return error.UnsupportedExpression,
@@ -13996,6 +13997,7 @@ const LayoutQuery = struct {
                 if (local == .function_pointer_type) return pointerShape(false, false);
                 if (local == .indirect_type) return pointerShape(false, local.indirect_type.layer == .optional);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
+                if (local == .optional_enum_type) return q.integerShape(local.optional_enum_type.tag.bits()).optional();
                 if (local == .error_union_type) {
                     const payload = switch (local.error_union_type.payload.*) {
                         .type_value => |child| if (child.is(.void_type)) return .{ .layout = Program.ErrorSet.layout, .bits = null } else (try child.scalar()).layout(),
@@ -51554,9 +51556,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (reified_default) |n| {
             if (overridden) continue;
             initialized += 1;
-            if (field.ty == .optional) {
+            if (field.ty.scalarOptional()) |payload| {
                 const ref = try s.coerce(.{ .literal = n }, usize_type);
-                try s.storeOptional(ptr, offset + field.offset, .{ .ty = field.ty.optional, .ref = ref });
+                try s.storeOptional(ptr, offset + field.offset, .{ .ty = payload, .ref = ref });
                 continue;
             }
             const value = try s.coerce(.{ .literal = n }, if (field.ty.scalar == .boolean) byte else field.ty.scalar.integer);
@@ -56099,6 +56101,7 @@ const InlineArray = struct {
 
         const Default = union(enum) {
             scalar: struct { ty: Program.TypeValue, bits: Literal },
+            optional_enum: struct { ty: *const Enum, bits: Literal },
             empty_slice: Program.Element.Slice,
             record: struct { ty: *const Program.Record, bytes: []const u8 },
         };
@@ -56163,6 +56166,11 @@ const InlineArray = struct {
                 const seq = value.sequence;
                 if (seq.array or seq.array_ptr or seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or try seq.fixedLen(s) != 0) return error.UnsupportedSignature;
                 return .{ .empty_slice = seq.elem.slice };
+            }
+            if (value == .optional_enum) {
+                const e = value.optional_enum;
+                const bits = s.knownInt(.typed(usize_type, e.ref)) orelse return error.RuntimeArgument;
+                return .{ .optional_enum = .{ .ty = e.ty, .bits = bits } };
             }
             if (value != .optional) {
                 const ty, const ref = try value.scalarArgument();
@@ -93150,10 +93158,12 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .reified => |r| .{ .struct_type = .{ .reified = r } },
             .slice => |ptr| .{ .reflected_pointer = ptr },
             .record => |r| .{ .record_type = r },
-            .optional_record, .optional_enum => return error.UnsupportedSignature,
+            .optional_enum => |e| .{ .optional_enum_type = e },
+            .optional_record => return error.UnsupportedSignature,
         };
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },
+            .optional_enum_type => |e| if (layout == .auto) .{ .optional_enum = e } else return error.UnsupportedSignature,
             .reflected_pointer => |ptr| if (layout == .auto and ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
             .record_type => |t| if (layout == .auto) .{ .record = t.record } else return error.UnsupportedSignature,
             .nominal_type => |t| if (t.pointer_mutable == null and layout == .auto) .{ .record = try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature } else return error.UnsupportedSignature,
@@ -93170,6 +93180,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             else => return error.UnsupportedSignature,
         } };
         const runtime: Program.Record.FieldType = switch (field.ty) {
+            .optional_enum => |e| .{ .optional_tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = try e.runtimeTag(), .captured = e } },
             .scalar => |t| if (t == .optional and layout == .auto)
                 .{ .optional = t.optional }
             else if (t == .tuple_enum and layout == .auto) blk: {
@@ -93199,6 +93210,10 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 },
                 .scalar => |v| {
                     if (field.ty != .scalar or !std.meta.eql(v.ty, field.ty.scalar)) return error.TypeMismatch;
+                    field.default = v.bits;
+                },
+                .optional_enum => |v| {
+                    if (field.ty != .optional_enum or !v.ty.sameType(field.ty.optional_enum)) return error.TypeMismatch;
                     field.default = v.bits;
                 },
                 .record => |v| {
@@ -93274,7 +93289,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .slice => .{ .size = 16, .alignment = 8 },
             .tag => |tag| (Program.Scalar{ .integer = tag.ty }).layout(),
             .record => |r| r.layout,
-            .optional => |payload| try payload.optionalLayout(),
+            .optional, .optional_tag => try runtime.scalarOptional().?.optionalLayout(),
             .scalar => |scalar| scalar.layout(),
             else => unreachable,
         };
@@ -93939,6 +93954,7 @@ const ReflectedList = union(enum) {
             },
             .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
+                .optional_enum => |e| .{ .optional_enum_type = e },
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
                 .slice => |ptr| .{ .reflected_pointer = ptr },
                 .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else .{ .type_value = ty },
