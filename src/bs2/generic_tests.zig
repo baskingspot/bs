@@ -104,6 +104,24 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "generic method mixes captured factory parameters with anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn Calc(comptime T: type) type {
+        \\    const Item = Box(T);
+        \\    return struct {
+        \\        fn sum(a: Item, b: anytype, c: Item) T { return a.value + b.value + c.value; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Box(u8){ .value = 14 };
+        \\    return Calc(u8).sum(a, a, a);
+        \\}
+    , "start", 42);
+}
+
 test "factory method returns nested array field literals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

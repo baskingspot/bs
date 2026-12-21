@@ -23959,6 +23959,11 @@ pub const NamedParams = struct {
                 if (capture == .instruction and params.file == s.file and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl)
                     return .{ .union_type = try s.localUnionDecl(capture.instruction) };
                 if (try params.capturedRecord(p.data(i).extended.small)) |record| return .{ .record = record };
+                if (scope.factory) |factory| if (capture == .instruction) {
+                    if (factory.capture(p, p.data(i).extended.small)) |arg| {
+                        if (arg == .factory_type) if (try Program.Factory.resultRecord(arg, params)) |record| return .{ .record = record };
+                    } else |err| if (err != error.UnsupportedCapture) return err;
+                };
             }
         };
         if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
