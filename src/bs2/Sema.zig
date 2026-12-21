@@ -22445,9 +22445,10 @@ pub const NamedParams = struct {
         var owner: Files.Decl = .init(params.file, decl, p.zir.nullTerminatedString(decl.name));
         owner.enclosing = params.enclosing;
         // A field layout may have no method scope yet. Resolve sibling
-        // types in this specialization, not in the file namespace.
-        if (factory) |f| if (owner.enclosing == null and !borrowsScope(f)) {
-            owner.enclosing = try s.factoryScope(params.file, f.*);
+        // types in this specialization. File factories with inline enums
+        // borrow the same scratch scope as a method receiver.
+        if (factory) |f| if (owner.enclosing == null and (!borrowsScope(f) or (f.origin == .file and borrowsEnum(f.args)))) {
+            owner.enclosing = try s.factoryMethodScope(params.file, f.*, inst);
             owner.enclosing.?.factory.?.members = .empty;
         };
         var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);

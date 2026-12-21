@@ -4631,6 +4631,31 @@ test "a defaulted factory receiver can borrow layout storage even with scalar ar
     }, "start", 42);
 }
 
+test "a field factory borrowing an enum resolves a sibling type in its initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("table.zig");
+        \\const Key = enum(u16) { one, two };
+        \\const State = struct { flag: u8, table: lib.Table(Key, u8) = .{} };
+        \\export fn start() u8 { const st: State = .{ .flag = 3 }; return st.table.entries.n; }
+    };
+    const head =
+        \\fn List(comptime Item: type) type { return struct { n: u8 = @sizeOf(Item) }; }
+        \\pub fn Table(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        entries: Entries = .{},
+        \\        const Row = struct { key: K, val: V };
+        \\        const count = 17;
+        \\        const Entries = List(
+    ;
+    const tail = "); }; }";
+    var lib: Session.Source = .{ .path = "table.zig", .bytes = head ++ "Row" ++ tail };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 4);
+    lib.bytes = head ++ "count" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, lib }, "start"));
+}
+
 test "a sibling factory field borrows its enum for a method call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
