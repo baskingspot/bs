@@ -14204,6 +14204,7 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    return struct {
         \\        handle: ?*Handle,
         \\        result: T,
+        \\        pub fn pretend(_: *@This(), _: Io) error{Bad}!void {}
         \\        pub fn await(f: *@This(), io: Io) T {
         \\            const h = f.handle orelse return f.result;
         \\            io.vtable.await(io.userdata, h, @ptrCast(&f.result), .two);
@@ -14365,6 +14366,29 @@ test "a scoped future rechecks completion and task publication on replay" {
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = complete ++ "}";
     try tests.checkFiles(&s, &files, "start", 42);
+
+    const first = "try job.await(io);";
+    const again = "var next = io.concurrent(sub, .{&item}) catch return 4;";
+    const last = "try next.await(io);";
+    const sub = "fn sub(item: *Item) error{Bad}!void { item.n -= 1;";
+    const both = concurrent ++ first ++ again ++ last ++ tail;
+    const sequential = both ++ "}" ++ sub ++ "}";
+    files[0].bytes = sequential;
+    try tests.checkFiles(&s, &files, "start", 41);
+    inline for (.{
+        concurrent ++ "if (token == 0) return 5;" ++ first ++ again ++ last ++ tail ++ "}" ++ sub ++ "}",
+        concurrent ++ first ++ again ++ "if (token == 0) { try job.await(io); return 5; }" ++ last ++ tail ++ "}" ++ sub ++ "}",
+        concurrent ++ first ++ again ++ "try next.pretend(io);" ++ tail ++ "}" ++ sub ++ "}",
+        both ++ "saved = @intFromPtr(item); }" ++ sub ++ "}",
+        both ++ "}" ++ sub ++ "saved = @intFromPtr(item); }",
+    }) |bad| {
+        files[0].bytes = bad;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        try testing.expectEqual(9, s.diagnostic.?.location.line);
+        try testing.expectEqual(15, s.diagnostic.?.location.column);
+        files[0].bytes = sequential;
+        try tests.checkFiles(&s, &files, "start", 41);
+    }
 }
 
 test "expanded stderr loan ends on every success path with the same receiver" {

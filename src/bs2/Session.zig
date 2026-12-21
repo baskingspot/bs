@@ -1905,7 +1905,7 @@ const Snapshot = struct {
             node.targets = calls;
         }
         if (indirect == .resolved) for (units, nodes) |*u, *node| {
-            if (u.retention.future) |*future| try s.scopeFuture(scratch, nodes, node, u, future[0..1]);
+            if (u.retention.futures.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.futures);
             if (u.retention.group.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.group);
         };
         const frames = try Frame.solve(scratch, s.arena.child_allocator, nodes);
@@ -1928,43 +1928,47 @@ const Snapshot = struct {
     fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, futures: []const call_borrow.Frame.Future) !void {
         const body = node.body orelse return;
         const names = s.units.keys();
-        const future = futures[0];
         const pool = "std:Io/Threaded.zig:";
-        const group = future.method.isGroup();
+        const group = futures[0].method.isGroup();
         const wait = if (group) pool ++ "groupAwait" else pool ++ "await";
         const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
-        var count: usize = 0;
-        for (body.calls, node.targets) |call, choices| {
-            if (call.len == 0 or body.args[call.start] != future.slot) continue;
-            if (choices.len != 1) return;
-            const dep = u.bindings()[call.binding orelse return];
-            if (dep.kind != .call) return;
-            const name = names[choices[0]];
-            const prefix = ":generic:17:std:Io.zig:Future";
-            switch (dep.kind.call.result) {
-                .error_void, .plain_void => {
-                    if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
-                },
-                .array => {
-                    if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
-                    if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
-                },
-                else => return,
+        // Group submissions share a receiver. Each standalone future must
+        // independently match its own proven completion sites on replay.
+        const receivers = if (group) futures[0..1] else futures;
+        for (receivers) |future| {
+            var count: usize = 0;
+            for (body.calls, node.targets) |call, choices| {
+                if (call.len == 0 or body.args[call.start] != future.slot) continue;
+                if (choices.len != 1) return;
+                const dep = u.bindings()[call.binding orelse return];
+                if (dep.kind != .call) return;
+                const name = names[choices[0]];
+                const prefix = ":generic:17:std:Io.zig:Future";
+                switch (dep.kind.call.result) {
+                    .error_void, .plain_void => {
+                        if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
+                    },
+                    .array => {
+                        if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
+                        if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
+                    },
+                    else => return,
+                }
+                if (group) {
+                    if (!std.mem.eql(u8, name, "std:Io.zig:Group:await") and !std.mem.eql(u8, name, "std:Io.zig:Group:cancel")) return;
+                } else if (!(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
+                const wrapper = nodes[choices[0]];
+                if (wrapper.targets.len == 0 or wrapper.targets[0].len == 0) return;
+                // Await and cancel have the same ABI. Both complete the task;
+                // any other compatible target defeats the contract.
+                for (wrapper.targets[0]) |target| {
+                    if (!std.mem.eql(u8, names[target], wait) and !std.mem.eql(u8, names[target], cancel_task)) return;
+                }
+                for (wrapper.targets[1..]) |other| if (other.len != 1 or !std.mem.eql(u8, names[other[0]], "std:debug.zig:assert")) return;
+                count += 1;
             }
-            if (group) {
-                if (!std.mem.eql(u8, name, "std:Io.zig:Group:await") and !std.mem.eql(u8, name, "std:Io.zig:Group:cancel")) return;
-            } else if (!(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
-            const wrapper = nodes[choices[0]];
-            if (wrapper.targets.len == 0 or wrapper.targets[0].len == 0) return;
-            // Await and cancel have the same ABI. Both complete the task;
-            // any other compatible target defeats the contract.
-            for (wrapper.targets[0]) |target| {
-                if (!std.mem.eql(u8, names[target], wait) and !std.mem.eql(u8, names[target], cancel_task)) return;
-            }
-            for (wrapper.targets[1..]) |other| if (other.len != 1 or !std.mem.eql(u8, names[other[0]], "std:debug.zig:assert")) return;
-            count += 1;
+            if (count != future.completions) return;
         }
-        if (count != future.completions) return;
         // The scheduler's private context copy expires on completion. Apply
         // the actual task's effects to the tuple and result instead, keeping
         // stores through the context visible to the normal frame solver.
@@ -2002,6 +2006,7 @@ const Snapshot = struct {
         if (group) {
             // Substitution removes the group argument. Completion must not
             // publish that storage even if the task only borrows the tuple.
+            const future = futures[0];
             node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = future.slot }} });
             node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end };
         }
