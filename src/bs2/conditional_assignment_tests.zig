@@ -7,6 +7,22 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "labeled break initializes a tagged union or returns an error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pick = union(enum) { a: u32, b: u32 };
+        \\fn choose(n: u32) error{Missing}!u8 {
+        \\    const pick: Pick = label: {
+        \\        const x = n + 1;
+        \\        break :label if (n == 1) .{ .a = x } else if (n == 2) .{ .b = x } else return error.Missing;
+        \\    };
+        \\    return switch (pick) { .a => |a| @intCast(a), .b => |b| @intCast(b * 10) };
+        \\}
+        \\export fn start() u8 { return (choose(1) catch 0) + (choose(2) catch 0) + (choose(0) catch 10); }
+    , "start", 42);
+}
+
 test "a labeled block joins else-if breaks with a computed tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

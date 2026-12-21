@@ -58412,6 +58412,21 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 if (p.tag(ty) != .optional_type) {
                     const inner = p.blockBody(i);
                     if (inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != i) return error.UnsupportedExpression;
+                    if (try s.initializerUnion(ty.toRef())) |tagged| {
+                        if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
+                        const expr = p.tree.nodeData(stmts[stmts.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
+                        const locals = s.locals;
+                        s.locals = try locals.clone(s.arena);
+                        defer s.restoreLocals(locals);
+                        const outer = s.variables.count();
+                        defer s.variables.shrinkRetainingCapacity(outer);
+                        const base = s.deferred.items.len;
+                        defer s.deferred.shrinkRetainingCapacity(base);
+                        if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], inner, s.body_result orelse return error.UnsupportedBody, depth + 1, null)) return .terminated;
+                        const slot = try s.unionInitArm(i, inner, expr, dest, runtime_type.?, tagged, depth + 1);
+                        try s.leaveScope(base);
+                        return .{ .local = .{ .union_slot = slot } };
+                    }
                     const elem = try s.recordElement(runtime_type.?);
                     if (elem != .record) return error.UnsupportedExpression;
                     const slot: RecordValue = .{ .ty = elem.record, .ptr = try s.stackSpace(elem.record.layout) };
@@ -58565,16 +58580,27 @@ fn arrayInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
     return (try s.arrayInitializer(ty, store.rhs)).sequence.ptr;
 }
 
+// A result-location break can reload the destination for error-trace restoration.
+fn initializerPayload(p: *const Program, payload: []const Inst.Index, dest: Inst.Ref) []const Inst.Index {
+    if (payload.len < 3) return payload;
+    const load = payload[payload.len - 2];
+    const restore = payload[payload.len - 1];
+    if (p.tag(load) == .load and p.data(load).un_node.operand == dest and p.tag(restore) == .extended and
+        p.data(restore).extended.opcode == .restore_err_ret_index) return payload[0 .. payload.len - 2];
+    return payload;
+}
+
 fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.Node.Index, dest: Inst.Ref, target: Inst.Ref, ty: *const UnionType, depth: u32) anyerror!UnionSlot {
     const p = &s.file.program;
     if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
-    const last = arm[arm.len - 2];
+    const payload = initializerPayload(p, arm[0 .. arm.len - 1], dest);
+    const last = payload[payload.len - 1];
     if (p.tag(last) == .switch_block and try p.result(arm) == last.toRef()) {
         return s.switchUnionSlot(last, dest, s.body_result orelse return error.UnsupportedBody, ty, depth);
     }
     var components: aggregate.Stores = .empty;
     if (p.tag(last) == .block and p.tree.fullIf(ungroup(p.tree, expr)) != null) {
-        const selected = try s.collectSelected(&components, arm[0 .. arm.len - 1], expr, depth, dest, target);
+        const selected = try s.collectSelected(&components, payload, expr, depth, dest, target);
         if (selected == .local and selected.local == .union_slot) return selected.local.union_slot;
         if (selected != .stores) return error.UnsupportedExpression;
     } else if (p.data(arm[arm.len - 1]).@"break".operand != .void_value) return error.UnsupportedExpression;
@@ -58589,7 +58615,7 @@ fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
             try s.copyVariant(slot.ptr, try s.fieldPtr(src.ptr, src.offset), slot.storage.layout);
         } else try s.storeUnion(slot, value);
     } else {
-        if (p.tag(last) == .validate_ptr_struct_init) try s.collectComponents(&components, arm[0 .. arm.len - 1]);
+        if (p.tag(last) == .validate_ptr_struct_init) try s.collectComponents(&components, payload);
         slot.writable = true;
         try s.initUnionElement(slot, (try components.take(dest)).toIndex().?, &components);
         slot.writable = false;
@@ -72633,13 +72659,7 @@ const SwitchDestination = struct {
         const p = &s.file.program;
         if (body.len < 2 or try p.breakTarget(body[body.len - 1]) != d.target) return error.UnsupportedBody;
         var payload = body[0 .. body.len - 1];
-        // A catch prong reloads the result location for error-trace restoration.
-        if (payload.len >= 3 and p.tag(d.target) == .switch_block_err_union) {
-            const load = payload[payload.len - 2];
-            const restore = payload[payload.len - 1];
-            if (p.tag(load) == .load and p.data(load).un_node.operand == d.dest and p.tag(restore) == .extended and
-                p.data(restore).extended.opcode == .restore_err_ret_index) payload = payload[0 .. payload.len - 2];
-        }
+        if (p.tag(d.target) == .switch_block_err_union) payload = initializerPayload(p, payload, d.dest);
         if (p.data(body[body.len - 1]).@"break".operand != .void_value) {
             if (payload.len != 1 or p.tag(payload[0]) != .block or try p.result(body) != payload[0].toRef()) return error.UnsupportedBody;
             const label = payload[0];
