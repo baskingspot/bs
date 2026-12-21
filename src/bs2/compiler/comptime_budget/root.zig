@@ -52,10 +52,10 @@ pub const Budget = struct {
 
     pub const Initializer = struct { branches: Branches, graph: ?Graph };
 
-    /// A top-level array or a named record freezes its storage and releases
+    /// A top-level aggregate or a named record freezes its storage and releases
     /// its graph. A comptime call can request many such records. Charge each
     /// once, but don't grant another pool inside an initializer.
-    pub fn beginInitializer(b: *Budget, kind: enum { array, named_record }, depth: usize) !Initializer {
+    pub fn beginInitializer(b: *Budget, kind: enum { array, anonymous_block, named_record }, depth: usize) !Initializer {
         const own_graph = !b.graph.initializer and (depth == 0 or kind == .named_record);
         if (own_graph) try b.chargeLowering();
         const branches = b.beginDeclaration(default_quota);

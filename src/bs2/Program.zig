@@ -1002,6 +1002,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .union_decl => {
             const decl = p.zir.getUnionDecl(inst);
             if (@TypeOf(resolver) != @TypeOf(null) and decl.kind.layout() == .@"packed") return resolver.packedFieldLayout(inst);
+            if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .tagged_enum)
+                return .{ .tagged = try resolver.declaredTagged(resolver.file, "", inst) };
             if (decl.kind == .tagged_enum or decl.kind == .tagged_enum_explicit or decl.kind == .@"extern") return .{ .tagged = try p.unionField("", inst) };
             if (decl.kind != .auto or decl.field_names.len != 1) return error.UnsupportedSignature;
             var it = decl.iterateFields();
@@ -1549,6 +1551,7 @@ pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, base
         .baseline = baseline,
         .kind = .tuple,
         .projected = false,
+        .capture_free = false,
     };
     return record;
 }
@@ -1730,7 +1733,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk .{ .sentinel_slice = .{ .optional = true, .end = .zero_byte } };
         } else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
-                if (slice == .slice and context == null and try p.undefinedDefault(body)) break :blk slice;
+                if (slice == .slice and try p.undefinedDefault(body)) break :blk slice;
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
                     if (slice == .slice and body.len == 3 and p.tag(body[1]) == .field_ptr_load) {
                         try Files.checkAlias(p, body[0..2], try p.result(body));
@@ -1943,7 +1946,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
         if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
             (ty == .slice and ty.slice.optional) or (ty == .sentinel_slice and ty.sentinel_slice.optional) or
-            ty == .optional or ty == .optional_storage or ty == .optional_anyerror))
+            ty == .optional or ty == .optional_record or ty == .optional_storage or ty == .optional_anyerror))
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
@@ -1952,7 +1955,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
             observe_source = true;
         } else if (context != null and f.default_body != null and ty == .slice) {
-            if (ty.slice.writable or !ty.slice.elem.same(.byte)) return null;
+            if ((ty.slice.writable or !ty.slice.elem.same(.byte)) and !try p.undefinedDefault(f.default_body.?)) return null;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
@@ -2018,6 +2021,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         .name = name,
         .inst = value,
         .factory = context,
+        .capture_free = context == null and container.captures.len == 0,
         .literal = if (observe_source) p.tree.getNodeSource(container.src_node) else "",
         .fields = fields,
         .layout = layout,
@@ -2233,6 +2237,7 @@ pub const Record = struct {
     baseline: Ast.Node.Index,
     kind: Layout.Order,
     projected: bool,
+    capture_free: bool,
     reified: ?*const StructFields.Reified = null,
     tuple_schema: ?[]const TupleField = null,
 
@@ -2514,7 +2519,7 @@ pub const Record = struct {
             return true;
         }
 
-        fn sameTarget(a: ?names.Path, b: ?names.Path) bool {
+        pub fn sameTarget(a: ?names.Path, b: ?names.Path) bool {
             const x = a orelse return b == null;
             const y = b orelse return false;
             if (x.fields.len != y.fields.len) return false;
@@ -2870,6 +2875,9 @@ pub const Record = struct {
         // opaque. Compare the specialization, not those projection details.
         if (!std.mem.eql(u8, a.file, b.file) or !std.meta.eql(a.layout, b.layout)) return false;
         if (a.fileOwned() and b.fileOwned()) return true;
+        // A captured type argument and its pointer layout can reach the
+        // same declaration without both retaining its qualified name.
+        if (a.capture_free and b.capture_free and a.factory == null and b.factory == null) return true;
         var x: *const Factory = a.factory orelse return false;
         var y: *const Factory = b.factory orelse return false;
         var mixed_views = false;
@@ -2895,7 +2903,7 @@ pub const Record = struct {
                 var captured = false;
                 for (x.args) |arg| switch (arg) {
                     .fixed => {},
-                    .record_type, .type_arg, .inline_enum, .factory_type, .value_arg => captured = true,
+                    .record_type, .type_arg, .inline_enum, .factory_type, .value_arg, .enum_arg => captured = true,
                     else => return false,
                 };
                 if (!captured) return false;
@@ -7299,9 +7307,10 @@ pub const Factory = struct {
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             if (p.tag(body[0]) == .ptr_type or p.tag(body[0]) == .int_type) return p.autoField(arena, field, f.owner, "", resolver);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val) {
-                const member = try f.signatureMember(p, body[0].toRef()) orelse return error.UnsupportedSignature;
-                const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;
-                const child = try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
+                const child = if (try f.signatureMember(p, body[0].toRef())) |member| blk: {
+                    const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;
+                    break :blk try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
+                } else try resolver.fileRecord(body[0].toRef(), .value) orelse return error.UnsupportedSignature;
                 if (child.hasBorrow(.any)) return error.UnsupportedSignature;
                 return .{ .optional_record = child };
             }
@@ -7438,7 +7447,7 @@ pub const Factory = struct {
         };
     }
 
-    fn sliceField(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Record.FieldType {
+    pub fn sliceField(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Record.FieldType {
         const slice = try f.capturedSlice(p, elem, ref);
         return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice } };
     }
@@ -11377,6 +11386,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
                 if (context == null) if (try resolver.selfType(ref, false)) |r| return r;
             }
             if (try p.recordType(i)) |r| return r;
+            if (try p.tupleParameter(ref, resolver)) |tuple| return tuple;
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.factoryResult(ref)) |r| return r;
         },
         .field_ptr_load => if (generic.typeInfoMember(p.zir, i, "enum", "tag_type") != null) return null,

@@ -324,6 +324,22 @@ test "static names and embedded bytes decay to sentinel pointers across edits" {
     , "main"));
 }
 
+test "an embedded file path resolves in its container across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const F = struct {
+        \\    const path = "bin";
+        \\    const data = @embedFile(path);
+        \\};
+        \\fn read(bytes: []const u8) u8 { return bytes[0]; }
+        \\export fn main() u8 { return read(F.data); }
+    };
+    for ([_][:0]const u8{ "a", "b" }) |bytes| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "bin", .bytes = bytes } }, "main", bytes[0]);
+    }
+}
+
 test "target-selected optional string arrays and inferred slice aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

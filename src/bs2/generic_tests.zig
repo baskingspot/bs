@@ -96,6 +96,30 @@ test "returned slice method borrows a record capturing a local enum" {
     , "start", 42);
 }
 
+test "separate result dimensions release their temporary graphs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn load(x: *const usize, _: usize) usize { return x.*; }
+        \\fn run(seed: usize) usize {
+        \\    var x = seed;
+        \\    for (0..350) |n| x = load(&x, n);
+        \\    return x;
+        \\}
+        \\const a = blk: { break :blk .{ .x = run(12) }; };
+        \\const b = blk: { break :blk .{ .x = run(13) }; };
+        \\const c = blk: { break :blk .{ .x = run(17) }; };
+        \\fn size(n: u8) usize { return switch (n) { 0 => a.x, 1 => b.x, else => c.x }; }
+        \\fn make(comptime n: u8) [size(n)]u8 { return @splat(7); }
+        \\export fn start() usize {
+        \\    const x = make(0);
+        \\    const y = make(1);
+        \\    const z = make(2);
+        \\    return x.len + y.len + z.len;
+        \\}
+    , "start", 42);
+}
+
 test "a returned member method borrows the factory's captured record argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -26486,4 +26510,62 @@ test "a returned function carries its captured enum through a fallible result" {
     ;
     try tests.checkSource(&s, head ++ "T" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
+test "pointer parameter specializes a sibling factory with a preceding comptime value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Host = struct {
+        \\    fn Box(comptime n: usize) type { return struct { x: u8, const count = n; }; }
+        \\    fn get(comptime n: usize, b: *Box(n)) !u8 { return b.x; }
+        \\};
+        \\export fn start() u8 { var b = Host.Box(3){ .x = 42 }; return Host.get(3, &b) catch 0; }
+    , "start", 42);
+}
+
+test "enum method pointer argument keeps the factory tag despite identical layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum {
+        \\    a, b,
+        \\    fn Box(comptime k: Kind) type { return struct { x: u8, const kind = k; }; }
+        \\    fn get(comptime k: Kind, b: *Box(k)) !u8 { return b.x; }
+        \\};
+        \\export fn start() u8 { var b = Kind.Box(.a){ .x = 42 }; return Kind.
+    ;
+    const tail = ".get(&b) catch 0; }";
+    try tests.checkSource(&s, head ++ "a" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "b" ++ tail, "start"));
+}
+
+test "generic array result preserves rectangular row dimensions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type) T { return @splat(@splat(7)); }
+        \\export fn start() u8 {
+        \\    var a: [3][4]u32 = fill([3][4]u32);
+        \\    a[1][3] = 35;
+        \\    return @intCast(a[1][3] + a[2][1]);
+        \\}
+    , "start", 42);
+}
+
+test "pointer parameter resolves a factory alias with a qualified dimension in its declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const a = @import("a.zig");
+        \\fn get(b: *a.Small) u8 { return b.x[2]; }
+        \\export fn start() u8 { var b: a.Small = undefined; b.x[2] = 42; return get(&b); }
+        },
+        .{ .path = "a.zig", .bytes =
+        \\const Size = struct { const n = 3; };
+        \\fn Box(comptime n: usize) type { return struct { x: [n]u8 }; }
+        \\pub const Small = Box(Size.n);
+        },
+    }, "start", 42);
 }

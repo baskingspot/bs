@@ -60,10 +60,22 @@ pub fn conditionalReturn(zir: Zir, inst: Inst.Index) error{UnsupportedBody}!Retu
     const yes = zir.bodySlice(cond.end, cond.data.then_body_len);
     const no = zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len);
     if (yes.len < 3 or no.len < 3 or tags[@backingInt(yes[yes.len - 3])] != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+    const kind = tags[@backingInt(yes[yes.len - 1])];
+    const tested = data[@backingInt(test_inst)].un_node.operand;
+    // A result location tests the loaded value but returns through the pointer.
+    const operand = switch (kind) {
+        .ret_node => tested,
+        .ret_load => blk: {
+            const load = tested.toIndex() orelse return error.UnsupportedBody;
+            if (tags[@backingInt(load)] != .load) return error.UnsupportedBody;
+            break :blk data[@backingInt(load)].un_node.operand;
+        },
+        else => return error.UnsupportedBody,
+    };
     for ([_][]const Inst.Index{ yes, no }) |arm| {
         const last = arm[arm.len - 1];
-        if (tags[@backingInt(arm[arm.len - 2])] != .dbg_stmt or tags[@backingInt(last)] != .ret_node or
-            data[@backingInt(last)].un_node.operand != data[@backingInt(test_inst)].un_node.operand) return error.UnsupportedBody;
+        if (tags[@backingInt(arm[arm.len - 2])] != .dbg_stmt or tags[@backingInt(last)] != kind or
+            data[@backingInt(last)].un_node.operand != operand) return error.UnsupportedBody;
     }
     const success = yes[0 .. yes.len - 3];
     const failure = no[0 .. no.len - 2];

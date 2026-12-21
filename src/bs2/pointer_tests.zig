@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a field write through an inferred pointer variable updates the pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { x: u32 };
+        \\const Box = struct { ptr: *Node };
+        \\fn write(a: Box) void {
+        \\    var n = a.ptr;
+        \\    n.x = 40;
+        \\}
+        \\export fn start() u32 {
+        \\    var a: Node = .{ .x = 2 };
+        \\    write(.{ .ptr = &a });
+        \\    return a.x + 2;
+        \\}
+    , "start", 42);
+}
+
 test "generic functions take opaque context pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23184,4 +23202,19 @@ test "a callback recovering a first field can publish different receivers" {
     ;
     try tests.checkSource(&s, head ++ "var b: Last = .{ .last = .{ .n = &n }, .pad = 0 }; invoke(&inc, &b.last); return n; }", "start", 42);
     try tests.checkSource(&s, head ++ "var a: First = .{ .first = .{ .n = &n }, .pad = 0 }; invoke(&publish, &a.first); return n; }", "start", 41);
+}
+
+test "field assignment loads the current record pointer from a mutable local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u32, y: u32 };
+        \\fn f(i: usize) u8 {
+        \\    var a: [3]R = @splat(.{ .x = 1, .y = 2 });
+        \\    var l = &a[i];
+        \\    l.x = 40;
+        \\    return @intCast(a[i].x + l.y);
+        \\}
+        \\export fn start() u8 { return f(1); }
+    , "start", 42);
 }

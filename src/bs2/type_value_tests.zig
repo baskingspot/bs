@@ -11,6 +11,27 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic slice and its element pointer agree on a capture-free local record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ast = struct { const Index = u32; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: []T,
+        \\        const Result = struct { ptr: *T };
+        \\        fn first(self: @This()) Result { return .{ .ptr = &self.data[0] }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const Node = struct { x: Ast.Index, next: ?*@This() };
+        \\    var data = [_]Node{.{ .x = 42, .next = null }};
+        \\    const b: Box(Node) = .{ .data = &data };
+        \\    return b.first().ptr.x;
+        \\}
+    , "start", 42);
+}
+
 test "an inline payload points to a local value of its enclosing union" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -43,6 +64,16 @@ test "FieldType preserves an anonymous tagged union parameter" {
     , "start", 3);
 }
 
+test "a named tuple result uses the declaring file's tuple layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { u32, u32 };
+        \\fn pair(n: u32) Pair { return .{ n, 2 }; }
+        \\export fn start() u32 { const p = pair(40); return p[0] + p[1]; }
+    , "start", 42);
+}
+
 test "local method parameter selects a nested record from a captured factory" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -56,6 +87,83 @@ test "local method parameter selects a nested record from a captured factory" {
         \\        pub fn read(k: Alias.Item) u8 { return @intCast(k.x - 256); }
         \\    };
         \\    return R.read(.{ .x = 298 });
+        \\}
+    , "start", 42);
+}
+
+test "a conditional record default sees its factory's flag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Child = struct { x: u8, pub const yes: @This() = .{ .x = 42 }; };
+        \\fn Table(comptime flag: bool) type { return struct { child: Child = if (flag) .yes else .{ .x = 1 } }; }
+        \\fn init() Table(true) { return .{}; }
+        \\export fn start() u8 { return init().child.x; }
+    , "start", 42);
+}
+
+test "a captured enum selects the nested record default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\const Child = struct { x: u8 = 42 };
+        \\fn Table(comptime kind: Kind) type { return struct { child: Child = if (kind == .a) .{} else .{ .x = 1 } }; }
+        \\fn init() Table(.a) { return .{}; }
+        \\export fn start() u8 { return init().child.x; }
+    , "start", 42);
+}
+
+test "an undefined array default needs only the imported element layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("Node.zig");
+        \\const config = struct { const n = 12; };
+        \\const Table = struct { items: [config.n]Node = undefined, count: u8 = 42 };
+        \\export fn start() u8 { const t = Table{}; return t.count; }
+        },
+        .{ .path = "Node.zig", .bytes = "x: u16 = 0, y: u8 = 1," },
+    }, "start", 42);
+}
+
+test "a factory defaults an optional imported record to null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("Node.zig");
+        \\fn Table(comptime T: type) type { return struct { item: ?Node = null, count: T }; }
+        \\fn init() Table(u8) { return .{ .count = 42 }; }
+        \\export fn start() u8 { const t = init(); if (t.item != null) return 1; return t.count; }
+        },
+        .{ .path = "Node.zig", .bytes = "x: u16 = 0, y: u8 = 1," },
+    }, "start", 42);
+}
+
+test "a factory defaults mutable record and byte slices to undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { x: u16, y: u16 };
+        \\fn Table(comptime n: usize) type { return struct { items: []Node = undefined, bytes: []u8 = undefined, count: usize = n }; }
+        \\fn init() Table(42) { return .{}; }
+        \\export fn start() u8 { return @intCast(init().count); }
+    , "start", 42);
+}
+
+test "a factory stores a mutable slice of named records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { x: u16, y: u16 };
+        \\fn Table(comptime T: type) type { return struct { items: []Node, count: T }; }
+        \\fn init(items: []Node) Table(u8) { return .{ .items = items, .count = 1 }; }
+        \\export fn start() u8 {
+        \\    var nodes = [_]Node{.{ .x = 3, .y = 41 }};
+        \\    const t = init(&nodes);
+        \\    return @intCast(t.items[0].y + t.count);
         \\}
     , "start", 42);
 }
@@ -1357,6 +1465,451 @@ test "imported tagged union resolves a nested enum payload in its own file" {
         \\};
         },
     }, "start", 42);
+}
+
+test "a switch initializes a tagged field borrowing a local on one edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32 };
+        \\const U = union(enum) { n: u32, p: *R };
+        \\const Box = struct { u: U };
+        \\const In = struct { u: union(enum) { n: u32, p: void } };
+        \\fn get(b: In) u32 {
+        \\    var r = R{ .n = 40 };
+        \\    const box: Box = .{ .u = switch (b.u) { .p => .{ .p = &r }, .n => |v| .{ .n = v } } };
+        \\    return switch (box.u) { .p => |p| p.n, .n => |n| n };
+        \\}
+        \\export fn start() u32 { return get(.{ .u = .p }) + get(.{ .u = .{ .n = 2 } }); }
+    , "start", 42);
+}
+
+test "an inline tagged union in an array record resolves named union payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = union(enum) { n: u8, empty };
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { source: union(enum) { item: P, empty: void }, x: u4 }{
+        \\        .{ .source = .{ .item = .{ .n = 40 } }, .x = 2 },
+        \\    };
+        \\    for (cases) |c| return c.source.item.n + c.x;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "a typed break supplies a record call after a fallible binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32 };
+        \\fn make(x: u32) R { return .{ .n = x }; }
+        \\fn read() !u32 { return 42; }
+        \\fn get() !u32 {
+        \\    const r: R = blk: {
+        \\        const x = try read();
+        \\        break :blk make(x);
+        \\    };
+        \\    return r.n;
+        \\}
+        \\export fn start() u32 { return get() catch 0; }
+    , "start", 42);
+}
+
+test "a tagged field switch runs a guard before breaking with a scalar" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = struct { kind: union(enum) { one, many: u32 } };
+        \\fn get(f: *const F, i: u32) !u32 {
+        \\    const n: u32 = switch (f.kind) {
+        \\        .one => single: {
+        \\            if (i != 0) { return error.Range; }
+        \\            break :single 0;
+        \\        },
+        \\        .many => |len| multi: {
+        \\            if (i >= len) { return error.Range; }
+        \\            break :multi i + 1;
+        \\        },
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = get(&.{ .kind = .one }, 1) catch 10;
+        \\    const b = get(&.{ .kind = .{ .many = 32 } }, 31) catch 0;
+        \\    return a + b;
+        \\}
+    , "start", 42);
+}
+
+test "a labeled prong breaks with a nested switch initializing the return slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b, c };
+        \\const R = union(enum) { a: u8, b: u8, c: u8 };
+        \\fn make(m: Mode, x: u8) !R {
+        \\    return switch (m) {
+        \\        .a => .{ .a = x },
+        \\        .b, .c => blk: {
+        \\            const y = x + 1;
+        \\            break :blk switch (m) { .b => .{ .b = y }, .c => .{ .c = y + 1 }, else => unreachable };
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const b = make(.b, 19) catch return 0;
+        \\    const c = make(.c, 20) catch return 0;
+        \\    return b.b + c.c;
+        \\}
+    , "start", 42);
+}
+
+test "a union payload can unwrap a record containing a caller's slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { data: []u8 };
+        \\const U = union(enum) { item: Item, empty };
+        \\fn make(v: ?Item) U { return .{ .item = v.? }; }
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 2, 40 };
+        \\    const u = make(.{ .data = &buf });
+        \\    return u.item.data[0] + u.item.data[1];
+        \\}
+    , "start", 42);
+}
+
+test "a switch returning through the result pointer runs errdefer only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: usize };
+        \\fn run(k: u8, n: *u8) error{Bad}!U {
+        \\    defer n.* += 1;
+        \\    errdefer n.* += 2;
+        \\    return switch (k) { 0 => .{ .a = 38 }, 1 => .{ .b = 2 }, else => error.Bad };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const u = run(0, &n) catch return 0;
+        \\    _ = run(2, &n) catch return u.a + n;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "a mutable optional snapshots nested records while keeping their slice writable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { data: []u8 };
+        \\const State = struct { inner: Inner, n: ?struct { x: u8 } = null };
+        \\fn get(ok: bool, bytes: []u8) u8 {
+        \\    var s: ?State = if (ok) blk: {
+        \\        const v: State = .{ .inner = .{ .data = bytes } };
+        \\        break :blk v;
+        \\    } else null;
+        \\    if (s) |*p| { p.inner.data[0] += 2; return p.inner.data[0]; }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { var bytes = [_]u8{40}; return get(false, &bytes) + get(true, &bytes); }
+    , "start", 42);
+}
+
+test "a projected union pointer calls methods in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("union.zig").U;
+        \\const State = struct {
+        \\    n: @import("union.zig").Other, u: *U,
+        \\    fn init(u: *U) !State { return .{ .n = .{ .x = 0 }, .u = u }; }
+        \\    fn run(self: *State) void { self.u.set(); }
+        \\};
+        \\export fn start() u8 {
+        \\    var u: U = .{ .b = 0 };
+        \\    var s: State = State.init(&u) catch return 0;
+        \\    s.run();
+        \\    return u.a;
+        \\}
+        },
+        .{ .path = "union.zig", .bytes =
+        \\pub const U = union(enum) { a: u8, b: usize, pub fn set(self: *U) void { self.* = .{ .a = 42 }; } };
+        \\pub const Other = struct { x: u8 };
+        },
+    }, "start", 42);
+}
+
+test "a tagged default initializes a record containing a second union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pixel = packed struct { a: u8, b: u8 };
+        \\const Color = union(enum) { rgb: Pixel, none };
+        \\const Opaque = struct { color: Color };
+        \\const Pattern = union(enum) { none, solid: Opaque };
+        \\const State = struct { pat: Pattern = .{ .solid = .{ .color = .{ .rgb = .{ .a = 40, .b = 2 } } } }, n: u8 };
+        \\fn make() State { return .{ .n = 1 }; }
+        \\export fn start() u8 { const s = make(); return s.pat.solid.color.rgb.a + s.pat.solid.color.rgb.b; }
+    , "start", 42);
+}
+
+test "a by-value optional field read snapshots nested borrowed records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { bytes: []const u8 };
+        \\const State = struct { item: ?struct { inner: Inner, n: u8 } };
+        \\fn read(s: *State) u8 {
+        \\    const v = s.item orelse return 0;
+        \\    return v.inner.bytes[0] + v.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .item = .{ .inner = .{ .bytes = "(" }, .n = 2 } };
+        \\    var empty: State = .{ .item = null };
+        \\    return read(&s) + read(&empty);
+        \\}
+    , "start", 42);
+}
+
+test "assigning a fallible union through a pointer leaves it intact on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: usize };
+        \\fn make(ok: bool) error{Bad}!U { if (!ok) return error.Bad; return .{ .a = 42 }; }
+        \\fn set(p: *U, ok: bool) error{Bad}!void { p.* = try make(ok); }
+        \\export fn start() u8 {
+        \\    var u: U = .{ .b = 0 };
+        \\    set(&u, true) catch return 0;
+        \\    set(&u, false) catch return u.a;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "aligned byte storage casts to a generic union pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { a, b };
+        \\const U = union(K) { a: u8, b: usize };
+        \\fn view(comptime T: type, bytes: [*]u8) error{Bad}!*align(@alignOf(T)) T {
+        \\    const ptr: *align(@alignOf(T)) T = @ptrCast(@alignCast(bytes));
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 {
+        \\    var storage: [32]u8 align(8) = undefined;
+        \\    const ptr = view(U, &storage) catch return 0;
+        \\    ptr.* = .{ .a = 42 };
+        \\    return ptr.a;
+        \\}
+    , "start", 42);
+}
+
+test "generic pointer result evaluates alignment with the union argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { a, b };
+        \\const U = union(K) { a: u8, b: usize };
+        \\fn fail(comptime T: type) error{Missing}!*align(@alignOf(T)) T { return error.Missing; }
+        \\export fn start() u8 { _ = fail(U) catch return 42; return 0; }
+    , "start", 42);
+}
+
+test "an inline union field uses the enclosing record's tag enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    const Kind = enum { empty, count };
+        \\    item: union(Kind) { empty: void, count: u32 },
+        \\    n: u8,
+        \\};
+        \\fn get(s: State) u8 { return s.n; }
+        \\export fn start() u8 { return get(.{ .item = .empty, .n = 42 }); }
+    , "start", 42);
+}
+
+test "a record's tagged field accepts a payload nested in an imported union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("choice.zig").U;
+        \\const Source = union(enum) { value: U.Args, empty };
+        \\const State = struct { src: Source, n: u8 };
+        \\fn get(s: State) u8 { return s.n; }
+        \\export fn start() u8 { return get(.{ .src = .empty, .n = 42 }); }
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\pub const U = union(enum) {
+        \\    pub const Args = union(enum) { x: u32, none };
+        \\    y: u8, z: void,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "a nested record copies a known union with a packed payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u8, b: u8 };
+        \\const U = union(enum) { p: P, b: u8 };
+        \\const R = struct { pixel: U };
+        \\const Outer = union(enum) { r: R, n: u8 };
+        \\export fn start() u8 {
+        \\    const px: U = .{ .p = .{ .a = 40, .b = 2 } };
+        \\    const pt: Outer = .{ .r = .{ .pixel = px } };
+        \\    return pt.r.pixel.p.a + pt.r.pixel.p.b;
+        \\}
+    , "start", 42);
+}
+
+test "packed switch result accepts a capture, call or literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { a, b, c, d };
+        \\const P = packed struct { x: u8 };
+        \\const U = union(K) { a: P, b: u8, c: u8, d: u8 };
+        \\fn make(x: u8) P { return .{ .x = x }; }
+        \\fn get(u: U) P { return switch (u) { .a => |p| p, .b => |x| make(x), inline .c, .d => .{ .x = 3 } }; }
+        \\fn input() U { return .{ .b = 42 }; }
+        \\export fn start() u8 { return get(input()).x; }
+    , "start", 42);
+}
+
+test "return switch forwards a void method on a mutable union capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { x: u8, fn set(self: *P, v: u8) void { self.x = v; } };
+        \\const U = union(enum) {
+        \\    a: P, b: P,
+        \\    fn put(self: *U, v: u8) void { return switch (self.*) { inline else => |*p| p.set(v) }; }
+        \\};
+        \\export fn start() u8 { var u: U = .{ .b = .{ .x = 0 } }; u.put(42); return u.b.x; }
+    , "start", 42);
+}
+
+test "union payload method borrows a factory slice of packed elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\const P = packed struct { x: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: []T,
+        \\        fn read(self: *const Box(T)) u8 { return self.data[0].x; }
+        \\    };
+        \\}
+        \\const U = union(Tag) {
+        \\    a: Box(P), b: Box(P),
+        \\    fn get(u: U) u8 { return switch (u) { inline else => |v| v.read() }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var a = [_]P{.{ .x = 42 }};
+        \\    var u: U = .{ .b = .{ .data = &a } };
+        \\    _ = &u;
+        \\    return u.get();
+        \\}
+    , "start", 42);
+}
+
+test "a factory projects a typed enum constant from its type argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { a, b };
+        \\const P = packed struct { x: u8, pub const kind: K = .b; };
+        \\fn Box(comptime T: type) type { return struct { pub const kind: K = T.kind; x: u8 }; }
+        \\const U = union(K) {
+        \\    a: Box(P), b: Box(P),
+        \\    fn get(u: U) K { return switch (u) { inline else => |v| @TypeOf(v).kind }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = .{ .x = 42 } };
+        \\    _ = &u;
+        \\    return if (u.get() == .b) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a union switch returns an enum member of each captured payload type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\const K = enum { a, b };
+        \\fn Box(comptime k: K) type { return struct { pub const kind: K = k; x: u8 }; }
+        \\const U = union(Tag) {
+        \\    a: Box(.a), b: Box(.b),
+        \\    fn get(u: U) K { return switch (u) { inline else => |x| @TypeOf(x).kind }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var u: U = .{ .b = .{ .x = 42 } };
+        \\    _ = &u;
+        \\    return if (u.get() == .b) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a union returned by a method keeps the receiver's borrowed slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { data: []T, fn wrap(self: Box(T)) U { return .{ .a = self }; } };
+        \\}
+        \\const K = enum { a, b };
+        \\const U = union(K) { a: Box(u8), b: u8 };
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 2, 40 };
+        \\    const box: Box(u8) = .{ .data = &bytes };
+        \\    const u = box.wrap();
+        \\    return u.a.data[0] + u.a.data[1];
+        \\}
+    , "start", 42);
+}
+
+test "a mutable union result keeps a slice inside a factory payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { data: []T }; }
+        \\const K = enum { a, b };
+        \\const U = union(K) { a: Box(u8), b: u8 };
+        \\fn make(data: []u8) error{Bad}!U { return .{ .a = .{ .data = data } }; }
+        \\fn clear(u: *U) void { u.* = undefined; }
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 2, 40 };
+        \\    var u = make(&bytes) catch return 0;
+        \\    defer clear(&u);
+        \\    return u.a.data[0] + u.a.data[1];
+        \\}
+    , "start", 42);
+}
+
+test "tagged union payload runs the factory's comptime guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    comptime if (@bitSizeOf(T) > 8) @compileError("too wide");
+        \\    return struct { x: T };
+        \\}
+        \\const K = enum { a, b };
+        \\const U = union(K) { a: Box(u8), b: u8 };
+        \\fn make() error{Bad}!U { return .{ .a = .{ .x = 42 } }; }
+        \\export fn start() u8 { const u = make() catch return 0; return u.a.x; }
+    , "start", 42);
 }
 
 test "imported tagged union sizes record factory payloads in the declaring file" {

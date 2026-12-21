@@ -7,6 +7,56 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch initializes the union field of a conditional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, none };
+        \\const R = struct { u: U, b: u8 };
+        \\fn read(cond: bool, r: R) u8 {
+        \\    const v: R = if (cond) r else .{
+        \\        .u = switch (r.u) { .none => .{ .n = 2 }, else => r.u },
+        \\        .b = r.b,
+        \\    };
+        \\    return v.u.n;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(false, .{ .u = .{ .n = 40 }, .b = 0 }) + read(false, .{ .u = .none, .b = 3 });
+        \\}
+    , "start", 42);
+}
+
+test "a conditional record initializer can select a by-value parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8, b: u8 };
+        \\fn read(cond: bool, r: R) u8 {
+        \\    const v: R = if (cond) r else .{ .n = 2, .b = 1 };
+        \\    return v.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = R{ .n = 40, .b = 3 };
+        \\    return read(true, r) + read(false, r);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled break initializes a union in an optional capture arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, none };
+        \\fn read(x: ?u8) u8 {
+        \\    const v: U = if (x) |n| blk: {
+        \\        break :blk .{ .n = n };
+        \\    } else .none;
+        \\    return switch (v) { .n => |n| n, .none => 2 };
+        \\}
+        \\export fn start() u8 { return read(40) + read(null); }
+    , "start", 42);
+}
+
 test "an integer break preserves the value before the arm's final store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2387,6 +2437,53 @@ test "a branch can initialize loop scratch and run an inner loop before breaking
     , "main", 43);
 }
 
+test "a void loop break skips the rest of a switch value prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(k: u8, stop: usize) u8 {
+        \\    var total: u8 = 0;
+        \\    outer: for (0..3) |i| {
+        \\        const val: u8 = switch (k) {
+        \\            2 => 7,
+        \\            9 => blk: {
+        \\                if (i == stop) break :outer;
+        \\                break :blk k + 1;
+        \\            },
+        \\            else => unreachable,
+        \\        };
+        \\        total += val;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(9, 2) + sum(2, 1) + sum(9, 0); }
+    , "start", 41);
+}
+
+test "a conditional float loop output is checked only when read" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn width(n: usize, force: bool) f64 {
+        \\    var first: ?f64 = null;
+        \\    var last: f64 = undefined;
+        \\    for (0..n) |i| {
+        \\        if (i > 0) {
+        \\            if (first == null) first = 1;
+        \\            last = 43;
+        \\        }
+        \\    }
+        \\    if (force) return last;
+        \\    return if (first) |v| last - v else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (width(0, false) != 0) return 1;
+        \\    return @intFromFloat(width(
+    ;
+    try tests.checkSource(&s, source ++ "2, false)); }", "start", 42);
+    try tests.checkSource(&s, source ++ "1, true)); }", "start", error.ReachedUnreachable);
+}
+
 test "loop scratch checks enum initialization on the path that reads it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3446,4 +3543,119 @@ test "a conditional record address writes the selected original while a value ke
         \\    return pick(false);
         \\}
     , "start", 100);
+}
+
+test "try in an inline conditional record initializer exits only the failing arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn make(fail: bool) error{Bad}!R { if (fail) return error.Bad; return .{ .n = 40 }; }
+        \\inline fn read(cond: bool, fail: bool) error{Bad}!u8 {
+        \\    const v: R = if (cond) .{ .n = 2 } else try make(fail);
+        \\    return v.n;
+        \\}
+        \\fn check(cond: bool, fail: bool) u8 { return read(cond, fail) catch 1; }
+        \\export fn start() u8 {
+        \\    if (check(false, true) != 1) return 0;
+        \\    return check(true, true) + check(false, false);
+        \\}
+    , "start", 42);
+}
+
+test "an integer arm joins an outer flag assigned before its labeled break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: u8) u8 {
+        \\    var seen = false;
+        \\    const value = if (x == 20) blk: {
+        \\        seen = true;
+        \\        break :blk x + 1;
+        \\    } else x;
+        \\    return if (seen) value + 1 else value;
+        \\}
+        \\export fn start() u8 { if (pick(20) != 22) return 1; return pick(19) + 23; }
+    , "start", 42);
+}
+
+test "guarded breaks select a union field tag in source order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u32, a, b, c };
+        \\const R = struct { u: U };
+        \\fn pick(x: u8) u8 {
+        \\    const r: R = .{ .u = loc: {
+        \\        if (x < 2) break :loc .a;
+        \\        if (x < 4) break :loc .b;
+        \\        break :loc .c;
+        \\    } };
+        \\    return switch (r.u) { .a => 10, .b => 12, .c => 20, .n => unreachable };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(1) != 10 or pick(2) != 12) return 1;
+        \\    return pick(4) + 22;
+        \\}
+    , "start", 42);
+}
+
+test "borrow an inferred tuple constant after joining labeled breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: *const u8) u8 { return x.*; }
+        \\fn pick(x: u8) u8 {
+        \\    const value, const flag = pair: {
+        \\        if (x == 1) break :pair .{ x, false };
+        \\        break :pair .{ x + 1, true };
+        \\    };
+        \\    return if (flag) read(&value) else value;
+        \\}
+        \\export fn start() u8 { return pick(1) + pick(40); }
+    , "start", 42);
+}
+
+test "a later enum supplies the type of an earlier undefined tuple field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { low = 3, high = 39, _ };
+        \\fn make() error{Bad}!E { return .high; }
+        \\fn pick(x: u8, e: E) error{Bad}!u8 {
+        \\    const value, const flag = pair: {
+        \\        if (x == 0) break :pair .{ undefined, false };
+        \\        if (x == 1) break :pair .{ e, false };
+        \\        break :pair .{ try make(), true };
+        \\    };
+        \\    if (x == 0) return 0;
+        \\    if (flag != (x == 2)) return 1;
+        \\    return @intCast(@intFromEnum(value));
+        \\}
+        \\export fn start() u8 {
+        \\    return (pick(0, .low) catch 1) + (pick(1, .low) catch 1) + (pick(2, .low) catch 1);
+        \\}
+    , "start", 42);
+}
+
+test "a guarded tuple break joins its preceding assignment with the fallthrough" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: u8) u8 {
+        \\    var used = false;
+        \\    const value, const flag = pair: {
+        \\        if (x == 0) break :pair .{ undefined, false };
+        \\        if (x == 1) {
+        \\            used = true;
+        \\            break :pair .{ x, false };
+        \\        }
+        \\        break :pair .{ x + 1, true };
+        \\    };
+        \\    if (x == 0) return 0;
+        \\    if (used == flag) return 0;
+        \\    return value;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1) + pick(40); }
+    , "start", 42);
 }

@@ -110,6 +110,22 @@ test "a union slice payload can have packed elements" {
     , "start", 42);
 }
 
+test "a record initializer selects an anonymous union arm through its result pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Err = struct {
+        \\    token: u32,
+        \\    extra: union { none: void, offset: usize } = .{ .none = {} },
+        \\};
+        \\fn read(n: usize) usize {
+        \\    const e: Err = .{ .token = 1, .extra = .{ .offset = n } };
+        \\    return e.extra.offset;
+        \\}
+        \\export fn start() usize { return read(42); }
+    , "start", 42);
+}
+
 test "a wide integer arm determines union storage even when a slice is active" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1261,6 +1277,17 @@ test "a runtime switch initializes a qualified union with an explicit tag" {
         \\    if (read(.small, 0) != 1 or read(.large, 0) != 6) return 0;
         \\    return read(.number, 39);
         \\}
+    , "start", 42);
+}
+
+test "grouped captures resolve repeated qualified enum payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { const E = enum { a, b }; };
+        \\const U = union(enum) { one: Types.E, two: Types.E, none };
+        \\fn read(u: U) ?Types.E { return switch (u) { .one, .two => |e| e, .none => null }; }
+        \\export fn start() u8 { if (read(.{ .one = .a }).? != .a or read(.{ .two = .b }).? != .b) return 1; return 42; }
     , "start", 42);
 }
 
@@ -9396,4 +9423,22 @@ test "conditional breaks in switch arms skip the enclosing label tail" {
         \\}
         \\export fn start() u8 { return run(1,2) + run(2,3) + run(1,1) + run(3,2); }
     , "start", 22);
+}
+
+test "a union switch loop retains its back edge before a final unreachable arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { again: u8, done, invalid };
+        \\fn run(u: U) u8 {
+        \\    var n: u8 = 1;
+        \\    scan: switch (u) {
+        \\        .again => |v| { n += v; continue :scan .done; },
+        \\        .done => break :scan,
+        \\        .invalid => unreachable,
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(.{ .again = 40 }) + run(.done); }
+    , "start", 42);
 }

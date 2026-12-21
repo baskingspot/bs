@@ -947,7 +947,9 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     // Only their frozen results survive in the unrolled label producer.
     var frame: ?*Sema = parent;
     while (frame) |f| : (frame = f.inline_parent) if (f.reifying_names) break;
-    const saved_graph = if (frame != null) try ctx.budget.beginTemporaryExpression() else null;
+    // A top-level signature dimension likewise keeps only the computed integer.
+    const dimension = ctx.depth == 1 and request == .expression and request.expression.dimensions != null;
+    const saved_graph = if (frame != null or dimension) try ctx.budget.beginTemporaryExpression() else null;
     defer if (saved_graph) |graph| {
         ctx.budget.graph = graph;
     };

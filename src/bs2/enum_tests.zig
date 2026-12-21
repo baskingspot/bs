@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested method resolves a qualified enum result from an enclosing scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inst = struct {
+        \\    const Declaration = struct {
+        \\        const Unwrapped = struct { const Linkage = enum { normal, other }; };
+        \\        const Flags = struct {
+        \\            const Id = enum {
+        \\                a, b,
+        \\                fn linkage(id: Id) Declaration.Unwrapped.Linkage { return switch (id) { .a => .normal, .b => .other }; }
+        \\            };
+        \\        };
+        \\    };
+        \\};
+        \\export fn start() u8 { return if (Inst.Declaration.Flags.Id.b.linkage() == .other) 42 else 0; }
+    , "start", 42);
+}
+
 test "an enum member constant counts the declared names of @This()" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -19,6 +38,17 @@ test "an enum member constant counts the declared names of @This()" {
         \\    fn add(n: usize) usize { return n + count; }
         \\};
         \\export fn start() usize { return E.add(40); }
+    , "start", 42);
+}
+
+test "an inferred tuple argument retains both states of an optional enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { one = 41, _ };
+        \\fn read(args: anytype) u32 { return @backingInt(args[0] orelse return 1); }
+        \\fn call(index: ?Index) u32 { return read(.{index}); }
+        \\export fn start() u32 { return call(.one) + call(null); }
     , "start", 42);
 }
 
@@ -35,6 +65,21 @@ test "a nonexhaustive enum counts its own declared fields in a constant" {
         \\    const r: Ref = @fromBackingInt(45);
         \\    return r.index();
         \\}
+    , "start", 42);
+}
+
+test "a factory method accepts a sibling enum parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct {
+        \\    x: T,
+        \\    const Mode = enum { a, b };
+        \\    const Self = @This();
+        \\    fn get(self: *Self, mode: Mode) !u8 { return if (mode == .a) self.x else 1; }
+        \\    pub fn read(self: *Self) !u8 { return self.get(.a); }
+        \\}; }
+        \\export fn start() u8 { var b = Box(u8){ .x = 42 }; return b.read() catch 0; }
     , "start", 42);
 }
 

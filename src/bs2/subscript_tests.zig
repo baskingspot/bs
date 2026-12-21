@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an indexed union payload accepts a record assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const U = union { pair: Pair, other: u16 };
+        \\fn update(rows: []U, i: usize) void { rows[i].pair = .{ .a = 17, .b = 25 }; }
+        \\export fn start() u8 {
+        \\    var rows = [_]U{ .{ .other = 5 }, .{ .pair = .{ .a = 1, .b = 2 } } };
+        \\    update(&rows, 1);
+        \\    return rows[1].pair.a + rows[1].pair.b;
+        \\}
+    , "start", 42);
+}
+
 test "a tuple array initializer resolves a record alias in the declaring file" {
     var s = Session.init(gpa);
     defer s.deinit();

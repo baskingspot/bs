@@ -61,6 +61,24 @@ test "an optional callback takes the inferred record pointer type" {
     , "start", 42);
 }
 
+test "independent anonymous block initializers release their lowering graphs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Each block stays within its quota. The three together exceed 1024 lowerings.
+    try tests.checkSource(&s,
+        \\fn load(x: *const usize, _: usize) usize { return x.*; }
+        \\fn run(seed: usize) usize {
+        \\    var x = seed;
+        \\    for (0..350) |n| x = load(&x, n);
+        \\    return x;
+        \\}
+        \\const a = blk: { break :blk .{ .x = run(12) }; };
+        \\const b = blk: { break :blk .{ .x = run(13) }; };
+        \\const c = blk: { break :blk .{ .x = run(17) }; };
+        \\export fn start() usize { return a.x + b.x + c.x; }
+    , "start", 42);
+}
+
 test "a reflected null slice default is present across comptime expressions" {
     var s = Session.init(gpa);
     defer s.deinit();

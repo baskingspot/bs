@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assign a nested optional record with defaults in an owned return value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    label: ?Label = null,
+        \\    const Label = struct { token: u32, used: bool = false };
+        \\};
+        \\fn init() Scope { return .{}; }
+        \\fn pick(x: ?u32) u8 {
+        \\    var scope = init();
+        \\    if (x) |token| scope.label = .{ .token = token };
+        \\    const l = scope.label orelse return 2;
+        \\    return if (l.used) 0 else @intCast(l.token);
+        \\}
+        \\export fn start() u8 { return pick(40) + pick(null); }
+    , "start", 42);
+}
+
 test "optional self link in a record with a qualified field type" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -29,6 +48,25 @@ test "optional self link in a record with a qualified field type" {
         \\    const result = last(&head);
         \\    if (tail.next != &head) return 0;
         \\    return result;
+        \\}
+    , "start", 42);
+}
+
+test "a shallow record layout resolves an optional pointer to This" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ast = struct { const Index = u32; };
+        \\const Node = struct { x: Ast.Index, next: ?*@This() };
+        \\fn read(e: *Node) u32 {
+        \\    if (e.next) |n| return n.x;
+        \\    return e.x;
+        \\}
+        \\export fn start() u32 {
+        \\    var b: Node = .{ .x = 42, .next = null };
+        \\    var a: Node = .{ .x = 9, .next = null };
+        \\    a.next = &b;
+        \\    return read(&a);
         \\}
     , "start", 42);
 }
@@ -365,18 +403,20 @@ test "optional records outside a loop retain different iterations of the same so
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const Point = struct { x: u8, y: u8 };
+        \\const Kind = enum { first, other };
+        \\const Point = struct { x: u8, y: u8, kind: Kind };
         \\export fn start() u8 {
         \\    var first: ?Point = null;
         \\    var last: ?Point = null;
         \\    var i: u8 = 1;
         \\    while (i <= 3) : (i += 1) {
-        \\        const p = Point{ .x = i * 12, .y = i * 10 };
+        \\        const p = Point{ .x = i * 12, .y = i * 10, .kind = if (i == 1) .first else .other };
         \\        if (first == null) first = p;
         \\        last = p;
         \\    }
         \\    const a = first orelse return 1;
         \\    const b = last orelse return 2;
+        \\    if (a.kind != .first or b.kind != .other) return 3;
         \\    return a.x + b.y;
         \\}
     , "start", 42);

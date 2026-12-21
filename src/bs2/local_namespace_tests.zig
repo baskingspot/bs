@@ -5,6 +5,23 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a projected local record retains its identity for indirect assignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ast = struct { const Index = u32; };
+        \\export fn start() u32 {
+        \\    const Node = struct { x: Ast.Index, next: ?*@This() };
+        \\    var b: Node = .{ .x = 1, .next = null };
+        \\    var a: Node = .{ .x = 9, .next = null };
+        \\    a.next = &b;
+        \\    const val: Node = .{ .x = 42, .next = null };
+        \\    a.next.?.* = val;
+        \\    return b.x;
+        \\}
+    , "start", 42);
+}
+
 test "a nested named union method calls itself with a value receiver" {
     var s = Session.init(gpa);
     defer s.deinit();

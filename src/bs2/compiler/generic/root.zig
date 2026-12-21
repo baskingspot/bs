@@ -367,7 +367,23 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                         }
                     }
                 }
-                break :blk try typeBody(zir, param, body, params[0..i]);
+                var ty = try typeBody(zir, param, body, params[0..i]);
+                if (ty == .pointer and ty.pointer.child == .named and tags[@backingInt(ty.pointer.child.named)] == .call and i != 0) {
+                    const child = ty.pointer.child.named;
+                    const call = try directCall(zir, body[0 .. body.len - 2], child.toRef(), params[0..i]);
+                    // A dependent pointer needs the earlier parameter bindings.
+                    // Leave independent and recursive pointees lazy.
+                    for (0..call.count) |index| {
+                        const arg = call.argument(zir, index);
+                        if (arg.len != 1) continue;
+                        const source = (try operand(zir, child, arg[0])).toIndex() orelse continue;
+                        const slot = std.mem.findScalar(Inst.Index, params[0..i], source) orelse continue;
+                        if (!buf[slot].is_comptime) continue;
+                        ty.pointer.child = .{ .computed = call };
+                        break;
+                    }
+                }
+                break :blk ty;
             },
             else => return error.UnsupportedSignature,
         };

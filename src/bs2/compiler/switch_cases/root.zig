@@ -1238,6 +1238,12 @@ const Reader = struct {
             if (ref == value) return true;
             const inst = r.zir.instructions.get(@backingInt(user));
             switch (inst.tag) {
+                .ref => if (inst.data.un_tok.operand == ref) {
+                    ref = user.toRef();
+                },
+                .field_ptr_load => if (r.zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs == ref) {
+                    ref = user.toRef();
+                },
                 .bool_br_and, .bool_br_or => if (r.zir.extraData(Inst.BoolBr, inst.data.pl_node.payload_index).data.lhs == ref) {
                     ref = user.toRef();
                 },
@@ -1387,8 +1393,8 @@ const Reader = struct {
                 }
                 for (nested) |child| {
                     const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
-                    const terminal = value == .void_value and (tag == .switch_block or tag == .ensure_result_used);
-                    if (tag == .store_node or tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                    const terminal = value == .void_value and tag == .switch_block;
+                    if (tag == .store_node or tag == .dbg_var_val or tag == .@"try" or tag == .ensure_result_used or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
                 }
             }
             // A discarded call still runs before the break on this edge.
@@ -1570,16 +1576,11 @@ const Reader = struct {
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},
-            .typeof_builtin, .type_info => |tag| if (i.toRef() != value) {
+            .typeof_builtin, .type_info => if (i.toRef() != value) {
                 const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
                 const user = r.zir.instructions.get(@backingInt(result_inst));
                 if (user.tag == .switch_block and r.zir.getSwitchBlock(result_inst).main_operand == i.toRef()) continue;
-                if (tag == .typeof_builtin) return error.UnsupportedExpression;
-                if (r.feedsResult(i.toRef(), body[next..], value)) continue;
-                if (user.tag != .field_ptr_load) return error.UnsupportedExpression;
-                const field = r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data;
-                const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
-                if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
+                if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression;
             },
             .optional_type => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .ptr_type, .ptr_from_int => |tag| {

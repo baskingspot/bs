@@ -6,6 +6,23 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file alias to an imported container array follows edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Data = @import("a.zig").Data;
+        \\const order = Data.order;
+        \\fn get(i: usize) u8 { return @intCast(order[i]); }
+        \\export fn start() u8 { return get(1); }
+        },
+        .{ .path = "a.zig", .bytes = "pub const Data = struct { pub const order = [_]u32{ 12, 42, 6 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Data = struct { pub const order = [_]u32{ 12, 17, 6 }; };";
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "comptime array loops read evaluated record fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
