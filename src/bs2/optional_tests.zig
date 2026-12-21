@@ -1859,6 +1859,53 @@ test "a nested else-if can leave only the payload arm live" {
     , "start", 42);
 }
 
+test "scalar optional pointer capture returns caller storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { pad: u32, item: ?u8 };
+        \\fn get(row: *const Row, fallback: *const u8) *const u8 {
+        \\    if (row.item) |*v| return v;
+        \\    return fallback;
+        \\}
+        \\export fn start() u8 {
+        \\    var row = Row{ .pad = 1, .item = 5 };
+        \\    const fallback: u8 = 2;
+        \\    const p = get(&row, &fallback);
+        \\    if (row.item) |*v| v.* = 40;
+        \\    const n = p.*;
+        \\    row.item = null;
+        \\    return n + get(&row, &fallback).*;
+        \\}
+    , "start", 42);
+}
+
+test "scalar optional pointer capture rejects writes through const" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const Row = struct { item: ?u16 };
+        \\fn set(row: *const Row) void {
+        \\    if (row.item) |*v| v.* = 40;
+        \\}
+        \\export fn start() u8 { set(&.{ .item = 1 }); return 0; }
+    , "start"));
+}
+
+test "scalar optional pointer capture cannot escape a local record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\const Row = struct { item: ?u8 };
+        \\fn bad(n: u8) *const u8 {
+        \\    const row = Row{ .item = n };
+        \\    if (row.item) |*v| return v;
+        \\    unreachable;
+        \\}
+        \\export fn start() u8 { return bad(5).*; }
+    , "start"));
+}
+
 test "pointer capture borrows each optional field selected by an inline loop" {
     var s = Session.init(gpa);
     defer s.deinit();

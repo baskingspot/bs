@@ -31934,7 +31934,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     switch (p.tag(i)) {
         .optional_payload_unsafe_ptr => {
             const operand = p.data(i).un_node.operand;
-            if (s.pointerLocal(i.toRef())) |payload| if (payload == .descriptor) return payload;
+            if (s.pointerLocal(i.toRef())) |payload| return payload;
             if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateBorrow(source, false)) |value| return value;
             const slot = s.locals.get(referenceBase(p, operand)) orelse return error.UnsupportedExpression;
             // AstGen requests a reference for projections on orelse. Unlike
@@ -38645,7 +38645,7 @@ fn optionalRecordField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     return if (dest.field.field.optional_child != null) dest else null;
 }
 
-fn optionalSliceField(s: *Sema, i: Inst.Index) !?Descriptor {
+fn optionalFieldStorage(s: *Sema, i: Inst.Index) !?Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     const base = s.locals.get(referenceBase(p, field.lhs)) orelse return null;
@@ -38664,15 +38664,23 @@ fn optionalSliceField(s: *Sema, i: Inst.Index) !?Descriptor {
         },
         else => return null,
     };
+    if (ty == .optional) return .{ .optional_slot = .{
+        .ptr = try s.fieldPtr(ptr, offset),
+        .ty = ty.optional,
+        .writable = writable,
+        .local_storage = local,
+    } };
     if (ty != .slice or !ty.slice.optional or ty.slice.alignment != null or ty.slice.elem != .scalar or ty.slice.elem.scalar != .integer) return null;
     const address = try s.fieldPtr(ptr, offset);
     return .{
-        .ptr = address,
-        .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = ty.slice.writable, .optional = true },
-        .writable = writable,
-        .local_storage = local,
-        // Reslicing this payload back into its own slot publishes no new borrow.
-        .table = @fromBackingInt(address),
+        .descriptor = .{
+            .ptr = address,
+            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = ty.slice.writable, .optional = true },
+            .writable = writable,
+            .local_storage = local,
+            // Reslicing this payload back into its own slot publishes no new borrow.
+            .table = @fromBackingInt(address),
+        },
     };
 }
 
@@ -38757,7 +38765,7 @@ const OptionalSlot = struct {
     }
 
     fn address(slot: OptionalSlot) Local {
-        const field: FieldAddress = .{ .ptr = slot.ptr, .elem = .{ .scalar = slot.ty.scalar() }, .writable = slot.writable, .alignment = slot.alignment, .local = true };
+        const field: FieldAddress = .{ .ptr = slot.ptr, .elem = .{ .scalar = slot.ty.scalar() }, .writable = slot.writable, .alignment = slot.alignment, .local = slot.local_storage };
         return field.value();
     }
 };
@@ -74734,10 +74742,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 const field = try s.indexedField(source, depth + 1);
                 try s.locals.put(s.arena, ptr, field);
             };
-            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalSliceField(source)) |descriptor| {
-                try s.locals.put(s.arena, ptr, .{ .descriptor = descriptor });
+            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalFieldStorage(source)) |field| {
+                try s.locals.put(s.arena, ptr, field);
+                if (field == .optional_slot) return field.optional_slot.present(s);
                 // Null has no initialized length. Test only the address word.
-                const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = descriptor.ptr, .offset = 0 } } });
+                const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.descriptor.ptr, .offset = 0 } } });
                 return s.runtimeCompare(.neq, address, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
             };
             if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateField(source)) |projection| {
