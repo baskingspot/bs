@@ -54030,6 +54030,21 @@ fn checkResultRecord(s: *Sema, record: *const Program.Record) !void {
 // A named record's fields can have layouts allocated by the temporary
 // interpreter graph. Resolve the declaration again in the caller's storage.
 fn resultRecord(s: *Sema, record: *const Program.Record) !*const Program.Record {
+    if (record.factory) |factory| {
+        // captureLocal borrows the argument slice but resets the layout caches.
+        // Recover the original specialization without retaining evaluator memory.
+        for (s.locals.values()) |*local| {
+            if (local.* != .factory) continue;
+            const scope = local.factory;
+            const file = scope.factory_file orelse continue;
+            const source = scope.factory orelse continue;
+            if (source.owner != factory.owner or source.args.ptr != factory.args.ptr or
+                !std.mem.eql(u8, file.path, record.file)) continue;
+            const ty = try s.factoryLayout(scope);
+            if (record.sameType(ty)) return ty;
+        }
+        return error.UnsupportedSignature;
+    }
     if (!record.fileOwned()) {
         try s.checkResultRecord(record);
         return record;

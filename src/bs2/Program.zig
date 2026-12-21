@@ -10874,7 +10874,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
                 if (wrapper != .plain or a.elem != .integer) return error.UnsupportedSignature;
                 return .{ .array = .fixed(try .init(a.elem.integer, a.len)) };
             }
-            if (wrapper == .plain) if (ty.wordPair()) |int| return .{ .wide = int };
+            if (wrapper == .plain and ty == .layout_int and ty.layout_int.bits() > 64) return .{ .wide = ty.layout_int };
             const int = try ty.integer();
             return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
         }
