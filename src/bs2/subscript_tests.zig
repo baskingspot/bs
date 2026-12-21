@@ -104,6 +104,21 @@ test "anytype loop recovers the record element of a forwarded factory field" {
     }, "start", 42);
 }
 
+test "destructure into a new mutable optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32, y: u32 };
+        \\fn read(p: Point) u8 {
+        \\    var a: ?Point, const b: u8 = .{ p, 2 };
+        \\    const n: u8 = @intCast(a.?.x);
+        \\    a = null;
+        \\    return if (a == null) n + b else 1;
+        \\}
+        \\export fn start() u8 { return read(.{ .x = 40, .y = 9 }); }
+    , "start", 42);
+}
+
 test "qualified union slice fields check identity and const when borrowing a parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

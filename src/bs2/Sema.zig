@@ -55104,7 +55104,13 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
                 const bits = try s.packedInput(ty, field.rhs, null, depth + 1, null);
                 return s.bindConst(ref, .{ .packed_value = .{ .ty = ty, .ref = bits } });
             };
-            const target = try s.boundType(p.data(alloc).un_node.operand);
+            const binding = try s.typeBinding(p.data(alloc).un_node.operand);
+            if (scope == .function) if (try s.optionalAggregateValue(binding, field.rhs, null)) |value| {
+                if (ref != field.lhs) return s.bindConst(ref, value);
+                return s.bindMutableAggregate(ref, value);
+            };
+            if (binding != .type_value) return error.TypeMismatch;
+            const target = binding.type_value;
             if (target.extendedFloat() and ref != field.lhs) {
                 const value = try s.infer(field.rhs, depth + 1, null);
                 return s.bindConst(ref, try s.coerceExtended(target.ref, value));
