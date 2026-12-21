@@ -5522,6 +5522,38 @@ test "a factory initializes an empty slice of its captured enum" {
     , "start", 0);
 }
 
+test "reflected fields retain a recursive struct captured by the outer factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Layout(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn total(self: @This()) u8 {
+        \\            const info = @typeInfo(T).@"struct";
+        \\            var sum: u8 = self.n;
+        \\            inline for (info.field_types, info.field_attrs, 0..) |F, attr, i| {
+        \\                sum += @sizeOf(F) + (attr.@"align" orelse @alignOf(F)) * i;
+        \\            }
+        \\            return sum;
+        \\        }
+        \\    };
+        \\}
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Data = struct { key: u32, value: V };
+        \\        list: Layout(Data),
+        \\        fn read(self: @This()) u8 { return self.list.total(); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Node = struct { tok: u32, next: ?*@This() };
+        \\    const m: Map(Node) = .{ .list = .{ .n = 14 } };
+        \\    return m.read();
+        \\}
+    , "start", 42);
+}
+
 test "reflected slices of captured enums have typed absent defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
