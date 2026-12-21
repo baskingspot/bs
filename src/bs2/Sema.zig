@@ -57311,7 +57311,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             const tagged = u.tagged orelse return error.UnsupportedBody;
             break :blk tagged.has_slice or tagged.mayBorrowPointer();
         },
-        .enumeration, .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
+        .enumeration, .packed_record, .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
         else => return error.UnsupportedBody,
     };
     // Snapshot both operands before entering the loop, even for an empty range.

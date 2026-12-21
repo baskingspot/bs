@@ -7,6 +7,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed slices move overlapping elements before copying a disjoint range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\fn run(comptime T: type) u8 {
+        \\    var slots: [3]T = undefined;
+        \\    slots[0] = .{ .x = 5, .y = 7 };
+        \\    slots[1] = .{ .x = 9, .y = 11 };
+        \\    @memmove(slots[1..], slots[0..2]);
+        \\    @memcpy(slots[0..1], slots[2..]);
+        \\    return slots[1].x + slots[0].y;
+        \\}
+        \\export fn start() u8 { return run(Slot); }
+    , "start", 16);
+}
+
 test "returning a tagged record after passing its byte array" {
     var s = Session.init(gpa);
     defer s.deinit();
