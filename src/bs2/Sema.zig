@@ -77669,6 +77669,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .enum_array_type and right == .enum_array_type and std.meta.eql(left.enum_array_type, right.enum_array_type);
             return .{ .known = equal == (op == .eq) };
         }
+        if (left == .optional_enum_type or right == .optional_enum_type) {
+            const peer = if (left == .optional_enum_type) right else left;
+            if (peer == .optional_enum_type) return .{ .known = left.optional_enum_type.sameType(right.optional_enum_type) == (op == .eq) };
+            if (peer == .type_value or peer == .enum_type) return .{ .known = op == .neq };
+        }
         if (left == .optional_pointer_type or right == .optional_pointer_type) {
             const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
             return .{ .known = equal == (op == .eq) };
@@ -95155,6 +95160,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type or binding == .indirect_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
     if (binding == .optional_pointer_type) return .{ .optional_pointer_info = binding.optional_pointer_type };
+    if (binding == .optional_enum_type) return .{ .optional_info = .{ .tuple_enum = binding.optional_enum_type } };
     if (binding == .struct_type) return .{ .struct_info = try s.structSchema(binding.struct_type) };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {
@@ -95633,6 +95639,8 @@ const RecordAttributes = struct {
                 return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };
             if (ty == .tag and Program.generic.captureSlot(p.zir, inst) != null)
                 return .{ .enum_type = try s.fieldEnum(record, ty) };
+            if (ty == .optional_tag)
+                return .{ .optional_enum_type = try s.fieldEnum(record, .{ .tag = ty.optional_tag }) };
             if (ty == .slice and !ty.slice.optional) {
                 const elem = ty.slice.elem;
                 const attrs: pointer.Attributes = .{ .is_const = !ty.slice.writable, .is_volatile = false, .allow_zero = false };
@@ -96662,6 +96670,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (info == .optional_reified_info) return .{ .struct_type = .{ .reified = info.optional_reified_info } };
             if (info == .optional_pointer_info) return pointerTypeValue(info.optional_pointer_info);
             if (info.optional_info == .optional_schema) return s.schemaChild(info.optional_info.optional_schema);
+            if (info.optional_info == .tuple_enum) return .{ .enum_type = info.optional_info.tuple_enum };
             return .{ .type_value = info.optional_info };
         }
         if (info == .indirect_type) {

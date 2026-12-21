@@ -57,6 +57,23 @@ test "explicit comptime field type uses each inline name capture" {
     , "start", 6);
 }
 
+test "reflected optional fields retain the identity of an enum with methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(i32) { a = -3, b = 7, pub fn noop() void {} };
+        \\const Other = enum(i32) { a = -3, b = 7 };
+        \\const R = struct { field: ?E = null };
+        \\fn read(v: anytype) u8 {
+        \\    const T = @typeInfo(@TypeOf(v)).@"struct".field_types[0];
+        \\    if (T == void) return 1;
+        \\    if (T != ?E or T == ?Other) return 3;
+        \\    return if (@typeInfo(T).optional.child == E) 42 else 2;
+        \\}
+        \\export fn start() u8 { return read(R{}); }
+    , "start", 42);
+}
+
 test "a generic reflects nested anonymous string constants on a local type" {
     var s = Session.init(gpa);
     defer s.deinit();
