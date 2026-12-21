@@ -9012,6 +9012,11 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     if (named.packed_result) |*ty| s.return_packed = ty;
     if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
     if (info.signature.naked) return s.nakedBody(info.body);
+    // Growing these tables copies the previous entries into the same arena.
+    // Bound the estimate: a large comptime body may emit almost nothing.
+    const initial = @min(info.body.len, 64);
+    try s.values.ensureTotalCapacity(s.arena, info.params.len + initial);
+    try s.locals.ensureTotalCapacity(s.arena, info.params.len + initial / 4);
     if (inputs != null) {
         s.trace_value_args = for (info.signature.passing, 0..) |passing, index| {
             if (info.signature.runtime(index) and (passing != .value or info.signature.address_params.isSet(index))) break false;
@@ -36713,6 +36718,26 @@ fn stringDescriptors(s: *Sema, strings: []const []const u8) !Local {
     return .{ .sequence = .{ .elem = string_element, .ptr = ptr, .len = try s.coerce(.{ .literal = strings.len }, usize_type), .array = false } };
 }
 
+// Keep a bounded set of candidates while decoding a generated table. Hash
+// collisions only evict a candidate; repeatsRow still checks every field.
+fn rowDistance(p: *const Program, recent: *[256]u32, prior: []const Inst.Ref, fields: []const aggregate.InitField, scratch: []aggregate.InitField) !u8 {
+    var hash: u32 = 0;
+    for (fields) |field| {
+        var key = @backingInt(field.operand);
+        if (field.operand.toIndex()) |i| if (p.tag(i) == .decl_literal) {
+            key = @backingInt(p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.field_name_start);
+        };
+        hash = (hash ^ key) *% 0x9e3779b9;
+    }
+    const bucket = &recent[hash >> 24];
+    const last = bucket.*;
+    bucket.* = @intCast(prior.len + 1);
+    if (last == 0) return 0;
+    const distance = std.math.cast(u8, prior.len + 1 - last) orelse return 0;
+    const row = try aggregate.structInit(&p.zir, prior[last - 1].toIndex().?, scratch);
+    return if (repeatsRow(p, row.fields, fields)) distance else 0;
+}
+
 // Within one literal, equal ZIR string offsets identify the same name. A
 // declaration literal gets its meaning from the field, fixed by this row type.
 fn repeatsRow(p: *const Program, previous: []const aggregate.InitField, current: []const aggregate.InitField) bool {
@@ -36794,33 +36819,35 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         };
         const bytes = try s.symbols.alloc(u8, (try layout.array(@intCast(refs.len))).size);
         @memset(bytes, 0);
-        var fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
-        var previous = try s.arena.alloc(aggregate.InitField, fields.len);
-        // Generated tables can be read by many independent comptime graphs.
-        // Decode each run once per file, but bind its first row on every use.
-        var repeats = if (cached == null and elem == .record)
-            try std.bit_set.Dynamic.initEmpty(s.arena, refs.len)
-        else
-            null;
+        const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
+        const repeats = if (cached == null and elem == .record) try s.arena.alloc(u8, refs.len) else null;
+        const previous = try s.arena.alloc(aggregate.InitField, if (repeats != null) fields.len else 0);
+        const recent = if (repeats != null) try s.arena.create([256]u32) else undefined;
+        if (repeats != null) @memset(recent, 0);
+        // Non-adjacent rows may only share work when no name resolution
+        // effects would be skipped. Recheck this against the current types.
+        var pure = true;
         for (refs, 0..) |ref_item, n| {
             const lane = bytes[n * layout.size ..][0..layout.size];
             if (elem == .scalar) {
                 try constant_data.write(p, lane, elem.scalar, ref_item);
                 continue;
             }
-            if (cached != null and cached.?.isSet(n)) {
-                @memcpy(lane, bytes[(n - 1) * layout.size ..][0..layout.size]);
+            const distance = if (cached) |rows| rows[n] else 0;
+            if (distance == 1 or (pure and distance != 0)) {
+                @memcpy(lane, bytes[(n - distance) * layout.size ..][0..layout.size]);
                 continue;
             }
             const row = try aggregate.structInit(&p.zir, ref_item.toIndex() orelse return error.TypeMismatch, fields);
             if (p.tag(row.ty.toIndexAllowNone() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
             if (row.fields.len != fields.len) return error.MissingMember;
-            if (repeats != null and n != 0 and repeatsRow(p, previous, row.fields)) {
-                repeats.?.set(n);
-                @memcpy(lane, bytes[(n - 1) * layout.size ..][0..layout.size]);
-                continue;
+            if (repeats) |rows| {
+                rows[n] = try rowDistance(p, recent, refs[0..n], fields, previous);
+                if (rows[n] == 1 or (pure and rows[n] != 0)) {
+                    @memcpy(lane, bytes[(n - rows[n]) * layout.size ..][0..layout.size]);
+                    continue;
+                }
             }
-            std.mem.swap([]aggregate.InitField, &fields, &previous);
             for (row.fields, 0..) |item, j| {
                 const field = try elem.record.initField(row.fields, j);
                 switch (field.ty) {
@@ -36828,7 +36855,11 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
                     .tag => |tag| {
                         const e = try s.fieldEnum(elem.record, field.ty);
                         const name = try literalName(p, item.operand);
-                        const number = try s.tagMember(s.file, e, name) orelse return error.MissingMember;
+                        if (tag.captured == null) pure = false;
+                        const number = e.fields.get(name) orelse blk: {
+                            pure = false;
+                            break :blk try s.tagMember(s.file, e, name) orelse return error.MissingMember;
+                        };
                         const bits = (try s.constant(number, tag.ty)).kind.constant;
                         const size = (Program.Scalar{ .integer = tag.ty }).layout().size;
                         constant_data.writeBits(lane[field.offset..][0..size], bits);
@@ -36837,9 +36868,9 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
                 }
             }
         }
-        if (repeats) |bits| {
+        if (repeats) |rows| {
             const arena = p.local_records.arena;
-            try p.local_records.repeated_rows.put(arena, root, try bits.clone(arena));
+            try p.local_records.repeated_rows.put(arena, root, try arena.dupe(u8, rows));
         }
         var seq = (try s.frozenArray(elem, @intCast(refs.len), bytes)).sequence;
         if (bytes.len != 0) {

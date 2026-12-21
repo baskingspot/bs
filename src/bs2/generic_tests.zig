@@ -2423,9 +2423,13 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\const rows: []const Item align(@max(32, @alignOf(Item))) = &.{
         \\    .{ .a = .a, .b = 1 }, .{ .a = .a, .b = 1 },
         \\    .{ .a = .b, .b = 1 }, .{ .a = .b, .b = 1 }, .{ .b = 38, .a = .b },
+        \\    .{ .a = .a, .b = 1 }, .{ .a = .b, .b = 1 },
         \\};
         \\export fn read() u8 {
         \\    return rows[1].b + rows[3].b + rows[4].b + @as(u8, @intCast(@intFromEnum(rows[2].a))) + @as(u8, @intCast(@intFromEnum(rows[3].a)));
+        \\}
+        \\export fn revisit() u8 {
+        \\    return rows[5].b + @as(u8, @intCast(@intFromEnum(rows[5].a))) * 10 + @as(u8, @intCast(@intFromEnum(rows[6].a)));
         \\}
         \\fn Field(comptime name: []const u8) type { return @FieldType(Row(true), name); }
         \\export fn reflect() u8 { return if (Field("a") == E) 1 else 0; }
@@ -2439,6 +2443,7 @@ test "reified field arrays retain enum types and alignment through a factory" {
     };
     try tests.checkFiles(&s, &files, "start", 42);
     try tests.checkFiles(&s, &files, "read", 42);
+    try tests.checkFiles(&s, &files, "revisit", 2);
     try tests.checkFiles(&s, &files, "reflect", 1);
 }
 
