@@ -2946,7 +2946,7 @@ const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: Scalar
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
-anonymous_types: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, Program.Anonymous) = .empty,
+file_structs: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, Program.StructFields) = .empty,
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
@@ -6914,6 +6914,9 @@ fn fileTypeCall(s: *Sema, root: Files.Decl, call: Inst.Index) !?Local {
 
 fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) anyerror!?Local {
     if (s.inline_depth >= 16) return error.DepthExceeded;
+    const key: Program.StructFields.Declaration = .{ .file = root.file, .inst = idx };
+    const closed = root.enclosing == null and root.instance.len == 0 and !s.replaying;
+    if (closed) if (s.file_structs.get(key)) |ty| return .{ .struct_type = ty };
     const p = &root.file.program;
     const payload = p.data(idx).pl_node.payload_index;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -6943,7 +6946,7 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     errdefer if (child.diagnostic != null) s.childFailure(&child);
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     defer s.evaluation.budget.restore(saved);
-    return child.lowerCall(idx, depth + 1) catch |err| {
+    const value = child.lowerCall(idx, depth + 1) catch |err| {
         s.childFailure(&child);
         // Outside the comptime interpreter no call frame supplies the note.
         if (err == error.ComptimeError and s.evaluation.depth == 0 and s.diagnostic != null) {
@@ -6952,6 +6955,8 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
         }
         return err;
     };
+    if (closed and value == .struct_type and value.struct_type == .reified) try child.file_structs.put(s.arena, key, value.struct_type);
+    return value;
 }
 
 // Keep a captured record's declaring file and specialization across the alias.
@@ -77375,9 +77380,9 @@ fn queryAnonymous(s: *Sema, index: usize) !?Local {
             // Repeated @TypeOf queries on the same file constant share the
             // field types, never the initializer's temporary addresses.
             const key: Program.StructFields.Declaration = .{ .file = file, .inst = root };
-            if (s.anonymous_types.get(key)) |ty| return .{ .struct_type = .{ .anonymous = ty } };
+            if (s.file_structs.get(key)) |ty| return .{ .struct_type = ty };
             const value = try s.computedContainer(file.declaration(ordinal), root) orelse return null;
-            if (value == .struct_type and value.struct_type == .anonymous) try s.anonymous_types.put(s.arena, key, value.struct_type.anonymous);
+            if (value == .struct_type and value.struct_type == .anonymous) try s.file_structs.put(s.arena, key, value.struct_type);
             return value;
         }
         if (p.tag(root) != .field_ptr_load and p.tag(root) != .decl_val) return null;
@@ -91794,7 +91799,7 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;
-    s.anonymous_types = from.anonymous_types;
+    s.file_structs = from.file_structs;
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;
     s.incomplete_types = from.incomplete_types;
