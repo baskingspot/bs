@@ -1245,6 +1245,21 @@ test "reified field arrays freeze optional defaults before the next iteration" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "probe"));
 }
 
+test "qualified literal reads a reified member block's default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Kind = enum { first, second,
+        \\    const Values = blk: {
+        \\        const n: u8 = 42;
+        \\        break :blk @Struct(.auto, null, &.{"count"}, &.{u8}, &.{.{ .default_value_ptr = &n }});
+        \\    };
+        \\};
+        \\export fn probe() u8 { return @field(Kind.Values{}, "count") - @field(Kind.Values{ .count = 7 }, "count"); }
+    ;
+    try tests.checkSource(&s, source, "probe", 35);
+}
+
 test "factory method parameter resolves a reified sibling block in its specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

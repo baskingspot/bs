@@ -4540,6 +4540,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             .ensure_result_used => {
                 if (try s.boundStatement(i)) continue;
                 if (tree.fullFor(stmt) != null or tree.fullWhile(stmt) != null) {
+                    errdefer s.statementFailure(stmt);
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                     if (try s.lowerLoop(stmt, loop, .plain_void, null)) return error.UnsupportedBody;
                     continue;
@@ -28555,7 +28556,7 @@ fn computedContainer(s: *Sema, owner: Files.Decl, init_index: Inst.Index) anyerr
     child.type_result = true;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
-    errdefer s.diagnostic = child.diagnostic;
+    errdefer s.childFailure(&child);
     const depth = s.evaluation.depth;
     s.evaluation.depth = @max(1, depth);
     defer s.evaluation.depth = depth;
@@ -37344,7 +37345,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (namespace.structIndex(&p.zir, try s.localTypeOperand(literal.ty))) |owner| {
                     if (comptimeField(p, owner.toRef())) break :blk try s.typeRecord(p, owner, literal.fields, depth + 1);
                 }
-                const value = try s.recordInit(try s.recordElement(literal.ty), literal.fields, null, depth + 1);
+                const value = try s.structLiteral(inst, literal, null, null, depth + 1);
+                if (value != .record) return error.UnsupportedExpression;
                 break :blk value.record.constAddress();
             };
             var walk: ScalarWalk = .{};
@@ -45641,6 +45643,11 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             var walk: ScalarWalk = .{};
             const def = try s.packedDefinition(s.file, try s.packedTypeOperand(literal.ty), &walk);
             if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.packedTypeOperand(dest), &walk))) return error.TypeMismatch;
+            if (def.initializer) |root| if (try s.computedContainer(root, def.ref.toIndex().?)) |ty| {
+                const record = recordIdentity(ty) orelse return error.TypeMismatch;
+                try s.visit(walk.reached.items);
+                return s.recordInitAt(site, .{ .record = record }, literal.fields, stores, depth);
+            };
             if (def.extended()) |owner| if (!isPacked(&def.file.program, def.ref)) {
                 const program = &def.file.program;
                 if (program.data(owner).extended.opcode == .union_decl) switch (program.zir.getUnionDecl(owner).kind) {
