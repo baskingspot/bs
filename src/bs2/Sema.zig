@@ -6492,6 +6492,7 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             const decl = p.zir.getDeclaration(index);
             const value = if (decl.value_body) |body| (try p.result(body)).toIndex() else null;
             const literal = try p.constantString(decl) != null or
+                try p.staticArray(decl) or
                 (e.source != null and value != null and p.tag(value.?) == .splat) or
                 ((e.source != null or decl.kind == .@"const") and try p.constantArray(decl) != null);
             if (!literal and !isConcat(p, decl) and p.arrayBlock(decl, e.container()) == null) return null;

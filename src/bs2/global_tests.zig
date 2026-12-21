@@ -2571,6 +2571,25 @@ test "nested functions check the whole address space before runtime and comptime
     }
 }
 
+test "a sibling method initializes a static array of records in place" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { handle: u32, flag: bool };
+        \\const Pair = struct {
+        \\    var entries: [2]Entry = undefined;
+        \\    fn reset(n: u32) void {
+        \\        entries = .{ .{ .handle = n, .flag = false }, .{ .handle = n + 1, .flag = true } };
+        \\    }
+        \\    fn read() u32 {
+        \\        if (entries[0].flag or !entries[1].flag) return 1;
+        \\        return entries[1].handle;
+        \\    }
+        \\};
+        \\export fn start() u32 { Pair.reset(41); return Pair.read(); }
+    , "start", 42);
+}
+
 test "undefined global arrays retain storage and follow imported alignment edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
