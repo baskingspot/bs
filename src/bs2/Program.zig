@@ -1719,7 +1719,18 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |input, *field, *layout| {
         const f = if (@TypeOf(resolver) != @TypeOf(null) and context == null and container.captures.len != 0) try resolver.identityField(value, input) else input;
-        if (f.fixed and (f.default_body == null or f.align_body != null or context != null)) return null;
+        if (f.fixed and (f.default_body == null or f.align_body != null)) return null;
+        // A literal byte slice needs no runtime descriptor or factory capture.
+        if (f.fixed and f.default_body.?.len == 2 and p.tag(f.default_body.?[0]) == .str) {
+            const body = f.default_body.?;
+            const view = (p.sliceField(f.type_body, f.ty) catch null) orelse return null;
+            if (view != .slice or view.slice.writable or !view.slice.elem.same(.byte) or try p.result(body) != body[0].toRef()) return null;
+            observe_source = true;
+            field.* = .{ .name = f.name, .ty = view, .offset = undefined, .default_body = body, .fixed = true, .empty_slice_default = false };
+            layout.* = .{ .size = 0, .alignment = 1 };
+            continue;
+        }
+        if (f.fixed and context != null) return null;
         const direct_auto = container.layout == .auto and
             (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));
         const padded = if (direct_auto) p.countType(f.ty) else null;
@@ -2712,7 +2723,7 @@ pub const Record = struct {
                 .writable, .writable_context => writable,
                 .scalar_pointer, .record_address, .descriptor, .address_word, .slice, .table, .writable_table => false,
             }) return true,
-            .slice => |slice| if (switch (access) {
+            .slice => |slice| if (!field.fixed and switch (access) {
                 .any, .slice, .descriptor => true,
                 .writable => slice.writable or (slice.elem == .slice and slice.elem.slice.writable),
                 // Only descriptor tables use synthesized slots. Ordinary

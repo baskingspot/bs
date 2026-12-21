@@ -55009,6 +55009,16 @@ fn checkFixedWord(s: *Sema, ty: Program.Scalar, expected: u64, rhs: Inst.Ref, de
 
 fn checkFixed(s: *Sema, record: *const Program.Record, field: Program.Record.Field, rhs: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !void {
     switch (field.ty) {
+        .slice => {
+            const p = &s.files.by_path.get(record.file).?.program;
+            const expected = p.data(field.default_body.?[0]).str.get(p.zir);
+            const i = rhs.toIndex() orelse return error.TypeMismatch;
+            if (s.file.program.tag(i) != .str) return error.UnsupportedBody;
+            if (!std.mem.eql(u8, expected, s.file.program.data(i).str.get(s.file.program.zir))) {
+                s.reason = .{ .lowering = fixed_mismatch };
+                return error.TypeMismatch;
+            }
+        },
         .scalar => |ty| {
             const expected = try s.fixedScalar(record, field);
             const bits = switch (expected) {
@@ -55473,6 +55483,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         }
         // checkFixed already compared explicit values with their defaults.
         if (field.fixed and overridden) continue;
+        if (field.fixed and field.ty == .slice) {
+            initialized += 1;
+            continue;
+        }
         if (field.fixed and (field.ty == .array or field.ty == .record)) {
             _ = try s.fixedComponents(record, field);
             initialized += 1;
@@ -103891,6 +103905,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     };
     if (f.fixed) return switch (f.ty) {
         .scalar => s.scalarLocal(try s.fixedScalar(record.ty, f)),
+        .slice => blk: {
+            var seq = try s.stringDefault(s.files.by_path.get(record.ty.file).?, record.ty.inst, f.default_body.?, false);
+            seq.array_ptr = false;
+            seq.sentinel = null;
+            break :blk .{ .sequence = seq };
+        },
         .array, .record => blk: {
             // Materialize only the value being read, never a slot in the owner.
             const parts = try s.fixedComponents(record.ty, f);

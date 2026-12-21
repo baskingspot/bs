@@ -11,6 +11,39 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime byte slice in a factory payload has no descriptor in storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Result(comptime T: type) type {
+        \\    return union(enum) {
+        \\        item: Item,
+        \\        none,
+        \\        pub const Item = struct { comptime version: []const u8 = "2.0", n: T };
+        \\        pub fn get(x: T) error{Bad}!@This() {
+        \\            return .{ .item = .{ .n = x } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const R = Result(u8);
+        \\    const v = R.get(39) catch return 1;
+        \\    if (@sizeOf(R.Item) != 1 or @TypeOf(v.item.version) != []const u8) return 2;
+        \\    if (v.item.version[0] != '2') return 3;
+        \\    return v.item.n + @as(u8, @intCast(v.item.version.len));
+        \\}
+    , "start", 42);
+    const head =
+        \\const R = struct { comptime version: []const u8 = "2.0", n: u8 };
+        \\export fn start() u8 {
+        \\    const v = R{ .n = 42, .version =
+    ;
+    const tail = " }; return v.n; }";
+    try tests.checkSource(&s, head ++ "\"2.0\"" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "\"3.0\"" ++ tail, "start"));
+    try testing.expectEqualStrings("value stored in comptime field does not match the default value of the field", s.diagnostic.?.reason.lowering);
+}
+
 test "a factory method distinguishes reified payloads at one constructor site" {
     var s = Session.init(gpa);
     defer s.deinit();
