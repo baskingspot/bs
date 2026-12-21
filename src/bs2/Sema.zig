@@ -94731,7 +94731,7 @@ fn anonymousMember(s: *Sema, bound: Files.ScalarDecl, root: Inst.Index) !Local {
     try p.checkDecl(decl);
     const body = decl.value_body.?;
     for (body[0 .. body.len - 1]) |step| {
-        if (step == root or p.tag(step) == .int) continue;
+        if (p.tag(step) == .struct_init_anon or p.tag(step) == .int or p.tag(step) == .str) continue;
         if (bound.factory != null) {
             if (Program.generic.captureSlot(p.zir, step) == null) return error.UnsupportedExpression;
             continue;
@@ -94744,23 +94744,35 @@ fn anonymousMember(s: *Sema, bound: Files.ScalarDecl, root: Inst.Index) !Local {
     }
     var walk: ScalarWalk = if (bound.factory) |f| .specialization(file, f) else .{};
     if (bound.factory == null) try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, bound.owner orelse .main_struct_inst, null));
-    const n = p.zir.extraData(Inst.StructInitAnon, p.data(root).pl_node.payload_index).data.fields_len;
-    const literal = try aggregate.structInit(&p.zir, root, try s.arena.alloc(aggregate.InitField, n));
-    const labels = try s.evaluation.scratch.alloc([]const u8, n);
-    const values = try s.arena.alloc(Local, n);
     // A lookup selects one field, but all constructors belong to the same
     // constant declaration and share its branch quota.
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     defer s.evaluation.budget.restore(saved);
+    const result = try s.anonymousConstant(bound, root, &walk, 0);
+    try s.visit(walk.reached.items);
+    return result;
+}
+
+fn anonymousConstant(s: *Sema, bound: Files.ScalarDecl, root: Inst.Index, walk: *ScalarWalk, depth: u32) !Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const file = bound.file;
+    const p = &file.program;
+    const n = p.zir.extraData(Inst.StructInitAnon, p.data(root).pl_node.payload_index).data.fields_len;
+    const literal = try aggregate.structInit(&p.zir, root, try s.arena.alloc(aggregate.InitField, n));
+    const labels = try s.evaluation.scratch.alloc([]const u8, n);
+    const values = try s.arena.alloc(Local, n);
     for (literal.fields, labels, values) |field, *label, *value| {
         label.* = field.name;
-        if (field.operand.toIndex()) |operand| if (error_flow.isCall(p.tag(operand))) {
-            value.* = try s.constructedRecord(try s.initializerOwner(bound, &walk, root), operand);
-            continue;
+        value.* = blk: {
+            if (field.operand.toIndex()) |operand| switch (p.tag(operand)) {
+                .str => break :blk try s.inlineString(.{ .literal = p.data(operand).str.get(p.zir) }),
+                .struct_init_anon => break :blk try s.anonymousConstant(bound, operand, walk, depth + 1),
+                .call, .field_call => break :blk try s.constructedRecord(try s.initializerOwner(bound, walk, root), operand),
+                else => {},
+            };
+            break :blk try s.scalarLocal(try s.scalarExpr(file, field.operand, walk, depth, bound.decl.src_node));
         };
-        value.* = try s.scalarLocal(try s.scalarExpr(file, field.operand, &walk, 0, decl.src_node));
     }
-    try s.visit(walk.reached.items);
     const ty: Program.Anonymous = .{ .labels = labels, .fields = try s.inferredTupleFields(values), .site = .{ .file = file, .inst = root } };
     return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
 }

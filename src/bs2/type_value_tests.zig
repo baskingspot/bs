@@ -11,6 +11,24 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic reflects nested anonymous string constants on a local type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inspect(comptime T: type) u8 {
+        \\    const Meta = @TypeOf(T.meta);
+        \\    if (!@hasField(Meta, "docs") or @hasField(Meta, "flag")) return 0;
+        \\    return T.meta.docs.flag[1] + T.meta.name.len;
+        \\}
+        \\export fn start() u8 {
+        \\    const Options = struct {
+        \\        pub const meta = .{ .name = "tool", .docs = .{ .flag = "a!" } };
+        \\    };
+        \\    return inspect(Options);
+        \\}
+    , "start", 37);
+}
+
 test "live union factory payload" {
     var s = Session.init(gpa);
     defer s.deinit();
