@@ -216,7 +216,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     } else opts.emit.path;
     if (!temporary and (std.mem.endsWith(u8, path, ".zig") or
         (opts.c_sources.len != 0 and c_sources.isSourceOrHeader(path)))) return error.InvalidOutput;
-    publish(io, path, image, if (temporary) .temporary else .explicit, outputMode(command)) catch |err| {
+    publish(io, path, &.{image}, if (temporary) .temporary else .explicit, outputMode(command)) catch |err| {
         try errors.print("bs2: cannot write {f}: {t}\n", .{ std.zig.fmtString(path), err });
         return 1;
     };
@@ -253,7 +253,7 @@ fn outputMode(command: cli.Command) std.builtin.OutputMode {
     };
 }
 
-fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache, syntax }, output: std.builtin.OutputMode) !void {
+fn publish(io: Io, path: []const u8, parts: []const []const u8, mode: enum { temporary, explicit, cache, syntax }, output: std.builtin.OutputMode) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{
         // Syntax snapshots include source text. Keep them private.
         .permissions = if (mode == .syntax) .fromMode(0o600) else if (output == .Exe) .executable_file else .default_file,
@@ -261,7 +261,7 @@ fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, 
         .make_path = mode != .explicit,
     });
     defer file.deinit(io);
-    try file.file.writeStreamingAll(io, image);
+    for (parts) |part| try file.file.writeStreamingAll(io, part);
     if (mode == .temporary) try file.link(io) else try file.replace(io);
 }
 
@@ -276,6 +276,7 @@ const Revision = struct {
     inputs: std.ArrayList(u8),
     input_hash: ?std.Build.Cache.HashHelper = null,
     first_input: ?std.Build.Cache.BinDigest = null,
+    restored: ?executable_cache.Entry.Verified = null,
     declarations: []const u8 = &.{},
     previous_inputs: []const u8 = &.{},
     cc_errors: Io.Writer.Allocating,
@@ -612,7 +613,7 @@ const Host = struct {
     }
 
     fn publishCache(h: Host, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
-        try publish(h.process.io, path, image, .cache, output);
+        try publish(h.process.io, path, &.{image}, .cache, output);
     }
 
     /// A comment or an unimported file can change the docs without changing
@@ -657,8 +658,8 @@ const Host = struct {
         stream.hasher.final(&digest);
         const out = try arena.print("o/{x}/{s}-docs", .{ &digest, docs.root_name });
         const path = try Dir.path.join(arena, &.{ opts.cache_dir, out });
-        for (names, assets) |name, asset| try publish(io, try Dir.path.join(arena, &.{ path, name }), asset, .cache, .Obj);
-        try publish(io, try Dir.path.join(arena, &.{ path, "main.wasm" }), viewer, .cache, .Exe);
+        for (names, assets) |name, asset| try publish(io, try Dir.path.join(arena, &.{ path, name }), &.{asset}, .cache, .Obj);
+        try publish(io, try Dir.path.join(arena, &.{ path, "main.wasm" }), &.{viewer}, .cache, .Exe);
         try cache.rename(temp, cache, try Dir.path.join(arena, &.{ out, "sources.tar" }), io);
         return digest;
     }
@@ -739,7 +740,8 @@ const Host = struct {
         const entry = Entry.decodeIndex(path, index, total) orelse return null;
         var hit = false;
         defer if (!hit and end < total) {
-            r.declarations = h.readDeclarations(r.arena, file, path, index, total) catch &.{};
+            r.restored = h.readDeclarations(r.arena, file, &header, end, total) catch null;
+            r.declarations = if (r.restored) |old| old.bytes else &.{};
             if (r.declarations.len != 0) r.previous_inputs = entry.inputs;
         };
         const output = try h.validate(r, opts, entry) orelse return null;
@@ -759,12 +761,10 @@ const Host = struct {
         return null;
     }
 
-    fn readDeclarations(h: Host, arena: Allocator, file: Io.File, path: []const u8, index: []const u8, total: usize) ![]const u8 {
-        const bytes = try arena.alloc(u8, total + 1);
-        @memcpy(bytes[0..index.len], index);
-        if (try file.readPositionalAll(h.process.io, bytes[index.len..], index.len) != total - index.len) return &.{};
-        const entry = executable_cache.Entry.decode(path, bytes[0..total]) orelse return &.{};
-        return entry.declarations;
+    fn readDeclarations(h: Host, arena: Allocator, file: Io.File, header: *const [executable_cache.Entry.header]u8, end: usize, total: usize) !?executable_cache.Entry.Verified {
+        const bytes = try arena.alloc(u8, total - end + 1);
+        if (try file.readPositionalAll(h.process.io, bytes, end) != total - end) return null;
+        return executable_cache.Entry.verify(header, bytes[0 .. total - end]);
     }
 
     /// The manifest is an optional hint. Only the bytes supplied to a successful
@@ -797,8 +797,8 @@ const Host = struct {
             .inputs = r.inputs.items,
             .declarations = r.declarations,
         };
-        const data = try entry.encode(r.arena, path);
-        try publish(h.process.io, path, data, .cache, .Obj);
+        const index = try entry.encodeIndex(r.arena, path, r.restored);
+        try publish(h.process.io, path, &.{ index, entry.declarations }, .cache, .Obj);
     }
 };
 
@@ -914,7 +914,7 @@ const SyntaxStore = struct {
         const parsed = session.suppliedSyntax(name) orelse return next;
         const data = (Session.SyntaxCache.encode(session.gpa, store.compiler, parsed, slot.limit) catch null) orelse return next;
         defer session.gpa.free(data);
-        publish(store.io, path, data, .syntax, .Obj) catch return next;
+        publish(store.io, path, &.{data}, .syntax, .Obj) catch return next;
         return next;
     }
 };
@@ -1148,6 +1148,30 @@ test "direct hits verify the selected library and return only the original bytes
     fresh = .init(arena, root);
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try testing.expectEqual(0, fresh.declarations.len);
+}
+
+test "a failed declaration write leaves the previous manifest intact" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "manifest", .data = "previous" });
+    const path = try tmp.dir.realPathFileAlloc(io, "manifest", testing.allocator);
+    defer testing.allocator.free(path);
+
+    var vtable = io.vtable.*;
+    vtable.operate = struct {
+        fn operate(_: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            if (op == .file_write_streaming and std.mem.eql(u8, op.file_write_streaming.data[0], "payload"))
+                return .{ .file_write_streaming = error.NoSpaceLeft };
+            return testing.io.operate(op);
+        }
+    }.operate;
+    var failing = io;
+    failing.vtable = &vtable;
+    try testing.expectError(error.NoSpaceLeft, publish(failing, path, &.{ "index", "payload" }, .cache, .Obj));
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("previous", try tmp.dir.readFile(io, "manifest", &buf));
 }
 
 test "fresh Maker sessions revalidate the watched files and the published executable" {

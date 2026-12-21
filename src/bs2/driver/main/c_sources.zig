@@ -29,7 +29,7 @@ pub fn linkHint(path: []const u8, err: anyerror) ?[]const u8 {
 /// directories, a successful `zig env` also establishes the version.
 pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map, dirs_out: ?*toolchain.Env) ![]const u8 {
     if (env.get("BS_ZIG")) |path| {
-        const candidate = try probe(arena, io, path, dirs_out);
+        const candidate = try probe(arena, io, env, path, dirs_out);
         return switch (toolchain.select(candidate, &.{})) {
             .found => |zig| zig,
             .override_missing => error.ZigOverrideMissing,
@@ -47,7 +47,7 @@ pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map, d
             error.Canceled => return err,
             else => {},
         };
-        const candidate = try probe(arena, io, path, dirs_out);
+        const candidate = try probe(arena, io, env, path, dirs_out);
         switch (toolchain.select(null, &.{candidate})) {
             .found => |zig| return zig,
             .not_found => continue,
@@ -57,22 +57,82 @@ pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map, d
     return error.ZigNotFound;
 }
 
-fn zigEnv(arena: Allocator, io: Io, zig: []const u8) !toolchain.Env {
+// Remember only that the selected executable confirmed these paths and
+// release. Never take a path from the cache. Repeat Zig's own directory
+// search so a moved installation or a nearer lib/zig takes effect at once.
+const EnvMemo = struct {
+    marker: []const u8,
+    real: []const u8,
+    dirs: toolchain.Env,
+
+    fn init(arena: Allocator, io: Io, env: *const std.process.Environ.Map, zig: []const u8) !?EnvMemo {
+        if (env.get("ZIG_LIB_DIR") != null or !Dir.path.isAbsolute(zig)) return null;
+        const cwd = Dir.cwd();
+        try cwd.access(io, zig, .{ .execute = true });
+        const real = try cwd.realPathFileAlloc(io, zig, arena);
+        const stat = try cwd.statFile(io, real, .{});
+        if (stat.kind != .file) return null;
+        // Always run scripts, even if they synthesize a native-looking env.
+        const file = try cwd.openFile(io, real, .{});
+        defer file.close(io);
+        var magic: [4]u8 = undefined;
+        if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, "\x7fELF")) return null;
+        const here = try std.zig.getResolvedCwd(io, arena);
+        const lib = try std.zig.findZigLibDirFromSelfExe(arena, io, here, real);
+        defer lib.handle.close(io);
+        const global = try std.zig.resolvePath(arena, here, &.{try std.zig.resolveGlobalCacheDir(arena, env)});
+        if (!Dir.path.isAbsolute(global)) return null;
+        const dirs: toolchain.Env = .{ .version = toolchain.version, .lib_dir = lib.path orelse return null, .global_cache_dir = global };
+        var key: std.Build.Cache.HashHelper = .{};
+        key.addListOfBytes(&.{ real, dirs.version, dirs.lib_dir, global });
+        key.add(stat.inode);
+        key.add(stat.size);
+        key.add(stat.mtime.toNanoseconds());
+        key.add(stat.ctime.toNanoseconds());
+        // Zig prints these too. A changed value can exceed the probe limit.
+        inline for (@typeInfo(std.zig.EnvVar).@"enum".field_names) |name| key.addOptionalBytes(env.get(name));
+        return .{ .marker = try arena.print("{s}/bs2/zig/{s}", .{ global, key.final() }), .real = real, .dirs = dirs };
+    }
+
+    fn remember(m: EnvMemo, arena: Allocator, io: Io, output: []const u8, dirs: toolchain.Env) !void {
+        // A version manager may forward to a different Zig on every call.
+        // Recognize only the pinned release's own self path and layout.
+        const prefix = try arena.print(".{{\n    .zig_exe = \"{f}\",\n", .{std.zig.fmtString(m.real)});
+        if (!std.mem.startsWith(u8, output, prefix) or !std.mem.eql(u8, dirs.lib_dir, m.dirs.lib_dir) or
+            !std.mem.eql(u8, dirs.global_cache_dir, m.dirs.global_cache_dir)) return;
+        try Dir.cwd().createDirPath(io, Dir.path.dirname(m.marker).?);
+        const file = try Dir.cwd().createFile(io, m.marker, .{ .exclusive = true });
+        file.close(io);
+    }
+};
+
+fn zigEnv(arena: Allocator, io: Io, env: *const std.process.Environ.Map, zig: []const u8) !toolchain.Env {
+    const memo = EnvMemo.init(arena, io, env, zig) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => null,
+    };
+    if (memo) |m| {
+        if (Dir.cwd().access(io, m.marker, .{})) |_| return m.dirs else |err| if (err == error.Canceled) return err;
+    }
     const result = try std.process.run(arena, io, .{
         .argv = &.{ zig, "env" },
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(4096),
     });
     if (!result.term.success()) return error.ZigEnvFailed;
-    return toolchain.parseEnv(arena, try arena.dupeSentinel(u8, result.stdout, 0));
+    const dirs = try toolchain.parseEnv(arena, try arena.dupeSentinel(u8, result.stdout, 0));
+    if (memo) |m| m.remember(arena, io, result.stdout, dirs) catch |err| {
+        if (err == error.Canceled) return err;
+    };
+    return dirs;
 }
 
-fn probe(arena: Allocator, io: Io, path: []const u8, dirs_out: ?*toolchain.Env) !toolchain.Candidate {
+fn probe(arena: Allocator, io: Io, env: *const std.process.Environ.Map, path: []const u8, dirs_out: ?*toolchain.Env) !toolchain.Candidate {
     if (path.len == 0) return .{ .path = path, .observation = .missing };
     if (dirs_out) |dirs| {
         // A valid env already proves the release. On failure distinguish an
         // unrelated PATH candidate from a matching Zig with a broken env.
-        dirs.* = zigEnv(arena, io, path) catch |err| {
+        dirs.* = zigEnv(arena, io, env, path) catch |err| {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             const candidate = try probeVersion(arena, io, path);
             if (toolchain.select(null, &.{candidate}) == .found) return err;
@@ -170,6 +230,33 @@ fn watchable(io: Io, path: []const u8) ![]const u8 {
         if (stat.kind == .directory) break;
     }
     return candidate;
+}
+
+test "discovery distinguishes a shim, a replacement and a nearer standard library" {
+    const testing = std.testing;
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("ZIG_GLOBAL_CACHE_DIR", "/global");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lib/std");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/std/std.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig", .flags = .{ .permissions = .executable_file }, .data = "#!/bin/sh\n" });
+    const zig = try tmp.dir.realPathFileAlloc(io, "zig", arena);
+    try testing.expect(try EnvMemo.init(arena, io, &env, zig) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig", .data = "\x7fELF" });
+    const first = (try EnvMemo.init(arena, io, &env, zig)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig", .data = "\x7fELF2" });
+    const second = (try EnvMemo.init(arena, io, &env, zig)).?;
+    try testing.expect(!std.mem.eql(u8, first.marker, second.marker));
+    try tmp.dir.createDirPath(io, "lib/zig/std");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/zig/std/std.zig", .data = "" });
+    const third = (try EnvMemo.init(arena, io, &env, zig)).?;
+    try testing.expect(!std.mem.eql(u8, second.marker, third.marker));
+    try testing.expectStringEndsWith(third.dirs.lib_dir, "lib/zig");
 }
 
 test "build discovers the release and paths in one env probe and rejects a mismatched env" {
