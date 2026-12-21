@@ -2638,6 +2638,42 @@ test "nested conditional breaks destructure a float and optional index" {
     , "start", 68);
 }
 
+test "conditional tuple break assigns an existing variable and infers a binding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: u8) u8 {
+        \\    var x: u8 = 0;
+        \\    x, const y = pair: {
+        \\        const a = n + 1;
+        \\        const b = n + 3;
+        \\        break :pair if (n == 1) .{ a, b } else .{ b, a };
+        \\    };
+        \\    return x * 10 + y;
+        \\}
+        \\export fn start() u8 { return pick(1) * 2 + pick(2); }
+    , "start", 101);
+}
+
+test "conditional tuple break copies records before cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u8 };
+        \\fn pick(n: u8) u8 {
+        \\    var x = Item{ .value = 0 };
+        \\    x, const y = pair: {
+        \\        var a = Item{ .value = n };
+        \\        defer a.value = 9;
+        \\        const b = Item{ .value = n + 4 };
+        \\        break :pair if (a.value == 1) .{ a, b } else .{ b, a };
+        \\    };
+        \\    return x.value * 10 + y.value;
+        \\}
+        \\export fn start() u8 { return pick(1) * 2 + pick(2); }
+    , "start", 92);
+}
+
 test "inferred block destructure snapshots distinct types before cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

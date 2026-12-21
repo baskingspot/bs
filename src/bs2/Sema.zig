@@ -53220,7 +53220,8 @@ fn checkRuntimeTuple(s: *Sema, nodes: []const Ast.Node.Index, selection: Ast.ful
 fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: []const Inst.Index, result: Program.Result, depth: u32) !usize {
     const p = &s.file.program;
     const ds = p.tree.assignDestructure(stmt).ast;
-    if (p.tree.fullIf(ungroup(p.tree, ds.value_expr))) |selection| {
+    const rhs_node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+    if (p.tree.fullIf(rhs_node)) |selection| {
         if (selection.payload_token != null and selection.error_token == null) return error.UnsupportedBody;
         var cond = try p.conditional(block);
         const outer_trace = s.trace_targets;
@@ -53233,13 +53234,12 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         var edge = split.edge;
         if (edge == .runtime) try s.checkRuntimeTuple(ds.variables, selection);
         if (edge == .runtime and selection.error_token != null) {
-            const node = ungroup(p.tree, ds.value_expr);
             if (valueTarget(p, cond.yes) == null) {
                 try split.bindSuccess(s);
-                try s.valueExit(block, node, edge, cond.yes, true, depth);
+                try s.valueExit(block, rhs_node, edge, cond.yes, true, depth);
                 edge = .{ .known = false };
             } else if (valueTarget(p, cond.no) == null) {
-                try s.valueExit(block, node, edge, cond.no, false, depth);
+                try s.valueExit(block, rhs_node, edge, cond.no, false, depth);
                 edge = .{ .known = true };
             }
         }
@@ -53301,13 +53301,35 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         return next;
     }
     var buf_nodes: [2]Ast.Node.Index = undefined;
-    if (p.tree.blockStatements(&buf_nodes, ungroup(p.tree, ds.value_expr))) |stmts| {
+    if (p.tree.blockStatements(&buf_nodes, rhs_node)) |stmts| {
+        // A conditional break forwards the result pointers into the arms.
+        // The outer break carries the conditional block, not void.
+        const body = p.blockBody(block);
+        if (stmts.len != 0 and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"break" and body.len >= 3) {
+            const last = stmts[stmts.len - 1];
+            const expr = ungroup(p.tree, p.tree.nodeData(last).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody);
+            if (p.tree.fullIf(expr) != null) {
+                var end = body.len - 2;
+                if (p.tag(body[end]) != .extended or p.data(body[end]).extended.opcode != .restore_err_ret_index or try p.breakTarget(body[end + 1]) != block) return error.UnsupportedBody;
+                while (end != 0 and p.tag(body[end - 1]) == .@"defer") end -= 1;
+                const inner = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+                if (end == 0 or body[end - 1] != inner or p.tag(inner) != .block or p.data(inner).pl_node.src_node.toAbsolute(s.baseline) != expr) return error.UnsupportedBody;
+                const base = s.deferred.items.len;
+                defer s.deferred.shrinkRetainingCapacity(base);
+                const outer = s.variables.count();
+                if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body[0 .. end - 1], result, depth + 1, null)) return error.UnsupportedBody;
+                const locals = s.variables.count() - outer;
+                const next = try s.destructureBlock(stmt, inner, suffix, result, depth + 1);
+                try s.runActions(base, body[end .. body.len - 2], false);
+                for (0..locals) |_| s.variables.orderedRemoveAt(outer);
+                return next;
+            }
+        }
         if (stmts.len != 0 and p.tree.fullSwitch(stmts[stmts.len - 1]) != null)
             return s.tupleSwitchExits(block, stmts, ds.variables, suffix, result, depth);
         if (stmts.len == 1 and p.tree.fullIf(stmts[0]) != null and tailBreaks(p.tree, stmts[0], 1)) {
             // AstGen also emits stores for the implicit void fallthrough.
             // Every live edge breaks, so only the explicit stores contribute.
-            const body = p.blockBody(block);
             for (body, 0..) |inst, pos| {
                 if (p.tag(inst) != .ensure_result_used) continue;
                 const owner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
@@ -53707,6 +53729,7 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
     for (fields, 0..) |field, index| {
         if (field.lhs == .none) continue;
         if (field.binding == .none) {
+            if (s.namedRecordLocal(field.lhs)) continue;
             if (!s.variables.contains(field.lhs) or p.addresses.contains(field.lhs)) return error.UnsupportedBody;
             continue;
         }
@@ -53759,12 +53782,12 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             try s.locals.put(s.arena, field.lhs, .{ .cursor = try s.newCursor(child, ptr.passing, false) });
             continue;
         };
-        if (p.tag(alloc) == .alloc_inferred_mut) if (s.locals.get(s.recordSource(field.rhs))) |value| {
+        if (operand == .none) if (s.locals.get(s.recordSource(field.rhs))) |value| {
             if (value == .record and value.record.borrow == .none) {
                 const ty = value.record.ty;
-                // Each live arm initializes the same fresh slot. The resolved
-                // binding, never the source record, owns subsequent writes.
-                try s.locals.put(s.arena, field.lhs, .{ .record = .{ .ty = ty, .ptr = try s.stackSpace(ty.layout), .writer = field.binding } });
+                // Both arms copy into one slot independent of the source record.
+                const writer = if (p.tag(alloc) == .alloc_inferred_mut) field.binding else null;
+                try s.locals.put(s.arena, field.lhs, .{ .record = .{ .ty = ty, .ptr = try s.stackSpace(ty.layout), .writer = writer } });
                 continue;
             }
         };
@@ -53851,14 +53874,14 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
 fn publishDestructure(s: *Sema, fields: []const Destructure.FieldStore) !void {
     for (fields) |field| {
         if (field.binding == .none or field.binding == field.lhs) continue;
+        if (s.locals.get(field.lhs)) |dest| if (dest == .record) {
+            _ = s.locals.swapRemove(field.lhs);
+            try s.locals.put(s.arena, field.binding, dest);
+            continue;
+        };
         // The arms store through the allocation, but subsequent mutations
         // name the resolved pointer. Keep the joined variable writable.
         if (s.file.program.tag(field.lhs.toIndex().?) == .alloc_inferred_mut) {
-            if (s.locals.get(field.lhs)) |dest| if (dest == .record) {
-                _ = s.locals.swapRemove(field.lhs);
-                try s.locals.put(s.arena, field.binding, dest);
-                continue;
-            };
             const variable = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
             _ = s.variables.orderedRemove(field.lhs);
             try s.variables.put(s.arena, field.binding, variable);
