@@ -10191,6 +10191,27 @@ test "atomic loads of optional pointers rebind named and opaque children across 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "factory pointer arguments preserve nested record specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Help = struct { id: u8 };
+        \\const Other = struct { id: u8 };
+        \\fn Param(comptime T: type) type { return struct { value: T }; }
+        \\fn Box(comptime T: type) type { return struct { item: T }; }
+        \\fn read(box: *Box(Param(Help))) u8 { return box.item.value.id; }
+        \\export fn start() u8 {
+        \\    var box: Box(Param(
+    ;
+    const tail =
+        \\)) = .{ .item = .{ .value = .{ .id = 42 } } };
+        \\    return read(&box);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Help" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "Other" ++ tail, "start"));
+}
+
 test "factory pointer arguments distinguish equal-layout union captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

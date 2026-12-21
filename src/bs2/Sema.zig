@@ -22402,6 +22402,14 @@ pub const NamedParams = struct {
         return ty;
     }
 
+    fn pointeeArgument(s: *Sema, ty: Files.MemberType, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
+        if (ty.ref.toIndex() == null) return .{ .type_arg = ty.file.program.typeValue(ty.ref) };
+        const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
+        const ns = ty.container(s.files, inst);
+        const record = try ty.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, reached) orelse return error.UnsupportedSignature;
+        return s.namedRecordArgument(ns, record);
+    }
+
     pub fn factoryPointee(params: *NamedParams, i: Inst.Index) !Program.Element {
         const s = params.sema;
         const scope = if (params.enclosing) |e| e.container() else null;
@@ -22427,7 +22435,17 @@ pub const NamedParams = struct {
             return .{ .record = try s.factoryLayout(&specialized) };
         }
         const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
-        if (try PointerLayout.BoundFactory.sliceArgument(p, body, ref)) |arg| {
+        const nested: ?Program.Argument = inner: {
+            const call = ref.toIndex() orelse break :inner null;
+            if (p.tag(call) != .call and p.tag(call) != .field_call) break :inner null;
+            if ((try names.setPrefix(&p.zir, body, ref)).len != 1) return error.UnsupportedSignature;
+            const bound = try PointerLayout.bindFactory(s, params.file, scope, call, &reached);
+            const ty = try PointerLayout.BoundFactory.elementType(bound.argument, s, params.file, scope, call, &reached);
+            const factory = try bound.specialize(s, try pointeeArgument(s, ty, &reached));
+            const record = try s.factoryLayout(&try s.factoryScope(bound.file, factory));
+            break :inner .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
+        };
+        if (nested orelse try PointerLayout.BoundFactory.sliceArgument(p, body, ref)) |arg| {
             try s.visit(reached.items);
             const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
             return .{ .record = try s.factoryLayout(&specialized) };
@@ -22435,12 +22453,7 @@ pub const NamedParams = struct {
         const ty = try PointerLayout.BoundFactory.elementType(body, s, params.file, scope, i, &reached);
         if (target.params.len == 2) {
             // The wrapper supplies the second argument in its own namespace.
-            const arg: Program.Argument = if (ty.ref.toIndex() != null) blk: {
-                const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
-                const ns = ty.container(s.files, inst);
-                const record = try ty.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedSignature;
-                break :blk try s.namedRecordArgument(ns, record);
-            } else .{ .type_arg = ty.file.program.typeValue(ty.ref) };
+            const arg = try pointeeArgument(s, ty, &reached);
             try s.visit(reached.items);
             const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
             return .{ .record = try s.factoryLayout(&specialized) };
