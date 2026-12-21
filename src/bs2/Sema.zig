@@ -80731,8 +80731,9 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .decl_val => try s.constructorReceiver(arg, ty) orelse try s.rootLocal(inst),
         .field_ptr_load => try s.constructorReceiver(arg, ty) orelse try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
-        .switch_block => {
+        .switch_block => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
+            if (switch_cases.hasCapture(p.zir.getSwitchBlock(inst))) break :blk try s.infer(arg, depth, null);
             const key, const sw = try s.decodeSwitch(inst, depth, .statement);
             const arm = sw.select(s.knownInt(key)) orelse return error.UnsupportedExpression;
             try s.bindSwitchCapture(key, sw, arm);

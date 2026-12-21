@@ -37,6 +37,29 @@ test "type switch distinguishes optional records and both pointer qualifiers" {
     }, "start", 42);
 }
 
+test "a captured union switch selects a record inside an argument initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u8 };
+        \\const Box = struct { point: Point };
+        \\const State = struct { item: union(enum) { a: Point, b: Box } };
+        \\fn read(b: Box) u8 { return b.point.x; }
+        \\fn run(s: *State) u8 {
+        \\    return read(.{ .point = switch (s.item) {
+        \\        .a => |p| p,
+        \\        .b => |box| box.point,
+        \\    } });
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .item = .{ .a = .{ .x = 12 } } };
+        \\    const n = run(&s);
+        \\    s.item = .{ .b = .{ .point = .{ .x = 30 } } };
+        \\    return n + run(&s);
+        \\}
+    , "start", 42);
+}
+
 test "factory integer switch returns short circuit comparisons" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
