@@ -8381,6 +8381,27 @@ test "a union factory initializer follows an imported wrapper" {
     }, "start", 42);
 }
 
+test "a union factory stores through a method result without a local binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { empty, value: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn slot(self: *@This()) *T { return &self.items[0]; }
+        \\        fn set(self: *@This(), item: T) void { self.slot().* = item; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]Item{.empty};
+        \\    var list = List(Item){ .items = &data };
+        \\    list.set(.{ .value = 42 });
+        \\    return data[0].value;
+        \\}
+    , "start", 42);
+}
+
 test "a union factory iterator indexes its captured many pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

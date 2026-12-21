@@ -58102,6 +58102,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     if (p.tag(lhs) == .ref_deref and target == .incomplete_pointer) {
         const ptr = target.incomplete_pointer;
         if (!ptr.writable or ptr.optional) return error.TypeMismatch;
+        if (try s.capturedUnionElement(ptr.identity)) |elem| {
+            if (ptr.alignment != null) return error.TypeMismatch;
+            try s.storeCapturedUnion(ptr.ptr, elem.union_storage.tagged.?, store.rhs, null);
+            return true;
+        }
         if (try s.pointedUnion(ptr)) |slot| {
             try s.assignUnion(slot, store.rhs);
             return true;
@@ -64487,11 +64492,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const addr = dest.error_void_address;
         if (!addr.writable or s.file.program.tag(store.lhs.toIndex().?) != .ref_deref) return error.TypeMismatch;
         return s.storeVoidResult(addr.ptr, 0, addr.set, store.rhs, 0);
-    };
-    if (s.pointerLocal(store.lhs)) |dest| if (dest == .incomplete_pointer) if (try s.capturedUnionElement(dest.incomplete_pointer.identity)) |elem| {
-        const ptr = dest.incomplete_pointer;
-        if (!ptr.writable or ptr.optional or ptr.alignment != null) return error.TypeMismatch;
-        return s.storeCapturedUnion(ptr.ptr, elem.union_storage.tagged.?, store.rhs, null);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .field_address and dest.field_address.elem == .scalar and dest.field_address.elem.scalar == .void_value)
         return dest.field_address.storeVoid(s, store.rhs);
