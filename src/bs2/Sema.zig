@@ -12225,16 +12225,7 @@ const LayoutQuery = struct {
         const ref = if (q.scalar == null and q.file == s.file) try s.selectedCapture(args.owner) orelse args.owner else args.owner;
         const query: aggregate.Query = .{
             .kind = args.kind,
-            .name = args.literal orelse name: {
-                if (q.scalar != null) return error.UnsupportedCondition;
-                if (args.name.toIndex()) |call| if (s.type_result and !s.locals.contains(args.name) and (p.tag(call) == .call or p.tag(call) == .field_call)) {
-                    const node = p.data(call).pl_node.src_node.toAbsolute(s.baseline);
-                    const value = try s.evaluateExpression(s.caller, call, .{ .node = node, .reify_element = .byte });
-                    if (value.result != .string) return error.TypeMismatch;
-                    break :name value.result.string.view();
-                };
-                break :name try s.stringArgument(args.name, depth + 1);
-            },
+            .name = args.literal orelse if (q.scalar == null) try s.memberName(args.name, depth + 1, s.type_result) else return error.UnsupportedCondition,
         };
         var local_walk: ScalarWalk = .lexical(s);
         const walk = if (q.scalar) |ctx| ctx.walk else &local_walk;
@@ -52759,6 +52750,17 @@ fn memberFieldAddress(record: RecordValue, member: Program.Record.Field, base: I
     };
 }
 
+fn memberName(s: *Sema, ref: Inst.Ref, depth: u32, fold: bool) ![]const u8 {
+    const p = &s.file.program;
+    if (ref.toIndex()) |call| if (fold and !s.locals.contains(ref) and (p.tag(call) == .call or p.tag(call) == .field_call)) {
+        const node = p.data(call).pl_node.src_node.toAbsolute(s.baseline);
+        const value = try s.evaluateExpression(s.caller, call, .{ .node = node, .reify_element = .byte });
+        if (value.result != .string) return error.TypeMismatch;
+        return value.result.string.view();
+    };
+    return s.stringArgument(ref, depth);
+}
+
 fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -52783,7 +52785,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             };
             break :blk try s.fieldName(fields, index);
         },
-        else => try s.stringArgument(field.name.toRef(), depth + 1),
+        else => try s.memberName(field.name.toRef(), depth + 1, true),
     };
     const obj = storage orelse {
         if (try s.localUnion(field.object)) |u| if (u.tag) |tag| {

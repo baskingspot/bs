@@ -2175,8 +2175,12 @@ test "@FieldType consumes a sentinel name returned by a comptime search" {
         \\    @compileError("missing");
         \\}
         \\fn Child(comptime field: []const u8) type { return @FieldType(S, nameFor(field)); }
-        \\export fn start() u8 { return 10 * @sizeOf(Child("c")) + @sizeOf(Child("d")); }
-    , "start", 12);
+        \\fn read(s: S, comptime field: []const u8) u16 { return @field(s, nameFor(field)).d; }
+        \\export fn start() u8 {
+        \\    const n = read(.{ .a = .{ .c = 2 }, .b = .{ .d = 30 } }, "d");
+        \\    return 10 * @sizeOf(Child("c")) + @sizeOf(Child("d")) + @as(u8, @intCast(n));
+        \\}
+    , "start", 42);
 }
 
 test "computed result forwards a comptime byte slice to a type function" {
