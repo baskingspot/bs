@@ -857,7 +857,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
             break :blk field.lhs == body[index - 2].toRef() and base.tag == .ref and
                 base.data.un_tok.operand == body[index - 3].toRef() and zir.instructions.items(.tag)[@backingInt(body[index - 3])] == .call;
         } else false;
-        if (ty.len == last_step.toRef() and (tag == .call or tag == .block or call_field or (ty.sentinel != .none and tag == .mul))) {
+        if (ty.len == last_step.toRef() and (tag == .call or tag == .field_call or tag == .block or call_field or (ty.sentinel != .none and tag == .mul))) {
             for (body[0 .. index - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
                 .call => if (!call_field or step != body[index - 3]) return error.UnsupportedSignature,
                 .decl_val, .dbg_stmt, .decl_ref, .ref, .field_ptr_load, .int => {},

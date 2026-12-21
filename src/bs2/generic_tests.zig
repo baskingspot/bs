@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested namespace call sizes a generic array result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Rows = struct {
+        \\    const Layout = struct {
+        \\        fn width(n: usize) usize { return n * 2 + 1; }
+        \\    };
+        \\    fn make(comptime n: usize, bytes: [n]u8) [Layout.width(n)]u8 {
+        \\        var row: [Layout.width(n)]u8 = @splat(0);
+        \\        row[row.len - 1] = bytes[0];
+        \\        return row;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Rows.make(2, "ab".*);
+        \\    const b = Rows.make(4, "wxyz".*);
+        \\    if (a.len != 5 or b.len != 9) return 0;
+        \\    return a[4] + b[8];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 'a' + 'w');
+}
+
 test "nested factory captures distinct byte arrays across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
