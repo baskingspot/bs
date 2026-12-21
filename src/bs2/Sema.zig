@@ -1961,6 +1961,7 @@ const Local = union(enum) {
     address_array_info: Program.TypeValue.AddressArray,
     record_array_info: @FieldType(Program.TypeValue, "record_array"),
     optional_info: Program.TypeValue,
+    optional_reified_info: *const Reified,
     sentinel_ptr: bool,
     pointer_attrs: pointer.Attributes,
     pointer_size: pointer.Size,
@@ -5176,7 +5177,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
-    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .optional_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
+    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .optional_reified_info or local == .optional_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .inline_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple or local == .anonymous or local == .tuple_ref or local == .record_list) {
         var remaining: usize = Comptime.max_values;
@@ -11816,6 +11817,23 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
                 const len = std.math.cast(u32, try types.length(a.len, depth + 1)) orelse return error.Overflow;
                 return .{ .ty = .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } } };
             };
+        }
+        walk.reached.shrinkRetainingCapacity(mark);
+        // A reified child has no nominal declaration. Evaluate its type
+        // initializer before scalar projection can treat it as a value.
+        if (array == null) reified: {
+            const operand = try p.typeOperand(child);
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.read(&p.zir, operand, null, &fields) catch break :reified;
+            if (try namespace.siblingDecl(&p.zir, walk.container, path) != null) break :reified;
+            const ty = s.typeDefinition(def.file, path, &walk.reached) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                break :reified;
+            };
+            const record = try ty.reifiedRecord(s) orelse break :reified;
+            const local = try s.arena.create(Local);
+            local.* = .{ .optional_record_type = record };
+            return .{ .resolved = local };
         }
         walk.reached.shrinkRetainingCapacity(mark);
     };
@@ -26296,6 +26314,14 @@ const TypeDefinition = struct {
     fn extended(def: TypeDefinition) ?Inst.Index {
         const i = def.ref.toIndex() orelse return null;
         return if (def.file.program.tag(i) == .extended) i else null;
+    }
+
+    fn reifiedRecord(def: TypeDefinition, s: *Sema) !?*const Program.Record {
+        const owner = def.initializer orelse return null;
+        const root = def.ref.toIndex().?;
+        if (try PointerLayout.initializerOpcode(&def.file.program, root) != .reify_struct) return null;
+        const value = try s.computedContainer(owner, root) orelse return error.UnsupportedSignature;
+        return recordIdentity(value) orelse error.UnsupportedSignature;
     }
 
     // Only follow the fallback after observing a null ?type initializer
@@ -59838,9 +59864,7 @@ const PointerLayout = struct {
                 if (bound.decl.value_body) |body| if ((try source.result(body)).toIndex()) |root| {
                     if (try initializerOpcode(source, root) == .reify_struct) {
                         const def = try s.typeDefinition(file, path, reached);
-                        const owner = def.initializer orelse return error.UnsupportedSignature;
-                        const value = try s.computedContainer(owner, def.ref.toIndex().?) orelse return error.UnsupportedSignature;
-                        const record = recordIdentity(value) orelse return error.UnsupportedSignature;
+                        const record = try def.reifiedRecord(s) orelse return error.UnsupportedSignature;
                         if (record.publishesBorrow()) return error.UnsupportedSignature;
                         if (field) |f| f.value = .{ .optional_record = record };
                         return record.layout.withPresence(true);
@@ -95924,7 +95948,10 @@ fn structSchema(s: *Sema, fields: Program.StructFields) !Program.StructFields {
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
     if (try s.resolveErrorSet(binding)) |set| return .{ .error_set_info = set };
-    if (binding == .optional_record_type) return .{ .optional_info = s.optionalRecordSchema(binding.optional_record_type) orelse return error.UnsupportedExpression };
+    if (binding == .optional_record_type) {
+        if (binding.optional_record_type.reified) |r| return .{ .optional_reified_info = r };
+        return .{ .optional_info = s.optionalRecordSchema(binding.optional_record_type) orelse return error.UnsupportedExpression };
+    }
     if (binding == .pair_array_type or binding == .inline_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };
@@ -96083,7 +96110,10 @@ const ReflectedList = union(enum) {
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
                 .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else .{ .type_value = ty },
-                .record => |rec| .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
+                .record => |rec| if (rec.reified) |nested|
+                    .{ .struct_type = .{ .reified = nested } }
+                else
+                    .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
             },
             .function_params => |f| {
                 const param = f.params[index];
@@ -96638,7 +96668,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
         .nominal_type => if (value.nominal_type.pointer_mutable != null) value else null,
-        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .optional_pointer_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .optional_reified_info, .optional_pointer_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -97350,8 +97380,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return s.structInfoList(info.struct_info, name);
         }
-        if (info == .optional_info or info == .optional_pointer_info) {
+        if (info == .optional_info or info == .optional_pointer_info or info == .optional_reified_info) {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            if (info == .optional_reified_info) return .{ .struct_type = .{ .reified = info.optional_reified_info } };
             if (info == .optional_pointer_info) return pointerTypeValue(info.optional_pointer_info);
             if (info.optional_info == .optional_schema) return s.schemaChild(info.optional_info.optional_schema);
             return .{ .type_value = info.optional_info };

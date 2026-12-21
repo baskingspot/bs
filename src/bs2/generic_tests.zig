@@ -1386,9 +1386,13 @@ test "nested reified defaults keep each iteration's flag and reflected field lay
         \\        break :blk @Struct(.auto, null, info.field_names, &types, &attrs);
         \\    };
         \\};
+        \\fn isActive(comptime T: type) bool { return (T{}).active; }
         \\export fn probe() u32 {
         \\    const opts = Kind.Options{};
         \\    if (!opts.first.active or opts.second.active) return 0;
+        \\    inline for (@typeInfo(Kind.Options).@"struct".field_types, 0..) |T, i| {
+        \\        if (isActive(T) != (i == 0)) return 1;
+        \\    }
         \\    return opts.second.count + @alignOf(@TypeOf(opts));
         \\}
     ;
@@ -1401,6 +1405,39 @@ test "nested reified defaults keep each iteration's flag and reflected field lay
         \\};
         },
     }, "probe", 128);
+}
+
+test "reflected optional field preserves its reified child's default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const std = @import("std");
+        \\const Kind = enum { first,
+        \\    const Values = blk: {
+        \\        var attrs: [1]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\        const item: u8 = 37;
+        \\        attrs[0] = .{ .default_value_ptr = @ptrCast(&item) };
+        \\        break :blk @Struct(.auto, null, &.{"count"}, &.{u8}, &attrs);
+        \\    };
+        \\};
+        \\const Options = struct { values: ?Kind.Values = null };
+        \\export fn probe() u8 {
+        \\    inline for (@typeInfo(Options).@"struct".field_types) |T| {
+        \\        const Child = @typeInfo(T).optional.child;
+        \\        return (Child{}).count;
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "probe", 37);
 }
 
 test "qualified literal reads a reified member block's default" {
