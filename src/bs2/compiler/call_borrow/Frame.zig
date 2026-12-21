@@ -2283,6 +2283,10 @@ const Scan = struct {
                 old.from.field_key = 0;
                 s.changed = true;
             }
+            if (old.from.projected != 0 and old.from.projected != from.projected) {
+                old.from.projected = 0;
+                s.changed = true;
+            }
             if (old.from.data and !from.data) {
                 old.from.data = false;
                 s.changed = true;
@@ -2323,7 +2327,18 @@ const Scan = struct {
             s.widenOffset(&old.from.second, from.second);
             s.widenOffset(&old.from.third, from.third);
             s.widenOffset(&old.to.first, to.first);
-            s.widenOffset(&old.to.offset, to.offset);
+            // Merging writes to later fields cannot overwrite an earlier
+            // link. Bound the lower limit to the first eight words.
+            const dst = old.to.offset;
+            if (dst != to.offset and @backingInt(dst) < 0x20000 and @backingInt(to.offset) < 0x20000 and
+                dst.residue() >= 0 and to.offset.residue() >= 0)
+            {
+                const lower: Offset = .atLeast(@intCast(@min(dst.residue(), to.offset.residue(), 64)));
+                if (lower != dst) {
+                    old.to.offset = lower;
+                    s.changed = true;
+                }
+            } else s.widenOffset(&old.to.offset, to.offset);
             // A cursor advanced by an unsigned index can also be restored
             // to its original position. Neither write moves it backwards.
             if (old.from.offset != from.offset and
@@ -2416,7 +2431,7 @@ const Scan = struct {
         return found;
     }
 
-    fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
+    fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref, choice: ?usize) !void {
         // Reuse the scratch buffer without filling the previous paths with
         // undefined on every substitution. Only appended paths are read.
         into.items.len = 0;
@@ -2437,8 +2452,9 @@ const Scan = struct {
             return;
         }
         if (p.base >= args.len) return error.TooComplex;
-        const actuals = s.values[args[p.base]].items;
-        const forward = p.inline_context and actuals.len == 1 and actuals[0].base < outside and actuals[0].via == .direct and actuals[0].offset == .zero;
+        const all = s.values[args[p.base]].items;
+        const actuals = if (choice) |i| all[i..][0..1] else all;
+        const forward = p.inline_context and all.len == 1 and actuals[0].base < outside and actuals[0].via == .direct and actuals[0].offset == .zero;
         for (actuals) |arg| {
             const actual = arg.requirePrefix(p.prefix, p.field_key) orelse continue;
             if (p.inline_context and (if (p.first == .direct) p.via else p.first) == .zero and s.libraryTable(actual)) continue;
@@ -2494,6 +2510,7 @@ const Scan = struct {
             const receiver = actual.requirePrefix(prefix, 0) orelse continue;
             const value = if (p.allocator == .backing) backing(receiver) orelse continue else receiver;
             into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
+            if (p.projected != 0) into.items[kept].projected = p.projected;
             if (forward) into.items[kept].inline_context = true;
             if (p.allocator == .backing) into.items[kept].relative = p.relative;
             if (p.owner != .none) into.items[kept].owner = owner;
@@ -2653,72 +2670,80 @@ const Scan = struct {
                                 // the caller's private list escape its frame.
                                 if (c.scoped_link and e.installsLink()) continue;
                                 if (!private and s.repeated(c, args, e)) continue;
-                                try s.resolve(&s.inputs, e.from, args);
-                                if (c.allocator_param) |slot| if (e.to.base == result and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
-                                    input.inline_context = input.base == slot and input.first == .direct and input.via == .zero;
-                                };
-                                if (nodes[target].allocator_factory == .arena and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
-                                    input.arena_context = input.base >= local and input.offset == .zero;
-                                };
-                                if (s.inputs.items.len == 0) continue;
-                                // unlockStderr resets this one descriptor. Model it
-                                // as a local writer so a copy of its buffer still
-                                // carries the original allocation through a reload.
-                                const debug_install = c.stderr == .debug and e.installsDebugBuffer();
-                                if (debug_install or (c.stderr == .scoped and e.installsBuffer())) {
-                                    const writer: Address = .{ .base = local + step.dst };
-                                    const lock = args[if (debug_install) @as(usize, 2) else 0];
-                                    for (s.values[lock].items) |ls| try s.store(ls.shift(Effect.writer_offset), writer);
-                                    for (s.inputs.items) |from| {
-                                        if (from.base >= local) s.allocations[from.allocation()].scoped_buffer = true;
-                                        try s.store(writer.shift(Effect.buffer_offset), from);
+                                // One argument selects one receiver. Resolve both
+                                // sides against that same alternative, or a write
+                                // back to itself could reach a different object.
+                                const paired = e.to.base == e.from.base and e.from.base < args.len;
+                                const choices = if (paired) s.values[args[e.from.base]].items.len else 1;
+                                for (0..choices) |n| {
+                                    const choice = if (paired) n else null;
+                                    try s.resolve(&s.inputs, e.from, args, choice);
+                                    if (c.allocator_param) |slot| if (e.to.base == result and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
+                                        input.inline_context = input.base == slot and input.first == .direct and input.via == .zero;
+                                    };
+                                    if (nodes[target].allocator_factory == .arena and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
+                                        input.arena_context = input.base >= local and input.offset == .zero;
+                                    };
+                                    if (s.inputs.items.len == 0) continue;
+                                    // unlockStderr resets this one descriptor. Model it
+                                    // as a local writer so a copy of its buffer still
+                                    // carries the original allocation through a reload.
+                                    const debug_install = c.stderr == .debug and e.installsDebugBuffer();
+                                    if (debug_install or (c.stderr == .scoped and e.installsBuffer())) {
+                                        const writer: Address = .{ .base = local + step.dst };
+                                        const lock = args[if (debug_install) @as(usize, 2) else 0];
+                                        for (s.values[lock].items) |ls| try s.store(ls.shift(Effect.writer_offset), writer);
+                                        for (s.inputs.items) |from| {
+                                            if (from.base >= local) s.allocations[from.allocation()].scoped_buffer = true;
+                                            try s.store(writer.shift(Effect.buffer_offset), from);
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    try s.resolve(&s.outputs, e.to, args, choice);
+                                    for (s.outputs.items) |to| for (s.inputs.items) |from| {
+                                        // Substitution must preserve the shared base even
+                                        // when the caller supplies the backing alternatives.
+                                        if (e.interior and (to.base >= local) != (from.base >= local)) continue;
+                                        // Keep local table writes for later loads. Only the
+                                        // fallback alternative has no surviving reader.
+                                        if (private and to.base == outside and from.base >= local) continue;
+                                        // The shadow and the external writer are two
+                                        // views of one receiver. Advancing its buffer
+                                        // in place cannot publish it to a second one.
+                                        if (from.base >= local and to.base < local and s.allocations[from.allocation()].scoped_buffer and e.advancesInPlace()) continue;
+                                        // A temporary loan through external storage loses its
+                                        // stack identity on reload. Clearing the original slot
+                                        // cannot revoke a copy saved by an expanded helper.
+                                        if (c.expanded_end != 0 and e.address_store and e.from.first == .direct and e.from.via != .direct and
+                                            e.to.via == .direct and from.base == outside and to.base <= outside)
+                                        {
+                                            s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
+                                        }
+                                        s.current.refinement = if (e.address_store) .none else .in_place;
+                                        s.current.variant = e.variant;
+                                        defer s.current.variant = null;
+                                        defer s.current.refinement = .none;
+                                        if (e.interior) s.current.refinement = .interior;
+                                        if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
+                                        if (nodes[target].allocator_wrapper) |slot| {
+                                            if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
+                                        }
+                                        if (nodes[target].allocator_factory != .none and e.to.offset == Offset.from(8) and e.from.base == outside and to.base >= local and to.offset == Offset.from(8))
+                                            s.current.refinement = .allocator_table;
+                                        if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
+                                            var writer = from;
+                                            writer.scoped_writer = true;
+                                            try s.store(to, writer);
+                                        } else if (to.base == result) try s.add(step.dst, from) else {
+                                            const escaped = s.summary.guarded_escape;
+                                            try s.store(to, from);
+                                            // Keep a witness only for a direct store in this callee.
+                                            // Its line is relative to the declaration on replay.
+                                            if (!escaped and s.summary.guarded_escape and c.binding != null and e.line != Step.no_line)
+                                                s.summary.retaining_store = .{ .binding = c.binding.?, .line = e.line };
+                                        }
+                                    };
                                 }
-                                try s.resolve(&s.outputs, e.to, args);
-                                for (s.outputs.items) |to| for (s.inputs.items) |from| {
-                                    // Substitution must preserve the shared base even
-                                    // when the caller supplies the backing alternatives.
-                                    if (e.interior and (to.base >= local) != (from.base >= local)) continue;
-                                    // Keep local table writes for later loads. Only the
-                                    // fallback alternative has no surviving reader.
-                                    if (private and to.base == outside and from.base >= local) continue;
-                                    // The shadow and the external writer are two
-                                    // views of one receiver. Advancing its buffer
-                                    // in place cannot publish it to a second one.
-                                    if (from.base >= local and to.base < local and s.allocations[from.allocation()].scoped_buffer and e.advancesInPlace()) continue;
-                                    // A temporary loan through external storage loses its
-                                    // stack identity on reload. Clearing the original slot
-                                    // cannot revoke a copy saved by an expanded helper.
-                                    if (c.expanded_end != 0 and e.address_store and e.from.first == .direct and e.from.via != .direct and
-                                        e.to.via == .direct and from.base == outside and to.base <= outside)
-                                    {
-                                        s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
-                                    }
-                                    s.current.refinement = if (e.address_store) .none else .in_place;
-                                    s.current.variant = e.variant;
-                                    defer s.current.variant = null;
-                                    defer s.current.refinement = .none;
-                                    if (e.interior) s.current.refinement = .interior;
-                                    if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
-                                    if (nodes[target].allocator_wrapper) |slot| {
-                                        if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
-                                    }
-                                    if (nodes[target].allocator_factory != .none and e.to.offset == Offset.from(8) and e.from.base == outside and to.base >= local and to.offset == Offset.from(8))
-                                        s.current.refinement = .allocator_table;
-                                    if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
-                                        var writer = from;
-                                        writer.scoped_writer = true;
-                                        try s.store(to, writer);
-                                    } else if (to.base == result) try s.add(step.dst, from) else {
-                                        const escaped = s.summary.guarded_escape;
-                                        try s.store(to, from);
-                                        // Keep a witness only for a direct store in this callee.
-                                        // Its line is relative to the declaration on replay.
-                                        if (!escaped and s.summary.guarded_escape and c.binding != null and e.line != Step.no_line)
-                                            s.summary.retaining_store = .{ .binding = c.binding.?, .line = e.line };
-                                    }
-                                };
                             }
                         }
                     },

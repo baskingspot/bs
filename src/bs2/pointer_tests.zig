@@ -20923,12 +20923,13 @@ test "callbacks distinguish identically named fields of parents declared in diff
         \\const Box = struct { ptr: *usize, child: Leaf };
         \\var global: usize = 7;
         \\fn dispatch(c: *Leaf, cb: *const fn (*Leaf) void) void { cb(c); }
+        \\fn child(b: *Box) *Leaf { return &b.child; }
         \\export fn start() usize {
         \\    var counter = other.Counter{ .count = &global, .child = .{ .n = 0 } };
         \\    dispatch(&counter.child, other.save);
         \\    var n: usize = 35;
         \\    var box = Box{ .ptr = &n, .child = .{ .n = 0 } };
-        \\    dispatch(&box.child, visit);
+        \\    dispatch(child(&box), visit);
         \\    if (other.saved != @intFromPtr(&global)) return 0;
         \\    return global + box.child.n;
         \\}

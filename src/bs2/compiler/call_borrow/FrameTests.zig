@@ -50,6 +50,64 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "copying between two fields takes both from the selected receiver" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The cell can hold either a global or a local receiver. Only the
+    // local one contains the stack address. The second argument is global.
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+    }, &.{ 6, 0 }, 7);
+    for ([_]ir.Ref{ 0, 1 }) |dest| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = dest, .offset = 8, .value = 2 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 4);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(dest == 0, summaries[1].closed());
+    }
+}
+
+test "joined writes to trailing fields leave earlier links alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 72, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 64, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 5);
+    for ([_]u32{ 56, 64, 72 }) |offset| {
+        const f: ir.Function = .{ .values = &.{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 80, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 56, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } },
+        }, .arguments = &.{ 0, 0 }, .blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }}, .result = .qword };
+        try f.validate();
+        const caller = try Frame.analyze(a, a, f, &[_]struct { call_ref: ?ir.Ref }{.{ .call_ref = 5 }}, &.{});
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(offset == 56, summaries[1].closed());
+    }
+}
+
 test "a scoped link does not turn a private list into an external destination" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
