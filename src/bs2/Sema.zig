@@ -33591,7 +33591,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (dest.* == .record and result == .scalar and result.scalar != .optional and returnOperand(p, ref) == cast.operand)
                     return dest.local(try s.packedRecordOperand(dest.record, cast.operand));
             };
-            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int or (p.tag(op) == .extended and p.data(op).extended.opcode == .@"asm")) {
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int or p.tag(op) == .block_comptime or (p.tag(op) == .extended and p.data(op).extended.opcode == .@"asm")) {
                 if (try s.localPackedType(cast.dest_type)) |record| {
                     if (p.tag(op) == .from_backing_int and p.storeOperands(op).lhs == cast.dest_type)
                         return s.infer(cast.operand, depth + 1, null);

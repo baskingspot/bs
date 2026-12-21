@@ -30,6 +30,25 @@ test "packed field widths switch on the factory's captured enum" {
     , "start", 28);
 }
 
+test "comptime initializer inherits an imported packed type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn kind() lib.Kind { return .second; }
+        \\export fn start() u8 {
+        \\    const header: lib.Header = comptime .{ .kind = kind(), .count = 5 };
+        \\    return @bitCast(header);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Kind = enum(u3) { first = 0, second = 2 };
+        \\pub const Header = packed struct(u8) { kind: Kind, count: u5 };
+        },
+    }, "start", 42);
+}
+
 test "nested packed constants name their own type in annotations and literals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

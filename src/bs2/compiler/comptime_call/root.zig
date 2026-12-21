@@ -235,7 +235,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             } else if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .switch_block_err_union, .array_init, .has_field, .has_decl => {},
+        .switch_block_err_union, .array_init, .struct_init, .has_field, .has_decl => {},
         .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
         .shl, .shr, .shl_sat, .shl_exact, .shr_exact => {},
         .int, .int_big, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
@@ -250,16 +250,21 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     const array = mask or tags[@backingInt(root)] == .array_init;
     const operands = if (array) body[0 .. body.len - 1] else body[0 .. body.len - 2];
-    try checkOperands(zir, operands, if (array) .array else if (tags[@backingInt(root)] == .builtin_call) .builtin_call else .scalar);
+    try checkOperands(zir, operands, if (array) .array else switch (tags[@backingInt(root)]) {
+        .builtin_call => .builtin_call,
+        .struct_init => .structure,
+        else => .scalar,
+    });
     return root;
 }
 
-fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, builtin_call, scalar }) error{UnsupportedBody}!void {
+fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, structure, builtin_call, scalar }) error{UnsupportedBody}!void {
     const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
         .typeof_builtin, .type_info, .has_field, .has_decl, .str => if (kind != .scalar) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
+        .optional_payload_safe => if (kind != .structure) return error.UnsupportedBody,
         .validate_struct_init_result_ty, .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
         .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind == .builtin_call) return error.UnsupportedBody,
         .array_type, .array_cat, .bit_not => if (kind != .array) return error.UnsupportedBody,
