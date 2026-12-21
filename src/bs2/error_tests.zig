@@ -1680,6 +1680,43 @@ test "comptime loop errdefer stores through a pointer only on failure" {
     , "start", 4);
 }
 
+test "return from a by-value array loop runs writable deferred calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mark(out: *u8) void { out.* += 10; }
+        \\fn scan(out: *u8, needle: u8) error{Found}!void {
+        \\    defer mark(out);
+        \\    var a = [_]u8{ 1, 2 };
+        \\    a[1] = 3;
+        \\    for (a) |n| {
+        \\        if (n == needle) return error.Found;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 1;
+        \\    scan(&out, 2) catch return 0;
+        \\    scan(&out, 3) catch return out;
+        \\    return 2;
+        \\}
+    , "start", 21);
+}
+
+test "an inline return cannot invalidate the caller's by-value array loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn set(a: []u8) void { a[1] = 9; }
+        \\inline fn update(a: []u8) void { defer set(a); return; }
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    var sum: u8 = 0;
+    ;
+    const tail = ") |n| { sum += n; update(&a); } return sum; }";
+    try tests.checkSource(&s, head ++ "for (&a" ++ tail, "start", 10);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "for (a" ++ tail, "start"));
+}
+
 test "loop errdefer stores the failing index through a pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

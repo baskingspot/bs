@@ -2692,7 +2692,8 @@ runtime_loop: ?struct { node: Ast.Node.Index, depth: u32 } = null,
 in_loop: bool,
 status_read: ?linux_calls.Read,
 thread_spawn: ?linux_calls.Joined.Spawn = null,
-snapshot_loop: bool,
+// Inline depth of the outermost by-value iteration borrowing its input.
+snapshot_loop: ?u8,
 type_result: bool,
 optional_type_result: bool = false,
 inline_site: ?Location,
@@ -2969,7 +2970,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .runtime_depth = 0,
         .in_loop = false,
         .status_read = null,
-        .snapshot_loop = false,
+        .snapshot_loop = null,
         .type_result = false,
         .inline_site = null,
         .inline_result = null,
@@ -69669,7 +69670,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (returns) s.loop_return = .{ .header = header, .carried = carried[0..len], .limit = limit, .slot = slot };
     if (each != null) try captures.bind(s, .typed(usize_type, index));
     const outer_snapshot = s.snapshot_loop;
-    s.snapshot_loop = outer_snapshot or captures.snapshot != .none;
+    if (outer_snapshot == null and captures.snapshot != .none) s.snapshot_loop = s.inline_depth;
     defer s.snapshot_loop = outer_snapshot;
     // A return leaves every scope. A back edge leaves only the current
     // iteration, after reading any break value and before running the step.
@@ -71146,7 +71147,14 @@ fn endFailure(s: *Sema, result: ir.Ref, actions: []const Inst.Index, status: ir.
 
 fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.Ref) !void {
     // The result is now an IR value. Deferred writes must not change it.
-    try s.emitActions(0, failure orelse s.exit_defers, failure != null);
+    {
+        // No iteration in this function will read the input again. An
+        // inlined return still resumes any loop in the caller.
+        const snapshot = s.snapshot_loop;
+        if (snapshot == s.inline_depth) s.snapshot_loop = null;
+        defer s.snapshot_loop = snapshot;
+        try s.emitActions(0, failure orelse s.exit_defers, failure != null);
+    }
     // Push at the source return, after its cleanups. Loop exits and inline
     // joins can relay the result through finishExit more than once.
     if (status) |code| if (s.tracesReturns()) {
@@ -82681,7 +82689,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     while (slots.next()) |slot| inputs[slot] = try s.loadRecordBits(inputs[slot], sig.scalars[slot].storage());
     // Both direct and indirect calls can write through an alias of a
     // by-value iterable. Only direct calls leave a binding to inspect.
-    if (s.snapshot_loop) for (0..sig.count) |arg| {
+    if (s.snapshot_loop != null) for (0..sig.count) |arg| {
         if (!sig.runtime(arg) or sig.callbacks.isSet(arg)) continue;
         const param = sig.parameter(arg);
         if (param.elem == .record and param.elem.record.hasBorrow(.writable)) return error.UnsupportedBody;
@@ -88816,9 +88824,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 frame.variadic_floats.set(slot);
                 break :blk try s.coerceFloat(value, .qword);
             },
-            .sequence => |seq| if (!seq.array_ptr) return error.UnsupportedSignature else if (s.snapshot_loop) return error.UnsupportedBody else seq.ptr,
-            .pointer => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
-            .slice_ptr => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
+            .sequence => |seq| if (!seq.array_ptr) return error.UnsupportedSignature else if (s.snapshot_loop != null) return error.UnsupportedBody else seq.ptr,
+            .pointer => |ptr| if (s.snapshot_loop != null) return error.UnsupportedBody else ptr.ptr,
+            .slice_ptr => |ptr| if (s.snapshot_loop != null) return error.UnsupportedBody else ptr.ptr,
             else => return error.UnsupportedSignature,
         };
     };
