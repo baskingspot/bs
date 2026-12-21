@@ -853,6 +853,25 @@ test "a generic local uses its selected declaration for a dot initializer" {
     , "start", 42);
 }
 
+test "method parameter alias resolves a nested record outside the method namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct {
+        \\    const Entry = struct { const Range = struct { start: u8, end: u8 }; };
+        \\};
+        \\const View = struct {
+        \\    const Range = Data.Entry.Range;
+        \\    bytes: []const u8,
+        \\    fn get(v: View, r: Range) []const u8 { return v.bytes[r.start..r.end]; }
+        \\};
+        \\export fn start() u8 {
+        \\    const v = View{ .bytes = "a*b" };
+        \\    return v.get(.{ .start = 1, .end = 2 })[0];
+        \\}
+    , "start", 42);
+}
+
 test "addressed type switches distinguish selected declarations and preserve local lifetimes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10492,6 +10511,44 @@ test "a qualified layout demand preserves a sibling's fallible record result" {
         \\    const x: Cache.Entry = .{ .line = 9, .col = 33 };
         \\    const y = Cache.find(x.col) catch return 0;
         \\    return y.col + x.line;
+        \\}
+    , "start", 42);
+}
+
+test "a fallible method returns a record qualified by a sibling union" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Parser = struct {
+        \\    const Node = union(enum) {
+        \\        end,
+        \\        const Slice = struct { len: u8 };
+        \\    };
+        \\    fn add(n: u8) !Node.Slice { return .{ .len = n }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const s = Parser.add(23) catch return 0;
+        \\    return s.len;
+        \\}
+    , "start", 23);
+}
+
+test "nested method qualifies its own parameter through the parent namespace" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Diagnostics = struct {
+        \\    const Note = struct {
+        \\        value: u8,
+        \\        const Options = struct { offset: u8 };
+        \\        fn init(options: Note.Options) @This() {
+        \\            return .{ .value = options.offset };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const note = Diagnostics.Note.init(.{ .offset = 42 });
+        \\    return note.value;
         \\}
     , "start", 42);
 }

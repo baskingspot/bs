@@ -23717,7 +23717,8 @@ pub const NamedParams = struct {
             return .{ .vector = try member.file.program.literalVector(i) };
         };
         const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return null;
-        if ((member.file != params.file or outer.owner != scope.owner) and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
+        const external = member.file != params.file or outer.owner != scope.owner or (member.parent != scope.owner and index != scope.owner);
+        if (external and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
             const record = try member.file.program.recordType(index) orelse
                 try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return null;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
