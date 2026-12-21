@@ -10595,7 +10595,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             returned.* = inst.toRef();
                             return true;
                         }
-                        if (result.taggedPayload() == null or s.return_ptr == null) return unsupported;
+                        if (!s.hasReturnInitializer(result)) return unsupported;
                         const key, const sw = try s.decodeSwitch(block, depth, .statement);
                         try s.returnSwitch(block, key, sw, result, p.data(block).pl_node.src_node.toAbsolute(s.baseline), depth, inst, null);
                         return true;

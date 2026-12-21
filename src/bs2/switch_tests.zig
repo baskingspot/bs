@@ -26,6 +26,24 @@ test "comptime slice length switch dispatches single, grouped and fallback arms"
     , "start", 42);
 }
 
+test "runtime switch prongs initialize the enclosing record return pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { x: f64, y: f64 };
+        \\fn slope(x: f64, y: f64) S {
+        \\    if (x == 0) {
+        \\        return switch (y > 0) {
+        \\            true => .{ .x = 0, .y = 1 },
+        \\            false => .{ .x = 0, .y = -1 },
+        \\        };
+        \\    }
+        \\    return .{ .x = x, .y = y };
+        \\}
+        \\export fn start() u8 { return @intFromFloat(40 + slope(0, 7).y - slope(0, -3).y); }
+    , "start", 42);
+}
+
 test "switch prong breaking to a label bypasses the enum field assignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
