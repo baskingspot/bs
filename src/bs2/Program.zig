@@ -6137,7 +6137,20 @@ pub const Argument = union(enum) {
             if (x.view) |view| {
                 if (!view.same((y.view orelse return false).*)) return false;
             } else if (y.view != null) return false;
-            if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name)) return false;
+            if (!std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name)) return false;
+            if (x.local != y.local) {
+                const lhs = x.local orelse return false;
+                const rhs = y.local orelse return false;
+                // A file-level factory can be evaluated in different callers.
+                // Its expansion prefix belongs to the caller, not the method.
+                if (lhs.owner != rhs.owner or lhs.factory_parent != null or rhs.factory_parent != null) return false;
+                const first = lhs.factory orelse return false;
+                const second = rhs.factory orelse return false;
+                if (first.origin != .file or second.origin != .file or first.origin.file != second.origin.file) return false;
+                if (first.parent != null or second.parent != null or !first.sameNominal(second)) return false;
+                if (first.args.len != second.args.len) return false;
+                for (first.args, second.args) |l, r| if (!l.sameCapture(r)) return false;
+            }
             const a = x.factory_args orelse return y.factory_args == null;
             const b = y.factory_args orelse return false;
             if (a.len != b.len) return false;

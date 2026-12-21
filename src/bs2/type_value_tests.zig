@@ -14549,11 +14549,25 @@ test "comptime type arrays preserve optional enum identity in a tuple" {
         \\    types[0] = ?T;
         \\    return @Tuple(&types);
         \\}
+        \\fn clear(items: anytype) void {
+        \\    inline for (items) |*item| {
+        \\        switch (@typeInfo(@TypeOf(item.*))) {
+        \\            .optional => item.* = null,
+        \\            else => unreachable,
+        \\        }
+        \\    }
+        \\}
         \\export fn start() u16 {
         \\    var items: Items(Command) = undefined;
-        \\    items[0] = null;
+        \\    items[0] = Command.help;
+        \\    clear(&items);
         \\    if (items[0] != null) return 1;
-        \\    items[0] =
+        \\    var numbers: Items(isize) = undefined;
+        \\    numbers[0] = 17;
+        \\    clear(&numbers);
+        \\    if (numbers[0] != null) return 2;
+        \\    const slot = &items[0];
+        \\    slot.* =
     ;
     const tail = ".math; return @intFromEnum(items[0] orelse return 0); }";
     try tests.checkSource(&s, source ++ " Command" ++ tail, "start", 42);

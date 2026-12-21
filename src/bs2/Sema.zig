@@ -1910,6 +1910,7 @@ const Local = union(enum) {
     wide_enum: WideEnumValue,
     indexed_enum: EnumValue,
     enum_slot: EnumSlot,
+    optional_tag_slot: OptionalTagSlot,
     optional_enum: EnumValue,
     indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
     optional_wide_enum: struct { payload: WideEnumValue, present: ir.Ref },
@@ -32091,6 +32092,8 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 .function => |value| .{ .function = value },
                 .integer => |ptr| .{ .pointer = ptr },
                 .enumeration => |slot| .{ .enum_slot = slot },
+                .optional_tag => |slot| .{ .optional_tag_slot = slot },
+                .optional => |slot| .{ .optional_slot = slot },
                 .packed_ptr => |ptr| .{ .packed_ptr = ptr },
                 .slice => |slot| .{ .descriptor = slot },
                 .field => |address| address.value(),
@@ -32141,6 +32144,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
             if (base == .tuple_storage) return base.tuple_storage.snapshot(s);
             if (base == .enum_slot) return base.enum_slot.load(s);
+            if (base == .optional_tag_slot) return base.optional_tag_slot.load(s);
             if (base == .pointer) {
                 // An ordinary indirect load can be runtime-known even at
                 // comptime. Discarding it demands only the address and checks.
@@ -32297,6 +32301,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 if (local == .record_pointer_slot) return s.loadRecordSlot(local.record_pointer_slot);
                 if (local == .optional_noreturn or local == .optional_record or local == .optional_union_slot) return local;
                 if (local == .optional_slot) return s.loadOptional(local.optional_slot.ptr, 0, local.optional_slot.ty);
+                if (local == .optional_tag_slot) return local.optional_tag_slot.load(s);
                 if (local == .optional_error_slot) return local.optional_error_slot.load(s);
                 if (local == .error_slot) {
                     const slot = local.error_slot;
@@ -39346,6 +39351,17 @@ fn checkOptionalPayload(s: *Sema, ptr: ir.Ref, offset: u32) !void {
     try s.beginElse(edge.runtime);
 }
 
+const OptionalTagSlot = struct {
+    ptr: ir.Ref,
+    record: *const Program.Record,
+    tag: @FieldType(Program.Record.FieldType, "optional_tag"),
+    writable: bool,
+
+    fn load(slot: OptionalTagSlot, s: *Sema) !Local {
+        return s.loadOptionalTag(slot.ptr, 0, slot.record, slot.tag);
+    }
+};
+
 const OptionalSlot = struct {
     ptr: ir.Ref,
     ty: Program.Payload,
@@ -40620,6 +40636,8 @@ const ElementAddress = union(enum) {
     address: @FieldType(Local, "address_slot"),
     integer: Pointer,
     enumeration: @FieldType(Local, "enum_slot"),
+    optional_tag: OptionalTagSlot,
+    optional: OptionalSlot,
     scalar: @FieldType(Local, "scalar_ptr"),
     lane: @FieldType(Local, "lane_ptr"),
     slice: Descriptor,
@@ -40736,6 +40754,10 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         const field = &fields[try s.tupleIndex(target.rhs, depth, fields.len)];
         if (use == .borrow) {
             if (field.fixed) return error.TypeMismatch;
+            if (field.ty == .optional or field.ty == .optional_tag) {
+                const slot = try s.memberAddress(base.record, field.*, target.lhs);
+                return if (slot == .optional_slot) .{ .optional = slot.optional_slot } else .{ .optional_tag = slot.optional_tag_slot };
+            }
             if (field.ty == .record or field.ty == .scalar) {
                 const ptr = try s.fieldPtr(base.record.ptr, field.offset);
                 return .{ .field = try memberFieldAddress(base.record, field.*, target.lhs, ptr) };
@@ -52733,6 +52755,19 @@ fn pointerMemberSlot(s: *Sema, record: RecordValue, member: Program.Record.Field
 }
 
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    if (!member.fixed and member.ty == .optional) return .{ .optional_slot = .{
+        .ptr = try s.fieldPtr(record.ptr, member.offset),
+        .ty = member.ty.optional,
+        .writable = record.writable(base),
+        .local_storage = record.borrow == .none or record.local_projection,
+        .alignment = record.ty.layout.fieldPointer(record.ty.kind, record.field_alignment, member.offset, member.ty.optional.scalar().layout().alignment, member.alignment),
+    } };
+    if (!member.fixed and member.ty == .optional_tag) return .{ .optional_tag_slot = .{
+        .ptr = try s.fieldPtr(record.ptr, member.offset),
+        .record = record.ty,
+        .tag = member.ty.optional_tag,
+        .writable = record.writable(base),
+    } };
     const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
     if (!member.fixed and (member.ty == .slice or terminated)) {
         const slice: @FieldType(Program.Record.FieldType, "slice") = if (terminated)
@@ -52931,12 +52966,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const ty = obj.record.ty;
         const member = ty.fields[try ty.fieldIndex(name)];
         const base = referenceBase(p, field.object);
-        if (member.ty == .optional and !member.fixed) return .{ .optional_slot = .{
-            .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
-            .ty = member.ty.optional,
-            .writable = obj.record.writable(base),
-            .alignment = member.alignment,
-        } };
+        if (!member.fixed and (member.ty == .optional or member.ty == .optional_tag)) return s.memberAddress(obj.record, member, base);
         const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
         if (!member.fixed and (member.ty == .slice or terminated)) return s.memberAddress(obj.record, member, base);
         if (!member.fixed and member.ty == .packed_record) {
@@ -54880,7 +54910,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, fields.len);
         if (op == .elem_ptr_node) {
             const field = fields[index];
-            if (field.ty == .record or field.ty == .slice) return s.memberAddress(base.record, field, lhs);
+            if (field.ty == .record or field.ty == .slice or field.ty == .optional or field.ty == .optional_tag) return s.memberAddress(base.record, field, lhs);
             if (field.ty != .tag) return error.TypeMismatch;
             const r = base.record;
             return .{ .enum_slot = .{
@@ -64311,6 +64341,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         break :blk try s.infer(store.lhs, 0, null);
     };
     if (address) |dest| switch (dest) {
+        .optional_tag_slot => |slot| {
+            if (!slot.writable) return error.TypeMismatch;
+            return s.storeField(slot.ptr, 0, slot.record, .{ .optional_tag = slot.tag }, store.rhs, 0);
+        },
         .optional_slot => |slot| {
             if (!slot.writable) return error.TypeMismatch;
             return s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, store.rhs, 0));
@@ -69035,12 +69069,11 @@ const ForInputs = struct {
                         if (ptr.extent) |extent| try s.checkBound(index, .lt, extent);
                         break :view ptr.view(item.borrow, item.len.?);
                     };
-                    if (item.borrow != .none) {
+                    if (item.borrow != .none and seq.elem != .record) {
                         if (seq.elem.rowInfo() != null) break :blk arrayAddress(try s.rowElement(seq, item.borrow, index, item.capture));
                         if (seq.elem == .incomplete) break :blk (try s.incompleteElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
                         if (seq.elem == .packed_record) break :blk .{ .packed_ptr = try s.packedElement(seq, item.borrow, index) };
-                        if (seq.elem == .record) break :blk (try s.recordElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .slice) {
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
@@ -69059,9 +69092,12 @@ const ForInputs = struct {
                     if (position == .literal and seq.elem.same(string_element)) {
                         if (try literalString(s, seq, @intCast(position.literal))) |str| break :blk str;
                     }
-                    var value = try s.elementValue(seq, index, item.capture);
-                    // A value capture has its own copy. Keep the original row
-                    // for comptime even when the runtime prefix is still open.
+                    var value = if (item.borrow != .none)
+                        (try s.recordElementAddress(seq, item.borrow, index)).value()
+                    else
+                        try s.elementValue(seq, index, item.capture);
+                    // Preserve the frozen row for both copies and borrows even
+                    // when the runtime prefix is still open.
                     if (position == .literal and value == .record and seq.writer == .none and !seq.local_storage) {
                         const base = s.values.items[seq.ptr].kind;
                         if (base != .data) break :blk value;
@@ -80637,7 +80673,12 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
     try name.writer.writeAll(":tuple:");
     for (fields, layouts, a.slots.types, 0..) |*field, *layout, slot, index| {
         const ty: Program.Record.FieldType = switch (slot orelse return error.Uninitialized) {
-            .value => {
+            .value => |v| blk: {
+                if (v == .optional) {
+                    try name.writer.print("{s};", .{try s.typeSpelling(v)});
+                    layout.* = try v.optional.optionalLayout();
+                    break :blk .{ .optional = v.optional };
+                }
                 // A reflected type without a ZIR operand keeps its nominal
                 // identity in the tuple schema used by @call.
                 const schema = try s.evaluation.scratch.alloc(TupleField, a.len());
@@ -89176,7 +89217,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .data => |slot| {
                     const dep = s.bindings.items[slot].dependency;
                     if (kind != .type_value and kind != .comptime_record) return error.RuntimeArgument;
-                    if (dep.kind == .literal_aggregate and dep.kind.literal_aggregate.selfContained()) continue;
+                    if (dep.kind.frozenTable()) |table| if (table.selfContained()) continue;
                     if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
                 },
                 .alloc => {
@@ -89974,7 +90015,14 @@ fn factoryFunctions(s: *Sema, row: FunctionRecord) !Program.Argument {
     const fields = try s.symbols.alloc(Program.Argument.FunctionField, row.values.len);
     for (fields, row.names.labels, row.values) |*field, name, value| {
         if (value != .function or value.function != .returned) return error.UnsupportedSignature;
-        field.* = .{ .name = name, .key = value.function.returned };
+        const key = value.function.returned;
+        field.* = .{ .name = name, .key = key };
+        const scope = key.local orelse continue;
+        if (scope.factory == null or !borrowsScope(scope.factory.?)) continue;
+        const saved = try s.symbols.create(Program.Argument.Callback);
+        saved.* = key.*;
+        saved.local = try s.freezeFactoryScope(scope) orelse return error.UnsupportedSignature;
+        field.key = saved;
     }
     return .{ .function_table = fields };
 }

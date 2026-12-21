@@ -74,13 +74,21 @@ test "a result factory captures a computed record slice and function table" {
         \\    };
         \\}
         \\fn apply(comptime T: type, comptime slots: []const Slot(T), comptime ops: anytype) !Result(T, slots, ops) {
+        \\    inline for (slots) |*slot| {
+        \\        switch (slot.n) {
+        \\            7, 40 => {},
+        \\            else => @compileError("unexpected slot"),
+        \\        }
+        \\    }
         \\    return .{ .n = 1 };
         \\}
         \\const global = make("ab");
+        \\const GlobalResult = Result(u16, &global, @import("ops.zig").ops);
+        \\fn readGlobal(r: GlobalResult) u16 { return r.read(); }
         \\export fn start() u16 {
         \\    const slots = comptime make("ab");
         \\    const other = apply(u16, &global, @import("ops.zig").ops) catch return 0;
-        \\    if (other.read() != 42) return 0;
+        \\    if (readGlobal(other) != 42) return 0;
         \\    const result = apply(u16, &slots, @import("ops.zig").ops) catch return 0;
         \\    return result.read();
         \\}

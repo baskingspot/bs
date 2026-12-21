@@ -27,6 +27,35 @@ test "comptime anonymous struct holds direct and factory functions" {
     , "run", 42);
 }
 
+test "a returned method has the same identity across callers only for equal captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Choice = enum { a, b };
+        \\const Other = enum { a, b };
+        \\fn make(comptime T: type) fn(u8) error{Bad}!T {
+        \\    return struct { fn parse(x: u8) error{Bad}!T { return if (x == 1) .b else error.Bad; } }.parse;
+        \\}
+        \\fn Result(comptime ops: anytype) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn read(self: @This()) u8 {
+        \\            const choice = ops.parse(self.n) catch return 0;
+        \\            return if (choice == .b) 42 else 1;
+        \\        }
+        \\    };
+        \\}
+        \\const ops1 = .{ .parse = make(Choice) };
+        \\const Alias = Result(ops1);
+        \\fn read(r: Alias) u8 { return r.read(); }
+        \\fn apply(comptime ops: anytype) Result(ops) { return .{ .n = 1 }; }
+        \\export fn run() u8 { return read(apply(ops2)); }
+        \\const ops2 = .{ .parse = make(
+    ;
+    try tests.checkSource(&s, source ++ "Choice) };", "run", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other) };", "run"));
+}
+
 test "result type captures a function table specialized on a local enum" {
     var s = Session.init(gpa);
     defer s.deinit();
