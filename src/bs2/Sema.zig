@@ -25629,11 +25629,15 @@ pub const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
-            if (ptr.size == .one and ptr.child == .tuple_record and ptr.child.tuple_record.factory == null and ptr.bit_range == null and ptr.sentinel == null) {
+            if (ptr.size == .one and ptr.child == .tuple_record and ptr.bit_range == null and ptr.sentinel == null) {
                 const ty = NominalType.fromTuple(params.sema.files, ptr.child).?;
                 const decl = ty.structDeclaration() orelse return error.UnsupportedSignature;
                 if (decl.schema().layout != .@"extern" or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
-                var single = Program.Result.Single.init(try params.capturedStruct(ty.file, ty.index), .forSingle(!ptr.attrs.is_const, false));
+                const elem: Program.Element = if (ptr.child.tuple_record.factory) |factory|
+                    .{ .record = factory.record orelse return error.UnsupportedSignature }
+                else
+                    try params.capturedStruct(ty.file, ty.index);
+                var single = Program.Result.Single.init(elem, .forSingle(!ptr.attrs.is_const, false));
                 single.alignment = ptr.attrs.alignment;
                 return .{ .single = single };
             }

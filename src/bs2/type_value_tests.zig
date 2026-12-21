@@ -7450,6 +7450,17 @@ test "generic byte views preserve extern record identity, constness and alignmen
         \\}
     , "start", 42);
     try tests.checkSource(&session, helper ++
+        \\fn Family(comptime n: usize) type {
+        \\    return struct { const Item = extern struct { prefix: [n]u8, value: u8 }; };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [4]u8{ 1, 17, 3, 25 };
+        \\    const p = view(Family(1).Item, &a);
+        \\    const q = view(Family(3).Item, &a);
+        \\    return p.value + q.value;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&session, helper ++
         \\export fn start() u8 {
         \\    const a = [4]u8{ 17, 0, 0, 0 };
         \\    var b align(16) = [4]u8{ 0, 0, 0, 0 };
