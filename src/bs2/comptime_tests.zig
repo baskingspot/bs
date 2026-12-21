@@ -34,7 +34,7 @@ test "imported comptime constructor preserves nested union discriminants" {
         \\pub fn read(comptime T: type, comptime name: []const u8) u8 {
         \\    const row: Row = @field(T.rows, name);
         \\    switch (comptime row.choice) {
-        \\        .nested => |inner| switch (inner) {
+        \\        .nested => |inner| switch (comptime inner) {
         \\            .kind => |k| return @backingInt(k),
         \\            else => return 1,
         \\        },

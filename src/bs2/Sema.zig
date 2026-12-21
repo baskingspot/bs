@@ -20898,6 +20898,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             // accounts for the value in the instance key or the caller's reads.
             if (body.len == 1) if (try s.findLocal(result)) |local| {
                 if (literalNumber(local) != null or local == .float_literal or local == .type_value or local == .type_info) return local;
+                if (local == .tagged_field and local.tagged_field.frozen != null) return local;
                 _, const ref = try s.localWord(local);
                 if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
                 return local;
