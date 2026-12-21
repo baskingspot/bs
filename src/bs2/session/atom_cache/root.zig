@@ -15,16 +15,24 @@ pub const max_size = 64 << 20;
 pub const Input = struct { path: []const u8, digest: std.Build.Cache.BinDigest };
 pub const Literal = struct {
     bytes: []const u8,
-    prefix: ?struct { symbol: []const u8, offset: u32 },
+    symbol: []const u8,
+    offset: u32,
+    prefix: bool,
+    fallback: ?Placement,
+
+    /// If this use no longer shares an earlier address, insert its own
+    /// cell before the next data definition, breaking ties in use order.
+    pub const Placement = struct { symbol: []const u8, index: usize, order: usize };
 };
 pub const Membership = struct { name: []const u8, present: bool };
+pub const Reverse = struct { symbol: []const u8, input: std.Build.Cache.BinDigest, quota: u32 };
 pub const Group = struct {
     membership: ?[]const Membership,
     inputs: []const Input,
     literals: []const Literal,
-    // Both probes share one image. The second skips the string instances
-    // and validates only the pool observations made by the remaining code.
-    tail: ?struct { inputs: usize, atoms: usize, data: usize, literals: []const Literal } = null,
+    // Both probes share one image. The second skips fresh specializations
+    // and checks the remaining code's references back into that prefix.
+    tail: ?struct { inputs: usize, atoms: usize, data: usize, literals: []const Literal, reverse: []const Reverse } = null,
     runtime: u8,
     auxv: ?[]const u8,
     image: Image,

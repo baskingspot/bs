@@ -6,27 +6,35 @@ const std = @import("std");
 const Cache = std.Build.Cache;
 const Allocator = std.mem.Allocator;
 
-const Data = @import("atom").Data;
+const atom = @import("atom");
+const Data = atom.Data;
 const atom_cache = @import("atom_cache");
 const import_path = @import("import_path");
 
 const Files = @import("Files.zig");
 const Runtime = @import("math_symbols.zig").Runtime;
 
-pub const Literals = std.StringHashMapUnmanaged(struct {
+pub const Literals = std.StringHashMapUnmanaged(Location);
+pub const Location = struct {
     symbol: []const u8,
     offset: u32 = 0,
     used: bool = true,
     earlier: bool = false,
-});
+    fallback: ?*const atom_cache.Literal.Placement = null,
+    earlier_fallback: ?*const atom_cache.Literal.Placement = null,
+};
 
 pub const Boundary = struct {
+    // Reserve a digest that never hits for a group with only a usable tail.
+    pub const unavailable: Cache.BinDigest = @splat(0);
+
     id: Cache.BinDigest,
     units: usize,
     data: usize,
     files: usize,
     reads: Files.Observations = .{},
     literals: []const atom_cache.Literal = &.{},
+    reverse: []const atom_cache.Reverse = &.{},
 
     /// A library literal either reused the first address in the application
     /// or allocated its own. Remember misses too: a later edit can create a
@@ -45,10 +53,15 @@ pub const Boundary = struct {
             const cell = cells.values()[index];
             const bytes = cell.bytes[loc.offset..][0..entry.key_ptr.len];
             std.debug.assert(std.mem.eql(u8, bytes, entry.key_ptr.*));
+            const fallback = if (full and loc.earlier) loc.earlier_fallback else loc.fallback;
             entries[n] = .{
                 .bytes = bytes,
-                .prefix = if (index < cut.data) .{ .symbol = cell.name, .offset = loc.offset } else null,
+                .symbol = cell.name,
+                .offset = loc.offset,
+                .prefix = index < cut.data,
+                .fallback = if (index < cut.data and fallback != null) fallback.?.* else null,
             };
+            if (entries[n].fallback) |*f| f.index -= cut.data;
             n += 1;
         }
         cut.literals = entries[0..n];
@@ -102,6 +115,7 @@ pub const Seed = struct {
     }
 
     pub fn write(out: *std.Io.Writer.Allocating, limit: usize, cut: Boundary, tail: ?Boundary, files: *const Files, math: Runtime, auxv: ?[]const u8, image: atom_cache.Image) !void {
+        if (tail == null and std.meta.eql(cut.id, Boundary.unavailable)) return;
         if (limit < header_size + 2 * cut.id.len) return;
         var inputs: std.ArrayList(atom_cache.Input) = .empty;
         var remaining: usize = source_limit;
@@ -121,7 +135,7 @@ pub const Seed = struct {
             for (files.by_path.keys()[cut.files..t.files]) |path| {
                 if (!std.mem.eql(u8, path, import_path.builtin)) skip += 1;
             }
-            group.tail = .{ .inputs = skip, .atoms = t.units - cut.units, .data = t.data - cut.data, .literals = t.literals };
+            group.tail = .{ .inputs = skip, .atoms = t.units - cut.units, .data = t.data - cut.data, .literals = t.literals, .reverse = t.reverse };
         }
         try out.writer.writeAll(&cut.id);
         try out.writer.writeAll(if (tail) |*t| &t.id else &cut.id);
@@ -136,6 +150,7 @@ pub const Hit = struct {
     math: Runtime,
 
     pub fn open(arena: Allocator, scratch: Allocator, seed: Seed, id: Cache.BinDigest, files: *const Files, pool: *const Literals, tail: bool) !?Hit {
+        if (std.meta.eql(id, Boundary.unavailable)) return null;
         if (seed.record.len < 2 * id.len or seed.record.len > atom_cache.max_size) return null;
         const offset: usize = if (tail) id.len else 0;
         if (!std.mem.startsWith(u8, seed.record[offset..], &id)) return null;
@@ -153,13 +168,7 @@ pub const Hit = struct {
         if (!reads.validRoot(files)) return null;
         const math = std.enums.fromInt(Runtime, group.runtime) orelse return null;
         if (group.image.atoms.len == 0 or group.inputs.len == 0) return null;
-        for (group.literals) |literal| {
-            const current = pool.get(literal.bytes);
-            if (literal.prefix) |expected| {
-                const loc = current orelse return null;
-                if (loc.offset != expected.offset or !std.mem.eql(u8, loc.symbol, expected.symbol)) return null;
-            } else if (current != null) return null;
-        }
+        if (!try rebind(arena, scratch, &group, pool)) return null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (group.inputs) |input| {
             if (import_path.stdRelative(input.path) == null or !import_path.canonical(input.path) or
@@ -169,6 +178,82 @@ pub const Hit = struct {
         return .{ .record = record, .group = group, .math = math };
     }
 };
+
+const Replacements = std.StringHashMapUnmanaged(struct { symbol: []const u8, offset: u32 });
+
+/// The machine code contains relocations, not the addresses of pooled
+/// strings. If the first owner changed, replay the storage decision without
+/// analyzing its users again. A table can also own non-string addresses at
+/// the same symbol, so never replace a table's references wholesale.
+fn rebind(arena: Allocator, scratch: Allocator, group: *atom_cache.Group, pool: *const Literals) !bool {
+    const Insert = struct {
+        placement: atom_cache.Literal.Placement,
+        bytes: []const u8,
+
+        const Self = @This();
+
+        fn before(_: void, a: Self, b: Self) bool {
+            return a.placement.order < b.placement.order;
+        }
+    };
+    var insertions: std.ArrayList(Insert) = .empty;
+    var changes: Replacements = .empty;
+    for (group.literals) |literal| {
+        const current = pool.get(literal.bytes);
+        if (current) |loc| {
+            if (literal.prefix and loc.offset == literal.offset and std.mem.eql(u8, loc.symbol, literal.symbol)) continue;
+        } else if (!literal.prefix) continue;
+        if (literal.offset != 0 or (!std.mem.startsWith(u8, literal.symbol, ":str:") and
+            !std.mem.startsWith(u8, literal.symbol, ":str-band:"))) return false;
+        if (current) |loc| {
+            try changes.put(scratch, literal.symbol, .{ .symbol = loc.symbol, .offset = loc.offset });
+        } else {
+            const f = literal.fallback orelse return false;
+            try insertions.append(scratch, .{ .placement = f, .bytes = literal.bytes });
+            try changes.put(scratch, literal.symbol, .{ .symbol = f.symbol, .offset = 0 });
+        }
+    }
+    if (changes.count() == 0) return true;
+
+    // Keep the seed immutable. The same record can supply both probes and
+    // survive another edit, even one that reverses this exact substitution.
+    const atoms = try arena.dupe(atom.Atom, group.image.atoms);
+    for (atoms) |*a| try retarget(arena, changes, &a.calls);
+    const cells = try arena.alloc(Data, group.image.data.len + insertions.items.len);
+    std.mem.sortUnstable(Insert, insertions.items, {}, Insert.before);
+    var pending = insertions.items;
+    var n: usize = 0;
+    for (0..group.image.data.len + 1) |i| {
+        while (pending.len != 0 and pending[0].placement.index == i) {
+            const next = pending[0];
+            const storage = try arena.dupeSentinel(u8, next.bytes, 0);
+            cells[n] = .rodata(next.placement.symbol, storage[0 .. storage.len + 1], 1);
+            n += 1;
+            pending = pending[1..];
+        }
+        if (i == group.image.data.len) break;
+        const cell = group.image.data[i];
+        if (changes.contains(cell.name)) continue;
+        cells[n] = cell;
+        try retarget(arena, changes, &cells[n].pointers);
+        n += 1;
+    }
+    if (pending.len != 0) return false;
+    group.image = .{ .atoms = atoms, .data = cells[0..n] };
+    return true;
+}
+
+fn retarget(arena: Allocator, changes: Replacements, refs: anytype) !void {
+    const T = std.meta.Elem(@TypeOf(refs.*));
+    var copy: ?[]T = null;
+    for (refs.*, 0..) |ref, i| {
+        const loc = changes.get(ref.target) orelse continue;
+        if (copy == null) copy = try arena.dupe(T, refs.*);
+        copy.?[i].target = loc.symbol;
+        copy.?[i].target_offset = try std.math.add(u32, loc.offset, ref.target_offset);
+    }
+    if (copy) |c| refs.* = c;
+}
 
 /// Failed validation replays only the prefix already read. The compiler
 /// consumes each source at the same point as on a cold build, not eagerly.

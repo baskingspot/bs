@@ -47695,7 +47695,7 @@ fn typeMethodScope(s: *Sema, ty: Program.Argument.RecordType) !CallScope {
     return s.argumentMethodScope(s.files.by_path.get(ty.record.file).?, ty);
 }
 
-fn callerLocalRecord(ty: Program.Argument.RecordType) bool {
+pub fn callerLocalRecord(ty: Program.Argument.RecordType) bool {
     return std.mem.startsWith(u8, ty.symbol, ":local:") or std.mem.startsWith(u8, ty.symbol, ":anonymous:");
 }
 

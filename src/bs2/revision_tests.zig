@@ -137,6 +137,60 @@ test "application imports resume only for unavailable library inputs" {
     try tests.checkImage(&inputs, "start", 42, image);
 }
 
+test "library closure keeps its own literal positions across private function edits" {
+    const lib =
+        \\pub fn compute(comptime text: []const u8, index: usize) u8 { return value(text, index) + leaf(); }
+        \\fn value(text: []const u8, index: usize) u8 { return text[index]; }
+        \\fn leaf() u8 { return @import("leaf.zig").n; }
+    ;
+    const start = "export fn start() u8 { return @import(\"std\").compute(\"AB\", 1) + ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ start ++ "1; }", 74 },
+        .{ start ++ "helper(); } fn helper() u8 { return 2; }", 75 },
+        .{ start ++ "helper(); } fn helper() u8 { return last(); } fn last() u8 { return 3; }", 76 },
+        .{ start ++ "4; }", 77 },
+    }, 0..) |step, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(i != 0, s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure survives reordered application calls without reordering execution" {
+    const lib =
+        \\pub fn first() u8 { return @import("leaf.zig").n; }
+        \\pub fn second() u8 { return 3; }
+    ;
+    const root = "const lib = @import(\"std\"); export fn start() u8 { return ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, bool }{
+        .{ root ++ "lib.first() * 10 + lib.second(); }", 73, false },
+        .{ root ++ "lib.second() * 10 + lib.first(); }", 37, true },
+        .{ root ++ "lib.first() * 10 + lib.first(); }", 77, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
 test "library closure skips lazy parsing only while the ordered reads still match" {
     const root = "export fn start() u8 { return @import(\"std\").sum() + ";
     const lib = "pub fn sum() u8 { return @import(\"a.zig\").read() + @import(\"b.zig\").read(); }";
@@ -422,10 +476,10 @@ test "library closure checks error numbering and shared string storage" {
         .{ ab ++ "\"xy\"); }", 18, 3 },
         .{ ab ++ "\"xy\"); }\n", 18, 2 },
         .{ ba ++ "\"xy\"); }", 19, 3 },
-        .{ ba ++ "\"xz\"); }", 29, 3 },
+        .{ ba ++ "\"xz\"); }", 29, 2 },
         .{ ba ++ "\"z\\x00y\"); }", 29, 2 },
         .{ ba ++ "\"other\"); }", 29, 2 },
-        .{ ba ++ "\"xy\"); }", 19, 3 },
+        .{ ba ++ "\"xy\"); }", 19, 2 },
     }) |step| {
         var s = Session.init(testing.allocator);
         defer s.deinit();
@@ -453,7 +507,7 @@ test "library closure rechecks which argument owns a shared literal" {
     for ([_]struct { [:0]const u8, u8, bool }{
         .{ call ++ "\"xy\", \"a\"); }", 17, false },
         .{ call ++ "\"xy\", \"b\"); }", 17, true },
-        .{ call ++ "\"b\", \"xy\"); }", 27, false },
+        .{ call ++ "\"b\", \"xy\"); }", 27, true },
         .{ call ++ "\"a\", \"xy\"); }", 27, true },
     }) |step| {
         var s = Session.init(testing.allocator);
@@ -487,8 +541,8 @@ test "library closure keeps both probes and checks new and lost literal aliases"
         .{ call ++ "\"a\", 2); }", 104, 2 },
         .{ call ++ "\"b\", 2); }", 105, 3 },
         .{ call ++ "\"a\", 3); }", 105, 2 },
-        .{ call ++ "\"x\", 1); }", 136, 4 },
-        .{ call ++ "\"c\", 1); }", 105, 4 },
+        .{ call ++ "\"x\", 1); }", 136, 3 },
+        .{ call ++ "\"c\", 1); }", 105, 3 },
     }) |step| {
         var s = Session.init(testing.allocator);
         defer s.deinit();
@@ -506,10 +560,130 @@ test "library closure keeps both probes and checks new and lost literal aliases"
             // The same prefix must still demand it and rebind the shared literal.
             try testing.expect(s.committed.?.cached != null);
             inputs[3].bytes = "pub const n: u8 = 7;";
-            try tests.checkFiles(&s, &inputs, "start", 109);
+            try tests.checkFiles(&s, &inputs, "start", step[1] + 4);
             inputs[0].bytes = call ++ "\"x\", 2); }";
             try tests.checkFiles(&s, &inputs, "start", 141);
         }
+    }
+}
+
+test "library closure reanalyzes changed enum arguments and callbacks before the shared tail" {
+    const lib =
+        \\pub const Mode = enum { a, b };
+        \\pub fn apply(comptime mode: Mode, comptime f: anytype) u8 {
+        \\    return f(if (mode == .a) @as(u8, 3) else @as(u8, 7)) + other();
+        \\}
+        \\fn other() u8 { return @import("leaf.zig").n; }
+    ;
+    const before = "export fn start() u8 { return @import(\"std\").apply(.";
+    const method = ", (struct { fn add(n: u8) u8 { return n + ";
+    const end = "; } }).add); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, bool }{
+        .{ before ++ "a" ++ method ++ "1" ++ end, "10", 14, false },
+        .{ before ++ "b" ++ method ++ "1" ++ end, "10", 18, true },
+        .{ before ++ "b" ++ method ++ "2" ++ end, "10", 19, true },
+        .{ before ++ "a" ++ method ++ "2" ++ end, "20", 25, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const leaf = try pool.allocator().printSentinel("pub const n: u8 = {s};", .{step[1]}, 0);
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = leaf },
+        }, step[2]);
+        try testing.expectEqual(step[3], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure reanalyzes local layouts but reuses the independent tail" {
+    const lib =
+        \\pub fn width(comptime T: type) u8 { return @sizeOf(T) + tail(); }
+        \\fn tail() u8 { return @import("leaf.zig").n; }
+    ;
+    const head = "export fn start() u8 { const T = struct { x: ";
+    const end = " }; return @import(\"std\").width(T); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ head ++ "u8" ++ end, 11 },
+        .{ head ++ "u16" ++ end, 12 },
+        .{ head ++ "u32" ++ end, 14 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 10;" },
+        }, step[1]);
+        if (saved.len != 0) {
+            const hit = s.committed.?.cached orelse return error.MissingTail;
+            try testing.expectEqual(1, hit.group.image.atoms.len);
+            try testing.expectEqualStrings("std:std.zig:tail", hit.group.image.atoms[0].name);
+        }
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure reuses the tail after a coerced callback edit" {
+    const lib =
+        \\pub fn apply(comptime f: anytype) u8 { var n: u8 = 3; return f(&n) + other(); }
+        \\fn other() u8 { return @import("leaf.zig").n; }
+    ;
+    const head = "export fn start() u8 { const f: fn(*u8) u8 = (struct { fn get(p: *const u8) u8 { return p.* + ";
+    const end = "; } }).get; return @import(\"std\").apply(f); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, bool }{
+        .{ head ++ "1" ++ end, 14, false },
+        .{ head ++ "2" ++ end, 15, true },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 10;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure validates a shared specialization separately from an edited one" {
+    const lib =
+        \\pub const Kind = enum { x, y, z };
+        \\pub fn value(comptime kind: Kind) u8 { return switch (kind) { .x => 1, .y => 2, .z => 4 }; }
+        \\pub fn other() u8 { return value(.x) + @import("leaf.zig").n; }
+    ;
+    const head = "export fn start() u8 { const lib = @import(\"std\"); return lib.other() + lib.value(.";
+    const mid = ") + lib.value(.";
+    const end = "); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, bool }{
+        .{ head ++ "x" ++ mid ++ "y" ++ end, 14, false },
+        .{ head ++ "x" ++ mid ++ "z" ++ end, 16, true },
+        .{ head ++ "y" ++ mid ++ "z" ++ end, 17, false },
+        .{ head ++ "x" ++ mid ++ "z" ++ end, 16, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 10;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
     }
 }
 

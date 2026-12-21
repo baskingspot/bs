@@ -264,14 +264,16 @@ const Snapshot = struct {
         applications_first: bool = false,
         cursor: usize = 0,
         frontier: usize = 0,
-        strings: bool = false,
+        specializing: bool = false,
+        specialization: usize = 0,
         split: usize = 0,
-        shared: bool = false,
+        reverse: ?std.AutoHashMapUnmanaged(usize, u32) = .empty,
         probe: ?LibraryClosure.Probe = null,
         buffered: Files.Inputs = .empty,
         called_application: bool = false,
         guarded_callback: ?*const Program.Argument.Callback = null,
         literals: LibraryClosure.Literals = .empty,
+        borrowed_literals: usize = 0,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
         retry: ?usize = null,
@@ -575,13 +577,21 @@ const Snapshot = struct {
             if (decl.decl.linkage == .@"extern") return;
             if (q.recording) |*r| r.demand(decl, quota);
             if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null and !q.guardedCallback(decl)) q.called_application = true;
-            // Check before deduplication: a reverse demand means the tail
-            // observed a symbol that can change on the other side of the cut.
-            if (q.split != 0 and !q.shared) {
-                if (q.work.getIndex(decl.symbol)) |i| {
-                    if (i < q.split and specialized(q.work.values()[i].function.decl)) q.shared = true;
+            // The tail may also call a specialization we already emitted.
+            // Remember its quota before deduplication raises it. A call back
+            // into application code cannot be certified by a library input.
+            if (q.split != 0) if (q.reverse) |*reverse| {
+                if (import_path.stdRelative(decl.file.path) == null) {
+                    q.reverse = null;
+                } else if (q.work.getIndex(decl.symbol)) |i| {
+                    const first = &q.work.values()[i].function;
+                    if (i < q.split and specialized(first.decl)) {
+                        _ = reverse.getOrPutValue(q.scratch, i, first.quota) catch {
+                            q.reverse = null;
+                        };
+                    }
                 }
-            }
+            };
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
@@ -654,11 +664,11 @@ const Snapshot = struct {
                         .literal => {
                             const slot = try q.literals.getOrPut(q.scratch, r.value);
                             if (!slot.found_existing) {
-                                const name = try a.print(":str:{d}:{s}:{d}", .{ caller.symbol.len, caller.symbol, i });
+                                const name = try q.literalName(a, caller.symbol, i);
                                 const storage = try a.dupeSentinel(u8, r.value, 0);
                                 try s.data.put(a, name, .rodata(name, storage[0 .. storage.len + 1], 1));
                                 slot.value_ptr.* = .{ .symbol = name };
-                            } else slot.value_ptr.used = true;
+                            } else try q.borrowLiteral(s, slot.value_ptr, caller.symbol, i);
                             rel.* = .data(slot.value_ptr.symbol, r.offset, slot.value_ptr.offset, 0);
                         },
                     }
@@ -776,10 +786,53 @@ const Snapshot = struct {
             slot.value_ptr.* = try init_data.encodeTable(a, symbol, pointers);
         }
 
+        fn literalName(q: *const Queue, arena: Allocator, key: []const u8, index: usize) ![]const u8 {
+            // Neither the format text nor the number of application functions
+            // is stable across edits. Use the ordinal inside this band.
+            return if (q.specializing)
+                arena.print(":str-band:{d}:{d}", .{ q.specialization, index })
+            else
+                arena.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
+        }
+
+        fn borrowLiteral(q: *Queue, s: *Snapshot, loc: *LibraryClosure.Location, key: []const u8, index: usize) !void {
+            if (loc.used) return;
+            loc.used = true;
+            const f = try q.scratch.create(atom_cache.Literal.Placement);
+            f.* = .{ .symbol = try q.literalName(s.arena.allocator(), key, index), .index = s.data.count(), .order = q.borrowed_literals };
+            q.borrowed_literals += 1;
+            loc.fallback = f;
+        }
+
         fn specialized(d: Files.Decl) bool {
             if (import_path.stdRelative(d.file.path) == null) return false;
-            for (d.instance) |arg| if (arg == .string) return true;
+            for (d.instance) |arg| switch (arg) {
+                .string, .enum_arg => return true,
+                .function => |f| if (f.local != null or import_path.stdRelative(f.file) == null) return true,
+                .inferred_record, .record_pointer_type => |r| if (r.ty.record.local() != null or Sema.callerLocalRecord(r.ty)) return true,
+                .record_type, .type_address => |r| if (r.record.local() != null or Sema.callerLocalRecord(r)) return true,
+                else => {},
+            };
+            // A nested method can close over the comparator of its caller.
+            if (d.enclosing) |e| if (e.factory) |f| if (f.origin == .local) {
+                for (f.args) |arg| if (arg == .function) return true;
+            };
             return false;
+        }
+
+        fn reverseDemands(q: *const Queue, s: *const Snapshot, arena: Allocator, scratch: Allocator) ?[]const atom_cache.Reverse {
+            const reverse = q.reverse orelse return null;
+            if (reverse.count() > atom_cache.max_size / @sizeOf(atom_cache.Reverse)) return null;
+            const saved = arena.alloc(atom_cache.Reverse, reverse.count()) catch return null;
+            var it = reverse.iterator();
+            for (saved) |*entry| {
+                const item = it.next().?;
+                const i = item.key_ptr.*;
+                const decl = q.work.values()[i].function.decl;
+                const input = LibraryInput.key(&s.files, decl, scratch) orelse return null;
+                entry.* = .{ .symbol = decl.symbol, .input = input, .quota = item.value_ptr.* };
+            }
+            return saved;
         }
 
         fn closed(q: *const Queue, s: *const Snapshot) bool {
@@ -821,19 +874,29 @@ const Snapshot = struct {
                     h.addListOfBytes(codes.names.keys());
                 }
             }
-            h.add(s.units.count());
+            // Private file functions cannot be observed by the library. Keep
+            // exported names and methods that can satisfy a guarded callback.
             for (s.units.keys(), s.units.values()) |name, *unit| {
                 const private = std.mem.findScalar(u8, name, ':') != null;
-                h.addBytes(if (tail and private) "" else name);
+                if (!private or (!tail and q.work.getPtr(name).?.function.decl.enclosing != null)) h.addBytes(name);
                 if (unit.output_facts.require_wait != null or unit.output_facts.joined != null) return null;
                 for (unit.dependencies) |*dep| if (dep.require_outputs.len != 0) return null;
             }
+            h.addBytes("");
             h.add(q.work.count() - s.units.count());
+            var keyed = true;
             for (q.work.values()) |*work| {
                 const f = &work.function;
                 if (import_path.stdRelative(f.decl.file.path) == null) continue;
                 if (tail and specialized(f.decl)) continue;
-                h.addBytes(&(LibraryInput.key(&s.files, f.decl, scratch) orelse return null));
+                const input = LibraryInput.key(&s.files, f.decl, scratch) orelse {
+                    // Local layouts have no persistent identity. Keep recording
+                    // the cut, but only probe after analyzing those bodies.
+                    if (tail or !specialized(f.decl)) return null;
+                    keyed = false;
+                    continue;
+                };
+                h.addBytes(&input);
                 // The key above covers one-method local scopes. Keep at most
                 // one direct application callback; other demands veto replay.
                 if (q.guarded_callback == null) for (f.decl.instance) |arg| {
@@ -858,8 +921,12 @@ const Snapshot = struct {
             var literals = q.literals.iterator();
             while (literals.next()) |literal| {
                 const loc = literal.value_ptr;
-                if (tail) loc.earlier = loc.used;
+                if (tail) {
+                    loc.earlier = loc.used;
+                    loc.earlier_fallback = loc.fallback;
+                }
                 loc.used = false;
+                loc.fallback = null;
                 const cell = &cells[s.data.getIndex(loc.symbol).?];
                 if (cell.pointers.len != 0) continue; // Keep the whole descriptor table.
                 assert(loc.offset == 0);
@@ -869,8 +936,16 @@ const Snapshot = struct {
             var data: Io.Writer.Allocating = .init(scratch);
             atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = cells }) catch return null;
             h.addBytes(data.written());
-            return .{ .id = h.peekBin(), .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
+            return .{ .id = if (keyed) h.peekBin() else LibraryClosure.Boundary.unavailable, .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
         }
+
+        const SymbolOrder = struct {
+            keys: []const []const u8,
+
+            pub fn lessThan(order: SymbolOrder, i: usize, j: usize) bool {
+                return std.mem.lessThan(u8, order.keys[i], order.keys[j]);
+            }
+        };
 
         fn next(q: *Queue) ?usize {
             if (q.retry) |index| {
@@ -878,28 +953,33 @@ const Snapshot = struct {
                 return index;
             }
             if (q.selection == null) {
-                // Finish the application's side of the dependency graph before
-                // analyzing library bodies. Keep encounter order on both sides.
                 if (q.applications_first) {
                     while (q.cursor < q.work.count()) {
                         const i = q.cursor;
                         q.cursor += 1;
                         if (import_path.stdRelative(q.work.values()[i].function.decl.file.path) == null) return i;
                     }
+                    // Call order belongs to the application. Give discovery
+                    // and emission the same library order on warm and cold builds.
+                    q.work.sortUnstable(SymbolOrder{ .keys = q.work.keys() });
                     q.applications_first = false;
                     q.frontier = q.cursor;
                     q.cursor = 0;
-                    q.strings = true;
+                    q.specializing = true;
                 }
-                // Keep the original fast probe. On a miss, exhaust just
-                // string instances before considering the remaining group.
-                if (q.strings) {
+                // Analyze the instances most sensitive to application edits
+                // and any callbacks they reach before probing the rest.
+                if (q.specializing) {
                     while (q.cursor < q.work.count()) {
                         const i = q.cursor;
                         q.cursor += 1;
-                        if (specialized(q.work.values()[i].function.decl)) return i;
+                        const d = q.work.values()[i].function.decl;
+                        if (specialized(d) or (i >= q.frontier and import_path.stdRelative(d.file.path) == null)) {
+                            q.specialization += 1;
+                            return i;
+                        }
                     }
-                    q.strings = false;
+                    q.specializing = false;
                     q.split = q.cursor;
                     q.cursor = 0;
                 }
@@ -908,7 +988,7 @@ const Snapshot = struct {
                     q.cursor += 1;
                     if (i >= q.split) return i;
                     const d = q.work.values()[i].function.decl;
-                    if ((i >= q.frontier or import_path.stdRelative(d.file.path) != null) and !specialized(d)) return i;
+                    if (import_path.stdRelative(d.file.path) != null and !specialized(d)) return i;
                 }
                 return null;
             }
@@ -1227,7 +1307,7 @@ const Snapshot = struct {
             }
             const retry = queue.retry != null;
             const app = queue.applications_first;
-            const strings = queue.strings;
+            const specializing = queue.specializing;
             // Close the preceding library unit, including any checks and
             // initializers it queued. A retry still owns its partial reads.
             if (!retry) if (s.boundary) |*cut| {
@@ -1267,7 +1347,7 @@ const Snapshot = struct {
                 }
                 continue;
             };
-            const tail = strings and !queue.strings and s.boundary != null and queue.guarded_callback == null;
+            const tail = specializing and !queue.specializing and s.boundary != null;
             if (((app and !queue.applications_first) or tail) and s.prefix != null and emission == .synchronous) {
                 const boundary_slot = if (tail) &s.tail else &s.boundary;
                 boundary_slot.* = queue.boundary(s, scratch, tail);
@@ -1275,6 +1355,14 @@ const Snapshot = struct {
                     const candidate = LibraryClosure.Hit.open(a, scratch, s.seed, cut.id, &s.files, &queue.literals, tail) catch null;
                     if (candidate) |hit| accept: {
                         if (tail) {
+                            for (hit.group.tail.?.reverse) |d| {
+                                const index = queue.work.getIndex(d.symbol) orelse break :accept;
+                                if (index >= queue.split) break :accept;
+                                const f = &queue.work.values()[index].function;
+                                if (!Queue.specialized(f.decl) or f.quota != d.quota) break :accept;
+                                const input = LibraryInput.key(&s.files, f.decl, scratch) orelse break :accept;
+                                if (!std.meta.eql(input, d.input)) break :accept;
+                            }
                             for (hit.group.image.atoms) |atom| if (s.units.contains(atom.name)) break :accept;
                             for (hit.group.image.data) |cell| if (s.data.contains(cell.name)) break :accept;
                         }
@@ -1300,7 +1388,7 @@ const Snapshot = struct {
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
             // Rebuild the complete namespace visits for the second probe.
-            const library_id = if (queue.strings) null else if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
+            const library_id = if (queue.specializing) null else if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
@@ -1468,18 +1556,13 @@ const Snapshot = struct {
                     .string => |str| blk: {
                         if (str != .literal) break :blk null;
                         const location = queue.literals.getPtr(str.literal) orelse break :blk null;
-                        location.used = true;
+                        try queue.borrowLiteral(s, location, key, index);
                         literal_offset = location.offset;
                         break :blk location.symbol;
                     },
                     else => null,
                 };
-                // The instance name contains the format. Give its literals
-                // stable slots; pool validation still checks bytes and owner.
-                const symbol = named orelse if (queue.strings)
-                    try a.print(":str-band:{d}:{d}", .{ s.units.count(), index })
-                else
-                    try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
+                const symbol = named orelse try queue.literalName(a, key, index);
                 relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.function_address) .code_address else switch (binding.dependency.kind) {
@@ -1620,7 +1703,9 @@ const Snapshot = struct {
             try queue.addUnit(s, key, unit);
         }
         if (s.files.observations.root or !queue.closed(s)) s.boundary = null;
-        if (queue.shared) s.tail = null;
+        if (s.tail) |*cut| {
+            if (queue.reverseDemands(s, a, scratch)) |reverse| cut.reverse = reverse else s.tail = null;
+        }
         if (s.tail) |*cut| cut.record(a, &queue.literals, &s.data, false) catch {
             s.tail = null;
         };

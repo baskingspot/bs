@@ -63,12 +63,16 @@ pub fn key(files: *const Files, decl: Files.Decl, scratch: std.mem.Allocator) ?C
                 h.add(f.record != null);
                 if (f.record) |r| {
                     if (r.inst != e.owner or !std.mem.eql(u8, r.file, file.path)) return null;
-                    // Method lookup can copy a resolved factory. Accept only an
-                    // exact copy sharing the receiver and both binding slices.
-                    // Addresses are compared within this snapshot, never hashed.
+                    // Method lookup checks the scope on a copy. Guard the
+                    // layout owner's scope and require identical bindings.
                     const owner = r.factory orelse return null;
                     h.add(owner == f);
-                    if (owner != f and !std.meta.eql(owner.*, f.*)) return null;
+                    if (owner != f) {
+                        h.add(owner.scope);
+                        var layout = owner.*;
+                        layout.scope = f.scope;
+                        if (!std.meta.eql(layout, f.*)) return null;
+                    }
                     if (!receiver(&h, files, r)) return null;
                 }
             } else {
@@ -126,6 +130,18 @@ fn receiver(h: *Cache.HashHelper, files: *const Files, r: *const Program.Record)
                 h.add(s.optional);
                 h.addOptional(s.alignment);
                 h.add(std.meta.activeTag(s.elem));
+                if (s.elem == .incomplete) {
+                    // The element identity must name a guarded factory argument.
+                    for (r.factory.?.args, 0..) |arg, i| {
+                        if (arg != .inline_struct or arg.inline_struct != .declared) continue;
+                        const d = arg.inline_struct.declared;
+                        if (s.elem.incomplete == &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)]) {
+                            h.add(i);
+                            break;
+                        }
+                    } else return false;
+                    continue;
+                }
                 if (s.elem == .scalar and s.elem.scalar == .integer) {
                     h.add(@as(i32, @backingInt(s.elem.scalar.integer)));
                     continue;
@@ -145,7 +161,32 @@ fn receiver(h: *Cache.HashHelper, files: *const Files, r: *const Program.Record)
 }
 
 fn callback(h: *Cache.HashHelper, files: *const Files, cb: *const Program.Argument.Callback) bool {
-    if (cb.view != null or cb.factory_args != null) return false;
+    if (cb.factory_args != null) return false;
+    // The method still owns the body, but its caller can expose a writable
+    // pointer to a read-only parameter. Only accept self-contained slots.
+    h.add(cb.view != null);
+    if (cb.view) |view| {
+        if (view.errors != null) return false;
+        var buffer: [codec.max_bytes]u8 = undefined;
+        h.addBytes(codec.encode(&buffer, &.{.{ .type_arg = view.result }}, files) orelse return false);
+        h.add(view.params.len);
+        for (view.params) |param| {
+            const ty = param orelse return false;
+            h.add(std.meta.activeTag(ty));
+            if (ty != .single_pointer) {
+                h.addBytes(codec.encode(&buffer, &.{.{ .type_arg = ty }}, files) orelse return false);
+                continue;
+            }
+            const ptr = ty.single_pointer;
+            if (ptr.child != .scalar or ptr.child.scalar != .integer) return false;
+            h.add(@as(i32, @backingInt(ptr.child.scalar.integer)));
+            h.add(ptr.writable);
+            h.add(ptr.is_volatile);
+            h.add(ptr.allow_zero);
+            h.add(ptr.optional);
+            h.addOptional(ptr.alignment);
+        }
+    }
     const e = cb.local orelse return false;
     if (e.parent != null or e.factory != null or e.factory_file != null or e.factory_parent != null or
         e.local_record != null or e.element_owner != null) return false;
@@ -205,6 +246,29 @@ fn arguments(h: *Cache.HashHelper, files: *const Files, args: []const Program.Ar
             continue;
         }
         h.add(std.meta.activeTag(arg));
+        if (arg == .inline_struct and arg.inline_struct == .declared) {
+            const d = arg.inline_struct.declared;
+            const i = files.by_path.getIndex(d.file.path) orelse return false;
+            if (i >= files.observed or files.by_path.values()[i] != d.file or import_path.stdRelative(d.file.path) == null or d.packed_scope != null) return false;
+            if (namespace.captures(&d.file.program.zir, d.inst).len != 0) return false;
+            h.addBytes(d.file.path);
+            h.add(@backingInt(d.inst));
+            continue;
+        }
+        if (arg == .inferred_single) {
+            const p = arg.inferred_single;
+            if (p.child != .scalar or p.child.scalar != .integer) return false;
+            h.add(@as(i32, @backingInt(p.child.scalar.integer)));
+            h.add(p.writable);
+            h.add(p.inner_const);
+            h.add(p.is_volatile);
+            h.add(p.allow_zero);
+            h.addOptional(p.alignment);
+            h.addOptional(p.array_len);
+            h.addOptional(p.array_sentinel);
+            h.add(p.optional_slot);
+            continue;
+        }
         if (arg == .type_arg and arg.type_arg == .pointer) {
             // The codec checks every pointer attribute against its decoding.
             h.addBytes(codec.encode(&buffer, &.{.{ .inferred_pointer = arg.type_arg.pointer }}, files) orelse return false);
@@ -372,7 +436,32 @@ test "library input distinguishes receiver layout and slice captures under one m
     }
     fields[0].ty.slice.elem = .{ .scalar = .boolean };
     try testing.expect(key(&files, d, a) == null);
+    fields[0].ty.slice.elem = .{ .incomplete = &z.instructions.items(.data)[@backingInt(f.owner)] };
+    try testing.expect(key(&files, d, a) == null);
+    args[0] = .{ .inline_struct = .{ .declared = .{ .file = file, .inst = .main_struct_inst } } };
+    try testing.expect(key(&files, d, a) == null);
+    fields[0].ty.slice.elem.incomplete = &z.instructions.items(.data)[@backingInt(Inst.Index.main_struct_inst)];
+    const declared = key(&files, d, a).?;
+    f.scope = .local;
+    try testing.expect(!std.meta.eql(declared, key(&files, d, a).?));
     fields[0].ty = .layout_only;
+    try testing.expect(key(&files, d, a) == null);
+}
+
+test "library input guards inferred integer pointer attributes" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var files: Files = .empty;
+    defer files.releaseExcept(testing.allocator, &.empty);
+    const file = try parse(&files, a, "pub fn bytes(p: anytype) void { _ = p; }");
+    var d = file.declaration(0);
+    var args = [_]Program.Argument{.{ .inferred_single = .scalar(.{ .integer = try Int.init(.unsigned, 64) }, .forSingle(false, false)) }};
+    try d.instantiate(a, &args);
+    const original = key(&files, d, a).?;
+    args[0].inferred_single.alignment = .@"4";
+    try testing.expect(!std.meta.eql(original, key(&files, d, a).?));
+    args[0].inferred_single.child = .{ .scalar = .boolean };
     try testing.expect(key(&files, d, a) == null);
 }
 
