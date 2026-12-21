@@ -77,13 +77,23 @@ pub fn localName(zir: *const Zir, arena: Allocator, prefix: []const u8, decl: In
         },
         else => unreachable,
     }
-    for (zir.getFnInfo(func).body) |step| {
+    const name = bindingName(zir, zir.getFnInfo(func).body, owner, 0) orelse return error.UnsupportedExpression;
+    return arena.print("{s}.{s}{s}.{s}", .{ prefix, scope, parent, name });
+}
+
+fn bindingName(zir: *const Zir, body: []const Inst.Index, owner: Inst.Index, depth: u32) ?[]const u8 {
+    if (depth >= 64) return null;
+    for (body) |step| {
         const inst = zir.instructions.get(@backingInt(step));
+        if (inst.tag == .block) {
+            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            if (bindingName(zir, zir.bodySlice(block.end, block.data.body_len), owner, depth + 1)) |name| return name;
+        }
         if (inst.tag != .dbg_var_val) continue;
         const local = inst.data.str_op;
-        if (local.operand == owner.toRef()) return arena.print("{s}.{s}{s}.{s}", .{ prefix, scope, parent, local.getStr(zir.*) });
+        if (local.operand == owner.toRef()) return local.getStr(zir.*);
     }
-    return error.UnsupportedExpression;
+    return null;
 }
 
 pub fn captures(zir: *const Zir, owner: Inst.Index) []const Inst.Capture {

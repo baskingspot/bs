@@ -10,6 +10,81 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic array pointer output slots retain the destination sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn fill(T: type, out: *T) void { out.* = "A*"; }
+        \\fn get(T: type) u8 {
+        \\    var result: T = undefined;
+        \\    fill(T, &result);
+        \\    const p = result;
+        \\    return p[1] + p[2];
+        \\}
+        \\export fn start() u8 { return get(
+    ;
+    try tests.checkSource(&s, head ++ "*const [2:0]u8); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const [2:1]u8); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*[2:0]u8); }", "start"));
+}
+
+test "optional row pointer copies preserve null and both const qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var a: usize = 0;
+        \\var b: usize = 0;
+        \\fn slot(T: type, comptime first: bool) error{Missing}!T {
+        \\    var result: T = undefined;
+        \\    fill(T, &result, first);
+        \\    return result;
+        \\}
+        \\fn fill(T: type, out: *T, comptime first: bool) void {
+        \\    if (first) out.* = @ptrFromInt(@intFromPtr(&a)) else out.* = @ptrFromInt(@intFromPtr(&b));
+        \\}
+        \\export fn start() u8 {
+        \\    const p = slot(*?*const [2]u8, true) catch return 1;
+        \\    const q = slot(
+    ;
+    const tail =
+        \\, false) catch return 2;
+        \\    p.* = "A*";
+        \\    q.* = p.*;
+        \\    p.* = null;
+        \\    if (q.* == null) return 3;
+        \\    q.* = p.*;
+        \\    if (q.* != null) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*?*const [2]u8" ++ tail, "start", 42);
+    inline for (.{ "*?*const [3]u8", "*?*[2]u8", "*const ?*const [2]u8" }) |dest| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ dest ++ tail, "start"));
+    }
+}
+
+test "fallible vector pointers check byte alignment and const before writing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn create(T: type, bytes: [*]";
+    const tail =
+        \\) error{Full}!*T {
+        \\    const p: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [16]u8 align(16) = @splat(0);
+        \\    const p = create(@Vector(4, u8), &bytes) catch return 1;
+        \\    p.* = @as(@Vector(4, u8), .{ 9, 36, 7, 6 });
+        \\    const v = p.*;
+        \\    return v[1] + bytes[3];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(16) u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(4) u8" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(16) const u8" ++ tail, "start"));
+}
+
 test "a record initializer stores a writable record pointer bound by try" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

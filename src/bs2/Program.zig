@@ -4811,6 +4811,16 @@ pub const Result = union(enum) {
             return if (ty.passing.terminated()) ty.sentinel_bits else null;
         }
 
+        pub fn rowTarget(ty: OptionalSingle) !Slice {
+            if (!ty.passing.isSingle() or ty.passing.isVolatile() or ty.tagged()) return error.UnsupportedSignature;
+            return .{
+                .elem = ty.child.row.element(),
+                .passing = if (ty.writable()) .mutable_array else .const_array,
+                .alignment = ty.alignment,
+                .sentinel_bits = ty.child.row.sentinel,
+            };
+        }
+
         pub fn manyInfo(ty: OptionalSingle) !pointer.Info {
             var info = try pointer.Info.fromPassing(ty.child.scalar.integer, ty.passing, ty.alignment);
             info.sentinel = ty.sentinel();
@@ -9892,7 +9902,10 @@ pub const Signature = struct {
                     Result.Single.init(.{ .address = try ty.single_pointer.addressElement() }, passing)
                 else if (ty == .pointer and ptr.writable and spec.wrapper == .fallible and !ty.pointer.attrs.is_volatile)
                     Result.Single.init(.{ .slice = try Element.Slice.fromInfo(ty.pointer) }, passing)
-                else if (ty == .optional)
+                else if (ty == .vector and ptr.writable and spec.wrapper == .fallible) blk: {
+                    _ = try ty.vector.storageLane();
+                    break :blk Result.Single.init(.{ .vector = ty.vector }, passing);
+                } else if (ty == .optional)
                     Result.Single.slot(try optionalScalarElement(ty.optional), passing)
                 else
                     Result.Single.scalar(try ty.scalar(), passing),

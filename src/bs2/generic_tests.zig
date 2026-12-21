@@ -26,6 +26,20 @@ test "comptime slice parameter computes its record element from an earlier argum
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "return read(i8, &slots); }", "start"));
 }
 
+test "declared and forced inline leaves share the last expansion frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = comptime blk: {
+        var source: []const u8 = "export fn start() u8 { return step0(25); }\n";
+        for (0..15) |i| source = source ++ std.fmt.comptimePrint("inline fn step{d}(x: u8) u8 {{ return step{d}(x + 1); }}\n", .{ i, i + 1 });
+        break :blk source ++ "inline fn step15(x: u8) u8 { return ";
+    };
+    const leaf = "fn leaf(x: u8) u8 { return x + 1; }";
+    try tests.checkSource(&s, prefix ++ "leaf(x + 1); } inline " ++ leaf, "start", 42);
+    try tests.checkSource(&s, prefix ++ "@call(.always_inline, leaf, .{x + 1}); } " ++ leaf, "start", 42);
+    try testing.expectError(error.DepthExceeded, s.begin(prefix ++ "extra(x); } inline fn extra(x: u8) u8 { return leaf(x); } inline " ++ leaf, "start"));
+}
+
 test "array bounds follow nested declarations on a captured type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
