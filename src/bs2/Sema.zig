@@ -22757,6 +22757,13 @@ pub const NamedParams = struct {
         } else if (!got.elem.same(expected)) return error.TypeMismatch;
     }
 
+    pub fn localCallbackSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
+        if (params.file != params.sema.file) return error.UnsupportedSignature;
+        const value = params.sema.locals.get(ref) orelse return error.UnsupportedSignature;
+        if (value != .error_set) return error.TypeMismatch;
+        return closedSet(value.error_set);
+    }
+
     pub fn parameterSet(params: *NamedParams, slot: usize, arg: Program.Argument) !?Program.ErrorSet {
         if (arg == .type_arg and arg.type_arg.is(.anyerror_type)) return null;
         if (arg != .inline_local) return error.TypeMismatch;
@@ -25775,6 +25782,12 @@ pub const NamedParams = struct {
         }
         if (result == .factory and !param.optional)
             return sig.setElement(index, .{ .record = try params.sema.factoryLayout(result.factory) });
+        if (result == .function_pointer_type and result.function_pointer_type == .callback and !param.is_comptime and !param.optional) {
+            sig.callbacks.set(index);
+            sig.aggregate_info[index] = .{ .callback = result.function_pointer_type.callback };
+            sig.scalars[index] = .{ .integer = usize_type };
+            return;
+        }
         if (result == .struct_type and !param.is_comptime and !param.optional) {
             const record = switch (result.struct_type) {
                 .record => |r| if (r.ty.kind == .tuple) r.ty else return error.TypeMismatch,
@@ -31737,7 +31750,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
         try s.checkPointerChild(s.file, s.baseline, i);
-        if (try p.callbackType(i, null)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
+        if (try s.localCallbackType(i, .none)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         const ptr = p.data(i).ptr_type;
         if (ptr.flags.has_sentinel) {
             const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index).data;
@@ -37310,7 +37323,7 @@ fn localCallbackType(s: *Sema, dest: Inst.Index, operand: Inst.Ref) !?*const Pro
     const ty = p.data(dest).ptr_type;
     // An integer address can form a mutable function pointer. A Zig
     // function declaration still requires a const pointer.
-    if (ty.flags.is_mutable and operand.toIndex() != null and p.tag(operand.toIndex().?) == .ptr_from_int) {
+    if (ty.flags.is_mutable and operand != .none and operand.toIndex() != null and p.tag(operand.toIndex().?) == .ptr_from_int) {
         const extra = p.zir.extraData(Inst.PtrType, ty.payload_index);
         const child = extra.data.elem_type.toIndex() orelse return null;
         const proto = try p.functionCallback(child, null, s.arena, null) orelse return null;
@@ -82040,6 +82053,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .inline_array_type) return .{ .inline_array_type = .{ .elem = result.inline_array_type.elem, .len = result.inline_array_type.len } };
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .optional_pointer_type) return .{ .optional_pointer_type = result.optional_pointer_type };
+    if (result == .function_pointer_type) return .{ .function_pointer_type = result.function_pointer_type };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
     if (result == .factory) return .{ .factory = result.factory };
@@ -83756,6 +83770,7 @@ const CallResult = union(enum) {
     inline_array_type: @FieldType(Program.Record.FieldType, "array"),
     reflected_pointer: pointer.Reflection,
     optional_pointer_type: pointer.Reflection,
+    function_pointer_type: @FieldType(Local, "function_pointer_type"),
     vector: Comptime.Vector,
     inline_packed: Local,
     comptime_record: Local,
@@ -92700,6 +92715,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (local == .error_union_type) break :blk .{ .error_union_type = local.error_union_type };
         if (local == .reflected_pointer) break :blk .{ .reflected_pointer = local.reflected_pointer };
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
+        if (local == .function_pointer_type) break :blk .{ .function_pointer_type = local.function_pointer_type };
         if (local == .inline_array_type) {
             const a = local.inline_array_type;
             if (a.attrs != null or (a.elem != .row and a.elem != .wide_integer)) return error.UnsupportedSignature;

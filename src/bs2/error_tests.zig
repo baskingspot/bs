@@ -9,6 +9,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a callback type factory specializes its error set per call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Handler(E: type) type { return *const fn (u8) E!void; }
+        \\fn apply(E: type, h: Handler(E)) !void { try h(42); }
+        \\fn check(x: u8) error{Bad}!void { if (x != 42) return error.Bad; }
+        \\fn fail(_: u8) error{Other}!void { return error.Other; }
+        \\export fn start() u8 {
+        \\    apply(error{Bad}, check) catch return 0;
+        \\    apply(error{Other}, fail) catch return 42;
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
 test "try in the final break of a comptime value block" {
     var s = Session.init(gpa);
     defer s.deinit();

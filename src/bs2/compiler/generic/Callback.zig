@@ -194,6 +194,13 @@ pub fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []con
     for (body) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .optional_type, .error_union_type, .error_set_decl, .merge_error_sets => {},
         .extended => if (!names.isThis(&zir, i.toRef()) and generic.captureSlot(zir, i) == null) return error.UnsupportedSignature,
+        .block_comptime => {
+            if (last.tag != .error_union_type or zir.extraData(Inst.Bin, last.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedSignature;
+            const b = zir.extraData(Inst.BlockComptime, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+            const inner = zir.bodySlice(b.end, b.data.body_len);
+            if (inner.len != 1) return error.UnsupportedSignature;
+            _ = try generic.operand(zir, i, inner[0]);
+        },
         else => return error.UnsupportedSignature,
     };
     return ref;
