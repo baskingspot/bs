@@ -10,6 +10,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "compaction copies a record with a tagged slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item = "const Item = struct { value: union(enum) { bytes: []const u8, int: u31 } };\n";
+    try tests.checkSource(&s, item ++
+        \\fn compact(items: []Item) usize {
+        \\    var n: usize = 0;
+        \\    for (items) |it| {
+        \\        if (it.value == .int) continue;
+        \\        items[n] = it;
+        \\        n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]Item{ .{ .value = .{ .int = 1 } }, .{ .value = .{ .bytes = "*" } } };
+        \\    if (compact(&a) != 1) return 1;
+        \\    return a[0].value.bytes[0];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(item ++
+        \\fn put(out: []Item) void {
+        \\    var bytes = [_]u8{42};
+        \\    const it = Item{ .value = .{ .bytes = &bytes } };
+        \\    out[0] = it;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]Item{ .{ .value = .{ .int = 1 } } };
+        \\    put(&a);
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
 test "a computed subscript copies a row from a slice field across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

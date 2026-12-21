@@ -65590,7 +65590,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return s.volatileRecord(ty, addr.field.ptr, src, .write);
             }
             const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
-            if (p.tag(rhs) == .elem_ptr_load) {
+            if (p.tag(rhs) != .deref) {
                 const source = try s.recordOperand(store.rhs, addr.field.elem.record, 0);
                 if (source.borrows_local) return error.UnsupportedBody;
                 s.retention.stores_descriptor = true;
@@ -65598,7 +65598,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             // Copy directly from a borrowed pointee, including inactive union
             // payloads and undefined array tails. Snapshot before overwriting.
-            if (p.tag(rhs) != .deref) return error.UnsupportedBody;
             const src = try s.recordAddress(p.data(rhs).un_node.operand, addr.field.elem, false, false, null, 0);
             if (src.local) return error.UnsupportedBody;
             s.retention.stores_descriptor = true;
