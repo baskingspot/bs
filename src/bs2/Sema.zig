@@ -5244,6 +5244,11 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
             }
         }
     }
+    if (s.query_depth != 0 and local == .record) {
+        // A field query needs the outer record's layout, never its IR address.
+        const ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
+        return .{ .record = .{ .ty = local.record.ty, .ptr = ptr, .borrow = local.record.borrow, .field_alignment = local.record.field_alignment } };
+    }
     if (s.query_depth != 0) if (local.peerSequence()) |original| {
         // Type queries can see the descriptor shape but cannot use the
         // parent frame's IR references in the interpreter.

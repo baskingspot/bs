@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime field names query a runtime record projection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn fieldNames(comptime T: type) []const [:0]const u8 { return @typeInfo(T).@"struct".field_names; }
+        \\const Inner = struct { alpha: u8, other: u8 };
+        \\const Outer = struct { inner: Inner };
+        \\fn names(obj: Outer) u8 {
+        \\    var total: u8 = 0;
+        \\    inline for (comptime fieldNames(@TypeOf(obj.inner))) |key| {
+        \\        total += @field(obj.inner, key);
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return names(.{ .inner = .{ .alpha = 11, .other = 26 } }); }
+    ;
+    try tests.checkSource(&s, source, "start", 37);
+}
+
 test "computed error payload captures a nullable type in a factory field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
