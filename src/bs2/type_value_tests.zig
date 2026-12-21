@@ -6462,6 +6462,23 @@ test "file block projections freeze arrays again after a layout edit" {
     try tests.checkSource(&s, "const Elem = struct { a: u32, b: u16 align(16) };\n" ++ body, "start", 58);
 }
 
+test "reflected optional slice keeps its anonymous record child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { items: ?[]const struct { code: u16 } = null };
+        \\fn check(comptime T: type) u8 {
+        \\    const A = @typeInfo(T).@"struct".field_types[0];
+        \\    const S = @typeInfo(A).optional.child;
+        \\    const P = @typeInfo(S).pointer;
+        \\    if (!P.attrs.@"const" or P.size != .slice) return 1;
+        \\    if (@typeInfo(P.child).@"struct".field_types[0] != u16) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(R); }
+    , "start", 42);
+}
+
 test "paired field reflection preserves an optional slice's slice element" {
     var s = Session.init(gpa);
     defer s.deinit();

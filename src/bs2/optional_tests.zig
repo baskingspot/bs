@@ -7315,6 +7315,50 @@ test "comptime optional slice casts retain the descriptor in a nested evaluation
     , "start", 97);
 }
 
+test "fallible factory slice return resolves the reflected record declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { items: ?[]const struct { code: u16 } = null };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn take(self: *@This()) error{Bad}![]T { return self.items; }
+        \\    };
+        \\}
+        \\fn get(comptime S: type) error{Bad}!S {
+        \\    const Child = @typeInfo(S).pointer.child;
+        \\    var list: List(Child) = .{ .items = &.{} };
+        \\    return list.take();
+        \\}
+        \\export fn start() u8 {
+        \\    const A = @typeInfo(R).@"struct".field_types[0];
+        \\    const S = @typeInfo(A).optional.child;
+        \\    const list = get(S) catch return 1;
+        \\    return if (list.len == 0) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "try assigns an optional slice of anonymous records and propagates errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { items: ?[]const struct { code: u16 } = null };
+        \\fn get(comptime T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    return null;
+        \\}
+        \\fn run(fail: bool) error{Bad}!u8 {
+        \\    var r: R = undefined;
+        \\    const A = @typeInfo(R).@"struct".field_types[0];
+        \\    r.items = try get(A, fail);
+        \\    return if (r.items == null) 40 else 1;
+        \\}
+        \\export fn start() u8 { return (run(false) catch 0) + (run(true) catch 2); }
+    , "start", 42);
+}
+
 test "a generic fallible optional slice resolves qualified alignment beside tuple arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -12947,7 +12947,11 @@ const LayoutQuery = struct {
         // Resolve the element, not the whole slice: a nested slice has no
         // integer-element runtime pointer type, but reflection preserves it.
         const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedExpression;
-        const elem = try q.resolveType(ptr.elem, depth + 1);
+        const elem: Program.TypeValue = blk: {
+            if (namespace.structIndex(&p.zir, ptr.elem)) |inst| if (p.zir.getStructDecl(inst).captures.len == 0)
+                break :blk .{ .tuple_record = .{ .file = q.file.path, .inst = inst, .layout = null } };
+            break :blk try q.resolveType(ptr.elem, depth + 1);
+        };
         const slice = try pointer.Reflection.init(elem, .slice, .{
             .is_const = !ptr.passing.isMutableSlice(),
             .is_volatile = false,
@@ -26145,7 +26149,12 @@ pub const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
-        if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
+        if (result == .optional_pointer_type) {
+            const ptr = result.optional_pointer_type;
+            if (ptr.child == .tuple_record or ptr.child == .pointer)
+                return .{ .optional_slice = try params.sema.reflectedSliceType(ptr) };
+            return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(ptr)).slice };
+        }
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
             if (ptr.size == .one and ptr.child == .tuple_record and ptr.bit_range == null and ptr.sentinel == null) {
@@ -60312,6 +60321,10 @@ const PointerLayout = struct {
         if (!ptr.passing.isSlice()) return .layout_only;
         const optional = child != f.ty;
         if (optional and (ptr.passing == .slice or ptr.passing == .mutable_slice) and ptr.elem.toIndex() != null) {
+            if (namespace.structIndex(&p.zir, ptr.elem)) |inst| if (p.zir.getStructDecl(inst).captures.len == 0) {
+                const record = try q.sema.resolveValueRecord(.init(q.sema.files.by_path.getIndex(q.file.path).?, inst, null));
+                return .{ .slice = .{ .elem = .{ .record = record }, .writable = ptr.passing.isMutableSlice(), .optional = true } };
+            };
             // fieldType already checked the selector. A null or empty slice
             // needs the selected element's identity, not its recursive layout.
             _ = try p.scalarBody(f.type_body);
@@ -75358,7 +75371,10 @@ fn checkSliceReturn(s: *Sema, result: Program.Result, call: Emitted) !void {
     if (src.passing.isMany() != dest.passing.isMany() or (src.passing.isC() and !dest.passing.isC())) return error.TypeMismatch;
     if (src.passing.allowZero() and !dest.passing.allowZero() and !dest.passing.isC()) return error.TypeMismatch;
     try checkAlignment(dest.elem, src.alignment, dest.alignment);
-    try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
+    // A factory method can return the declaration alone while the caller
+    // has already resolved the record behind its reflected slice.
+    const elem = if (dest.elem == .record) try s.sliceElement(src.elem) else src.elem;
+    try checkSlice(elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
     if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
     if (call.borrows_local and s.interpretedReturn()) return error.UnsupportedBody;
 }
