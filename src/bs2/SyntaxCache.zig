@@ -30,8 +30,8 @@ pub const Slots = struct {
             slots.generated = true;
             return .{ .index = slots.used.capacity(), .limit = 64 << 20 };
         }
-        if (size < 8192 or size > 1 << 20) return null;
-        if (import_path.stdRelative(name) == null and import_path.named(name) == null) return null;
+        if (size < 2048 or size > 1 << 20) return null;
+        if (!import_path.isMain(name) and import_path.stdRelative(name) == null and import_path.named(name) == null) return null;
         const large = size >= 96 << 10;
         const count: usize = if (large) 32 else 256;
         const base: usize = if (large) 256 else 0;
@@ -290,16 +290,20 @@ test "syntax records reject every truncation and single-byte damage" {
 test "syntax slots are exclusive and bounded across collisions" {
     const expect = std.testing.expect;
     var slots: Slots = .{};
-    try expect(slots.take("std.zig", 8192) == null);
-    try expect(slots.take("std:a", 8191) == null);
+    try expect(slots.take("bs2:process_start.zig", 8192) == null);
+    try expect(slots.take("std:a", 2047) == null);
     try expect(slots.take("std:a", (1 << 20) + 1) == null);
     try expect(slots.take("mod:a:data.zig", (8 << 20) + 1) == null);
     try expect(slots.take("mod:a:data.zig", 8 << 20) != null);
     try expect(slots.take("mod:b:data.zig", (1 << 20) + 1) == null);
     var seen: std.bit_set.Static(288) = .empty;
-    for ([_]usize{ 8192, 1 << 20 }, [_]usize{ 256, 32 }) |size, count| {
+    for ([_]usize{ 2048, 1 << 20 }, [_]usize{ 256, 32 }) |size, count| {
         for (0..count) |i| {
-            const slot = slots.take(if (i == 0) "mod:a:lib.zig" else "std:a", size).?;
+            const slot = slots.take(switch (i) {
+                0 => "mod:a:lib.zig",
+                1 => "std.zig",
+                else => "std:a",
+            }, size) orelse return error.MissingSlot;
             try expect(!seen.isSet(slot.index));
             seen.set(slot.index);
         }

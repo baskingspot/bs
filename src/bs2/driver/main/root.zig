@@ -888,7 +888,7 @@ const SyntaxStore = struct {
     dir: []const u8,
     compiler: std.Build.Cache.BinDigest,
     // Even a failed listener update can leave the session borrowing syntax.
-    // Each retained slot includes at least 8 KiB of source in this budget.
+    // Each retained slot includes at least 2 KiB of source in this budget.
     maps: std.ArrayList(Io.File.MemoryMap) = .empty,
     remaining: usize = 64 << 20,
 
@@ -1105,7 +1105,7 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
     try tmp.dir.writeFile(io, .{ .sub_path = "std/stale.zig", .data = "pub const n = ;" });
     const stale = try arena.print("\x01{s}\x00\x01{s}/std/std.zig\x00\x01{s}/std/stale.zig\x00\x01{s}/std/other.zig\x00\x01{s}/std/gone.zig\x00\x01{s}/std/value.zig", .{ root, dir, dir, dir, dir, dir });
     var declarations: []const u8 = &.{};
-    const padding = "//" ++ @as([8192]u8, @splat('x')) ++ "\n";
+    const padding = "//" ++ @as([2048]u8, @splat('x')) ++ "\n";
     const path = "std:value.zig";
     var slots: Session.SyntaxCache.Slots = .{};
     const entry = try arena.print("bs2/syntax/{d}", .{slots.take(path, padding.len).?.index});
@@ -1113,7 +1113,7 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
     for (std.enums.values(Step)) |step| {
         const changed = @backingInt(step) >= @backingInt(Step.edit_std);
         const lib = if (changed) padding ++ "pub const n = 27;" else padding ++ "pub const n = 26;";
-        const app: []const u8 = if (step == .cold) "pub fn main() u8 { return @import(\"std\").n; }" else "pub fn main() u8 { return @import(\"std\").n + 1; }";
+        const app: []const u8 = if (step == .cold) padding ++ "pub fn main() u8 { return @import(\"std\").n + 0; }" else padding ++ "pub fn main() u8 { return @import(\"std\").n + 1; }";
         try tmp.dir.writeFile(io, .{ .sub_path = "std/value.zig", .data = lib });
         try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = app });
         if (step == .damage) {
@@ -1150,6 +1150,9 @@ test "fresh sessions borrow std syntax, miss on damage or edit and match clean i
         const p = &session.committed.?.files.by_path.get(path).?.program;
         try testing.expectEqual(step == .edit_root or step == .repaired or step == .hit, p.syntax_allocator == null);
         try testing.expectEqualStrings(lib, p.tree.source);
+        const main_file = &session.committed.?.files.by_path.values()[0].program;
+        try testing.expectEqual(step == .damage or step == .repaired or step == .edit_std or step == .hit, main_file.syntax_allocator == null);
+        try testing.expectEqualStrings(app, main_file.tree.source);
 
         var clean = Session.init(testing.allocator);
         defer clean.deinit();
