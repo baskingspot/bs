@@ -49462,6 +49462,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .optional => |opt| try s.storeOptional(ptr, base, try s.optionalValue(opt, item.operand, depth + 1)),
         .optional_record => |r| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, base), r, item.operand, stores),
+        .packed_record => |r| try s.storePackedField(ptr, base, r, item.operand, stores, depth),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
         .tagged => |nested| return s.initVariant(ptr, base, nested, item.operand, stores, depth + 1, null),
         .error_union => |eu| {
@@ -56083,6 +56084,18 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 if (!catching) if (try s.initializerUnion(try p.typeOperand(ty))) |tagged| {
                     if (tagged.tag == null) return error.UnsupportedUnionTag;
                     return .{ .local = .{ .union_slot = try s.switchUnionSlot(i, dest, result, tagged, depth) } };
+                };
+                if (!catching) if (try s.localPackedType(ty)) |record| {
+                    if (record.carrier.bits() == 0 or record.carrier.bits() > 64) return error.UnsupportedExpression;
+                    const scalar: Program.Scalar = .{ .integer = record.carrier };
+                    const slot: PackedPointer = .{
+                        .ptr = try s.stackSpace(scalar.layout()),
+                        .carrier = record.carrier,
+                        .slot = .{ .ty = .{ .record = record }, .offset = 0 },
+                    };
+                    const target: SwitchDestination = .{ .dest = dest, .target = i, .slot = .{ .bits = slot } };
+                    try target.dispatch(s, i, result, depth);
+                    return .{ .local = try slot.load(s) };
                 };
                 const elem = try s.recordElement(ty);
                 if (elem != .record) return error.UnsupportedExpression;
@@ -70044,7 +70057,7 @@ const SwitchDestination = struct {
     dest: Inst.Ref,
     // A local joins the borrow of every live arm. An optional field has
     // no local binding and must reject any borrow from this frame.
-    slot: union(enum) { tagged: UnionSlot, record: struct { ptr: ir.Ref, ty: *const Program.Record, local_borrow: ?*bool } },
+    slot: union(enum) { tagged: UnionSlot, bits: PackedPointer, record: struct { ptr: ir.Ref, ty: *const Program.Record, local_borrow: ?*bool } },
     target: Inst.Index,
 
     // The first prong identifies the pending field. Check each live write
@@ -70131,6 +70144,7 @@ const SwitchDestination = struct {
             .store_node => val: {
                 const store = p.storeOperands(last);
                 if (store.lhs != d.dest) return error.UnsupportedBody;
+                if (d.slot == .bits) return d.storeBits(s, store.rhs, &stores, depth);
                 if (d.slot == .record) {
                     const child = d.slot.record;
                     if (stores.values.count() != 0) return error.UnsupportedBody;
@@ -70162,6 +70176,7 @@ const SwitchDestination = struct {
             },
             .validate_ptr_struct_init => val: {
                 if (aggregate.Stores.destination(&p.zir, last) != d.dest) return error.UnsupportedBody;
+                if (d.slot == .bits) return d.storeBits(s, last.toRef(), &stores, depth);
                 if (d.slot == .record) {
                     const child = d.slot.record;
                     const nested = try stores.record(&p.zir, last, try s.arena.alloc(aggregate.InitField, child.ty.fields.len));
@@ -70176,6 +70191,13 @@ const SwitchDestination = struct {
             else => return error.UnsupportedBody,
         };
         try s.storeUnion(d.slot.tagged, value);
+    }
+
+    fn storeBits(d: SwitchDestination, s: *Sema, rhs: Inst.Ref, stores: *aggregate.Stores, depth: u32) !void {
+        const slot = d.slot.bits;
+        const bits = try s.packedInput(slot.slot.ty.record, rhs, stores, depth + 1, null);
+        if (stores.values.count() != 0) return error.UnsupportedBody;
+        try slot.storeCarrier(s, bits);
     }
 };
 
@@ -75050,7 +75072,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left.isC() and right == .integer) return s.compare(op, left.slice_ptr.ptr, try s.cAddress(right.integer), usize_type);
         if (right.isC() and left == .integer) return s.compare(op, try s.cAddress(left.integer), right.slice_ptr.ptr, usize_type);
         if (op != .eq and op != .neq and !left.isC() and !right.isC()) return error.TypeMismatch;
-        if (left != .slice_ptr or right != .slice_ptr or !left.slice_ptr.elem.same(right.slice_ptr.elem)) return error.TypeMismatch;
+        if (left != .slice_ptr or right != .slice_ptr) return error.TypeMismatch;
+        var lhs = left.slice_ptr.elem;
+        const rhs = try s.matchElements(&lhs, right.slice_ptr.elem);
+        if (!lhs.same(rhs)) return error.TypeMismatch;
         return s.compare(op, left.slice_ptr.ptr, right.slice_ptr.ptr, usize_type);
     }
     if (op == .eq or op == .neq) {
@@ -75978,6 +76003,7 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local == .tuple_storage) return .{ .tuple = local.tuple_storage.fields };
     if (local == .tuple) return .{ .tuple = local.tuple.fields orelse return error.UnsupportedSignature };
     if (local == .sequence and local.sequence.array) {
+        if (local.sequence.elem == .slice) return .{ .slice_array = .{ .elem = local.sequence.elem.slice, .len = try local.sequence.fixedLen(s) } };
         if (local.sequence.elem == .record) {
             const record = local.sequence.elem.record;
             if (record.hasBorrow(.any)) return error.UnsupportedSignature;
@@ -76868,6 +76894,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
                 .address_array => |array| .{ .type_value = .{ .address_array = array } },
+                .slice_array => return error.UnsupportedSignature,
                 .record_array => |array| blk: {
                     const r = array.elem;
                     if (r.factory != null or r.reified != null) return error.UnsupportedSignature;
@@ -96328,6 +96355,7 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
         const storage = switch (ty) {
             .record => |r| r.layout,
             .tagged => |t| t.layout,
+            .packed_record => |r| (Program.Scalar{ .integer = r.int }).layout(),
             else => return error.UnsupportedUnionType,
         };
         if (v.layout_only) |layout| if (!std.meta.eql(layout, storage)) return error.UnsupportedUnionLayout;
@@ -96393,6 +96421,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.loadExtended(try s.fieldPtr(field.ptr, pos), target.ref);
     }
     const payload = try s.variantType(tagged, index);
+    if (payload == .packed_record) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.loadPackedField(field.ptr, pos, payload.packed_record);
+    }
     if (payload == .vector) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.loadLanes(try s.fieldPtr(field.ptr, pos), try payload.vector.storageLane(), payload.vector.len, false);
@@ -101704,7 +101736,7 @@ const AggregateJoin = struct {
     }
 
     fn checkedArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {
-        if (deferredArray(s, ref)) {
+        if (j.peer == .slice_array or deferredArray(s, ref)) {
             const peer = try s.aggregatePeer(value) orelse return error.TypeMismatch;
             const joined = try AggregateJoin.resolve(s, &.{ j.peer, peer });
             // Earlier arms already use this layout. Only the sentinel can drop.
@@ -101717,7 +101749,7 @@ const AggregateJoin = struct {
     fn resolve(s: *Sema, peers: []const Program.AggregatePeer) !AggregateJoin {
         const peer = try Program.AggregatePeer.resolve(peers, s.evaluation.scratch);
         return switch (peer) {
-            .array, .address_array, .record_array, .vector, .tuple => .{ .peer = peer },
+            .array, .address_array, .record_array, .slice_array, .vector, .tuple => .{ .peer = peer },
             else => error.UnsupportedExpression,
         };
     }
@@ -101736,7 +101768,7 @@ const AggregateJoin = struct {
             return (try s.storeFields(j.peer.tuple, tuple.tuple.values, .tuple)).ptr;
         }
         // A load already snapshots a mutable array in its own arm.
-        if (j.peer == .address_array or j.peer == .record_array) return if (value.arrayValue()) value.sequence.ptr else error.TypeMismatch;
+        if (j.peer == .address_array or j.peer == .record_array or j.peer == .slice_array) return if (value.arrayValue()) value.sequence.ptr else error.TypeMismatch;
         if (value.arrayValue() and j.peer == .array) return value.sequence.ptr;
         const shape = if (j.peer == .vector) j.peer.vector else j.peer.array.ty;
         const elem = shape.elem;
@@ -101765,6 +101797,7 @@ const AggregateJoin = struct {
         const array: LayoutQuery.ArraySpec = switch (j.peer) {
             .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
             .record_array => |a| .{ .elem = .{ .record = a.elem }, .len = a.len, .sentinel = null },
+            .slice_array => |a| .{ .elem = .{ .slice = a.elem }, .len = a.len, .sentinel = null },
             .array => |a| .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
             else => unreachable,
         };
@@ -102179,7 +102212,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             var peer_count: usize = 1;
             for (1..arms.len + 1) |n| {
                 const ref = if (n == arms.len) sw.fallback.result else sw.cases[n].arm.result;
-                if (context == .array or AggregateJoin.deferredArray(s, ref)) continue;
+                if (context == .array or peers[0] == .slice_array or AggregateJoin.deferredArray(s, ref)) continue;
                 peers[peer_count] = try s.boundPeer(ref);
                 peer_count += 1;
             }

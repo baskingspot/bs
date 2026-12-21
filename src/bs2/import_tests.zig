@@ -9,6 +9,35 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "slice pointer comparisons reconcile incomplete imported elements in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Screen = @import("screen.zig");
+        \\const Cursor = Screen.Cursor;
+        \\const View = struct {
+        \\    screen: Screen,
+        \\    state: struct { prev: []const Cursor = &.{} } = .{},
+        \\    fn check(self: *View) u8 {
+        \\        const changed = self.state.prev.ptr != self.screen.items.ptr;
+        \\        const same = self.screen.items.ptr == self.state.prev.ptr;
+        \\        return if (changed != same) 42 else 0;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var view: View = .{ .screen = .{} };
+        \\    return view.check();
+        \\}
+        },
+        .{ .path = "screen.zig", .bytes =
+        \\pub const Cursor = struct { row: u16 = 0, col: u16 = 0 };
+        \\items: []Cursor = &.{},
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
 test "file result field computes its integer type from an imported function" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8,6 +8,49 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch initializes a qualified packed result from a literal or capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Border = struct {
+        \\    where: union(enum) { none, all, other: Locations } = .none,
+        \\    const Locations = packed struct { top: bool = false, left: bool = false };
+        \\};
+        \\fn read(b: Border) u8 {
+        \\    const loc: Border.Locations = switch (b.where) {
+        \\        .none => return 1,
+        \\        .all => .{ .top = true, .left = true },
+        \\        .other => |loc| loc,
+        \\    };
+        \\    return if (loc.top) 40 else if (loc.left) 1 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{}) + read(.{ .where = .all }) + read(.{ .where = .{ .other = .{ .left = true } } });
+        \\}
+    , "start", 42);
+}
+
+test "switch joins arrays of slices from a declaration and a union capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Border = struct {
+        \\    glyphs: union(enum) { plain, custom: [2][]const u8 } = .plain,
+        \\    const plain: [2][]const u8 = .{ "AB", "C" };
+        \\};
+        \\fn read(b: Border) u8 {
+        \\    const glyphs = switch (b.glyphs) {
+        \\        .plain => Border.plain,
+        \\        .custom => |custom| custom,
+        \\    };
+        \\    return glyphs[1][0];
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{}) + read(.{ .glyphs = .{ .custom = .{ "d", "E" } } });
+        \\}
+    , "start", 'C' + 'E');
+}
+
 test "loop switch destructure copies a mutable record and preserves its enum peer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
