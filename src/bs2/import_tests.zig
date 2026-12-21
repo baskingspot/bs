@@ -76,8 +76,11 @@ test "a result factory captures a computed record slice and function table" {
         \\fn apply(comptime T: type, comptime slots: []const Slot(T), comptime ops: anytype) !Result(T, slots, ops) {
         \\    return .{ .n = 1 };
         \\}
+        \\const global = make("ab");
         \\export fn start() u16 {
         \\    const slots = comptime make("ab");
+        \\    const other = apply(u16, &global, @import("ops.zig").ops) catch return 0;
+        \\    if (other.read() != 42) return 0;
         \\    const result = apply(u16, &slots, @import("ops.zig").ops) catch return 0;
         \\    return result.read();
         \\}

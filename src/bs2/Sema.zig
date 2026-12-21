@@ -93462,8 +93462,11 @@ fn factoryRecords(s: *Sema, seq: Sequence) !Program.Argument {
     const ptr = s.values.items[seq.ptr].kind;
     if (ptr != .data) return error.UnsupportedSignature;
     const dep = s.bindings.items[ptr.data].dependency;
-    if (dep.kind != .literal_aggregate) return error.UnsupportedSignature;
-    const table = dep.kind.literal_aggregate;
+    const table = switch (dep.kind) {
+        .literal_aggregate => |table| table,
+        .data => |array| if (array.storage == .frozen) array.storage.frozen.table.* else return error.UnsupportedSignature,
+        else => return error.UnsupportedSignature,
+    };
     if (!table.selfContained()) return error.UnsupportedSignature;
     const r = try s.symbols.create(Program.Argument.FrozenRecords);
     r.* = .{
