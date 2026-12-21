@@ -1121,6 +1121,25 @@ test "nested packed fields use their factory's captured widths" {
     , "start", 14);
 }
 
+test "fallible tuple results preserve a packed field beside a count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u32) { code: u3, count: u29 };
+        \\fn read(raw: u32) !struct { Flags, usize } {
+        \\    if (raw == 0) return error.Empty;
+        \\    return .{ @bitCast(raw), 13 };
+        \\}
+        \\fn check(raw: u32) !usize {
+        \\    const flags: Flags, const n = try read(raw);
+        \\    return n + flags.count * 2 + flags.code;
+        \\}
+        \\export fn start() usize {
+        \\    return (check(0) catch 7) + (check(43) catch 0);
+        \\}
+    , "start", 33);
+}
+
 test "typed tuple breaks join packed values without losing field names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

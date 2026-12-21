@@ -47821,6 +47821,7 @@ fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     var target = ty;
     if (ty.toIndex()) |dest| if (p.tag(dest) == .elem_type) {
         const ptr = try s.resultLocationPtr(dest);
+        if (try s.resultField(ptr, 0)) |field| return if (field.ty == .packed_record) try s.packedChild(field.ty.packed_record) else null;
         if (try s.packedSlot(ptr)) |slot| return if (slot.ty == .record) slot.ty.record else null;
         const alloc = ptr.toIndex() orelse return null;
         if (p.tag(alloc) == .field_ptr or p.tag(alloc) == .field_ptr_named) {
@@ -54652,6 +54653,10 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
         .alloc_inferred_mut => try s.inferVariable(ref, field.rhs) orelse return,
         .alloc, .alloc_mut, .alloc_comptime_mut => blk: {
             if (p.tag(alloc) == .alloc_comptime_mut and scope == .function) break :blk try s.inlineVariable(alloc, field.rhs) orelse return;
+            if (ref != field.lhs) if (try s.localPackedType(p.data(alloc).un_node.operand)) |ty| {
+                const bits = try s.packedInput(ty, field.rhs, null, depth + 1, null);
+                return s.bindConst(ref, .{ .packed_value = .{ .ty = ty, .ref = bits } });
+            };
             const target = try s.boundType(p.data(alloc).un_node.operand);
             if (target.extendedFloat() and ref != field.lhs) {
                 const value = try s.infer(field.rhs, depth + 1, null);
@@ -60081,7 +60086,7 @@ const PointerLayout = struct {
             };
             switch (field.value) {
                 .scalar, .extended, .tag, .optional, .optional_error => {},
-                .slice, .record, .record_pointer => if (params == null) {
+                .slice, .record, .record_pointer, .packed_record => if (params == null) {
                     readable = false;
                 },
                 else => readable = false,
