@@ -1421,9 +1421,9 @@ const UnionSlot = struct {
     }
 
     fn checkSource(slot: *UnionSlot, src: @FieldType(Local, "tagged_field")) !void {
-        if (src.ty.has_slice and !src.ty.has_pointer) return error.UnsupportedUnionLayout;
         if (src.ty.tag_offset != slot.storage.tag_offset or !std.meta.eql(src.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
-        if (src.ty.has_pointer) {
+        // A record payload can borrow a slice without a direct pointer arm.
+        if (src.ty.has_slice) {
             if (src.ty.payloadOffset() != slot.storage.payload_offset) return error.UnsupportedUnionLayout;
             slot.tagged = src.ty;
             slot.borrows_local = src.borrows_local;

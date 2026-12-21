@@ -10365,6 +10365,28 @@ test "record union projections snapshot mutable storage and guard inactive reads
     try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
 }
 
+test "mutable imported union result retains its record's slice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("stream.zig").U;
+        \\export fn start() u8 {
+        \\    var u = U.init("abc");
+        \\    _ = &u;
+        \\    return u.mem.data[1];
+        \\}
+        },
+        .{ .path = "stream.zig", .bytes =
+        \\pub const R = struct { data: []const u8 };
+        \\pub const U = union(enum) {
+        \\    mem: R, file: u8,
+        \\    pub fn init(data: []const u8) U { return .{ .mem = .{ .data = data } }; }
+        \\};
+        },
+    }, "start", 'b');
+}
+
 test "copying a projected union keeps the payload's local slice borrow" {
     var session = Session.init(gpa);
     defer session.deinit();
