@@ -27,6 +27,63 @@ test "comptime record arrays preserve overlapping string views" {
     , "start", 42);
 }
 
+test "comptime guard defers a locally bound diagnostic until the branch executes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(value: u8) u8 {
+        \\    const msg = "unexpected " ++ @typeName(u8);
+        \\    if (value == 0) @compileError(msg);
+        \\    return value;
+        \\}
+        \\export fn run() u8 { return comptime check(n); }
+    ;
+    try tests.checkSource(&s, source ++ "\nconst n = 37;", "run", 37);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "\nconst n = 0;", "run"));
+}
+
+test "nested comptime return reads a tuple slice from the enclosing interpreter frame across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn quota(count: usize) usize { return 1000 + count; }
+        \\fn fill(rows: anytype, keys: [][]const u8) void {
+        \\    keys[0] = rows[0][0];
+        \\}
+        \\const Keys = struct { ptr: [*]const []const u8 };
+        \\inline fn read(comptime rows: anytype) Keys {
+        \\    comptime {
+        \\        @setEvalBranchQuota(quota(rows.len));
+        \\        var keys: [rows.len][]const u8 = undefined;
+        \\        fill(rows, &keys);
+        \\        const final = keys;
+        \\        const result = Keys{ .ptr = &final };
+        \\        return result;
+        \\    }
+        \\}
+        \\fn make() u8 {
+        \\    const Pair = struct { []const u8, u8 };
+        \\    comptime var rows: [1]Pair = undefined;
+        \\    const bytes = [3]u8{ 17, n, 33 };
+        \\    rows[0] = .{ &bytes, 2 };
+        \\    const result = read(rows);
+        \\    return result.ptr[0][1];
+        \\}
+        \\const Result = struct { ptr: [*]const u8 };
+        \\inline fn freeze() Result {
+        \\    comptime {
+        \\        var work = [2]u8{ 11, 0 };
+        \\        work[1] = make();
+        \\        const final = work;
+        \\        return .{ .ptr = &final };
+        \\    }
+        \\}
+        \\export fn run() u8 { const result = freeze(); return result.ptr[1]; }
+    ;
+    try tests.checkSource(&s, source ++ "\nconst n = 42;", "run", 42);
+    try tests.checkSource(&s, source ++ "\nconst n = 57;", "run", 57);
+}
+
 test "comptime variable initializer reads a factory capture" {
     var s = Session.init(gpa);
     defer s.deinit();

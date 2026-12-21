@@ -2852,6 +2852,7 @@ optional_literal_result: bool,
 widened_result: bool,
 reflected_list_result: bool,
 folded_return: ?*?Inst.Ref = null,
+inline_comptime_start: ?usize = null,
 folded_record_owner: ?Inst.Index = null,
 local_type_node: ?Ast.Node.Index = null,
 value_block: ?Inst.Index = null,
@@ -3456,7 +3457,17 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
         const body = if (p.tag(msg) == .block_comptime) blk: {
             const extra = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
             const body = p.zir.bodySlice(extra.end, extra.data.body_len);
-            if (body.len < 2 or try p.exitTarget(body[body.len - 1], .break_inline) != msg) return error.UnsupportedBody;
+            if (body.len == 0 or try p.exitTarget(body[body.len - 1], .break_inline) != msg) return error.UnsupportedBody;
+            if (body.len == 1) {
+                // The break references a message bound outside this block.
+                const text = try s.evaluation.scratch.dupe(u8, try s.stringArgument(try p.result(body), 0));
+                try s.failures.append(s.arena, .{
+                    .block = s.blocks.items.len,
+                    .diagnostic = sourceDiagnostic(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = text }),
+                    .message = .literal,
+                });
+                return s.endTrap();
+            }
             if (try p.result(body) != body[body.len - 2].toRef()) return error.UnsupportedBody;
             break :blk body[0 .. body.len - 1];
         } else &[_]Inst.Index{msg};
@@ -4178,6 +4189,22 @@ fn checkTargetBuiltin(s: *Sema, ext: Inst.Extended.InstData) !void {
     return s.typeDiagnostic(node, "{s}; targeted CPU architecture is {t}", .{ restriction, arch }, &.{});
 }
 
+fn borrowsTupleStorage(s: *const Sema) bool {
+    if (s.evaluation.depth == 0 or s.inline_depth == 0) return false;
+    for (s.locals.values()) |local| {
+        if (local != .comptime_array or local.comptime_array.slots != .tuples or local.comptime_array.writable) continue;
+        for (local.comptime_array.slots.tuples.values) |row| {
+            const fields = switch (row orelse continue) {
+                inline .tuple, .anonymous => |v| v.values,
+                .tuple_ref => |values| values,
+                else => unreachable,
+            };
+            for (fields) |field| if (field == .sequence and field.sequence.local_storage) return true;
+        }
+    }
+    return false;
+}
+
 fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
     const mode = s.float_mode;
     defer s.float_mode = mode;
@@ -4377,20 +4404,21 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     }
-                    if (s.outer != null) if (try pointer.decode(&p.zir, array.elem_type)) |element| if (element.passing.isSlice()) {
+                    const interpreted = s.outer != null or s.inline_comptime_start != null;
+                    if (interpreted) if (try pointer.decode(&p.zir, array.elem_type)) |element| if (element.passing.isSlice()) {
                         if (array.sentinel != .none) return error.UnsupportedBody;
                         const seq = try s.arrayStorage(try query.element(array.elem_type), len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     };
                     const binding = try s.typeBinding(array.elem_type);
-                    if (s.outer != null and array.sentinel == .none) if (recordIdentity(binding)) |record| {
+                    if (interpreted and array.sentinel == .none) if (recordIdentity(binding)) |record| {
                         const seq = try s.arrayStorage(.{ .record = record }, len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     };
                     const child = if (binding == .type_value) binding.type_value else return error.TypeMismatch;
-                    if (s.outer != null and (child.is(.void_type) or child.is(.type_type)) and array.sentinel == .none) {
+                    if (interpreted and (child.is(.void_type) or child.is(.type_type)) and array.sentinel == .none) {
                         const seq = try s.arrayStorage(if (child.is(.type_type)) .type_value else .{ .scalar = .void_value }, len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
@@ -4406,7 +4434,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     if (lane != .float and (lane != .integer or lane.integer.bits() > 64)) return error.UnsupportedBody;
                     // A wrapper executes stores and borrows in one frame. A
                     // folded expansion discards its IR and needs literal lanes.
-                    if (s.outer != null and lane == .integer) {
+                    if (interpreted and lane == .integer) {
                         const seq = try s.arrayStorage(.{ .scalar = lane }, len, try query.sentinel(array, 0));
                         if (seq.sentinel) |bits| try s.storeSentinel(seq.ptr, seq.elem, @intCast(len), bits);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
@@ -4630,7 +4658,7 @@ fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
     // Runtime expansions also select a return operand, but their calls
     // execute in the caller's frame. Only a fold without a wrapper needs
     // to evaluate its effects separately.
-    const frameless = s.folded_return != null and s.outer == null and s.evaluation.depth != 0;
+    const frameless = s.folded_return != null and s.outer == null and s.inline_comptime_start == null and s.evaluation.depth != 0;
     if (s.type_result or frameless or (s.comptime_argument and s.evaluation.depth == 0)) {
         try s.comptimeStatementResult(stmt, inst);
         return false;
@@ -10681,9 +10709,20 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 if (nodes != null or trap or p.tree.nodeTag(inner) == .@"catch" or p.tree.fullIf(inner) != null) {
                     if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
-                    if (s.folded_return) |dest| if (nodes) |items| if (items.len != 0 and p.tree.nodeTag(items[items.len - 1]) == .@"return") {
-                        dest.* = (try s.comptimeReturn(block)).toRef();
-                        return true;
+                    // An inline call already executing at comptime can read
+                    // slices into its caller's frame. Freeze only at the outer
+                    // evaluation boundary, after those bytes have been written.
+                    if (nodes) |items| if (items.len != 0 and p.tree.nodeTag(items[items.len - 1]) == .@"return") {
+                        if (s.folded_return) |dest| {
+                            dest.* = (try s.comptimeReturn(block)).toRef();
+                            return true;
+                        }
+                        if (s.borrowsTupleStorage()) {
+                            s.inline_comptime_start = s.values.items.len;
+                            defer s.inline_comptime_start = null;
+                            try s.lowerReturn(try s.comptimeReturn(block), result);
+                            return true;
+                        }
                     };
                     if (try s.checkBlock(s.caller, block, if (trap) inner else stmt, result)) return true;
                     continue;
@@ -12274,7 +12313,7 @@ const LayoutQuery = struct {
             const s = q.sema;
             const value = try s.expression(ref, depth, usize_type);
             if (s.knownInt(value)) |known| break :blk known;
-            if (s.outer == null or s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
+            if ((s.outer == null and s.inline_comptime_start == null) or s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
             break :blk try s.evaluation.prefixWord(s, try s.coerce(value, usize_type));
         };
         return std.math.cast(u64, n) orelse error.Overflow;
@@ -48698,7 +48737,13 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             if (s.evaluation.depth != 0) {
                 // Expanded calls share the interpreter frame. Only its own
                 // allocations are private; freezing checks any escaping strings.
-                if (seq.local_storage or s.inline_parent == null or origin != .alloc) return error.UnsupportedBody;
+                if (s.inline_parent == null or origin != .alloc) return error.UnsupportedBody;
+                if (seq.local_storage) {
+                    // The slice must predate the block and the destination
+                    // must belong to it, never the other way around.
+                    const start = s.inline_parent.?.inline_comptime_start orelse return error.UnsupportedBody;
+                    if (seq.ptr >= start or base < start) return error.UnsupportedBody;
+                }
             } else switch (origin) {
                 // A table returned directly, through a result slot or by an
                 // inlined branch can publish its children to another frame.
@@ -48994,7 +49039,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = true;
             break :blk address.ptr;
         }
-        if (s.folded_return != null and s.outer != null and s.evaluation.depth != 0 and !field.writable and !field.optional and field.target != null) {
+        if (s.folded_return != null and (s.outer != null or s.inline_comptime_start != null) and s.evaluation.depth != 0 and !field.writable and !field.optional and field.target != null) {
             if (literalAddressIndex(&s.file.program, operand)) |i| {
                 const elem = try s.pointee(record, field, .value);
                 if (elem != .record or s.locals.contains(i.toRef())) return error.UnsupportedBody;
@@ -74712,6 +74757,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             return err;
         };
         if (record.borrows_local) borrow: {
+            if (s.inline_comptime_start != null and s.query_depth == 0 and p.inlineBody(s.caller.decl) != null) {
+                s.inline_borrows_local = true;
+                break :borrow;
+            }
             if (s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
             const source = if (ref.toIndex()) |i| p.tag(i) else null;
             const owned = source == .load and record.writer == s.recordSource(ref);
@@ -96768,14 +96817,15 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base.toIndex()) |call| if (error_flow.isCall(p.tag(call))) return s.comptimeValue(i);
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
-    // Tuple length is part of the type. A comptime child need not import
-    // the enclosing frame's values just to count its fields.
-    if (s.outer != null and std.mem.eql(u8, name, "len")) {
+    // Tuple and array lengths belong to the type. A comptime child need
+    // not import the enclosing frame's storage to read them.
+    if (s.outer != null and is_len) {
         const base = referenceBase(p, field.lhs);
         var scope: ?*const Sema = s;
         while (scope) |frame| : (scope = frame.outer) {
             const obj = frame.locals.get(base) orelse continue;
             if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
+            if (obj == .comptime_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.comptime_array.len(), usize_type)));
             break;
         }
     }

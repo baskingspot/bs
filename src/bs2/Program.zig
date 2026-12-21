@@ -2816,7 +2816,7 @@ pub const Record = struct {
         if (y.origin != .file or x.origin.file != y.origin.file) return false;
         // A projected field can retain the source literal instead of the
         // member name. Only replay needs those to identify the declaration.
-        return mixed_views or a.sameFields(b);
+        return mixed_views or a.sameFields(b, .specialization);
     }
 
     // Scalar defaults replay their reads. Callback defaults also compare
@@ -2826,16 +2826,20 @@ pub const Record = struct {
         if (!std.mem.eql(u8, a.file, b.file)) return false;
         if (!std.mem.eql(u8, a.literal, b.literal)) return false;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout)) return false;
-        return a.sameFields(b);
+        return a.sameFields(b, .replay);
     }
 
-    fn sameFields(a: *const Record, b: *const Record) bool {
+    fn sameFields(a: *const Record, b: *const Record, mode: enum { specialization, replay }) bool {
         if (a.kind != b.kind or a.fields.len != b.fields.len) return false;
         if (!TupleField.same(a.tuple_schema orelse &.{}, b.tuple_schema orelse &.{})) return false;
         for (a.fields, b.fields) |x, y| {
             if (x.fixed != y.fixed or (x.default_body == null) != (y.default_body == null)) return false;
             if (x.empty_slice_default != y.empty_slice_default) return false;
             if (x.offset != y.offset or x.alignment != y.alignment or !std.mem.eql(u8, x.name, y.name)) return false;
+            // Only a matched factory specialization identifies the pointee
+            // when one view has computed the pointer layout alone.
+            if (mode == .specialization and ((x.ty == .layout_only and y.ty == .record_pointer) or
+                (y.ty == .layout_only and x.ty == .record_pointer))) continue;
             // Comparing the pointees here would restart this record comparison.
             if (x.ty == .array and x.ty.array.elem == .optional_record_address and x.ty.array.elem.optional_record_address == a) {
                 if (y.ty != .array or y.ty.array.elem != .optional_record_address or y.ty.array.elem.optional_record_address != b or x.ty.array.len != y.ty.array.len) return false;
