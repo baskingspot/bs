@@ -93,12 +93,14 @@ test "a byte slice can relocate a tagged record with nested const views" {
     , "start", 42);
 }
 
-test "only an external byte slice can remap a record with a recursive union borrow" {
+test "external byte storage can remap a record with a recursive union borrow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const types =
+    const recursive =
         \\const Child = struct { text: []const u8, next: *U };
         \\const U = union(enum) { data: Child, n: u8 };
+    ;
+    const types = recursive ++
         \\const Row = struct { value: U, id: u8 };
     ;
     const view =
@@ -107,9 +109,23 @@ test "only an external byte slice can remap a record with a recursive union borr
         \\    return @intCast(rows[1].id + rows.len);
         \\}
     ;
-    try tests.checkSource(&s, types ++ "fn read(bytes: []u8) u8 {" ++ view ++
+    const start =
         \\export fn start() u8 {
         \\    var data: [80]u8 align(8) = undefined;
+        \\    return read(&data);
+        \\}
+    ;
+    try tests.checkSource(&s, types ++ "fn read(bytes: []u8) u8 {" ++ view ++ start, "start", 42);
+    try tests.checkSource(&s, recursive ++
+        \\const Row = struct { value: U, other: ?U, id: u8 };
+        \\fn read(bytes: [*]align(8) u8) u8 {
+        \\    const p: [*]Row = @ptrCast(bytes);
+        \\    const rows = p[0..2];
+        \\    rows[1].id = 40;
+        \\    return @intCast(rows[1].id + rows.len);
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [192]u8 align(8) = undefined;
         \\    return read(&data);
         \\}
     , "start", 42);

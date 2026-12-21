@@ -11181,6 +11181,22 @@ test "a pointer capture of a union field preserves the receiver's constness" {
     try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
 }
 
+test "a fallible generic passes a fixed union snapshot to a separate frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) { n: u8, skip };
+        \\const Errors = error{Invalid};
+        \\noinline fn parse(comptime T: type, offset: u8, input: Input) Errors!T {
+        \\    return switch (input) { .n => |n| n + offset, .skip => error.Invalid };
+        \\}
+        \\export fn start() u8 {
+        \\    _ = parse(u8, 1, .skip) catch return parse(u8, 2, .{ .n = 40 }) catch 3;
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "mutual recursion passes a union snapshot and returns a fallible tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

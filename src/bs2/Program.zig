@@ -2751,8 +2751,8 @@ pub const Record = struct {
 
     // Moving whole records between external buffers copies descriptors and
     // opaque payloads without certifying their borrows as read-only bytes.
-    pub fn byteView(r: *const Record, view: enum { read_only, cast, relocate, many, external_slice }) bool {
-        const use = if (view == .external_slice) .relocate else view;
+    pub fn byteView(r: *const Record, view: enum { read_only, cast, relocate, many, external_slice, external_many }) bool {
+        const use = if (view == .external_slice or view == .external_many) .relocate else view;
         const moving = use == .relocate or use == .cast;
         var found = false;
         for (r.fields) |field| switch (field.ty) {
@@ -2763,7 +2763,7 @@ pub const Record = struct {
             .optional, .optional_tag => if (use != .many and use != .relocate) return false,
             .array => |a| switch (view) {
                 .read_only => return false,
-                .relocate, .cast, .external_slice => if (!a.elem.same(.byte)) return false,
+                .relocate, .cast, .external_slice, .external_many => if (!a.elem.same(.byte)) return false,
                 .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
             .tag => if (use == .read_only) return false,
@@ -2780,7 +2780,7 @@ pub const Record = struct {
             .record_pointer => |ptr| switch (view) {
                 .read_only => return false,
                 .cast => if (!ptr.optional or ptr.writable) return false,
-                .relocate, .external_slice => {
+                .relocate, .external_slice, .external_many => {
                     if (ptr.writable) return false;
                     if (!ptr.optional and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
                 },
@@ -2820,7 +2820,8 @@ pub const Record = struct {
             .tagged => |tagged| {
                 // A many pointer into external storage needs the union's
                 // stride. It neither reads nor relocates an active payload.
-                const external = view == .external_slice and !tagged.bare and !tagged.captured;
+                const opaque_record = view == .external_many and tagged.has_record_pointer and !tagged.has_pointer;
+                const external = (view == .external_slice or opaque_record) and !tagged.bare and !tagged.captured;
                 if (use != .many and !external and !tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
                 found = true;
             },

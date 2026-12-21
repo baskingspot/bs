@@ -45648,7 +45648,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             .record => |r| single and r.borrow != .none and !r.local_projection and !r.borrows_local,
             .slice_ptr => |ptr| ptr.elem.same(.byte) and !ptr.local_storage and switch (target.passing) {
                 .read_only, .writable => true,
-                .many, .mutable_many => elem.record.byteView(.relocate) or elem.record.byteView(.many),
+                .many, .mutable_many => elem.record.byteView(.external_many) or elem.record.byteView(.many),
                 else => false,
             },
             .sequence => |seq| blk: {
@@ -95477,6 +95477,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     if (param.ty.ref == .bool_type) continue;
                     _ = Program.intType(param.ty.ref) catch break;
                 } else union_frame = true;
+            };
+            // A fixed union argument keeps its snapshot ABI across result
+            // specializations. A declared error set fixes the status codes.
+            if (spec) |g| if (stable_codes and expansion == null and !inline_only and
+                g.wrapper == .fallible and g.result == .parameter and instance[index] == .fixed and
+                sig.passing[index] == .value and !u.optional and u.fields.runtimeTagged(s))
+            {
+                union_frame = true;
             };
             if (union_frame) {
                 const slot = saved orelse try s.unionInput(i, arg, u, depth + 1);
