@@ -10,7 +10,20 @@ const testing = std.testing;
 // Include the emitted code, line tables and discovery records. A small
 // executable using std.process.Init already needs more than one MiB.
 pub const max_size = 8 << 20;
+// One replaceable edit index per invocation, even across racing writers.
+pub const edit_limit = 16 << 10;
+pub const base_limit = max_size - edit_limit;
 pub const cwd_prefix = @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1;
+
+/// The manifest is scoped to this compiler binary. On hosts with hardware
+/// AES, fold large inputs to 128 bits before feeding the ordered cache hash.
+/// The fixed key is public: this is a fingerprint, not authentication.
+pub fn hashContent(hash: *Cache.HashHelper, bytes: []const u8) void {
+    if (!std.crypto.core.aes.has_hardware_support) return hash.addBytes(bytes);
+    var digest: Digest = undefined;
+    std.crypto.auth.aegis.Aegis128LMac_128.create(&digest, bytes, &@splat(0));
+    hash.addBytes(&digest);
+}
 
 pub const Invocation = struct {
     compiler: Digest,
@@ -63,34 +76,40 @@ pub const Entry = struct {
 
     fn payloadDigest(bytes: []const u8) Digest {
         var hash: Cache.HashHelper = .{};
-        hash.addBytes(bytes);
+        hashContent(&hash, bytes);
         return hash.peekBin();
     }
 
     pub fn remaining(inputs: []const u8) usize {
-        return (max_size - header) -| inputs.len;
+        return (base_limit - header) -| inputs.len;
     }
 
     /// The driver keeps these bytes immutable in its revision arena. A group
     /// hit can return that exact slice, even when the index has changed.
-    pub const Verified = struct { bytes: []const u8, digest: Digest };
+    pub const Verified = struct { bytes: []const u8, digest: Digest, base: Digest };
+
+    fn reused(e: Entry, previous: ?Verified) ?Verified {
+        const old = previous orelse return null;
+        if (old.bytes.ptr != e.declarations.ptr or old.bytes.len != e.declarations.len) return null;
+        return old;
+    }
+
+    pub fn editBase(e: Entry, previous: ?Verified) ?Digest {
+        if (e.inputs.len > edit_limit - header or e.declarations.len == 0) return null;
+        return (e.reused(previous) orelse return null).base;
+    }
 
     pub fn encodeIndex(e: Entry, gpa: std.mem.Allocator, path: []const u8, previous: ?Verified) ![]u8 {
-        if (e.inputs.len > max_size - header or e.declarations.len > remaining(e.inputs)) return error.RecordTooLarge;
+        if (e.inputs.len > base_limit - header or e.declarations.len > remaining(e.inputs)) return error.RecordTooLarge;
         var count: [4]u8 = undefined;
         std.mem.writeInt(u32, &count, @intCast(e.inputs.len), .little);
-        const payload = reuse: {
-            if (previous) |old| {
-                if (old.bytes.ptr == e.declarations.ptr and old.bytes.len == e.declarations.len) break :reuse old.digest;
-            }
-            break :reuse payloadDigest(e.declarations);
-        };
+        const payload = if (e.reused(previous)) |old| old.digest else payloadDigest(e.declarations);
         const sum = e.checksum(path, header + e.inputs.len + e.declarations.len, payload);
         return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.first, &sum, &payload, &count, &.{@intFromBool(e.uses_library)}, e.inputs });
     }
 
     pub fn indexSize(bytes: *const [header]u8, total: usize) ?usize {
-        if (total <= header or total > max_size or bytes[header - 1] > 1) return null;
+        if (total <= header or total > base_limit or bytes[header - 1] > 1) return null;
         const count = std.mem.readInt(u32, bytes[5 * size ..][0..4], .little);
         if (count > total - header) return null;
         return header + count;
@@ -116,11 +135,19 @@ pub const Entry = struct {
         return entry;
     }
 
+    /// An edit is keyed by the checked base checksum instead of the path.
+    /// A late writer for a different base can at worst lose an image hit.
+    pub fn decodeEdit(base: *const [header]u8, bytes: []const u8, payload_len: usize) ?Entry {
+        if (bytes.len < header or bytes.len > edit_limit) return null;
+        if (!std.mem.eql(u8, base[4 * size .. 5 * size], bytes[4 * size .. 5 * size])) return null;
+        return decodeIndex(base[3 * size .. 4 * size], bytes, bytes.len + payload_len);
+    }
+
     /// Use the same header checked by decodeIndex, never a reopened file.
     pub fn verify(index: *const [header]u8, bytes: []const u8) ?Verified {
         const digest = payloadDigest(bytes);
         if (!std.mem.eql(u8, &digest, index[4 * size .. 5 * size])) return null;
-        return .{ .bytes = bytes, .digest = digest };
+        return .{ .bytes = bytes, .digest = digest, .base = index[3 * size ..][0..size].* };
     }
 
     fn decode(path: []const u8, bytes: []const u8) ?Entry {
@@ -194,10 +221,41 @@ test "only the complete verified slice can keep its digest across an edit" {
     entry.output = @splat(4);
     for ([_][]const u8{ old.bytes, old.bytes[0..4], "other", "" }) |bytes| {
         entry.declarations = bytes;
+        try testing.expectEqual(std.mem.eql(u8, bytes, "first"), entry.editBase(old) != null);
         const next = try entry.encodeIndex(testing.allocator, "key", old);
         defer testing.allocator.free(next);
         const decoded = Entry.decodeIndex("key", next, next.len + bytes.len).?;
         try testing.expectEqual(entry.output, decoded.output);
         try testing.expect(Entry.verify(next[0..Entry.header], bytes) != null);
     }
+}
+
+test "a late edit only applies to its own base, even with identical declarations" {
+    var entry: Entry = .{ .output = @splat(1), .sources = @splat(2), .first = @splat(3), .inputs = "\x01app", .declarations = "data" };
+    const base = try entry.encodeIndex(testing.allocator, "path", null);
+    defer testing.allocator.free(base);
+    const old = Entry.verify(base[0..Entry.header], entry.declarations).?;
+    entry.output = @splat(4);
+    entry.inputs = "\x01app\x00\x01import";
+    const edit = try entry.encodeIndex(testing.allocator, &entry.editBase(old).?, old);
+    defer testing.allocator.free(edit);
+    const other = try entry.encodeIndex(testing.allocator, "path", null);
+    defer testing.allocator.free(other);
+    try testing.expect(Entry.decodeEdit(other[0..Entry.header], edit, 4) == null);
+    try testing.expect(Entry.decodeEdit(base[0..Entry.header], edit, 5) == null);
+    for (edit, 0..) |*b, i| {
+        try testing.expect(Entry.decodeEdit(base[0..Entry.header], edit[0..i], 4) == null);
+        b.* ^= 1;
+        try testing.expect(Entry.decodeEdit(base[0..Entry.header], edit, 4) == null);
+        b.* ^= 1;
+    }
+    const decoded = Entry.decodeEdit(base[0..Entry.header], edit, 4).?;
+    try testing.expectEqual(entry.output, decoded.output);
+    try testing.expectEqualStrings(entry.inputs, decoded.inputs);
+    const paths: [edit_limit - Entry.header + 1]u8 = @splat('x');
+    entry.inputs = &paths;
+    try testing.expect(entry.editBase(old) == null);
+    entry.inputs = paths[1..];
+    try testing.expect(entry.editBase(old) != null);
+    try testing.expectEqual(8 << 20, Entry.remaining(entry.inputs) + Entry.header + entry.inputs.len + edit_limit);
 }

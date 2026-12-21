@@ -401,7 +401,7 @@ const Revision = struct {
             defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             if (r.input_hash) |*hash| {
                 hash.addBytes(input);
-                if (command.checkOnly()) hash.addBytes(bytes) else hashSource(hash, bytes);
+                if (command.checkOnly()) hash.addBytes(bytes) else executable_cache.hashContent(hash, bytes);
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
             const slot = if (r.syntax != null and session.wantsPrefixSyntax()) slots.take(name, bytes.len) else null;
@@ -425,7 +425,7 @@ const Revision = struct {
                 };
                 try r.watch(consumed);
                 r.input_hash.?.addBytes(consumed);
-                hashSource(&r.input_hash.?, source);
+                executable_cache.hashContent(&r.input_hash.?, source);
                 _ = slots.take(item.path, source.len);
             }
             requested = try next;
@@ -557,16 +557,6 @@ const Revision = struct {
         return wip.toOwnedBundle(log);
     }
 };
-
-// The manifest is scoped to this compiler binary. On hosts with hardware
-// AES, fold each file to 128 bits before feeding the ordered cache hash.
-// The fixed key is public: this is a fingerprint, not authentication.
-fn hashSource(hash: *std.Build.Cache.HashHelper, bytes: []const u8) void {
-    if (!std.crypto.core.aes.has_hardware_support) return hash.addBytes(bytes);
-    var digest: std.Build.Cache.BinDigest = undefined;
-    std.crypto.auth.aegis.Aegis128LMac_128.create(&digest, bytes, &@splat(0));
-    hash.addBytes(&digest);
-}
 
 const Host = struct {
     process: std.process.Init,
@@ -708,7 +698,7 @@ const Host = struct {
             const bytes = try cwd.readFile(io, input[1..], scratch.items);
             if (bytes.len != stat.size) return null;
             hash.addBytes(input[1..]);
-            hashSource(&hash, bytes);
+            executable_cache.hashContent(&hash, bytes);
             if (first and !std.mem.eql(u8, &hash.peekBin(), &entry.first)) return null;
             first = false;
         }
@@ -728,7 +718,7 @@ const Host = struct {
         const Entry = executable_cache.Entry;
         const io = h.process.io;
         const stat = try Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-        if (stat.kind != .file or stat.size > executable_cache.max_size) return null;
+        if (stat.kind != .file or stat.size > executable_cache.base_limit) return null;
         const total: usize = @intCast(stat.size);
         const file = try Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -739,7 +729,9 @@ const Host = struct {
         @memcpy(index[0..header.len], &header);
         const inputs = index[header.len..];
         if (try file.readPositionalAll(io, inputs, header.len) != inputs.len) return null;
-        const entry = Entry.decodeIndex(path, index, total) orelse return null;
+        const base = Entry.decodeIndex(path, index, total) orelse return null;
+        const edit = h.readEdit(r.arena, path, &header, total - end) catch null;
+        const entry = edit orelse base;
         var hit = false;
         defer if (!hit and end < total) {
             r.restored = h.readDeclarations(r.arena, file, &header, end, total) catch null;
@@ -761,6 +753,15 @@ const Host = struct {
         if (hit) return .{ .image = image };
         h.process.gpa.free(image);
         return null;
+    }
+
+    fn readEdit(h: Host, arena: Allocator, path: []const u8, header: *const [executable_cache.Entry.header]u8, payload_len: usize) !?executable_cache.Entry {
+        const io = h.process.io;
+        const name = try arena.print("{s}.edit", .{path});
+        const stat = try Dir.cwd().statFile(io, name, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.size > executable_cache.edit_limit) return null;
+        const bytes = try Dir.cwd().readFileAlloc(io, name, arena, .limited(executable_cache.edit_limit));
+        return executable_cache.Entry.decodeEdit(header, bytes, payload_len);
     }
 
     fn readDeclarations(h: Host, arena: Allocator, file: Io.File, header: *const [executable_cache.Entry.header]u8, end: usize, total: usize) !?executable_cache.Entry.Verified {
@@ -799,6 +800,10 @@ const Host = struct {
             .inputs = r.inputs.items,
             .declarations = r.declarations,
         };
+        if (entry.editBase(r.restored)) |base| {
+            const index = try entry.encodeIndex(r.arena, &base, r.restored);
+            return publish(h.process.io, try r.arena.print("{s}.edit", .{path}), &.{index}, .cache, .Obj);
+        }
         const index = try entry.encodeIndex(r.arena, path, r.restored);
         try publish(h.process.io, path, &.{ index, entry.declarations }, .cache, .Obj);
     }
@@ -1159,7 +1164,26 @@ test "direct hits verify the selected library and return only the original bytes
     fresh = .init(arena, root);
     try testing.expectError(error.FileNotFound, host.reuse(&fresh, &command.run, manifest));
     try testing.expectEqualStrings(revision.declarations, fresh.declarations);
-    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub fn main() u8 { return 0; }" });
+    const edited = "pub fn main() u8 { return 0; }";
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = edited });
+    fresh = .init(arena, root);
+    try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
+    try testing.expectEqualStrings(revision.declarations, fresh.declarations);
+
+    // Publishing a new watch list must leave the bulk record in place.
+    const before = try tmp.dir.statFile(io, "manifest", .{});
+    try fresh.watch(root);
+    fresh.input_hash = .{};
+    fresh.input_hash.?.addBytes(root);
+    executable_cache.hashContent(&fresh.input_hash.?, edited);
+    fresh.first_input = fresh.input_hash.?.peekBin();
+    host.storeDirect(&fresh, &command.run, manifest, "edited image");
+    try testing.expectEqual(before.inode, (try tmp.dir.statFile(io, "manifest", .{})).inode);
+    fresh = .init(arena, root);
+    const changed = try host.reuse(&fresh, &command.run, manifest) orelse return error.ExpectedHit;
+    defer testing.allocator.free(changed.image);
+    try testing.expectEqualStrings("edited image", changed.image);
+    try tmp.dir.writeFile(io, .{ .sub_path = "manifest.edit", .data = "partial" });
     fresh = .init(arena, root);
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try testing.expectEqualStrings(revision.declarations, fresh.declarations);

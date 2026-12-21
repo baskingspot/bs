@@ -81,7 +81,9 @@ const EnvMemo = struct {
         const lib = try std.zig.findZigLibDirFromSelfExe(arena, io, here, real);
         defer lib.handle.close(io);
         const global = try std.zig.resolvePath(arena, here, &.{try std.zig.resolveGlobalCacheDir(arena, env)});
-        if (!Dir.path.isAbsolute(global)) return null;
+        // Zig reports caches below cwd as relative paths. Only cwd itself
+        // is empty, which would put the marker under /bs2 instead.
+        if (global.len == 0) return null;
         const dirs: toolchain.Env = .{ .version = toolchain.version, .lib_dir = lib.path orelse return null, .global_cache_dir = global };
         var key: std.Build.Cache.HashHelper = .{};
         key.addListOfBytes(&.{ real, dirs.version, dirs.lib_dir, global });
@@ -257,6 +259,13 @@ test "discovery distinguishes a shim, a replacement and a nearer standard librar
     const third = (try EnvMemo.init(arena, io, &env, zig)).?;
     try testing.expect(!std.mem.eql(u8, second.marker, third.marker));
     try testing.expectStringEndsWith(third.dirs.lib_dir, "lib/zig");
+
+    try env.put("ZIG_GLOBAL_CACHE_DIR", "cache/global");
+    const local = (try EnvMemo.init(arena, io, &env, zig)).?;
+    try testing.expectEqualStrings("cache/global", local.dirs.global_cache_dir);
+    try testing.expectStringStartsWith(local.marker, "cache/global/bs2/zig/");
+    try env.put("ZIG_GLOBAL_CACHE_DIR", ".");
+    try testing.expect(try EnvMemo.init(arena, io, &env, zig) == null);
 }
 
 test "build discovers the release and paths in one env probe and rejects a mismatched env" {
