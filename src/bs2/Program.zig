@@ -6699,6 +6699,13 @@ pub const Factory = struct {
         return structDecl(p, p.zir.getDeclaration(idx), .probe);
     }
 
+    pub fn memberPointerField(f: *const Factory, p: *const Program, ptr: pointer.Type) !?Record.FieldType {
+        if (ptr.passing != .read_only and ptr.passing != .writable) return null;
+        const name = try p.declName(ptr.elem);
+        _ = try f.memberStruct(p, name) orelse return null;
+        return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable } };
+    }
+
     pub fn signatureMember(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Inst.Index {
         return p.signatureMember(.{ .owner = f.owner, .scope = f.scope }, ref);
     }
@@ -7129,10 +7136,8 @@ pub const Factory = struct {
         }
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
-            if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
-            const name = try p.declName(ptr.elem);
-            _ = try f.memberStruct(p, name) orelse return p.namedPointerField(arena, f.owner, ptr);
-            return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable } };
+            if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            return try f.memberPointerField(p, ptr) orelse p.namedPointerField(arena, f.owner, ptr);
         }
         if (body.len == 3) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;

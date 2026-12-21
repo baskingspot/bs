@@ -16994,6 +16994,38 @@ test "forwarded factory fields support whole stores and by-value @This receivers
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a forwarded table copies its sibling pointer into a by-value receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Index = struct { table: lib.Table(u8) };
+        \\fn lookup(index: *const Index) u8 { return index.table.get(2) orelse 0; }
+        \\export fn start() u8 {
+        \\    const index: Index = .{ .table = .{} };
+        \\    return lookup(&index);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type) type { return Make(T, null); }
+        \\const Mode = enum { special };
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        data: *const Entry = &initial,
+        \\        const Entry = struct { key: u8, value: T };
+        \\        const initial = Entry{ .key = 2, .value = 42 };
+        \\        pub fn get(self: @This(), key: u8) ?T {
+        \\            if (self.data.key == key) return self.data.value;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "forwarded factory pointees bind the defining namespace and null capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

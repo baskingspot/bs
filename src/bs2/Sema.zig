@@ -29673,7 +29673,7 @@ fn optionalEnumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
 fn optionalEnum(s: *Sema, site: anytype, ty: *const Enum, value: ?Local) !Local {
     if (Program.storageWidth(try ty.runtimeTag()) == .qword) return error.UnsupportedEnum;
     if (value) |v| if (v == .optional_enum) {
-        if (v.optional_enum.ty == ty) return v;
+        if (v.optional_enum.ty.sameType(ty)) return .{ .optional_enum = .{ .ty = ty, .ref = v.optional_enum.ref } };
         try s.enumDiagnostic(site, "incompatible enum types from distinct declarations", .{});
         return error.TypeMismatch;
     };
@@ -29689,7 +29689,7 @@ fn optionalEnumOperand(s: *Sema, site: Ast.Node.Index, e: *const Enum, value: ?L
     const v = value orelse return (try s.optionalScalarConstant(payload, null)).optional;
     if (v == .indirect_optional_enum) {
         const src = v.indirect_optional_enum;
-        if (src.payload.ty != e) return error.TypeMismatch;
+        if (!src.payload.ty.sameType(e)) return error.TypeMismatch;
         return .{ .ty = payload, .ref = src.payload.ref, .status = src.status };
     }
     return .{ .ty = payload, .ref = (try s.enumValue(site, e, v)).enum_value.ref, .status = try s.coerce(.{ .literal = 0 }, byte) };
@@ -59437,6 +59437,16 @@ const PointerLayout = struct {
                     };
                 };
             }
+            // Forwarded layouts need the same sibling identity as a direct
+            // factory signature, even when the pointer has a default.
+            if (ty == .layout_only and !f.underaligned) if (layout.factory) |factory| {
+                const body = f.raw.type_body;
+                if (body.len == 3 and p.tag(body[0]) == .decl_val and body[1].toRef() == f.raw.ty and p.tag(body[1]) == .ptr_type) {
+                    if (try pointer.decode(&p.zir, f.raw.ty)) |ptr| if (ptr.elem == body[0].toRef()) {
+                        ty = try factory.memberPointerField(p, ptr) orelse .layout_only;
+                    };
+                }
+            };
             if (mode != .global and ty == .optional_storage) if (f.pointer_alias) |ptr| {
                 if (p.namedPointerField(arena, ns.container, ptr)) |named| {
                     ty = named;
