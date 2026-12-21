@@ -60663,7 +60663,6 @@ const PointerLayout = struct {
         const inner = try tailCall(p, info);
         const target, const factory = try forwardedFactory(s, wrapper.file.declaration(wrapper.index), info, inner, .{ .inline_union = .{ .file = ty.file, .index = inst } }, reached);
         if (borrowsEnum(factory.args)) return error.UnsupportedSignature;
-        try checkFactory(&target.program.zir, factory.owner);
         return s.factoryScope(target, factory);
     }
 
@@ -60685,7 +60684,9 @@ const PointerLayout = struct {
             .param = info.param_body[0].toRef(),
             .value = arg,
         }, null, reached);
-        return .{ target.file, try target.file.program.returnedStruct(target.index, args) orelse return error.UnsupportedSignature };
+        const mark = s.values.items.len;
+        defer s.rewindValues(mark);
+        return .{ target.file, try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args) };
     }
 
     fn forwardedLayout(s: *Sema, wrapper: Files.Decl, info: frontend.Zir.FnInfo, inner: Program.generic.Call, arg: Program.Argument, destination: ?*Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
@@ -60696,12 +60697,11 @@ const PointerLayout = struct {
                 error.UnsupportedSignature => return scratchLayout(s, ns, &factory, null, reached),
                 else => return err,
             };
-            try checkFactory(&target.program.zir, factory.owner);
             const saved = try s.symbols.create(Program.Factory);
             saved.* = .init(factory.origin, factory.owner, factory.params, args);
+            saved.scope = factory.scope;
             return specializedFields(s, ns, saved, destination, reached);
         }
-        try checkFactory(&target.program.zir, factory.owner);
         if (arg == .type_arg and arg.type_arg == .single_pointer) {
             const ptr = arg.type_arg.single_pointer;
             const n = s.incomplete_types.get(ptr.child.incomplete.?) orelse return error.UnsupportedSignature;

@@ -3606,6 +3606,20 @@ test "mixed factory fields check imported scalar arguments before computing layo
     try testing.expectEqualStrings("reserved limit", s.diagnostic.?.reason.lowering);
     files[1].bytes = lib ++ " 1;";
     try tests.checkFiles(&s, &files, "start", 42);
+
+    const wrapper =
+        \\const Context = struct {};
+        \\pub fn Wrapped(comptime V: type) type { return Table([]const u8, V, Context, limit); }
+    ;
+    files[0].bytes = "const Value = struct { x: u8 };\n" ++ root[0..field] ++ "table: lib.Wrapped(Value)" ++ root[field + "table: Index".len ..];
+    files[1].bytes = wrapper ++ lib ++ " 80;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = wrapper ++ lib ++ " 100;";
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("invalid limit", s.diagnostic.?.reason.lowering);
+    files[1].bytes = wrapper ++ lib ++ " 10;";
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("reserved limit", s.diagnostic.?.reason.lowering);
 }
 
 test "a field factory checks its returned namespace again after an imported edit" {
