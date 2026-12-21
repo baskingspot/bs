@@ -13693,6 +13693,38 @@ test "slice reflection preserves the specialized record child" {
     , "start", 4);
 }
 
+test "a comptime parameter's nested method selects a field on each iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = struct {
+        \\    val: []const u8,
+        \\    pub fn value(id: Id) []const u8 { return id.val; }
+        \\};
+        \\fn Box(comptime T: type) type { return struct { id: T }; }
+        \\fn Payload(comptime T: type, comptime box: Box(T)) type {
+        \\    const options = .{ .a = @as(u8, 7), .bc = @as(u8, 13) };
+        \\    const item = @field(options, box.id.value());
+        \\    return if (item == 13) u32 else u8;
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    const boxes = [_]Box(T){ .{ .id = .{ .val = "a" } }, .{ .id = .{ .val = "bc" } } };
+        \\    var count: usize = 0;
+        \\    for (boxes) |_| count += 1;
+        \\    var types: [count]type = undefined;
+        \\    var n: usize = 0;
+        \\    for (boxes) |box| {
+        \\        const V = Payload(Id, box);
+        \\        types[n] = V;
+        \\        if (V == u32) return [n + 3]u8;
+        \\        n += 1;
+        \\    }
+        \\    return [n]u8;
+        \\}
+        \\export fn start() u8 { return @sizeOf(Select(Id)); }
+    , "start", 4);
+}
+
 test "a computed comptime parameter binds a factory record" {
     var s = Session.init(gpa);
     defer s.deinit();

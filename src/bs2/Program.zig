@@ -8049,7 +8049,11 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
                 // stringView needs the comptime context to evaluate the method.
                 keep_block = true;
             },
-            .field_ptr => if (p.tag(name) != .elem_ptr_load or p.storeOperands(name).lhs != inst.toRef()) return error.UnsupportedExpression,
+            .field_ptr => switch (p.tag(name)) {
+                .elem_ptr_load => if (p.storeOperands(name).lhs != inst.toRef()) return error.UnsupportedExpression,
+                .field_call => if (p.callBodies(name).?.receiver != inst.toRef()) return error.UnsupportedExpression,
+                else => return error.UnsupportedExpression,
+            },
             else => return error.UnsupportedExpression,
         };
         if (keep_block) name = original;
