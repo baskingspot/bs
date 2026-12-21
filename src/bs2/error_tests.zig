@@ -9,6 +9,48 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "recursive specializations preserve the caught error beyond inline depth" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(comptime n: u8, x: u8) !void {
+        \\    if (n == 0) { if (x != 42) return error.Bad; return; }
+        \\    try relay(n - 1, x);
+        \\}
+        \\inline fn relay(comptime n: u8, x: u8) !void { try forward(n, x); }
+        \\inline fn forward(comptime n: u8, x: u8) !void { try step(n, x); }
+        \\export fn probe() u8 {
+        \\    step(6, 42) catch return 1;
+        \\    step(6, 41) catch |err| { if (err == error.Bad) return 42; };
+        \\    return 0;
+        \\}
+    , "probe", 42);
+}
+
+test "sibling callback and implementation share a lexical error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Transport = struct {
+        \\    vtable: *const VTable,
+        \\    const ReadError = error{Missing};
+        \\    const VTable = struct { read: *const fn (*Transport, u8) ReadError![]const u8 };
+        \\    const Stdio = struct {
+        \\        transport: Transport,
+        \\        fn init() Stdio { return .{ .transport = .{ .vtable = &.{ .read = &Stdio.read } } }; }
+        \\        fn read(_: *Transport, n: u8) ReadError![]const u8 {
+        \\            if (n == 0) return error.Missing;
+        \\            return "*";
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var s = Transport.Stdio.init();
+        \\    return (s.transport.vtable.read(&s.transport, 1) catch return 1)[0];
+        \\}
+    , "start", 42);
+}
+
 test "a sentinel slice catch can continue or call a noreturn handler" {
     var s = Session.init(gpa);
     defer s.deinit();

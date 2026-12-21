@@ -9,6 +9,42 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a local record field selects a union through a captured import member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn probe() u8 {
+        \\    const Color = @import("types.zig").Color;
+        \\    const cases = [_]struct { bg: Color.Args }{ .{ .bg = .{ .a = 42 } } };
+        \\    return cases[0].bg.a;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Color = struct { pub const Args = union(enum) { a: u8, b: u8 }; };
+        },
+    };
+    try helpers.checkFiles(&s, &files, "probe", 42);
+}
+
+test "unionInit resolves an imported union as the declared result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\export fn probe() u8 {
+        \\    const v: types.U = @unionInit(types.U, "a", 42);
+        \\    return v.a;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub const U = union(enum) { a: u8, b: u8 };
+        },
+    };
+    try helpers.checkFiles(&s, &files, "probe", 42);
+}
+
 test "an imported block constructs a method receiver in its own file" {
     var s = Session.init(gpa);
     defer s.deinit();

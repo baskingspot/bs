@@ -11,6 +11,70 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "parallel comptime iteration pairs functions with writable type cells" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(n: u8) bool { return n == 1; }
+        \\fn second(n: u8) bool { return n == 2; }
+        \\fn choose(comptime n: u8) type {
+        \\    var A: type = undefined;
+        \\    var B: type = undefined;
+        \\    for (&.{ first, second }, &.{ &A, &B }) |pred, P| {
+        \\        P.* = if (pred(n)) u8 else u16;
+        \\    }
+        \\    return if (A == u8 and B == u16) u16 else u8;
+        \\}
+        \\export fn start() u8 {
+        \\    const T = choose(1);
+        \\    return 40 + @sizeOf(T);
+        \\}
+    , "start", 42);
+}
+
+test "a file constant uses the method scope of its direct factory annotation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        fn has(self: @This(), n: T) bool { return self.value == n; }
+        \\    };
+        \\}
+        \\const box: Box(u8) = .{ .value = 21 };
+        \\export fn start() u8 { return if (comptime box.has(21) and !box.has(1)) 42 else 0; }
+    , "start", 42);
+}
+
+test "an inferred tuple pointer keeps nested values through a comptime anytype call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(comptime rows: anytype) u8 { return rows[0][1] + rows[1][0]; }
+        \\export fn start() u8 { return comptime get(&.{ .{1, 12}, .{30, 9} }); }
+    , "start", 42);
+}
+
+test "comptime metadata retains optional bytes and nested type fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u16 };
+        \\const Child = struct { T: type };
+        \\const Meta = struct { name: ?[]const u8, child: Child, T: type };
+        \\fn size(comptime m: Meta) usize {
+        \\    if (m.T != ?U) return 0;
+        \\    const name = m.name orelse return @sizeOf(m.child.T);
+        \\    return name.len + @sizeOf(m.child.T);
+        \\}
+        \\export fn start() u8 {
+        \\    return comptime 36 + size(Meta{ .name = "abc", .child = .{ .T = u16 }, .T = ?U }) +
+        \\        size(Meta{ .name = null, .child = .{ .T = u8 }, .T = ?U });
+        \\}
+    , "start", 42);
+}
+
 test "a tuple union payload coerces to an enum array on the selected edge" {
     var s = Session.init(gpa);
     defer s.deinit();

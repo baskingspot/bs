@@ -1889,6 +1889,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             };
             if (context) |c| if (try resolver.optionRecord(c, f)) |r| break :blk .{ .record = r };
             if (context) |c| if (try resolver.capturedNamespaceField(c, f)) |ty| break :blk ty;
+            if (query_fields) if (try Factory.capturedProjection(p, f.type_body)) |member| {
+                const base = container.captures[member.slot].unwrap();
+                if (base == .instruction and p.tag(base.instruction) == .field_ptr_load)
+                    break :blk try resolver.projectedField(arena, f, base.instruction.toRef(), member.name);
+            };
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
             break :blk try resolver.namedField(arena, f);
@@ -13844,6 +13849,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             }
         },
         .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
+        .load => {
+            const ptr = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+            if ((p.tag(ptr) != .alloc_comptime_mut and p.tag(ptr) != .alloc_mut) or p.data(ptr).un_node.operand != .type_type) return error.UnsupportedExpression;
+        },
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal, .decl_literal_no_coerce => {},
         .optional_payload_safe => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .elem_ptr_load => if (result_ref != i.toRef()) return error.UnsupportedExpression,

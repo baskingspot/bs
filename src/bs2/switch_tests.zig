@@ -8,6 +8,90 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch breaks to the inner value or past the loop step and exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(items: []const u8) u8 {
+        \\    var n: u8 = 0;
+        \\    var i: usize = 0;
+        \\    const result: u8 = outer: {
+        \\        while (i < items.len) : (i += 1) {
+        \\            const take = if (items[i] != 0) inner: {
+        \\                switch (items[i]) {
+        \\                    2 => break :outer 20,
+        \\                    1 => break :inner true,
+        \\                    else => break :outer 30,
+        \\                }
+        \\            } else false;
+        \\            if (take) n += 2;
+        \\            n += 1;
+        \\        }
+        \\        break :outer 10;
+        \\    };
+        \\    return result + n + @as(u8, @intCast(i));
+        \\}
+        \\export fn start() u8 {
+        \\    if (score(&.{}) != 10) return 1;
+        \\    if (score(&.{0, 1}) != 16) return 2;
+        \\    if (score(&.{2, 1}) != 20) return 3;
+        \\    return score(&.{1, 3, 1});
+        \\}
+    , "start", 34);
+}
+
+test "nested switch prongs break to the enclosing optional capture's value label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: ?u8, y: u8) bool {
+        \\    const b = if (x) |i| outer: {
+        \\        const z = i + 1;
+        \\        switch (z) {
+        \\            1 => break :outer false,
+        \\            2 => switch (y) {
+        \\                2 => break :outer true,
+        \\                else => break :outer false,
+        \\            },
+        \\            else => break :outer true,
+        \\        }
+        \\    } else false;
+        \\    return b;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0, 2) or !read(1, 2) or read(1, 3) or !read(2, 3) or read(null, 2)) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a switch prong returns an existing union field alongside a literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { none, other };
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const S = struct {
+        \\    k: Kind, u: U,
+        \\    fn get(s: *const S) U { return switch (s.k) { .none => s.u, else => .{ .b = 3 } }; }
+        \\};
+        \\export fn probe() u8 { const s: S = .{ .k = .none, .u = .{ .a = 42 } }; return s.get().a; }
+    , "probe", 42);
+}
+
+test "a type switch supplies a record return type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const declarations =
+        \\const A = struct { x: u8 };
+        \\const B = struct { x: u8 };
+        \\fn toType(T: type) type { return switch (T) { A => B, B => A, else => @compileError("unexpected") }; }
+        \\fn conv(c: anytype) toType(@TypeOf(c)) { return .{ .x = c.x }; }
+    ;
+    try tests.checkSource(&s, declarations ++ "export fn probe() u8 { return conv(A{ .x = 42 }).x; }", "probe", 42);
+    try tests.checkSource(&s, "const Outer = struct {" ++ declarations ++ "}; export fn probe() u8 { return Outer.conv(Outer.A{ .x = 42 }).x; }", "probe", 42);
+}
+
 test "a nested record initializer feeds a switch arm's union payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -7,6 +7,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a destructured break initializes a union inside a record after scalar stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: struct { n: u8, m: u8 }, b: u8 };
+        \\const R = struct { u: U, k: u8 = 1 };
+        \\fn read(x: u8) u8 {
+        \\    const val: u8, const flag: bool, const r: R = if (x != 0) choice: {
+        \\        const y = x + 1;
+        \\        break :choice .{ y, false, .{ .u = .{ .a = .{ .n = x, .m = y } } } };
+        \\    } else choice: {
+        \\        const y = x + 2;
+        \\        break :choice .{ y, true, .{ .u = .{ .b = y } } };
+        \\    };
+        \\    return val + r.k + switch (r.u) { .a => |a| a.m, .b => |b| if (flag) b else unreachable };
+        \\}
+        \\export fn start() u8 { return read(17) + read(0); }
+    , "start", 42);
+}
+
 test "an undefined fallback keeps the incoming cursor at the join" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

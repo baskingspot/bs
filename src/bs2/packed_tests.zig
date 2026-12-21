@@ -8,6 +8,57 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generated packed record differs from a declared packed type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime T: type) type { return packed struct { a: T }; }
+        \\const R = packed struct { r: u8, g: u8 };
+        \\const A = Make(u8);
+        \\fn choose(comptime T: type) u8 { return if (T == R) 2 else 40; }
+        \\export fn probe() u8 { return choose(A) + choose(R); }
+    , "probe", 42);
+}
+
+test "a packed payload's type supplies the receiver of a result-typed call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u8, b: u8, fn make(n: u8) @This() { return .{ .a = n, .b = 3 }; } };
+        \\const U = union(enum) { p: P, b: u8 };
+        \\fn run(u: U) u8 { switch (u) { inline .p => |px| {
+        \\    const expected: @TypeOf(px) = .make(42);
+        \\    return expected.a;
+        \\}, else => return 0 } }
+        \\export fn probe() u8 { return run(.{ .p = .{ .a = 40, .b = 3 } }); }
+    , "probe", 42);
+}
+
+test "a qualified packed pointer updates one bit in an indexed word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const C = struct {
+        \\    pub const Flags = packed struct {
+        \\        const Bits = u30;
+        \\        a: bool, used: bool, _: Bits = 0,
+        \\        comptime { if (@sizeOf(Flags) != expected) @compileError("bad flags"); }
+        \\    };
+        \\};
+        \\fn set(items: []u32, i: usize) void {
+        \\    const flags: *C.Flags = @ptrCast(&items[i]);
+        \\    flags.used = true;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u32{ 3, 37 };
+        \\    set(&a, 1);
+        \\    return @intCast(a[0] + a[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, "const expected = 4;" ++ source, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin("const expected = 2;" ++ source, "start"));
+}
+
 test "a runtime union slice indexes a packed method receiver" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

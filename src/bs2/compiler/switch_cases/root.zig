@@ -663,7 +663,7 @@ pub const Loop = struct {
     }
 };
 
-pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record: ?Loop, catch_label: Inst.Index, catch_loop: Loop, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record: ?Loop, catch_label: Inst.Index, catch_loop: Loop, break_value: struct { target: Inst.Index, outer: ?Inst.Index = null }, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -1379,7 +1379,12 @@ const Reader = struct {
         if (forwarding and exits and r.forward(body, capture)) return .init(body, capture, index);
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
-        if (r.mode == .break_value) reader.target = r.mode.break_value;
+        if (r.mode == .break_value) {
+            reader.target = r.mode.break_value.target;
+            if (r.mode.break_value.outer) |outer| {
+                if (!reader.breaksToTarget(body)) reader.target = outer;
+            }
+        }
         // A labeled expression breaks to its own block, then to the switch.
         // Peel only that wrapper. Validate the entire inner body below.
         while ((reader.mode == .expression or reader.mode == .break_operand) and body.len >= 2) {
@@ -1812,6 +1817,9 @@ const Reader = struct {
             .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
+        // Validate the operand as usual, but leave a loop exit out of peer inference.
+        if (r.mode == .break_value and reader.target == r.mode.break_value.outer)
+            result_arm.result = body[body.len - 1].toRef();
         return result_arm;
     }
 
