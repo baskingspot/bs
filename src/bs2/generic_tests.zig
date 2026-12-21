@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array result computes its length and specializes its record element independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = struct { value: u8 };
+        \\fn Item(comptime T: type) type { return struct { id: T }; }
+        \\fn count(s: []const u8) usize { return s.len - 1; }
+        \\fn make(comptime s: []const u8) [count(s)]Item(Id) {
+        \\    return .{ .{ .id = .{ .value = 7 } }, .{ .id = .{ .value = 40 } } };
+        \\}
+        \\export fn start() usize {
+        \\    const items = comptime make("abc");
+        \\    return items[1].id.value + items.len;
+        \\}
+    , "start", 42);
+}
+
 test "borrow a comptime call's array result as a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

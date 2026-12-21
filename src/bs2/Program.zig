@@ -8492,8 +8492,16 @@ pub const Signature = struct {
         return .{ .scalar = if (elem.is(.void_type)) .void_value else try elem.scalar() };
     }
 
-    fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
+    fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype, decl: Decl) !Result.ArrayPayload {
         const elem: Element = elem: {
+            if (array.elem_call) |call| {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                break :elem switch (try resolver.computedResult(decl, call, instance)) {
+                    .record => |record| .{ .record = record },
+                    .scalar => |scalar| .{ .scalar = scalar },
+                    else => return error.UnsupportedSignature,
+                };
+            }
             if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
                 const row = try p.arrayType(array.elem);
                 const width = try dimension(instance, p, array.params, row.len, 0);
@@ -9823,7 +9831,7 @@ pub const Signature = struct {
             } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
             if (array.mode == .value) {
                 if (spec.wrapper != .plain) return error.UnsupportedSignature;
-                sig.result = .{ .array = try arrayResult(sig.instance, p, array, len, resolver) };
+                sig.result = .{ .array = try arrayResult(sig.instance, p, array, len, resolver, decl) };
             } else {
                 const ty = try fixedArrayLen(sig.instance, p, array, len, resolver);
                 var ptr = Result.arrayPointer(ty, array.mode);
@@ -11337,7 +11345,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 };
                 break :len try Signature.dimension(&.{}, p, array.params, array.len, 0);
             };
-            if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, len, resolver) };
+            if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, len, resolver, decl) };
             const ty = try Signature.fixedArrayLen(&.{}, p, array, len, null);
             return .{ .single = Result.arrayPointer(ty, array.mode) };
         }

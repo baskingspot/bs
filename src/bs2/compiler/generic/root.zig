@@ -88,6 +88,7 @@ pub const Array = struct {
     computed: ?Inst.Index = null,
     sentinel: ?u64 = null,
     elem: Inst.Ref,
+    elem_call: ?Call = null,
 };
 
 /// Both slices borrow ZIR. Preserve operand order, including repeated
@@ -310,7 +311,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const result = try operand(zir, param, body[body.len - 1]);
                     const child = if (tags[@backingInt(last)] == .ptr_type) expr[expr.len - 2] else last;
                     if (tags[@backingInt(child)] == .array_type or tags[@backingInt(child)] == .array_type_sentinel)
-                        if (try arrayExpr(zir, expr, result, params[0..i], true)) |array| break :blk .{ .array = array };
+                        if (try arrayExpr(zir, expr, result, params[0..i], .parameter)) |array| break :blk .{ .array = array };
                     if (inst.tag == .param and result == last.toRef()) if (try tagMember(zir, expr, buf[0..i])) |member| break :blk member;
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
                         const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
@@ -524,7 +525,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
         }
         if (body.len >= 3 and !info.inferred_error_set) {
             const ref = try operand(zir, func, body[body.len - 1]);
-            if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, true)) |array| break :result .{ .array = array };
+            if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, .result)) |array| break :result .{ .array = array };
             const last = body[body.len - 2];
             if (tags[@backingInt(last)] == .field_call) break :result .{ .type_call = try qualifiedCall(zir, body[0 .. body.len - 1], ref, params) };
             // A call through a returned function has no direct name. Keep the
@@ -809,10 +810,10 @@ pub fn typeOfParameter(zir: Zir, query: Inst.Index, params: []const Inst.Index) 
 }
 
 pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!?Array {
-    return arrayExpr(zir, body, result, params, false);
+    return arrayExpr(zir, body, result, params, .fixed);
 }
 
-fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index, allow_computed: bool) Error!?Array {
+fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index, context: enum { fixed, parameter, result }) Error!?Array {
     if (body.len == 0) return null;
     const last = body[body.len - 1];
     if (result != last.toRef()) return null;
@@ -828,7 +829,18 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
     }
     const array = zir.instructions.get(@backingInt(body[index]));
     const mode: Array.Mode = if (inst.tag != .ptr_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only;
-    if (allow_computed and index != 0 and (array.tag == .array_type or array.tag == .array_type_sentinel)) {
+    const root = body[index];
+    var elem_call: ?Call = null;
+    // AstGen emits the element after the length. Validate and peel off its
+    // call before looking for the last instruction of the length.
+    if (context == .result and mode == .value and array.tag == .array_type and index >= 3 and zir.instructions.items(.tag)[@backingInt(body[index - 1])] == .call) {
+        const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
+        if (bin.rhs == body[index - 1].toRef()) {
+            elem_call = try directCall(zir, body[index - 3 .. index], bin.rhs, params);
+            index -= 3;
+        }
+    }
+    if (context != .fixed and index != 0 and (array.tag == .array_type or array.tag == .array_type_sentinel)) {
         const ty = if (array.tag == .array_type_sentinel) zir.extraData(Inst.ArrayTypeSentinel, array.data.pl_node.payload_index).data else blk: {
             const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
             break :blk Inst.ArrayTypeSentinel{ .len = bin.lhs, .elem_type = bin.rhs, .sentinel = .none };
@@ -848,7 +860,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
                 else => return error.UnsupportedSignature,
             };
             if (ty.sentinel != .none and (mode == .value or ty.sentinel != .zero)) return error.UnsupportedSignature;
-            return .{ .mode = mode, .params = params, .len = ty.len, .named_len = false, .computed = body[index], .elem = ty.elem_type, .sentinel = if (ty.sentinel == .none) null else 0 };
+            return .{ .mode = mode, .params = params, .len = ty.len, .named_len = false, .computed = root, .elem = ty.elem_type, .elem_call = elem_call, .sentinel = if (ty.sentinel == .none) null else 0 };
         }
     }
     if (array.tag != .array_type) return null;
@@ -885,6 +897,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
         .len = bin.lhs,
         .named_len = named_len,
         .elem = bin.rhs,
+        .elem_call = elem_call,
     };
 }
 

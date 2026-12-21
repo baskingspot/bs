@@ -20198,6 +20198,11 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         };
         return .{ .emitted = array };
     }
+    if (value.result == .records) {
+        const a = value.result.records;
+        const ptr = if (a.len() == 0) try s.frozenArrayAddress(a.elem, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = a.storage.frozen.table.* }));
+        return .{ .emitted = .{ .ty = .{ .array = .{ .elem = a.elem, .len = @intCast(a.len()) } }, .value = ptr } };
+    }
     if (value.result == .enum_slice) return if (s.type_result)
         .{ .frozen_enums = value.result.enum_slice }
     else
@@ -54172,7 +54177,21 @@ fn resultRecord(s: *Sema, record: *const Program.Record) !*const Program.Record 
 fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
     if (elem != .record) return outputs.setArray(elem, len, sentinel);
     if (sentinel != null) return error.UnsupportedExpression;
-    const ty = try s.resultRecord(elem.record);
+    // Retain the specialization, not the interpreter's cached layout.
+    const ty = if (elem.record.factory) |f| blk: {
+        if (f.origin != .file or f.parent != null) return error.UnsupportedSignature;
+        const file = s.files.by_path.get(elem.record.file) orelse return error.UnsupportedSignature;
+        const params = try s.symbols.dupe(Inst.Index, f.params);
+        const args = try Program.Argument.clone(s.symbols, f.args);
+        for (args) |*arg| if (arg.* == .record_type) {
+            arg.record_type.record = try s.resultRecord(arg.record_type.record);
+            arg.record_type.symbol = try s.symbols.dupe(u8, arg.record_type.symbol);
+        };
+        const scope = try s.factoryScope(file, .init(f.origin, f.owner, params, args));
+        const owned = try s.factoryLayout(&scope);
+        if (!elem.record.sameType(owned)) return error.TypeMismatch;
+        break :blk owned;
+    } else try s.resultRecord(elem.record);
     const layout = try ty.layout.array(len);
     if (ty.layout.size == 0 or layout.size > Comptime.max_values) return error.NoSpaceLeft;
     // Preserve undefined bytes and padding when no fields need relocation.
