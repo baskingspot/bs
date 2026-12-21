@@ -11121,6 +11121,23 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                 }
             }
+            // Both arms initialize the label's result location. The trailing
+            // void store belongs only to AstGen's unreachable fallthrough.
+            if (record_exit) |dest| if (label) |scope| if (count == statements.len and p.tag(block) == .block) terminal: {
+                const branch_ast = p.tree.fullIf(stmt) orelse break :terminal;
+                if (branch_ast.ast.else_expr == .none or branch_ast.error_token != null) break :terminal;
+                var cond = try p.conditional(block);
+                if ((p.voidTarget(cond.yes[cond.yes.len - 1]) catch null) == scope.target and
+                    (p.voidTarget(cond.no[cond.no.len - 1]) catch null) == scope.target)
+                {
+                    const tail = body[index + 1 .. body.len - 1];
+                    if (tail.len != 1 and !(tail.len == 2 and p.tag(tail[0]) == .restore_err_ret_index_unconditional)) return unsupported;
+                    const last = tail[tail.len - 1];
+                    if (p.tag(last) != .store_node or p.storeOperands(last).lhs != dest.ref or p.storeOperands(last).rhs != .void_value) return unsupported;
+                    const split = try s.statementSplit(block, branch_ast, &cond, depth);
+                    return s.statementBranches(scope.target, branch_ast, cond, split, result, depth);
+                }
+            };
             if (s.naked_ops != null or s.deferred.items.len != 0 or result == .record or result.taggedPayload() != null or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
                 if (try s.statementIf(block, stmt, result, depth)) return true;
                 continue;
@@ -70267,7 +70284,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     count += 1;
                     continue;
                 }
-                if (iteration.switchConst(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) |ptr| {
+                if (iteration.aggregateConst(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) |ptr| {
                     try s.bindSwitchConst(inst, parts[0][pos + ptr], result);
                     pos += ptr + 1;
                     count += 1;
@@ -70308,6 +70325,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                 if (iteration.destructureBlock(p.tree, node, statements[count..])) {
                     pos += try s.destructureBlock(statements[count], inst, parts[0][pos + 1 ..], result, 0);
+                    count += 1;
+                    continue;
+                }
+                if (iteration.aggregateConst(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) |ptr| {
+                    if (try s.statementsBeforeReturn(statements[count..][0..1], parts[0][pos..][0 .. ptr + 2], result, 0, null)) return error.UnsupportedBody;
+                    pos += ptr + 1;
                     count += 1;
                     continue;
                 }
@@ -73288,6 +73311,10 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     // A break to the enclosing label bypasses the entire initializer.
     const terminal = if (inner.len != 0) p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) else null;
+    if (terminal == .@"break" and dest == block) if (s.catch_label) |label| {
+        if (label.target == block and label.record_exit != null)
+            return s.lowerStatements(inner[0 .. inner.len - 1], body, result orelse return error.UnsupportedBody, depth + 1);
+    };
     const destination = if (s.loop_continue != null and p.tag(last) == .@"break") s.loop_continue.?.find(try p.breakTarget(last)) else null;
     const exits = terminal == .@"break" and destination != null;
     const skips = terminal == .@"break" and s.loop_continue != null and s.loop_continue.?.field != null and s.catch_label != null and

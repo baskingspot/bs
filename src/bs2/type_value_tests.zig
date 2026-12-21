@@ -11,6 +11,30 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop constant joins labeled record breaks from both arms" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Span = struct { start: u8, end: u8 };
+        \\fn other(n: u8) Span { return .{ .start = n, .end = n + 1 }; }
+        \\fn sum(ns: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (ns) |n| {
+        \\        const s: Span = span: {
+        \\            if (n > 10) {
+        \\                break :span .{ .start = n, .end = 20 };
+        \\            } else {
+        \\                break :span other(n);
+        \\            }
+        \\        };
+        \\        total += s.start + s.end;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(&.{5,11}); }
+    , "start", 42);
+}
+
 test "generic returns use the record layout selected by each inline iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

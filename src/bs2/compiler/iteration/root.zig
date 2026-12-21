@@ -599,12 +599,13 @@ pub fn indexedConst(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Inde
     return true;
 }
 
-pub fn switchConst(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index, statements: []const Node) ?usize {
+pub fn aggregateConst(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index, statements: []const Node) ?usize {
     const z: Reader = .{ .zir = zir };
     if (statements.len == 0 or tree.nodeTag(statements[0]) != .simple_var_decl or body.len < 3) return null;
     const decl = tree.simpleVarDecl(statements[0]);
     if (decl.comptime_token != null or decl.ast.type_node == .none or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
-    if (z.tag(body[0]) != .switch_block or z.data(body[0]).pl_node.src_node.toAbsolute(baseline) != decl.ast.init_node.unwrap()) return null;
+    if (z.tag(body[0]) != .switch_block and z.tag(body[0]) != .block) return null;
+    if (z.data(body[0]).pl_node.src_node.toAbsolute(baseline) != decl.ast.init_node.unwrap()) return null;
     const ptr: usize = if (z.tag(body[1]) == .save_err_ret_index) 2 else 1;
     if (body.len <= ptr + 1 or z.tag(body[ptr]) != .make_ptr_const or z.tag(body[ptr + 1]) != .dbg_var_ptr or z.data(body[ptr + 1]).str_op.operand != body[ptr].toRef()) return null;
     const alloc = z.data(body[ptr]).un_node.operand.toIndex() orelse return null;
@@ -687,11 +688,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         if (pos >= body.len or z.tag(body[pos]) != .dbg_var_ptr) return error.UnsupportedBody;
                     }
                     n += 1;
-                } else if (tag == .block) {
-                    if (discardedOrelse(tree, node, statements[n..])) n += 1;
-                } else if (switchConst(tree, zir, baseline, body[pos..], statements[n..])) |ptr| {
+                } else if (aggregateConst(tree, zir, baseline, body[pos..], statements[n..])) |ptr| {
                     pos += ptr + 1;
                     n += 1;
+                } else if (tag == .block) {
+                    if (discardedOrelse(tree, node, statements[n..])) n += 1;
                 } else if (discardedSwitch(tree, zir, inst, baseline, statements[n..]) != null) n += 1;
                 continue;
             },
