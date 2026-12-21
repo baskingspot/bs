@@ -14917,6 +14917,30 @@ test "a nested method initializes a sibling record by its local name" {
     , "start", 42);
 }
 
+test "a labeled break initializes a mutable nested record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    const Pair = struct {
+        \\        a: u8, b: u8,
+        \\        fn init() error{Bad}!Pair {
+        \\            var result: Pair = label: {
+        \\                var r: Pair = undefined;
+        \\                inline for (@typeInfo(Pair).@"struct".field_names) |name| {
+        \\                    @field(r, name) = 1;
+        \\                }
+        \\                break :label r;
+        \\            };
+        \\            result.a += 40;
+        \\            return result;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { const p = Box.Pair.init() catch return 0; return p.a + p.b; }
+    , "start", 42);
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

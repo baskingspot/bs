@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable local packed struct in a loop keeps its conditional initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(flag: bool) u8 {
+        \\    var result: u8 = 0;
+        \\    while (true) {
+        \\        const Op = packed struct {
+        \\            n: u8,
+        \\            pub const small: @This() = .{ .n = 10 };
+        \\            pub const large: @This() = .{ .n = 19 };
+        \\        };
+        \\        var op: Op = if (flag) .small else .large;
+        \\        op.n += 1;
+        \\        result = op.n;
+        \\        break;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return 2 * read(true) + read(false); }
+    , "start", 42);
+}
+
 test "comptime packed parameter supplies bits to a local variable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -40273,9 +40273,15 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.poisonElement(slot, .{ .record_address = local.indirect_type.elem.record });
             return null;
         }
-        if (local == .nominal_type and store.rhs == .undef) if (local.nominal_type.structDeclaration()) |decl| {
+        if (local == .nominal_type) if (local.nominal_type.structDeclaration()) |decl| if (decl.schema().layout != .@"packed") {
             var params: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = s.caller.enclosing };
             const record = try params.declaredRecord(decl);
+            if (store.rhs != .undef) {
+                const value = try s.infer(store.rhs, 0, null);
+                if (value != .record or value.record.borrow != .none or !value.record.ty.sameType(record)) return error.TypeMismatch;
+                try s.bindMutableAggregate(store.lhs, try s.recordCopy(value.record));
+                return null;
+            }
             try s.bindMutableAggregate(store.lhs, .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
             return null;
         };
@@ -104032,8 +104038,9 @@ fn inferBreak(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) !L
         const ptr = s.resultLocationPtr(dest) catch break :local;
         const alloc = ptr.toIndex() orelse break :local;
         if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) break :local;
-        const target = try s.boundType(p.data(alloc).un_node.operand);
-        const ty = s.variableType(target) catch break :local;
+        const target = try s.typeBinding(p.data(alloc).un_node.operand);
+        if (target != .type_value) break :local;
+        const ty = s.variableType(target.type_value) catch break :local;
         if (ty == .integer and ty.integer.bits() <= 64) {
             const word = if (source == .undef) try s.add(undefinedWord(ty)) else try s.scalarValue(ty, source, depth);
             return .typed(ty, word);
