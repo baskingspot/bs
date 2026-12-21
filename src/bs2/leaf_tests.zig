@@ -21,6 +21,7 @@ pub const translate_c = @import("interop/translate_c/root.zig");
 pub const archive = @import("link/archive/root.zig");
 pub const atom = @import("link/atom/root.zig");
 pub const elf_object = @import("link/elf_object/root.zig");
+pub const dependency_graph = @import("session/dependency_graph/root.zig");
 pub const scheduler = @import("session/scheduler/root.zig");
 pub const test_protocol = @import("tooling/test_protocol/root.zig");
 

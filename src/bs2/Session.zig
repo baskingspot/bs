@@ -30,6 +30,7 @@ const scheduler = @import("scheduler");
 const Location = @import("source").Location;
 const runner = @import("test_runner");
 
+const ApplicationGraph = @import("ApplicationGraph.zig");
 const Comptime = @import("Comptime.zig");
 const comptime_reference = @import("comptime_reference.zig");
 const constant_data = @import("constant_data.zig");
@@ -205,6 +206,7 @@ const Snapshot = struct {
     pending: std.heap.ArenaAllocator,
     restored: declaration_cache.Index = .empty,
     seed: LibraryClosure.Seed = .{},
+    graph: []const u8 = &.{},
     boundary: ?LibraryClosure.Boundary = null,
     tail: ?LibraryClosure.Boundary = null,
     cached: ?LibraryClosure.Hit = null,
@@ -320,6 +322,7 @@ const Snapshot = struct {
         needs_error_names: bool = false,
         panic_use: Sema.PanicUse = .{},
         recording: ?LibraryReplay.Recorder = null,
+        graph: ?ApplicationGraph = null,
 
         fn deinit(q: *Queue) void {
             q.work.deinit(q.gpa);
@@ -634,13 +637,13 @@ const Snapshot = struct {
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
-        fn restore(q: *Queue, s: *Snapshot, scratch: Allocator, caller: Files.Decl, quota: u32, id: std.Build.Cache.BinDigest, is_library: bool) !bool {
+        fn restore(q: *Queue, s: *Snapshot, scratch: Allocator, caller: Files.Decl, quota: u32, id: std.Build.Cache.BinDigest, traced: bool) !bool {
             const hit = s.restored.get(id) orelse return false;
-            if (is_library != (hit.transcript.len != 0)) return false;
+            if (traced != (hit.transcript.len != 0)) return false;
             const a = s.arena.allocator();
             var relocations: []TextReloc = &.{};
             var saved: ?LibraryReplay.Saved = null;
-            if (is_library) {
+            if (traced) {
                 const bytes = try a.dupe(u8, hit.transcript);
                 const trace = LibraryReplay.Transcript.read(scratch, bytes, &s.files, hit.code.len) orelse return false;
                 // Resolve the whole batch before touching reachability. A
@@ -648,7 +651,13 @@ const Snapshot = struct {
                 const targets = try scratch.alloc(Files.Decl, trace.demands.len);
                 for (trace.demands, targets) |d, *target| {
                     const file = s.files.by_path.get(d.file).?;
-                    if (q.work.getPtr(d.symbol)) |current| {
+                    if (import_path.isMain(d.file)) {
+                        if (file != caller.file) return false;
+                        const name = std.mem.cutPrefix(u8, d.symbol, file.path) orelse return false;
+                        const index = file.program.decls.getIndex(std.mem.cutPrefix(u8, name, ":") orelse return false) orelse return false;
+                        target.* = file.declaration(index);
+                        if (!std.mem.eql(u8, target.symbol, d.symbol)) return false;
+                    } else if (q.work.getPtr(d.symbol)) |current| {
                         if (current.function.decl.file != file) return false;
                         target.* = current.function.decl;
                     } else {
@@ -719,10 +728,10 @@ const Snapshot = struct {
                 .dependencies = &.{},
                 .relocations = relocations,
                 .output_facts = .empty,
-                .evaluated = is_library,
+                .evaluated = traced,
                 .reads_error_codes = false,
                 .reads_output_mode = false,
-                .plain_function = !is_library,
+                .plain_function = !traced,
                 .panic_use = @bitCast(hit.panic_use),
                 .state = .{ .done = try a.dupe(u8, hit.code) },
                 .saved = saved,
@@ -1168,6 +1177,8 @@ const Snapshot = struct {
             }
         }
         try s.units.ensureTotalCapacity(queue.gpa, queue.work.count());
+        if (s.prefix != null and selection == null and queue.applications_first)
+            queue.graph = ApplicationGraph.init(scratch, &s.files, s.seed.graph) catch null;
         return queue;
     }
 
@@ -1497,9 +1508,15 @@ const Snapshot = struct {
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
             const library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
+            const app_id = if (queue.graph != null and quota == 0 and (plain or s.output == .explicit)) queue.graph.?.key(caller) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
+                if (app_id) |id| if (queue.graph.?.prior.reusable(id) and try queue.restore(s, scratch, caller, quota, id, true)) {
+                    queue.graph.?.prior.reused(id);
+                    queue.graph.?.recorded = true;
+                    continue;
+                };
             }
             const old = if (session.committed) |*prev| blk: {
                 // Changing just a type alias can move main between the four
@@ -1616,6 +1633,10 @@ const Snapshot = struct {
             if (reuse) s.reused += 1;
             if (library_id) |id| if (emission == .synchronous) {
                 queue.recording = LibraryReplay.Recorder.start(id, &sema);
+            };
+            if (app_id) |id| if (emission == .synchronous and !reuse) {
+                if (queue.graph.?.record(queue.scratch, id, &sema) catch false)
+                    queue.recording = LibraryReplay.Recorder.start(id, &sema);
             };
             defer queue.recording = null;
             try queue.follow(s, &sema, &targets);
@@ -2096,7 +2117,7 @@ pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]co
         if (bytes.len <= limit) return bytes;
     };
     var out: Io.Writer.Allocating = .init(arena);
-    try out.writer.writeAll(&@as([12]u8, @splat(0)));
+    try out.writer.writeAll(&@as([16]u8, @splat(0)));
     try out.writer.writeAll(&LibraryClosure.Seed.targetKey(&snapshot.files));
     if (snapshot.cached) |*hit| {
         if (hit.record.len <= limit - header) try out.writer.writeAll(hit.record);
@@ -2114,10 +2135,16 @@ pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]co
         if (start == out.written().len and hit.recent.len <= limit - start) try out.writer.writeAll(hit.recent);
         std.mem.writeInt(u32, out.written()[8..12], @intCast(out.written().len - start), .little);
     };
-    if (snapshot.cached != null and snapshot.seed.declarations.len <= limit - out.written().len) {
-        // A later edit may change the group but still reuse individual bodies.
+    if (snapshot.cached != null and snapshot.seed.declarations.len + snapshot.seed.graph.len <= limit - out.written().len) {
+        // A graph certifies only the declarations published alongside it.
+        std.mem.writeInt(u32, out.written()[12..16], @intCast(snapshot.seed.graph.len), .little);
+        try out.writer.writeAll(snapshot.seed.graph);
         try out.writer.writeAll(snapshot.seed.declarations);
         return out.written();
+    }
+    if (snapshot.graph.len <= limit - out.written().len) {
+        std.mem.writeInt(u32, out.written()[12..16], @intCast(snapshot.graph.len), .little);
+        try out.writer.writeAll(snapshot.graph);
     }
     for (snapshot.units.keys(), snapshot.units.values()) |name, *u| {
         const leaf = u.plain_function and u.leaf() and !u.reads_error_codes and !u.reads_output_mode and u.observed_column == null and
@@ -2405,10 +2432,14 @@ fn complete(s: *Session) !?[]const u8 {
     d.snapshot.startup_requests = queue.startup.saved.items;
     const seed = &d.snapshot.seed;
     if (d.snapshot.cached == null) {
+        if (queue.graph) |*graph| d.snapshot.graph = graph.finish(queue.scratch, d.snapshot.arena.allocator()) catch &.{};
         seed.* = .{};
     } else {
         const arena = d.snapshot.arena.allocator();
-        if (seed.persistent == null) seed.* = .{ .declarations = try arena.dupe(u8, seed.declarations) };
+        if (seed.persistent == null) seed.* = .{
+            .declarations = try arena.dupe(u8, seed.declarations),
+            .graph = try arena.dupe(u8, seed.graph),
+        };
         // A tail hit finishes before the normal end-of-discovery recording.
         // Save just the newly emitted prefix while the queue still owns its reads.
         if (d.snapshot.tail != null) if (d.snapshot.boundary) |*cut| {

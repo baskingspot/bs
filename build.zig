@@ -253,6 +253,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.import_table.get("x86_64").?.addImport("ir", ir);
     bs2.addImport("scheduler", domains.add("session/scheduler"));
+    bs2.addImport("dependency_graph", domains.add("session/dependency_graph"));
     const atom_cache = domains.add("session/atom_cache");
     atom_cache.addImport("atom", atom);
     bs2.addImport("atom_cache", atom_cache);

@@ -109,6 +109,51 @@ fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const 
     return s.saveDeclarations(arena, 4096);
 }
 
+test "disk graph separates runtime calls from transitive constant reads" {
+    const entry = "export fn start() u8 { return adjust(input()); }\n";
+    const adjust = "fn adjust(n: u8) u8 { return n + bias; }\n";
+    const input = "fn input() u8 { return 7; }\n";
+    const changed = "fn input() u8 { return 9; }\n";
+    const alias = "const bias = extra;\n";
+    const first = "const extra: u8 = 35;\n";
+    const second = "const extra: u8 = 30;\n";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ entry ++ adjust ++ input ++ alias ++ first, 42, 0 },
+        .{ changed ++ alias ++ first ++ entry ++ adjust, 44, 2 },
+        .{ changed ++ alias ++ second ++ entry ++ adjust, 39, 2 },
+        .{ entry ++ adjust ++ changed ++ alias ++ second, 39, 3 },
+        .{ entry ++ "fn adjust(value: u8) u8 { return value + bias; }\n" ++ changed ++ alias ++ second, 39, 2 },
+        // Changing a signature must invalidate the caller even with the
+        // same symbol. The unused input is no longer demanded after the edit.
+        .{ entry ++ "fn adjust(n: u16) u8 { return @intCast(n + 1); }\n" ++ changed, 10, 1 },
+        .{ "export fn start() u8 { return 12; }\n" ++ changed, 12, 0 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{.{ .path = "root.zig", .bytes = step[0] }}, step[1], step[2]);
+    }
+}
+
+test "disk graph matches aliases by decoded declaration name" {
+    const source =
+        \\export fn start() u8 { return x; }
+        \\const x = @"k";
+        \\const @"@\"k\"" = 4;
+        \\const k: u8 =
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const first = try diskRevision(pool.allocator(), &.{}, &.{.{ .path = "root.zig", .bytes = source ++ "1;" }}, 1, 0);
+    const next = try diskRevision(pool.allocator(), first, &.{.{ .path = "root.zig", .bytes = source ++ "2;" }}, 2, 0);
+    _ = try diskRevision(pool.allocator(), next, &.{.{ .path = "root.zig", .bytes = source ++ "2;" }}, 2, 1);
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "start");
+    s.restoreDeclarations(next);
+    try testing.expectError(error.OutOfRange, s.supplyAndGenerate(source ++ "300;"));
+}
+
 test "application imports resume only for unavailable library inputs" {
     const inputs = [_]Session.Source{
         .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").a + @import(\"std\").b; }" },

@@ -83,10 +83,11 @@ pub const Seed = struct {
     record: []const u8 = &.{},
     recent: []const u8 = &.{},
     declarations: []const u8 = &.{},
+    graph: []const u8 = &.{},
     persistent: ?[]const u8 = null,
     startup: []const u8 = &.{},
 
-    pub const header_size = 12 + @sizeOf(Cache.BinDigest);
+    pub const header_size = 16 + @sizeOf(Cache.BinDigest);
 
     pub fn targetKey(files: *const Files) Cache.BinDigest {
         var h: Cache.HashHelper = .{};
@@ -107,14 +108,17 @@ pub const Seed = struct {
         const len: usize = std.mem.readInt(u32, bytes[0..4], .little);
         const startup: usize = std.mem.readInt(u32, bytes[4..8], .little);
         const recent: usize = std.mem.readInt(u32, bytes[8..12], .little);
+        const graph: usize = std.mem.readInt(u32, bytes[12..16], .little);
         const payload = bytes[header_size..];
         if (len > payload.len or startup > payload.len - len or recent > payload.len - len - startup) return .{};
+        if (graph > payload.len - len - startup - recent) return .{};
         return .{
-            .target = bytes[12..header_size],
+            .target = bytes[16..header_size],
             .record = payload[0..len],
             .startup = payload[len..][0..startup],
             .recent = payload[len + startup ..][0..recent],
-            .declarations = payload[len + startup + recent ..],
+            .graph = payload[len + startup + recent ..][0..graph],
+            .declarations = payload[len + startup + recent + graph ..],
         };
     }
 

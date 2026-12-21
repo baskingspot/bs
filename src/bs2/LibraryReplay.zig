@@ -145,7 +145,11 @@ pub const Transcript = struct {
             const inst: Inst.Index = @fromBackingInt(v.container);
             if (namespace.containerIndex(zir, inst.toRef()) == null) return null;
         }
-        for (t.demands) |d| _ = library(files, d.file) orelse return null;
+        for (t.demands) |d| {
+            if (import_path.isMain(d.file)) {
+                if (d.target != null or !files.by_path.contains(d.file)) return null;
+            } else _ = library(files, d.file) orelse return null;
+        }
         var end: usize = 0;
         for (t.references) |r| {
             if (r.offset < end or r.offset > code_len or code_len - r.offset < 4) return null;
@@ -180,6 +184,7 @@ pub const Recorder = struct {
     seen: std.AutoHashMapUnmanaged(struct { usize, Inst.Index }, void) = .empty,
     failed: bool = false,
     named: bool = false,
+    application: ?*const Files.File = null,
 
     fn covered(r: *const Recorder, path: []const u8) bool {
         return import_path.stdRelative(path) != null or (r.named and import_path.named(path) != null);
@@ -201,7 +206,14 @@ pub const Recorder = struct {
             }
         }
         for (sema.queries.items) |b| if (b.dependency.export_name != null) return null;
-        return .{ .id = id, .arena = sema.arena, .files = sema.files, .named = import_path.named(sema.caller.file.path) != null };
+        const file = sema.caller.file;
+        return .{
+            .id = id,
+            .arena = sema.arena,
+            .files = sema.files,
+            .named = import_path.named(file.path) != null,
+            .application = if (import_path.isMain(file.path)) file else null,
+        };
     }
 
     pub fn visit(r: *Recorder, index: usize, container: Inst.Index, name: ?[]const u8) void {
@@ -225,7 +237,8 @@ pub const Recorder = struct {
 
     pub fn demand(r: *Recorder, decl: Files.Decl, quota: u32) void {
         if (r.failed) return;
-        if (!r.covered(decl.file.path) or r.demands.items.len >= Writer.limit / @sizeOf(Demand)) {
+        const valid = if (r.application) |file| file == decl.file and decl.instance.len == 0 and decl.enclosing == null else r.covered(decl.file.path);
+        if (!valid or r.demands.items.len >= Writer.limit / @sizeOf(Demand)) {
             r.failed = true;
             return;
         }
@@ -236,7 +249,8 @@ pub const Recorder = struct {
             .file = decl.file.path,
             .symbol = decl.symbol,
             .quota = quota,
-            .target = Locator.Target.capture(r.arena, r.files, decl),
+            // The graph permits application declarations to change slots.
+            .target = if (r.application != null) null else Locator.Target.capture(r.arena, r.files, decl),
         }) catch {
             r.failed = true;
         };
