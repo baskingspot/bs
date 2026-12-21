@@ -99,11 +99,21 @@ test "generic volatile record slices transfer each field once and skip padding" 
         };
         const done = try job.run();
         if (trace.items.len != before) {
-            // Each transfer has a private and a volatile side. Count both
-            // sides in the emitted MOVs, including the discarded first read.
-            for ([_][]const u8{ "\x8b\x00", "\x89\x01", "\x0f\xb6\x40\x04", "\x88\x41\x04", "\x0f\xb6\x40\x05", "\x88\x41\x05" }) |op| {
-                try testing.expectEqual(5, std.mem.count(u8, done.code.bytes, op));
+            // Three volatile reads feed private RBP-relative stores, including
+            // the discarded read. Two private copies feed volatile writes.
+            const code = done.code.bytes;
+            for ([_][]const u8{ "\x8b\x00", "\x0f\xb6\x40\x04", "\x0f\xb6\x40\x05" }) |op| {
+                try testing.expectEqual(3, std.mem.count(u8, code, op));
             }
+            for ([_][]const u8{ "\x89\x01", "\x88\x41\x04", "\x88\x41\x05" }) |op| {
+                try testing.expectEqual(2, std.mem.count(u8, code, op));
+            }
+            try testing.expectEqual(3, std.mem.count(u8, code, "\x8b\x00\x89\x45"));
+            try testing.expectEqual(6, std.mem.count(u8, code, "\x88\x45"));
+            // REX.W turns the same opcode into a pointer reload.
+            const pointers = std.mem.count(u8, code, "\x48\x8b\x45");
+            try testing.expectEqual(2 + pointers, std.mem.count(u8, code, "\x8b\x45"));
+            try testing.expectEqual(4, std.mem.count(u8, code, "\x0f\xb6\x45"));
         }
         try testing.expect(try s.accept(done));
     }

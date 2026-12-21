@@ -5,6 +5,11 @@ const testing = std.testing;
 
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
+    lea_reg_rbp: struct { reg: u4, displacement: i32 },
+    movzx_eax_byte_rbp: i32,
+    movzx_eax_word_rbp: i32,
+    store_al_rbp: i32,
+    store_ax_rbp: i32,
     lea_rax_rip: i32,
     load_rax_fs_zero,
     lea_rax_rax_disp32: i32,
@@ -26,6 +31,16 @@ pub const Instruction = union(enum) {
 pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
     return switch (inst) {
         .lea_rax_rbp => |d| based(out, "\x48\x8d", 5, d),
+        .lea_reg_rbp => |a| {
+            const n = try based(out, "\x48\x8d", 5, a.displacement);
+            if (a.reg >= 8) out[0] |= 4;
+            out[2] |= @as(u8, a.reg & 7) << 3;
+            return n;
+        },
+        .movzx_eax_byte_rbp => |d| based(out, "\x0f\xb6", 5, d),
+        .movzx_eax_word_rbp => |d| based(out, "\x0f\xb7", 5, d),
+        .store_al_rbp => |d| based(out, "\x88", 5, d),
+        .store_ax_rbp => |d| based(out, "\x66\x89", 5, d),
         .lea_rax_rip => |d| put(out, "\x48\x8d\x05" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
         .load_rax_fs_zero => put(out, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00"),
         .lea_rax_rax_disp32 => |d| put(out, "\x48\x8d\x80" ++ std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
@@ -61,6 +76,11 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .lea_rax_rbp = 0 }, "\x48\x8d\x45\x00" },
         .{ .{ .lea_rax_rbp = -128 }, "\x48\x8d\x45\x80" },
         .{ .{ .lea_rax_rbp = -129 }, "\x48\x8d\x85\x7f\xff\xff\xff" },
+        .{ .{ .lea_reg_rbp = .{ .reg = 9, .displacement = -129 } }, "\x4c\x8d\x8d\x7f\xff\xff\xff" },
+        .{ .{ .movzx_eax_byte_rbp = -1 }, "\x0f\xb6\x45\xff" },
+        .{ .{ .movzx_eax_word_rbp = -2 }, "\x0f\xb7\x45\xfe" },
+        .{ .{ .store_al_rbp = -1 }, "\x88\x45\xff" },
+        .{ .{ .store_ax_rbp = -2 }, "\x66\x89\x45\xfe" },
         .{ .{ .lea_rax_rip = 0 }, "\x48\x8d\x05\x00\x00\x00\x00" },
         .{ .{ .lea_rax_rip = -7 }, "\x48\x8d\x05\xf9\xff\xff\xff" },
         .{ .{ .lea_rax_rip = 0x12345678 }, "\x48\x8d\x05\x78\x56\x34\x12" },

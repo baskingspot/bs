@@ -235,6 +235,13 @@ const Frame = struct {
         return if (slot < -0x7fff_fff0) @truncate(@as(u32, @bitCast(slot))) else null;
     }
 
+    // For ordinary stack objects the slot names the object itself. Only
+    // stricter alignments need a saved, dynamically rounded pointer.
+    fn object(f: *const Frame, ref: usize) ?i32 {
+        const k = f.values[ref].kind;
+        return if (k == .alloc and k.alloc.alignment <= 16) f.slots[ref] else null;
+    }
+
     fn reserve(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) {
             if (!f.local) return;
@@ -376,13 +383,16 @@ const Frame = struct {
                         }
                     },
                     .alloc => |a| {
-                        // RBP is 16-byte aligned. Reserve the largest possible
-                        // downward adjustment before placing the pointer slot.
-                        const end = std.mem.alignForward(u64, @as(u64, f.size) + a.size, @min(a.alignment, 16));
+                        // Align full vector copies to RBP's 16-byte boundary.
+                        // For stricter alignment reserve the worst-case adjustment.
+                        const alignment = if (a.size >= 16) 16 else @min(a.alignment, 16);
+                        const end = std.mem.alignForward(u64, @as(u64, f.size) + a.size, alignment);
                         const bottom = end + (a.alignment -| 16);
                         if (bottom > 0x7fff_fff0) return error.FrameTooLarge;
                         f.size = @intCast(bottom);
-                        try f.reserve(@intCast(i));
+                        if (a.alignment <= 16) {
+                            f.slots[i] = -@as(i32, @intCast(bottom));
+                        } else try f.reserve(@intCast(i));
                     },
                     .pause, .thread_pointer, .xcr0 => {},
                     .data, .tls_address => f.relocations += 1,
@@ -682,6 +692,7 @@ const Emitter = struct {
     }
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
+        if (e.frame.object(ref)) |d| return e.memory(.{ .lea_reg_rbp = .{ .reg = 1, .displacement = d } });
         const slot = e.frame.slots[ref];
         if (Frame.register(slot)) |reg| return e.move(ref, reg, 1);
         try e.put(if (e.frame.values[ref].width == .qword) .{ .load_rcx_rbp = slot } else .{ .load_ecx_rbp = slot });
@@ -709,6 +720,7 @@ const Emitter = struct {
             if (v.width != .qword) try e.put(.mov_eax_eax);
             return;
         }
+        if (e.frame.object(ref)) |d| return e.memory(.{ .lea_rax_rbp = d });
         if (Frame.register(slot)) |reg| return e.move(ref, reg, 0);
         if (slot != 0) return e.put(if (v.width == .qword) .{ .load_rax_rbp = slot } else .{ .load_eax_rbp = slot });
         try e.materialize(v);
@@ -1873,6 +1885,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
                 .alloc => |a| {
+                    if (e.frame.object(i)) |d| {
+                        if (v.line) |line| {
+                            try e.memory(.{ .lea_rax_rbp = d });
+                            try e.record(offset_before, line);
+                        }
+                        continue;
+                    }
                     const slack: i32 = @intCast(a.alignment -| 16);
                     try e.memory(.{ .lea_rax_rbp = slot + 8 + slack });
                     if (slack != 0) try e.put(.{ .and_rax = -@as(i32, @intCast(a.alignment)) });
@@ -1899,9 +1918,20 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             continue;
                         }
                     } else {
-                        try e.load(if (tag == .load) l.ptr else l);
+                        const ptr = if (tag == .load) l.ptr else l;
                         const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
-                        try e.loadScalar(v.width, offset);
+                        if (e.frame.object(ptr)) |base| {
+                            const d = base + offset;
+                            switch (v.width) {
+                                .byte => try e.memory(.{ .movzx_eax_byte_rbp = d }),
+                                .word => try e.memory(.{ .movzx_eax_word_rbp = d }),
+                                .dword => try e.put(.{ .load_eax_rbp = d }),
+                                .qword => try e.put(.{ .load_rax_rbp = d }),
+                            }
+                        } else {
+                            try e.load(ptr);
+                            try e.loadScalar(v.width, offset);
+                        }
                     }
                 },
                 .poison => |r| {
@@ -2049,13 +2079,24 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                 },
                 inline .store, .atomic_store => |s, tag| {
-                    // Preserve a just-computed address before loading the value.
-                    const live_ptr = e.frame.slots[s.ptr] == 0;
-                    if (live_ptr) try e.put(.mov_rcx_rax);
-                    try e.load(s.value);
-                    if (!live_ptr) try e.loadRcx(s.ptr);
                     const offset: i32 = if (tag == .store) @intCast(s.offset) else 0;
-                    try e.storeScalar(v.width, offset);
+                    if (e.frame.object(s.ptr)) |base| {
+                        try e.load(s.value);
+                        const d = base + offset;
+                        switch (v.width) {
+                            .byte => try e.memory(.{ .store_al_rbp = d }),
+                            .word => try e.memory(.{ .store_ax_rbp = d }),
+                            .dword => try e.put(.{ .store_eax_rbp = d }),
+                            .qword => try e.put(.{ .store_rax_rbp = d }),
+                        }
+                    } else {
+                        // Preserve a just-computed address before loading the value.
+                        const live_ptr = e.frame.slots[s.ptr] == 0;
+                        if (live_ptr) try e.put(.mov_rcx_rax);
+                        try e.load(s.value);
+                        if (!live_ptr) try e.loadRcx(s.ptr);
+                        try e.storeScalar(v.width, offset);
+                    }
                     // Aligned MOV suffices on TSO except for StoreLoad ordering.
                     if (tag == .atomic_store and s.seq_cst) try e.put(.mfence);
                 },
@@ -2179,7 +2220,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .register_stores => |stores| {
                     // Load the input directly: the template can observe RAX before clobbering it.
-                    try e.explicit(.{ .loadq = .{ .reg = stores.base, .address = .{ .base = 5, .displacement = e.frame.slots[stores.ptr] } } });
+                    if (e.frame.object(stores.ptr)) |d| {
+                        try e.memory(.{ .lea_reg_rbp = .{ .reg = stores.base, .displacement = d } });
+                    } else try e.explicit(.{ .loadq = .{ .reg = stores.base, .address = .{ .base = 5, .displacement = e.frame.slots[stores.ptr] } } });
                     for (stores.ops) |inst| try e.explicit(inst.op);
                 },
                 .client_request => |request| {
@@ -2261,6 +2304,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                         };
                         const displacement = e.frame.slots[ref];
+                        if (e.frame.object(ref)) |d| {
+                            try e.memory(.{ .lea_reg_rbp = .{ .reg = gp[reg], .displacement = d } });
+                            continue;
+                        }
                         if (value.width == .dword or value.width == .qword) {
                             if (Frame.register(displacement)) |src| {
                                 try e.move(ref, src, gp[reg]);
@@ -3689,7 +3736,7 @@ test "native scalar copies keep both stack objects and loaded values live across
             .values = &.{
                 .{ .width = width, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .parameter = 1 } },
-                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 137, .alignment = 16 } } },
+                .{ .width = .qword, .line = 2, .kind = .{ .alloc = .{ .size = 137, .alignment = 16 } } },
                 .{ .width = .qword, .kind = .{ .alloc = .{ .size = 9, .alignment = 16 } } },
                 .{ .width = .qword, .kind = .{ .constant = left } },
                 .{ .width = .qword, .kind = .{ .constant = right } },
@@ -3708,7 +3755,7 @@ test "native scalar copies keep both stack objects and loaded values live across
                 .{ .width = .dword, .kind = .{ .binary = .{ .op = .add, .lhs = 11, .rhs = 9 } } },
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 1 } } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 19 } } },
-                .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
+                .{ .width = .qword, .line = 9, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
             },
             .arguments = &.{ 8, 2, 3, 12, 18 },
             .blocks = &.{
@@ -3722,6 +3769,11 @@ test "native scalar copies keep both stack objects and loaded values live across
         try input.validate();
         const code = try emit(arena.allocator(), input);
         try testing.expectEqual(1, code.rel32.len);
+        try testing.expectEqual(2, code.rows[0].line_delta);
+        try testing.expectEqual(9, code.rows[1].line_delta);
+        // The field load itself addresses RBP, without first fetching a pointer.
+        const load = code.bytes[code.rows[1].offset..];
+        try testing.expectEqualSlices(u8, "\x48\x8b\x45", load[0..3]);
         // Return the low four bits of (caller RSP | left address | right address).
         // The third argument must survive the call for the next store.
         const probe = "\x45\x31\xd2\x45\x31\xdb" ++ // xor %r10d,%r10d; xor %r11d,%r11d

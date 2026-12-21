@@ -1127,7 +1127,7 @@ test "sequential stores fence later loads and discarded fetches stay locked" {
         \\}
     , "start");
     defer gpa.free(image);
-    try testing.expectEqual(1, std.mem.count(u8, image, "\x89\x01\x0f\xae\xf0")); // mov [rcx], eax; mfence
+    try testing.expectEqual(1, std.mem.count(u8, image, "\x89\x45\xfc\x0f\xae\xf0")); // mov [rbp-4], eax; mfence
     try testing.expectEqual(1, std.mem.count(u8, image, "\xf0\x0f\xc1\x01")); // lock xadd [rcx], eax
     try testing.expectEqual(3, std.mem.count(u8, image, "\xf0\x0f\xb1\x11")); // lock cmpxchg [rcx], edx
     // Both retry edges must restore the operand before recomputing the candidate.
