@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime union receiver keeps its selected tag and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Mode = union(enum) {
+        \\    const Self = @This();
+        \\    quiet, loud, number: u8,
+        \\    fn eval(comptime self: Self, x: anytype) u8 {
+        \\        return switch (self) { .quiet => 0, .loud => x, .number => |n| n + x };
+        \\    }
+        \\};
+        \\fn read(comptime mode: Mode, x: u8) u8 { return mode.eval(x); }
+        \\export fn start() u8 { return read(.loud, 10) + read(.{ .number = 19 }, 8); }
+    ;
+    try tests.checkSource(&s, source, "start", 37);
+}
+
 test "comptime field names query a runtime record projection" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

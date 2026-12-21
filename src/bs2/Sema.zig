@@ -81813,7 +81813,11 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
     s.comptime_argument = true;
     const input = try s.unionArgument(call, arg, expected, depth, false);
     if (input != .union_value) return error.RuntimeArgument;
-    const u = input.union_value;
+    return s.comptimeUnionValue(call, input.union_value, start);
+}
+
+fn comptimeUnionValue(s: *Sema, call: Inst.Index, u: UnionValue, start: usize) !Program.Argument {
+    if (u.runtime_parameter) return error.RuntimeArgument;
     var result: Program.Argument.UnionArg = .{ .member = u.ty.fields.keys()[u.active], .payload = .empty };
     if (u.payload.* == .sequence) {
         if (!u.payload.sequence.elem.same(.byte)) return error.UnsupportedSignature;
@@ -88240,6 +88244,18 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (elem != .union_storage or !obj.tagged_field.ty.sameType(elem.union_storage.tagged orelse return error.TypeMismatch)) return error.TypeMismatch;
             const span = try sig.place(&frame.layout, 0);
             frame.inputs[span.start] = try s.fieldPtr(obj.tagged_field.ptr, obj.tagged_field.offset);
+        } else if ((obj == .union_slot or obj == .union_value) and spec != null and spec.?.params[0].is_comptime) {
+            const param = spec.?.params[0];
+            if (param.optional or param.ty != .ref) return error.UnsupportedSignature;
+            if (obj != .union_value) return error.RuntimeArgument;
+            const owner = (decl.enclosing orelse return error.TypeMismatch).owner;
+            if (obj.union_value.ty.file != decl.file or obj.union_value.ty.owner != owner) return error.TypeMismatch;
+            if (!names.isThis(&callee.zir, param.ty.ref)) {
+                const alias = try names.findMember(&callee.zir, decl.enclosing.?.container().scope, callee.zir.typeDecls(owner), try callee.declName(param.ty.ref)) orelse return error.TypeMismatch;
+                if (!try callee.isThisAlias(alias)) return error.TypeMismatch;
+            }
+            instance[0] = try s.comptimeUnionValue(i, obj.union_value, argument_start);
+            instance[0].union_arg.self_owner = owner;
         } else if (obj == .union_slot or obj == .union_value) {
             if (spec) |g| {
                 const param = g.params[0];
