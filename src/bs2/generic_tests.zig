@@ -2090,6 +2090,23 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "comptime callback distinguishes packed pointees with the same carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = packed struct(u3) { flag: bool, base: u2 };
+        \\const Other = packed struct(u3) { flag: bool, base: u2 };
+        \\fn Factory(comptime f: fn (*State) bool) type {
+        \\    return struct { pub fn run() u8 { _ = f; return 41; } };
+        \\}
+        \\export fn start() u8 { return Factory(check).run(); }
+        \\fn check(_: *
+    ;
+    const tail = ") bool { return true; }";
+    try tests.checkSource(&s, head ++ "State" ++ tail, "start", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "comptime callback matches a named record by value and identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

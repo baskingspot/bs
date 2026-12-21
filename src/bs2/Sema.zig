@@ -22302,9 +22302,18 @@ pub const NamedParams = struct {
         };
     }
 
-    pub fn checkCallbackPointer(params: *NamedParams, actual: *const Program.Signature, index: usize, expected: Program.Element, writable: bool, alignment: ?std.mem.Alignment) !void {
-        const got = actual.parameter(index);
+    pub fn checkCallbackPointer(params: *NamedParams, resolved: *const NamedSignature, index: usize, expected: Program.Element, writable: bool, alignment: ?std.mem.Alignment) !void {
+        const got = resolved.signature.parameter(index);
         if (got.alignment != alignment or (got.passing != .read_only and !(writable and got.passing == .writable))) return error.TypeMismatch;
+        // Packed pointees use a scalar ABI carrier. Compare the declaration
+        // itself, so another packed type of the same width cannot match.
+        if (resolved.records[index]) |ty| if (ty.* == .record) {
+            if (expected != .incomplete or ty.record.specialization != null) return error.TypeMismatch;
+            const def = ty.record.def;
+            const identity = &def.file.program.zir.instructions.items(.data)[@backingInt(def.ref.toIndex().?)];
+            if (expected.incomplete != identity) return error.TypeMismatch;
+            return;
+        };
         if (got.elem == .incomplete and expected == .record) {
             if (!params.sema.identifiesRecord(got.elem.incomplete orelse return error.TypeMismatch, expected.record)) return error.TypeMismatch;
         } else if (got.elem == .record and expected == .incomplete) {
@@ -82232,9 +82241,10 @@ fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
     return actual.signature;
 }
 
-const NamedSignature = struct {
+pub const NamedSignature = struct {
     signature: Program.Signature,
     result_enum: ?*const Enum = null,
+    records: @FieldType(NamedParams, "records") = @splat(null),
     enums: @FieldType(NamedParams, "enums") = @splat(null),
     unions: @FieldType(NamedParams, "unions") = @splat(null),
 };
@@ -82243,7 +82253,7 @@ fn namedDeclSignature(s: *Sema, decl: Files.Decl) !NamedSignature {
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
     var site: Program.generic.Site = .declaration;
     const actual = decl.file.program.resolveFunction(s.symbols, decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
-    return .{ .signature = actual.signature, .result_enum = named.result, .enums = named.enums, .unions = named.unions };
+    return .{ .signature = actual.signature, .result_enum = named.result, .records = named.records, .enums = named.enums, .unions = named.unions };
 }
 
 fn checkPrototypeConvention(s: *Sema, file: *const Files.File, node: Ast.Node.Index, func: Inst.Index) !void {

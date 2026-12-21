@@ -8350,7 +8350,7 @@ pub const Signature = struct {
                     .named => |n| try resolver.fileRecord(n.toRef(), .callback) orelse return error.UnsupportedSignature,
                     .capture, .computed => return error.UnsupportedSignature,
                 };
-                try resolver.checkCallbackPointer(actual, i, child, ptr.writable, null);
+                try resolver.checkCallbackPointer(resolved, i, child, ptr.writable, null);
                 continue;
             }
             if (ty == .slice) {
@@ -8373,13 +8373,13 @@ pub const Signature = struct {
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_single) {
                 const expected = sig.instance[ty.type_of].inferred_single.ty;
                 if (expected.is_volatile or expected.allow_zero) return error.UnsupportedSignature;
-                try resolver.checkCallbackPointer(actual, i, expected.child, expected.writable, expected.alignment);
+                try resolver.checkCallbackPointer(resolved, i, expected.child, expected.writable, expected.alignment);
                 continue;
             }
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_record) {
                 const expected = sig.instance[ty.type_of].inferred_record;
                 if (!expected.passing.isSingle()) return error.UnsupportedSignature;
-                try resolver.checkCallbackPointer(actual, i, .{ .record = expected.ty.record }, expected.passing == .writable, expected.alignment);
+                try resolver.checkCallbackPointer(resolved, i, .{ .record = expected.ty.record }, expected.passing == .writable, expected.alignment);
                 continue;
             }
             if (sig.boundPointer(ty)) |expected| {
