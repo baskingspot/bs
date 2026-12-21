@@ -1933,6 +1933,35 @@ test "factory methods capture reflected enum metadata" {
     try tests.checkSource(&s, "const Key = enum { a, b, c };\n" ++ source, "start", 43);
 }
 
+test "comptime recursion forwards a member borrowing an enum without expanding every call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Table(comptime E: type) type {
+        \\    return struct {
+        \\        const Context = struct {
+        \\            tags: []const E,
+        \\            pub fn read(self: @This()) u8 { return @backingInt(self.tags[0]); }
+        \\        };
+        \\        pub inline fn run() u8 {
+        \\            comptime {
+        \\                const tags = [_]E{.a};
+        \\                return down(20, Context{ .tags = &tags });
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\fn down(n: u8, context: anytype) u8 {
+        \\    if (n == 0) return context.read();
+        \\    return 1 + down(n - 1, context);
+        \\}
+        \\fn count(comptime E: type) u8 { return Table(E).run(); }
+        \\export fn start() u8 { return count(Key); }
+    ;
+    try tests.checkSource(&s, "const Key = enum(u8) { a = 39, b = 6 };\n" ++ source, "start", 59);
+    try tests.checkSource(&s, "const Key = enum(u8) { a = 6, b = 39 };\n" ++ source, "start", 26);
+}
+
 test "a local result captures an enum factory alias across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

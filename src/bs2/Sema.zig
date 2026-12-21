@@ -93281,6 +93281,22 @@ const ArgumentBinding = struct {
         } else null;
     }
 
+    // A comptime graph outlives all its interpreter frames. A member that
+    // borrows enum types, but no caller locals, can travel between them.
+    // Give each specialization a private name and keep it when forwarded.
+    fn graphRecord(s: *Sema, record: *const Program.Record, parent: *const Program.Factory) !?Program.Argument.RecordType {
+        if (s.graph_parent == null or s.query_depth != 0 or parent.parent != null or parent.scratch_receiver or
+            record.factory.?.parent != parent or record.layout.size == 0) return null;
+        for (parent.args) |arg| switch (arg) {
+            .inline_enum, .type_arg, .function => {},
+            else => return null,
+        };
+        if (s.forwardedRecord(.{ .record = record })) |ty| return ty;
+        const id = s.evaluation.next_scope;
+        s.evaluation.next_scope += 1;
+        return .{ .record = record, .symbol = try s.arena.print(":eval:{d}", .{id}) };
+    }
+
     fn inferred(ctx: ArgumentBinding, op: *CallOperand, param: Program.generic.Parameter, depth: u32, view: ?*const Program.Argument.Callback.View, declared_inline: bool, expanding: bool) anyerror!Program.Argument {
         const s = ctx.named.sema;
         const p = &s.file.program;
@@ -93647,16 +93663,27 @@ const ArgumentBinding = struct {
         }
         if (value == .record) {
             const r = value.record;
+            const passing = r.inferredPassing(arg);
+            const address = passing != .value;
             // Only borrowed captures need the caller's frame. A stable
             // member symbol lets recursive calls reuse a specialization.
             if (r.ty.factory) |f| {
                 var enclosing = f.parent;
                 while (enclosing) |parent| : (enclosing = parent.parent) {
-                    if (borrowsScope(parent)) ctx.inline_only.* = true;
+                    if (!borrowsScope(parent)) continue;
+                    // Leave ordinary calls in the graph so untaken branches
+                    // don't recursively expand their entire call trees.
+                    if (!address and !param.is_comptime and !declared_inline and !expanding and
+                        g.wrapper == .plain and g.result == .ref)
+                    {
+                        if (try graphRecord(s, r.ty, parent)) |ty| {
+                            op.inferred = .{ .record = r };
+                            return .{ .inferred_record = .{ .ty = ty, .passing = .value, .optional = false } };
+                        }
+                    }
+                    ctx.inline_only.* = true;
                 }
             }
-            const passing = r.inferredPassing(arg);
-            const address = passing != .value;
             if (address and declared_inline) ctx.inline_only.* = true;
             // A borrowed factory has no persistent type symbol. Expand
             // with a by-value snapshot unless the context is empty.
