@@ -12299,6 +12299,14 @@ const LayoutQuery = struct {
                         const schema = try s.evaluation.scratch.create(Program.StructFields);
                         schema.* = .{ .reified = elem.record.reified.? };
                         break :reified .{ .nested_struct = schema };
+                    } else if (elem == .incomplete) declared: {
+                        const identity = elem.incomplete orelse return error.UnsupportedCapture;
+                        const owner = s.instructionOwner(identity) orelse return error.UnsupportedCapture;
+                        if (owner.file.program.tag(owner.index) != .extended or identity.extended.opcode != .struct_decl) return error.UnsupportedCapture;
+                        if (owner.file.program.zir.getStructDecl(owner.index).captures.len != 0) return error.UnsupportedCapture;
+                        const schema = try s.evaluation.scratch.create(Program.StructFields);
+                        schema.* = .{ .declared = .{ .file = owner.file, .inst = owner.index } };
+                        break :declared .{ .nested_struct = schema };
                     } else return error.UnsupportedCapture;
                     const result = try s.arena.create(Local);
                     result.* = pointerTypeValue(try .init(child, .slice, .{ .is_const = !field.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = field.slice.alignment }, null));
@@ -92041,7 +92049,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         }
         if (local == .struct_type) switch (local.struct_type) {
             .tuple, .anonymous, .reified, .record => break :blk .{ .struct_type = local.struct_type },
-            else => {},
+            .declared => |d| if (d.schema().captures.len == 0) break :blk .{ .struct_type = local.struct_type },
         };
         if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
         if (local == .union_type) {

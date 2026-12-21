@@ -2353,11 +2353,16 @@ test "nested field queries retain a factory slice child" {
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
-        \\const Row = struct { list: lib.List(u32) };
+        \\const Item = struct { id: u16 };
+        \\const Row = struct { list: lib.List(u32), records: lib.List(Item) };
+        \\fn element(comptime T: type) type {
+        \\    return @typeInfo(@FieldType(T, "items")).pointer.child;
+        \\}
         \\export fn start() usize {
         \\    const Field = @FieldType(Row, "list");
         \\    const Child = @typeInfo(@FieldType(Field, "items")).pointer.child;
-        \\    return @sizeOf(Child);
+        \\    const E = element(@FieldType(Row, "records"));
+        \\    return if (E == Item) @sizeOf(Child) else 0;
         \\}
         },
         .{ .path = "lib.zig", .bytes =
