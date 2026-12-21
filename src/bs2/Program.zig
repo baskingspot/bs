@@ -12541,7 +12541,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             else if (is_named)
                 null
             else
-                .{ .scalar = .{ .integer = try intType(operand) } },
+                .{ .scalar = try Scalar.fromRef(operand) },
             .value => if (is_named or try p.optionalName(ref) != null) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
             else => return error.UnsupportedSignature,
         };

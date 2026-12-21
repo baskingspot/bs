@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional callback accepts a boolean slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hooks = struct { check: ?*const fn ([]const bool) bool = null };
+        \\fn second(bits: []const bool) bool { return bits[1]; }
+        \\fn read(h: Hooks) u8 {
+        \\    if (h.check) |f| return if (f(&.{false, true})) 25 else 1;
+        \\    return 17;
+        \\}
+        \\export fn start() u8 { return read(.{}) + read(.{ .check = second }); }
+    , "start", 42);
+}
+
 test "compound assignment updates an unwrapped optional integer field" {
     var s = Session.init(gpa);
     defer s.deinit();
