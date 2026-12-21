@@ -31,6 +31,17 @@ fn unitStride(values: []const ir.Value, index: usize) bool {
         values[b.rhs].kind == .constant and values[b.rhs].kind.constant == 1;
 }
 
+fn poisonWidth(count: ir.Value) ?ir.Width {
+    if (count.kind != .constant) return null;
+    return switch (count.kind.constant) {
+        1 => .byte,
+        2 => .word,
+        4 => .dword,
+        8 => .qword,
+        else => null,
+    };
+}
+
 fn inverse(op: std.math.CompareOperator) std.math.CompareOperator {
     return switch (op) {
         .eq => .neq,
@@ -413,7 +424,9 @@ const Frame = struct {
                     .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
-                    .poison => |r| {
+                    .poison => |r| if (poisonWidth(f.values[r.bytes]) != null) {
+                        try f.use(r.dst, false);
+                    } else {
                         try f.reserve(r.dst);
                         try f.reserve(r.bytes);
                         f.args_intact = false; // REP STOSB advances RDI.
@@ -639,9 +652,9 @@ const Emitter = struct {
         e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    fn compare(e: *Emitter, b: ir.Branch, invert: bool) !x86.Condition {
+    fn compare(e: *Emitter, b: ir.Branch, invert: bool, lhs_live: bool) !x86.Condition {
         if (compareImmediate(e.frame.values[b.rhs])) |inst| {
-            try e.load(b.lhs);
+            if (!lhs_live) try e.load(b.lhs);
             try e.put(inst);
         } else {
             // A slotless rhs is still in RAX. Save it before loading lhs.
@@ -665,9 +678,9 @@ const Emitter = struct {
         };
     }
 
-    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
+    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize, lhs_live: bool) !void {
         const invert = b.yes == next;
-        const condition = try e.compare(b, invert);
+        const condition = try e.compare(b, invert, lhs_live);
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
         patches[if (invert) b.no else b.yes] = e.bytes.items.len;
         const other = if (invert) b.yes else b.no;
@@ -1956,7 +1969,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         }
                     }
                 },
-                .poison => |r| {
+                .poison => |r| if (poisonWidth(input.values[r.bytes])) |width| {
+                    try e.load(r.dst);
+                    try e.put(.mov_rcx_rax);
+                    try e.put(if (width == .qword) .{ .mov_rax = 0xaaaaaaaaaaaaaaaa } else .{ .mov_eax = 0xaaaaaaaa });
+                    try e.storeScalar(width, 0);
+                    try e.put(.mov_rax_rcx);
+                } else {
                     try e.load(r.dst);
                     try e.put(.{ .mov_arg_rax = 0 });
                     try e.loadRcx(r.bytes);
@@ -2589,14 +2608,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     guarded = block.end;
                     continue;
                 }
+                // CMP leaves the discriminant in RAX on both edges. Only a
+                // direct arm with no intervening code can reuse it.
+                const lhs_live = here == exit_offset and guard != null and guard.?.lhs == b.lhs;
                 if (booleanMerge(input, index, b)) |invert| {
-                    try e.put(.{ .setcc_al = try e.compare(b, invert) });
+                    try e.put(.{ .setcc_al = try e.compare(b, invert, lhs_live) });
                     // Both edges fall through with the merge value in AL.
                     patches[b.yes] = 0;
                     patches[b.no] = 0;
                     start = input.blocks[b.no].end;
                     index += 2;
-                } else try e.branch(b, index + 1, patches);
+                } else try e.branch(b, index + 1, patches, lhs_live);
             },
             .jump => |j| {
                 const first = input.blocks[j.target - 1].end;
@@ -2685,6 +2707,42 @@ test "native boolean merges match Debug Zig for both polarities and preserve dis
                 try testing.expectEqual(@as(u8, @intFromBool(result != invert)), run(a, b));
             };
         };
+    }
+}
+
+test "successive immediate tests reuse the discriminant only across an empty arm" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |clobber| {
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .byte, .kind = .{ .parameter = 0 } },
+                .{ .width = .byte, .kind = .{ .constant = 7 } },
+                .{ .width = .byte, .kind = .{ .constant = 8 } },
+                .{ .width = .byte, .kind = if (clobber) .{ .copy = 1 } else .{ .constant = 0 } },
+            },
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 3, .line = 1, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = .eq, .signed = false, .yes = 1, .no = 2 } } },
+                .{ .end = 3, .exit = .{ .ret = 2 } },
+                .{ .end = 4, .line = 2, .exit = .{ .branch = .{ .lhs = 0, .rhs = 2, .op = .eq, .signed = false, .yes = 3, .no = 4 } } },
+                .{ .end = 4, .exit = .{ .ret = 1 } },
+                .{ .end = 4, .exit = .{ .ret = 0 } },
+            },
+            .result = .byte,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        try testing.expectEqual(2, code.rows[1].line_delta);
+        try testing.expectEqual(!clobber, std.mem.startsWith(u8, code.bytes[code.rows[1].offset..], "\x3c\x08"));
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn (u8) callconv(.c) u8 = @ptrCast(page.ptr);
+        for (0..256) |i| try testing.expectEqual(if (i == 7) 8 else if (i == 8) 7 else i, run(@intCast(i)));
     }
 }
 
@@ -3781,6 +3839,38 @@ test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
         // mov (%rax),%rax: both sides of the call must read memory.
         const reads: usize = if (case == .forward or case == .repeat or case == .live_ptr) 2 else 3;
         try testing.expectEqual(reads, std.mem.count(u8, code.bytes, "\x48\x8b\x00"));
+    }
+}
+
+test "small poison stores touch exactly the requested bytes and return the original address" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    for (0..10) |len| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = len } },
+                .{ .width = .qword, .kind = .{ .poison = .{ .dst = 0, .bytes = 1 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        if (len != 0 and std.math.isPowerOfTwo(len)) try testing.expect(std.mem.find(u8, code.bytes, "\xf3\xaa") == null);
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn ([*]u8) callconv(.c) [*]u8 = @ptrCast(page.ptr);
+        var dst: [12]u8 = @splat(0x55);
+        var expected = dst;
+        @memset(expected[1..][0..len], 0xaa);
+        try testing.expect(run(dst[1..].ptr) == dst[1..].ptr);
+        try testing.expectEqualSlices(u8, &expected, &dst);
     }
 }
 
