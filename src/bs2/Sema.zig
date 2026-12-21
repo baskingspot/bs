@@ -37488,6 +37488,16 @@ fn repeatsRow(p: *const Program, previous: []const aggregate.InitField, current:
     return true;
 }
 
+fn literalTableSlice(s: *Sema, index: usize, elem: Program.Element, len: u32, bytes: []const u8) !Local {
+    var seq = (try s.frozenArray(elem, len, bytes)).sequence;
+    if (bytes.len != 0) {
+        const data = &s.bindings.items[s.values.items[seq.ptr].kind.data];
+        data.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":slice:{s}", .{s.file.symbols[index]});
+    }
+    seq.array = false;
+    return .{ .sequence = seq };
+}
+
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
 fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local {
@@ -37534,6 +37544,11 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         const baseline = s.baseline;
         defer s.baseline = baseline;
         s.baseline = decl.src_node;
+        // A factory method can have its own declaration named like the
+        // file table's element type. Resolve the table in file scope.
+        const enclosing = s.caller.enclosing;
+        defer s.caller.enclosing = enclosing;
+        s.caller.enclosing = null;
         try s.checkDeclAttributes(s.file, decl);
         try s.reads.append(s.arena, .declSource(p, found.file));
         const alignment = try p.result(decl.align_body.?);
@@ -37551,7 +37566,17 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
             .tag => |tag| if (tag.ty.bits() > 64) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
-        const bytes = try s.symbols.alloc(u8, (try layout.array(@intCast(refs.len))).size);
+        // A file constant has one type during discovery. Resolve it above on
+        // every read, but encode pure rows once. Only the copy in symbols can
+        // outlive discovery, and no encoded bytes survive into the next edit.
+        const table_size = (try layout.array(@intCast(refs.len))).size;
+        const key = .{ p, root };
+        if (s.files.discovery) |*cache| if (cache.literal_tables.get(key)) |saved| {
+            assert(saved.len == table_size);
+            const value = try s.literalTableSlice(found.file, elem, @intCast(refs.len), try s.symbols.dupe(u8, saved));
+            return value;
+        };
+        const bytes = try s.symbols.alloc(u8, table_size);
         @memset(bytes, 0);
         const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
         const repeats = if (cached == null and elem == .record) try s.arena.alloc(u8, refs.len) else null;
@@ -37606,13 +37631,12 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
             const arena = p.local_records.arena;
             try p.local_records.repeated_rows.put(arena, root, try arena.dupe(u8, rows));
         }
-        var seq = (try s.frozenArray(elem, @intCast(refs.len), bytes)).sequence;
-        if (bytes.len != 0) {
-            const data = &s.bindings.items[s.values.items[seq.ptr].kind.data];
-            data.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":slice:{s}", .{s.file.symbols[found.file]});
-        }
-        seq.array = false;
-        return .{ .sequence = seq };
+        if (pure) if (s.files.discovery) |*cache| {
+            if (cache.literal_tables.count() < 64 and table_size <= 1024 * 1024)
+                try cache.literal_tables.put(cache.arena, key, try cache.arena.dupe(u8, bytes));
+        };
+        const value = try s.literalTableSlice(found.file, elem, @intCast(refs.len), bytes);
+        return value;
     }
     if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.sequenceBlock(found.file, root, depth);
     if (found == .file and p.tag(root) == .ref) {

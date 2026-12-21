@@ -2554,11 +2554,12 @@ test "reified field arrays retain enum types and alignment through a factory" {
         .{ .path = "root.zig", .bytes =
         \\const std = @import("std");
         \\const E = enum(u16) { a, b };
+        \\const Reversed = enum(u16) { b, a };
         \\fn Row(comptime natural: bool) type {
         \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
         \\    var types: [2]type = undefined;
         \\    inline for (0..2) |i| {
-        \\        const F = if (i == 0) E else u8;
+        \\        const F = if (i == 0) (if (natural) E else Reversed) else u8;
         \\        types[i] = F;
         \\        attrs[i] = .{ .@"comptime" = false, .@"align" = if (natural) @alignOf(F) else null };
         \\    }
@@ -2580,6 +2581,13 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\export fn revisit() u8 {
         \\    return rows[5].b + @as(u8, @intCast(@intFromEnum(rows[5].a))) * 10 + @as(u8, @intCast(@intFromEnum(rows[6].a)));
         \\}
+        \\fn Reader(comptime natural: bool) type {
+        \\    return struct {
+        \\        const Item = Row(natural);
+        \\        pub fn first() u8 { return @intCast(@intFromEnum(rows[2].a)); }
+        \\    };
+        \\}
+        \\export fn nested() u8 { return Reader(false).first(); }
         \\fn Field(comptime name: []const u8) type { return @FieldType(Row(true), name); }
         \\export fn reflect() u8 { return if (Field("a") == E) 1 else 0; }
         },
@@ -2593,6 +2601,7 @@ test "reified field arrays retain enum types and alignment through a factory" {
     try tests.checkFiles(&s, &files, "start", 42);
     try tests.checkFiles(&s, &files, "read", 42);
     try tests.checkFiles(&s, &files, "revisit", 2);
+    try tests.checkFiles(&s, &files, "nested", 1);
     try tests.checkFiles(&s, &files, "reflect", 1);
 }
 
@@ -3518,8 +3527,9 @@ test "aligned comptime slice keeps scalar values across edits" {
     defer s.deinit();
     const source =
         \\const Item = u16;
-        \\fn read(items: []const Item) u8 { return @intCast(items[0] + items[1]); }
-        \\export fn start() u8 { return read(data); }
+        \\fn read(items: []const Item, i: usize) u8 { return @intCast(items[i]); }
+        \\fn second() u8 { return read(data, 1); }
+        \\export fn start() u8 { return read(data, 0) + second(); }
         \\
     ;
     try tests.checkSource(&s, source ++ "const data: []const Item align(32) = &.{ 7, 34 };", "start", 41);
