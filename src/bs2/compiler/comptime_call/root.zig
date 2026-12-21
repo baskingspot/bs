@@ -271,7 +271,7 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, bui
         .sqrt, .floor, .ceil, .trunc, .round, .mul_add => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
             .std_lang_value => if (zir.instructions.items(.data)[@backingInt(i)].extended.small != @backingInt(Inst.StdLangValue.call_modifier)) return error.UnsupportedBody,
-            .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},
+            .closure_get, .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return error.UnsupportedBody,
         },
         inline .call, .field_call, .builtin_call => |tag| {

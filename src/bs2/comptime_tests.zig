@@ -27,6 +27,79 @@ test "comptime record arrays preserve overlapping string views" {
     , "start", 42);
 }
 
+test "comptime variable initializer reads a factory capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Factory(comptime n: u8) type {
+        \\    return struct {
+        \\        fn make() u8 {
+        \\            comptime var x = n + 2;
+        \\            x += 1;
+        \\            return x;
+        \\        }
+        \\    };
+        \\}
+        \\export fn run() u8 { return Factory(39).make(); }
+    , "run", 42);
+}
+
+test "comptime variable keeps a captured constructor result mutable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct { n: T, fn init() @This() { return .{ .n = 40 }; } };
+        \\}
+        \\fn Factory(comptime T: type) type {
+        \\    const Item = Box(T);
+        \\    return struct {
+        \\        fn make() u8 {
+        \\            comptime var x = Item.init();
+        \\            x.n += 2;
+        \\            return x.n;
+        \\        }
+        \\    };
+        \\}
+        \\fn make() u8 { return Factory(u8).make(); }
+        \\export fn run() u8 { return comptime make(); }
+    , "run", 42);
+}
+
+test "comptime tuple array resolves a local alias with a captured enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn Factory(comptime T: type) type {
+        \\    return struct {
+        \\        fn make() u8 {
+        \\            const Pair = struct { []const u8, T };
+        \\            comptime var xs: [1]Pair = undefined;
+        \\            const bytes = [3]u8{ 17, 22, 33 };
+        \\            xs[0] = .{ &bytes, T.b };
+        \\            return @intCast(xs[0][0][1] + @backingInt(xs[0][1]));
+        \\        }
+        \\    };
+        \\}
+        \\fn make() u8 { return Factory(E).make(); }
+        \\export fn run() u8 { return comptime make(); }
+    , "run", 23);
+}
+
+test "comptime for shares the enclosing evaluation's mutable storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make() u8 {
+        \\    comptime var x: u8 = 0;
+        \\    comptime for (0..7) |i| { x += @intCast(i); };
+        \\    return x;
+        \\}
+        \\export fn run() u8 { return comptime make(); }
+    , "run", 21);
+}
+
 test "a comptime call preserves rectangular array result strides" {
     var s = Session.init(gpa);
     defer s.deinit();

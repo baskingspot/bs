@@ -10662,6 +10662,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const inner = p.tree.nodeData(stmt).node;
                 const nodes = comptimeStatements(p.tree, &buf, inner);
                 const trap = p.tree.nodeTag(inner) == .unreachable_literal;
+                if (s.evaluation.depth != 0 and p.tree.fullFor(inner) != null) {
+                    const steps = p.comptimeBody(block.toRef()) orelse return unsupported;
+                    const loop = (try p.result(steps)).toIndex() orelse return unsupported;
+                    if (p.tag(loop) != .loop) return unsupported;
+                    if (try s.lowerLoop(inner, loop, result, null)) return true;
+                    continue;
+                }
                 if (nodes != null or trap or p.tree.nodeTag(inner) == .@"catch" or p.tree.fullIf(inner) != null) {
                     if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
                     if (s.folded_return) |dest| if (nodes) |items| if (items.len != 0 and p.tree.nodeTag(items[items.len - 1]) == .@"return") {
@@ -55628,7 +55635,7 @@ fn bindTupleArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref) !bool {
     const p = &s.file.program;
     if (p.tag(target.toIndex() orelse return false) != .array_type) return false;
     const array = try p.arrayType(target);
-    if (!isTupleDecl(p, array.elem_type.toIndex() orelse return false)) return false;
+    if (!isTupleDecl(p, (try p.typeOperand(array.elem_type)).toIndex() orelse return false)) return false;
     const fields = try s.tupleType(array.elem_type) orelse return error.UnsupportedSignature;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const len = try query.length(array.len, 0);
@@ -56081,6 +56088,22 @@ fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?s
     if (p.tag(block) != .block_comptime) return false;
     const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
     const body = p.zir.bodySlice(extra.end, extra.data.body_len);
+    // A captured constructor's result can contain undefined fields. Keep its
+    // storage in this evaluation instead of freezing an intermediate record.
+    if (s.evaluation.depth != 0 and alignment == null and body.len >= 2 and p.tag(body[body.len - 2]) == .field_call) {
+        const i = body[body.len - 2];
+        const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+        const receiver = referenceBase(p, call.obj_ptr).toIndex() orelse return false;
+        const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+        if (Program.generic.captureSlot(p.zir, receiver) != null and try comptime_call.scalarExpression(p.tree, p.zir, node, block) == i) {
+            if (try s.inferVariable(ref, i.toRef())) |v| {
+                var variable = v;
+                variable.comptime_depth = s.runtime_depth;
+                try s.variables.put(s.arena, ref, variable);
+            }
+            return true;
+        }
+    }
     for (body) |it| switch (p.tag(it)) {
         .array_type, .int, .array_init, .array_init_anon, .break_inline, .ptr_type, .ptr_cast, .as_node, .size_of, .decl_val => {},
         .struct_init_empty_result, .struct_init_empty, .struct_init, .struct_init_field_type, .validate_struct_init_result_ty, .validate_struct_init_ty, .array_init_elem_type => {},
@@ -56905,7 +56928,12 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
         for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
         const value = try s.typedTuple(rows.fields, .{ .positional = .{ .owner = inst, .items = operands } }, null, 0);
-        for (value.tuple.values) |field| _ = try s.tupleConstant(field) orelse return error.RuntimeArgument;
+        for (value.tuple.values) |field| {
+            // A slice can point into this interpreter frame. Only a runtime
+            // body needs its bytes to be static at the point of assignment.
+            if (s.evaluation.depth != 0 and field == .sequence) continue;
+            _ = try s.tupleConstant(field) orelse return error.RuntimeArgument;
+        }
         rows.values[elem.index] = value;
         return;
     };
@@ -66579,8 +66607,11 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
         if (use == .binding and valueTarget(p, body) == @backingInt(block) and try p.result(body) != .void_value) {
-            const optional_record = call.ty == .error_record and call.ty.error_record.wrapper == .optional;
-            if (try p.result(cond.yes) != unwrap.payload or (!optional_record and (call.ty != .error_scalar or call.nominalPayload()))) return error.UnsupportedBody;
+            const success = try p.result(cond.yes);
+            if (success != unwrap.payload) {
+                const cast = breakCast(p, success) orelse return error.UnsupportedBody;
+                if (cast.operand != unwrap.payload or p.tag(cast.dest_type.toIndex() orelse return error.UnsupportedBody) != .elem_type) return error.UnsupportedBody;
+            }
             const handler = p.tree.nodeData(node).node_and_node[1];
             const recovery = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (p.tag(recovery) != .block or p.data(recovery).pl_node.src_node.toAbsolute(s.baseline) != handler) return error.UnsupportedBody;
@@ -66651,19 +66682,27 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
 fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: Inst.Index, stmts: []const Ast.Node.Index, result: Program.Result, depth: u32) !Local {
     const incoming = s.variables;
     const pending = s.early_returns.items.len;
-    const value = blk: {
+    const recovery = blk: {
         if (failed == .runtime) s.variables = try incoming.clone(s.arena);
         s.runtime_depth += @intFromBool(failed == .runtime);
         defer s.runtime_depth -= @intFromBool(failed == .runtime);
         const outer = s.variables.count();
         defer s.variables.shrinkRetainingCapacity(outer);
-        break :blk try s.valueBlock(block, stmts, result, depth) orelse return error.UnsupportedBody;
+        break :blk try s.valueBlock(block, stmts, result, depth);
     };
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     const left = s.variables;
     if (failed == .runtime) s.variables = incoming;
+    // A comptime guard can remove every value break. Only success then
+    // reaches the store, even for payloads that cannot form a scalar join.
+    const value = recovery orelse {
+        if (failed == .known) return error.UnsupportedBody;
+        try s.afterGuard(failed.runtime);
+        try s.bindPayload(payload.ref, payload.call);
+        return s.locals.get(payload.ref).?;
+    };
     if (payload.call.ty == .error_record) {
-        if (value != .null_value or failed == .known) return error.UnsupportedBody;
+        if (payload.call.ty.error_record.wrapper != .optional or value != .null_value or failed == .known) return error.UnsupportedBody;
         // The failed call has no initialized record. Carry the absent tag
         // and a dummy address together, just as for a skipped poll.
         const absent = try s.coerce(.{ .literal = 1 }, usize_type);
@@ -66680,6 +66719,7 @@ fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: In
         return .{ .optional_union = optional };
     }
     const wide = payload.call.ty == .error_wide;
+    if (!wide and (payload.call.ty != .error_scalar or payload.call.nominalPayload())) return error.UnsupportedBody;
     var ty: Program.Scalar = if (wide) .{ .integer = payload.call.ty.error_wide.payload.integer } else payload.call.ty.error_scalar.payload;
     var high: ir.Ref = undefined;
     const recovered = blk: {
@@ -104506,6 +104546,13 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     if (s.catch_label) |label| if (p.tree.nodeTag(node) == .@"catch" and fallbackTag(p.tree, node) == .@"break") {
         if (try s.guardedFieldAddress(i, cond, label, depth)) |address| return address;
     };
+    if (isCapture(p.tree, node) and valueTarget(p, cond.no) == @backingInt(i)) {
+        const handler = p.tree.nodeData(node).node_and_node[1];
+        if (p.tree.blockStatements(&buf, handler) != null and p.tree.tokenTag(p.tree.firstToken(handler)) == .identifier) {
+            if (try s.capturedCatch(node, i.toRef(), s.body_result orelse return error.UnsupportedBody, depth, .{ .binding = null })) return error.UnsupportedBody;
+            return (try s.findLocal(i.toRef())).?;
+        }
+    }
     if (slice != null and isCapture(p.tree, node)) {
         if (try s.capturedCatch(node, i.toRef(), s.body_result orelse return error.UnsupportedBody, depth, .slice)) return error.UnsupportedBody;
         return (try s.findLocal(i.toRef())).?;

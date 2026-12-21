@@ -7413,6 +7413,12 @@ pub const Factory = struct {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const member = try f.signatureMember(p, ref) orelse return null;
         const block = try memberInitializer(p, member) orelse return null;
+        // Keep a pointer alias's passing mode, alignment and sentinel.
+        if (generic.captureSlot(p.zir, block)) |slot| {
+            if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), block) != null) return null;
+            const alias = try f.capture(p, slot);
+            return if (alias == .type_arg and alias.type_arg == .pointer) block.toRef() else null;
+        }
         if (p.tag(block) != .block) return null;
         const seq = p.blockBody(block);
         if (seq.len != 2 or p.tag(seq[1]) != .condbr) return null;

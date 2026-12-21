@@ -28,6 +28,20 @@ test "array bounds follow nested declarations on a captured type" {
     try tests.checkSource(&s, "const A = struct { const scalar = struct { const encoded_length = 4; }; };\n" ++ body, "start", 80);
 }
 
+test "factory method accepts a sibling alias of a captured slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        fn length(x: Value) usize { return x.len; }
+        \\    };
+        \\}
+        \\export fn run() u8 { return @intCast(Box([]const u8).length("hello")); }
+    , "run", 5);
+}
+
 test "inferred error union returns a slice of specialized records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

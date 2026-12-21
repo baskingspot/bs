@@ -14506,6 +14506,31 @@ test "local record literals use the same @This alias as the error payload" {
     , "run", 42);
 }
 
+test "field assignment catches a missing value with a labeled default or return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { a: u8 = 5, b: u8 };
+        \\fn get(n: u8) !u8 { if (n == 0) return error.Empty; return n; }
+        \\fn read(n: u8) !Box {
+        \\    var result: Box = undefined;
+        \\    const info = @typeInfo(Box).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, T, attr, i| {
+        \\        @field(result, name) = get(if (i == 0) 0 else n) catch |err| blk: {
+        \\            if (attr.defaultValue(T)) |d| break :blk d;
+        \\            return err;
+        \\        };
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn run() u8 {
+        \\    const r = read(37) catch return 1;
+        \\    if (read(0)) |_| return 2 else |e| if (e != error.Empty) return 3;
+        \\    return r.a + r.b;
+        \\}
+    , "run", 42);
+}
+
 test "generic bare error results preserve the declared set when forwarded" {
     var s = Session.init(gpa);
     defer s.deinit();
