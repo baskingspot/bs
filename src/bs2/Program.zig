@@ -2395,6 +2395,7 @@ pub const Record = struct {
             presence: ?u32,
             array: ?FixedArray = null,
             has_slice: bool = false,
+            factory_call: ?Inst.Index = null,
             view: enum { none, read_only_bytes, opaque_error } = .none,
         },
         optional_many: struct { child: Inst.Index, passing: pointer.Passing },

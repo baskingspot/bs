@@ -14796,6 +14796,40 @@ test "a fallible group launch compiles with or without deferred cancellation" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "optional factory fields test presence through plain and specialized receivers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slot(T: type) type { return struct { handle: ?*anyopaque, result: T }; }
+        \\const Plain = struct {
+        \\    slot: ?Slot(void) = null,
+        \\    fn check(self: *Plain) usize { return if (self.slot == null) 3 else 9; }
+        \\};
+        \\fn create() !Slot(void) { return .{ .handle = null, .result = {} }; }
+        \\fn Outer(T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        x: T,
+        \\        slot: ?Slot(void) = null,
+        \\        fn set(self: *Self) !void { self.slot = try create(); }
+        \\        fn check(self: *Self) usize {
+        \\            if (self.slot) |_| return 12;
+        \\            return self.x;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var a: Plain = .{};
+        \\    var b: Outer(usize) = .{ .x = 7 };
+        \\    const first = a.check() + b.check();
+        \\    b.set() catch return 90;
+        \\    const second = b.check();
+        \\    b.slot = null;
+        \\    return first + second + b.check();
+        \\}
+    , "start", 29);
+}
+
 test "futures support edits to completion and task bodies on replay" {
     const io =
         \\const Io = @This();

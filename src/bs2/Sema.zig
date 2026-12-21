@@ -38512,6 +38512,11 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                             .local_storage = obj.record.borrow == .none or obj.record.local_projection,
                         } } };
                     }
+                    if (opt.factory_call) |call| {
+                        if (obj.record.field_alignment != null or member.alignment != null) return error.UnsupportedSignature;
+                        member.ty = .{ .optional_record = try PointerLayout.Field.optionalFactoryRecord(s, ty, call, opt.presence.?) };
+                        return try s.memberAddress(obj.record, member, field.lhs);
+                    }
                     const info = try PointerLayout.recordMember(s, ty, index);
                     if (info.optional_child != null) {
                         // memberAddress charges a local projection for any borrowed payload.
@@ -38521,8 +38526,6 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                             try info.optionalRecord(s)
                         else
                             .{ .optional_record = try info.optionalPayload(s, .alias) };
-                    } else if (try info.optionalFactoryRecord(s, ty)) |record| {
-                        member.ty = .{ .optional_record = record };
                     }
                 }
                 if (member.ty == .optional_record) return try s.memberAddress(obj.record, member, field.lhs);
@@ -39640,7 +39643,7 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
             if (member.ty != .optional_storage or member.fixed) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(r.ty.file).?, r.ty.inst, r.ty.name);
             if (r.ty.factory) |factory| {
-                if (member.ty.optional_storage.array != null) return null;
+                if (member.ty.optional_storage.array != null or member.ty.optional_storage.factory_call != null) return null;
                 const layout = try PointerLayout.factoryFields(s, ns, factory, null);
                 const f = try s.layoutField(ns, layout, name);
                 if (f.value != .optional_storage or f.field.tagged_union == null or f.field.underaligned) return null;
@@ -59586,17 +59589,12 @@ const PointerLayout = struct {
             return .{ .optional_record = child };
         }
 
-        fn optionalFactoryRecord(f: Field, s: *Sema, parent: *const Program.Record) !?*const Program.Record {
+        fn optionalFactoryRecord(s: *Sema, parent: *const Program.Record, call: Inst.Index, presence: u32) !*const Program.Record {
             const file = s.files.by_path.get(parent.file).?;
-            const p = &file.program;
-            const opt = f.raw.ty.toIndex() orelse return null;
-            if (p.tag(opt) != .optional_type) return null;
-            const call = LayoutQuery.optionalFactory(p, opt) orelse return null;
-            if (f.underaligned) return error.UnsupportedSignature;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const scope: ?names.Container = if (parent.inst == .main_struct_inst) null else .{ .owner = parent.inst, .scope = .file };
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, scope, call, &reached);
-            if (record.layout.size != f.value.optional_storage.presence) return error.UnsupportedSignature;
+            if (record.layout.size != presence) return error.UnsupportedSignature;
             try s.visit(reached.items);
             return record;
         }
@@ -60476,7 +60474,9 @@ const PointerLayout = struct {
                 const f = field orelse return error.UnsupportedSignature;
                 const tail = try names.setPrefix(&p.zir, f.raw.type_body, child);
                 if (tail.len != 2 or tail[0] != i) return error.UnsupportedSignature;
-                return optionalStorage(try factoryStorage(s, file, scope, call, depth, reached), f);
+                const layout = try optionalStorage(try factoryStorage(s, file, scope, call, depth, reached), f);
+                f.value.optional_storage.factory_call = call;
+                return layout;
             }
         };
         // Bare functions contribute no runtime bytes to the pointee's alignment.
@@ -65194,6 +65194,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (field.ty == .optional_storage and store.rhs != .null_value and field.direct_index != null) {
+            if (field.ty.optional_storage.factory_call) |call| {
+                if (field.record.?.fields[field.direct_index.?].alignment != null) return error.UnsupportedSignature;
+                const ty = try PointerLayout.Field.optionalFactoryRecord(s, field.record.?, call, field.ty.optional_storage.presence.?);
+                const value = try s.optionalRecordValue(ty, store.rhs, null);
+                if (value.borrows_local) return error.UnsupportedBody;
+                return s.storeOptionalRecord(try s.fieldPtr(field.ptr, field.offset), value, try s.optionalCompare(.neq, .{ .optional_record = value }));
+            }
             if (field.ty.optional_storage.array) |array| {
                 const dst = try s.fieldPtr(field.ptr, field.offset);
                 const elem: Program.Element = .{ .scalar = array.elem };
@@ -96575,7 +96582,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (f.value == .layout_only or f.value == .record_slice) if (try f.loadRecordPointer(s, ptr, i.toRef())) |child| return child;
         if (optionalSentinelBytes(f.value)) return s.loadOptionalSentinelBytes(ptr.ptr, f.offset, ptr.local);
         if (f.value == .error_union) return s.loadErrorRecord(f.owner, f.field, ptr.ptr, f.offset, ptr.local);
-        if (f.field.optional_errors != null) {
+        if (f.field.optional_errors != null or (f.value == .optional_storage and f.value.optional_storage.factory_call != null)) {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .optional_presence = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + f.value.optional_storage.presence.? } } }) };
         }
@@ -97465,6 +97472,9 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 if (record.field_alignment != null) return error.UnsupportedSignature;
                 break :blk s.loadOptionalArray(try s.fieldPtr(record.ptr, f.offset), .{ .elem = .{ .scalar = a.elem }, .len = a.len }, false);
             }
+            // Testing presence needs neither a payload copy nor a second
+            // specialization of the enclosing record's other fields.
+            if (f.ty.optional_storage.factory_call != null) break :blk .{ .optional_presence = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + f.ty.optional_storage.presence.? } } }) };
             const info = try PointerLayout.recordMember(s, record.ty, try record.ty.fieldIndex(f.name));
             if (f.ty.optional_storage.presence == null) break :blk s.loadOptionalSingle(.{
                 .ptr = try s.fieldPtr(record.ptr, f.offset),
