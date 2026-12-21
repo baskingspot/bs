@@ -256,6 +256,36 @@ test "a sibling constant catches a fallible record constructor before passing th
     , "start", 42);
 }
 
+test "a nested caught constructor resolves the outer factory and checks the payload type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub fn make(n: u256) error{Empty}!@This() {
+        \\            if (n == 0) return error.Empty;
+        \\            return .{ .n = @truncate(n >> 192) };
+        \\        }
+        \\    };
+        \\}
+        \\const Store = struct {
+        \\    const Item = Box(u8);
+        \\    const Defaults = struct {
+        \\        const base = Item.make(0x
+    ;
+    const tail =
+        \\_0000000000000000_0000000000000000_0000000000000007) catch unreachable;
+        \\    };
+        \\    fn read() u8 { return get(Defaults.base); }
+        \\    fn get(item:
+    ;
+    const end = ") u8 { return item.n; } }; const Other = struct { n: u8 }; export fn start() u8 { return Store.read(); }";
+    try tests.checkSource(&s, head ++ "2a" ++ tail ++ " Item" ++ end, "start", 42);
+    try tests.checkSource(&s, head ++ "11" ++ tail ++ " Item" ++ end, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "11" ++ tail ++ " Other" ++ end, "start"));
+}
+
 test "a caught sibling constructor supplies a method receiver across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -61222,8 +61222,19 @@ fn caughtInitializer(p: *const Program, decl: Program.Decl) !?Inst.Index {
 
 fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record) !?Local {
     const p = &s.file.program;
-    const name = p.declName(ref) catch return null;
-    const found = try s.caller.lookup(name);
+    const inst = ref.toIndex() orelse return null;
+    var child: ?Inst.Index = null;
+    const found: names.Binding = if (p.tag(inst) == .field_ptr_load) blk: {
+        const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
+        const base = try s.caller.lookup(p.declName(field.lhs) catch return null);
+        if (base != .sibling) return null;
+        const container = p.zir.getDeclaration(base.sibling);
+        const owner = namespace.container(&p.zir, container) orelse return null;
+        try p.checkDecl(container);
+        const member = p.zir.nullTerminatedString(field.field_name_start);
+        child = owner;
+        break :blk .{ .sibling = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), member) orelse return null };
+    } else try s.caller.lookup(p.declName(ref) catch return null);
     const decl = switch (found) {
         .file => |index| p.decls.values()[index],
         .sibling => |index| p.zir.getDeclaration(index),
@@ -61236,8 +61247,9 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record
             const e = s.caller.enclosing.?;
             // Frozen receivers are keyed by declaration, not specialization.
             if (e.factory != null or e.source != null) return null;
-            var member: Files.Decl = .init(s.file, decl, try e.memberSymbol(s.symbols, name));
-            member.enclosing = e;
+            const scope = if (child) |owner| try s.childMethodScope(e, owner) else e;
+            var member: Files.Decl = .init(s.file, decl, try scope.memberSymbol(s.symbols, p.zir.nullTerminatedString(decl.name)));
+            member.enclosing = scope;
             break :blk member;
         };
         try p.checkDecl(decl);
@@ -61246,7 +61258,7 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record
         return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
     };
     if (found != .file) return null;
-    if (decl.type_body != null and p.tag(ref.toIndex().?) == .decl_val) return null;
+    if (decl.type_body != null and p.tag(inst) == .decl_val) return null;
     if (decl.type_body != null) if (decl.value_body) |body| {
         if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .block) {
             var walk: ScalarWalk = .{};
@@ -77964,7 +77976,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         },
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.constructorReceiver(arg, ty) orelse try s.rootLocal(inst),
-        .field_ptr_load => try s.fieldLocal(inst, depth),
+        .field_ptr_load => try s.constructorReceiver(arg, ty) orelse try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
         .optional_payload_safe, .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
