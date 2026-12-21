@@ -25592,7 +25592,13 @@ pub const NamedParams = struct {
             .inline_struct => |record| .{ .struct_type = record },
             .type_arg => |ty| if (ty == .single_pointer or ty == .array_pointer) .{ .type_value = ty } else return null,
             .inline_local => switch (params.inline_locals[slot].*) {
-                .type_value => |ty| return .{ .optional_single = try params.schemaPointer(ty) orelse return null },
+                .type_value => |ty| {
+                    if (try params.schemaPointer(ty)) |ptr| return .{ .optional_single = ptr };
+                    if (ty != .optional_schema) return null;
+                    const s = params.sema;
+                    const child = s.nominalIdentity(try s.schemaChild(ty.optional_schema)) orelse return null;
+                    return .{ .optional_record = try params.declaredRecord(child.structDeclaration() orelse return null) };
+                },
                 .inline_array_type => |a| {
                     if (a.attrs != null or a.elem != .slice) return null;
                     return .{ .array = .{ .elem = a.elem, .len = a.len orelse return error.RuntimeArgument } };
@@ -33740,6 +33746,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     else => {},
                 };
                 if (try s.fieldTarget(ptr, false)) |field| {
+                    if (field.ty == .optional_storage and field.direct_index != null and field.ty.optional_storage.array == null) {
+                        const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
+                        return .{ .optional_record = try s.optionalRecordValue(try member.optionalPayload(s), cast.operand, null) };
+                    }
                     if (field.ty == .slice and !field.ty.slice.optional)
                         return .{ .sequence = try s.sequenceAs(cast.operand, sliceFieldType(field.ty), depth + 1) };
                     if (field.ty == .tag and field.record != null) {
@@ -45027,6 +45037,24 @@ fn optionalRecordValue(s: *Sema, ty: *const Program.Record, rhs: Inst.Ref, store
         .null_value => return .{ .ty = ty, .ptr = try s.coerce(.{ .literal = 0 }, usize_type) },
         .record => |r| r,
         .optional_record => |r| r,
+        .optional_union => |call| blk: {
+            if (call.ty != .error_record or call.ty.error_record.wrapper != .optional) return error.TypeMismatch;
+            // A successful !?T has separate status and storage. A local ?T
+            // uses a null address for absence, never the uninitialized payload.
+            var record = call.recordValue();
+            switch (try s.optionalCompare(.neq, value)) {
+                .known => |present| if (!present) {
+                    record.ptr = try s.coerce(.{ .literal = 0 }, usize_type);
+                },
+                .runtime => |split| {
+                    const yes = try s.endArm(record.ptr);
+                    try s.beginElse(split);
+                    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
+                    record.ptr = try s.merge(split, yes, no, .qword);
+                },
+            }
+            break :blk record;
+        },
         else => return error.TypeMismatch,
     };
     if (!ty.sameType(r.ty) or r.borrow != .none) return error.TypeMismatch;

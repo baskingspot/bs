@@ -12445,6 +12445,35 @@ test "factory methods pass captured records by value with their declared identit
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "fallible generic returns a reflected optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    item: ?Item,
+        \\    const Item = struct { n: u8 };
+        \\};
+        \\fn get(comptime T: type, n: u8) error{Bad}!T {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return Row.Item{ .n = n };
+        \\}
+        \\fn read(n: u8) !u8 {
+        \\    var row: Row = undefined;
+        \\    const info = @typeInfo(Row).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
+        \\        @field(row, name) = get(T, n) catch |err| fallback: {
+        \\            if (attrs.defaultValue(T)) |v| break :fallback v;
+        \\            return err;
+        \\        };
+        \\        const item = row.item orelse return 4;
+        \\        return item.n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return (read(0) catch unreachable) + (read(1) catch 3) + (read(35) catch unreachable); }
+    , "start", 42);
+}
+
 test "captured record method supplies a record argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -10092,6 +10092,7 @@ pub const Signature = struct {
                     .array => |a| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_array = .{ .payload = a, .errors = set, .wrapper = .plain } },
                     .optional_slice => |slice| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
                     .slice => .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } },
+                    .optional_record => |record| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional } },
                     .record => .{ .error_record = .{ .payload = payload.record, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },
                     else => return error.UnsupportedSignature,
                 },
