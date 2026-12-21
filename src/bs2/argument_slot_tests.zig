@@ -22,6 +22,25 @@ test "named tuple fields forward record pointers to typed parameters" {
     , "start", 42);
 }
 
+test "generic calls forward a captured error payload through the second tuple field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const E = error{Empty};
+        \\fn take(value: anytype) u8 { return value.n; }
+        \\fn forward(args: anytype) u8 { return take(@field(args, "1")); }
+        \\fn inspect(result: anytype) u8 {
+        \\    if (result) |p| return forward(.{ @as(u8, 7), p }) else |_| return 0;
+        \\}
+        \\fn get(p: *Item) E!*Item { return p; }
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 42 };
+        \\    return inspect(get(&item));
+        \\}
+    , "start", 42);
+}
+
 test "runtime integer arguments can initialize a field before replacement with a defined value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
