@@ -223,6 +223,10 @@ const Snapshot = struct {
         // old backing arrays instead of keeping every capacity in an arena.
         gpa: Allocator,
         scratch: Allocator,
+        // A missing file restarts the declaration, not the allocation cycle.
+        // Keep only empty arenas across supplies, never a live Sema or graph.
+        temporary: std.heap.ArenaAllocator,
+        graphs: [2]std.heap.ArenaAllocator,
         failure: Program.Diagnostics,
         selection: ?TestSelection,
         main: ?Program.Main = null,
@@ -250,6 +254,13 @@ const Snapshot = struct {
         needs_error_names: bool = false,
         panic_use: Sema.PanicUse = .{},
         recording: ?LibraryReplay.Recorder = null,
+
+        fn deinit(q: *Queue) void {
+            q.work.deinit(q.gpa);
+            q.temporary.deinit();
+            for (&q.graphs) |*graph| graph.deinit();
+            q.* = undefined;
+        }
 
         fn startEvaluation(q: *Queue, scratch: Allocator, symbols: Allocator) Comptime {
             var evaluation = Comptime.init(q.gpa, scratch, symbols);
@@ -707,11 +718,13 @@ const Snapshot = struct {
         var queue: Queue = .{
             .gpa = s.arena.child_allocator,
             .scratch = scratch,
+            .temporary = .init(s.arena.child_allocator),
+            .graphs = @splat(.init(s.arena.child_allocator)),
             .selection = selection,
             .failure = failure,
             .namespace_errors = .{ .arena = scratch },
         };
-        errdefer queue.work.deinit(queue.gpa);
+        errdefer queue.deinit();
         try queue.reach(s, 0, .main_struct_inst, null);
         if (failure.first.* != null) {
             // Partial ZIR: diagnose bodies with the files in hand, without
@@ -905,11 +918,8 @@ const Snapshot = struct {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
         const collect_errors = session.collect_object_errors and s.output == .object and queue.selection == null;
-        // Reuse storage for a wrapper and its nested evaluation. Deeper
-        // calls free their graphs instead of retaining every high-water mark.
-        var graphs: [2]std.heap.ArenaAllocator = @splat(.init(session.gpa));
-        defer for (&graphs) |*graph| graph.deinit();
         if (queue.main != null and !s.startup.args) {
+            defer _ = temporary.reset(.retain_capacity);
             const m = queue.main.?;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const parameter = s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
@@ -1089,7 +1099,7 @@ const Snapshot = struct {
                 continue;
             }
             var evaluation = queue.startEvaluation(scratch, a);
-            evaluation.spares = &graphs;
+            evaluation.spares = &queue.graphs;
             evaluation.budget.branches.raise(quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
@@ -1721,20 +1731,21 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             const source = previous.by_path.values()[files.observed].program.tree.source;
             try files.observe(s.gpa, arena, .{ .bytes = source }, previous, .{ .first = &s.diagnostic });
         }
-        if (d.queue) |*q| q.work.deinit(q.gpa);
+        if (d.queue) |*q| q.deinit();
         d.snapshot.release(previous);
         s.state = .relink;
         return null;
     }
-    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, failure);
-    // Start short-lived arenas on the stack. Larger bodies spill to the
-    // session allocator and reuse that capacity across the remaining units.
+    const resuming = d.queue != null;
+    if (!resuming) d.queue = try d.snapshot.roots(d.selection, failure);
+    // A compilation that finishes in one supply can still use the stack.
     var buffer: [65536]u8 = undefined;
     var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
     var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
     const queue = &d.queue.?;
-    while (d.snapshot.prepare(s, queue, &scratch, emission) catch |err| {
+    const temporary = if (resuming) &queue.temporary else &scratch;
+    while (d.snapshot.prepare(s, queue, temporary, emission) catch |err| {
         if (err == error.OutOfMemory) {
             s.clearDiagnostic();
             return err;
@@ -1779,7 +1790,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     files.retry = null;
     files.discovery = null;
     d.snapshot.restored = .empty;
-    queue.work.deinit(s.gpa);
+    queue.deinit();
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
     return null;
@@ -1865,7 +1876,7 @@ fn rollback(s: *Session) void {
     const keep = if (s.committed) |*prev| &prev.files else &Files.empty;
     switch (s.state) {
         .discovering => |*d| {
-            if (d.queue) |*q| q.work.deinit(q.gpa);
+            if (d.queue) |*q| q.deinit();
             d.snapshot.release(keep);
         },
         .building => |*a| a.release(keep),

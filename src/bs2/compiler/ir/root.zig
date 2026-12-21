@@ -2230,10 +2230,27 @@ pub const Machine = struct {
     pub fn enter(m: *Machine, id: Ref, body: Function, data: []const u64) !void {
         if (m.state != .suspended) return error.CallMismatch;
         errdefer m.state = .stopped;
+        try m.enterPrepared(id, try Callee.prepare(.{ .body = body, .data = data, .calls = &.{} }));
+    }
+
+    /// Borrows a definition. Its body and data bindings must stay immutable
+    /// until the last call, just as for Program.Replay.
+    pub const Callee = struct {
+        definition: Program.Definition,
+
+        pub fn prepare(def: Program.Definition) !Callee {
+            try validateBody(def.body, def.data);
+            return .{ .definition = def };
+        }
+    };
+
+    pub fn enterPrepared(m: *Machine, id: Ref, callee: Callee) !void {
+        if (m.state != .suspended) return error.CallMismatch;
+        errdefer m.state = .stopped;
         const caller = m.frames[m.depth - 1];
-        try validateBody(body, data);
-        try validateCall(caller.body, caller.next.? - 1, body);
-        try m.push(id, body, data);
+        const def = callee.definition;
+        try validateCall(caller.body, caller.next.? - 1, def.body);
+        try m.push(id, def.body, def.data);
     }
 
     /// Complete a suspended call with a previously computed scalar result.
@@ -2929,7 +2946,8 @@ test "suspended calls stage ordered arguments and check each frame before execut
     other.floats.?.vectors.mask = 0b10;
     rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
-    try m.enter(11, leaf, &.{24});
+    const prepared = try Machine.Callee.prepare(.{ .body = leaf, .data = &.{24}, .calls = &.{} });
+    try m.enterPrepared(11, prepared);
     try testing.expectEqual(42, (try m.step()).done);
 
     m = try Machine.init(7, caller, &.{}, &args, &stack, &words, limit, &mem);
@@ -2944,7 +2962,7 @@ test "suspended calls stage ordered arguments and check each frame before execut
     try testing.expectError(error.NoSpaceLeft, m.enter(11, leaf, &.{24}));
     m = try Machine.init(7, caller, &.{}, &args, &stack, &words, .{ .blocks = 1 }, &mem);
     _ = try m.step();
-    try m.enter(11, leaf, &.{24});
+    try m.enterPrepared(11, prepared);
     try testing.expectError(error.BudgetExceeded, m.step());
 }
 

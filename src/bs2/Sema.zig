@@ -36460,7 +36460,8 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
             .decl_ref, .field_ptr, .field_ptr_load, .decl_val, .align_of, .max, .int, .break_inline => {},
             else => return null,
         };
-        for (body) |i| switch (p.tag(i)) {
+        const cached = p.local_records.repeated_rows.get(root);
+        if (cached == null) for (body) |i| switch (p.tag(i)) {
             .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .validate_struct_init_result_ty, .struct_init_field_type, .decl_literal, .struct_init, .int, .negate, .float, .array_init_ref, .break_inline => {},
             else => return null,
         };
@@ -36488,16 +36489,27 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         @memset(bytes, 0);
         var fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
         var previous = try s.arena.alloc(aggregate.InitField, fields.len);
+        // Generated tables can be read by many independent comptime graphs.
+        // Decode each run once per file, but bind its first row on every use.
+        var repeats = if (cached == null and elem == .record)
+            try std.bit_set.Dynamic.initEmpty(s.arena, refs.len)
+        else
+            null;
         for (refs, 0..) |ref_item, n| {
             const lane = bytes[n * layout.size ..][0..layout.size];
             if (elem == .scalar) {
                 try constant_data.write(p, lane, elem.scalar, ref_item);
                 continue;
             }
+            if (cached != null and cached.?.isSet(n)) {
+                @memcpy(lane, bytes[(n - 1) * layout.size ..][0..layout.size]);
+                continue;
+            }
             const row = try aggregate.structInit(&p.zir, ref_item.toIndex() orelse return error.TypeMismatch, fields);
             if (p.tag(row.ty.toIndexAllowNone() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
             if (row.fields.len != fields.len) return error.MissingMember;
-            if (n != 0 and repeatsRow(p, previous, row.fields)) {
+            if (repeats != null and n != 0 and repeatsRow(p, previous, row.fields)) {
+                repeats.?.set(n);
                 @memcpy(lane, bytes[(n - 1) * layout.size ..][0..layout.size]);
                 continue;
             }
@@ -36517,6 +36529,10 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
                     else => return error.UnsupportedSignature,
                 }
             }
+        }
+        if (repeats) |bits| {
+            const arena = p.local_records.arena;
+            try p.local_records.repeated_rows.put(arena, root, try bits.clone(arena));
         }
         var seq = (try s.frozenArray(elem, @intCast(refs.len), bytes)).sequence;
         if (bytes.len != 0) {
@@ -37152,7 +37168,10 @@ fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(i) == .str) return s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
     const call = p.data(i).un_node;
-    const path = try s.stringArgument(call.operand, 0);
+    // Both a suspended file request and replay can outlive a comptime
+    // graph or declaration scratch. Only literals already live in the file.
+    const name = try s.stringArgument(call.operand, 0);
+    const path = if (p.tag(call.operand.toIndex().?) == .str) name else try s.evaluation.symbols.dupe(u8, name);
     return s.inlineString(try s.embed(s.file, path, call.src_node.toAbsolute(s.baseline)));
 }
 

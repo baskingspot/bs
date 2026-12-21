@@ -1166,7 +1166,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     }) {
         .done => |value| break value,
         .call => |call| {
-            const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
+            const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1].definition;
             const target = if (call.target) |token| blk: {
                 const index: ir.Ref = @truncate(token);
                 if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) {
@@ -1230,7 +1230,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     entry.probe = false;
                     inputs.keep_integers = try graph.canShare(parent, decl, inputs);
                 };
-                slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = inputs }) catch |err| {
+                const lowered = graph.lower(parent, decl, .{ .arguments = inputs }) catch |err| {
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
                     switch (err) {
@@ -1248,10 +1248,11 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     }
                     return err;
                 };
+                slot.value_ptr.* = try ir.Machine.Callee.prepare(lowered);
                 if (words.len != 0 and (shared == null or observed.count() == 0)) try graph.shared.put(a, target, .{
                     .words = slot.key_ptr.words,
                     .observed = observed,
-                    .probe = observed.count() != 0 and Graph.arithmetic(slot.value_ptr.body),
+                    .probe = observed.count() != 0 and Graph.arithmetic(lowered.body),
                 });
             }
             const def = slot.value_ptr.*;
@@ -1259,10 +1260,10 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             // frame holds a pointer into either workspace across a call.
             if (machine.depth + 1 == machine.frames.len and machine.frames.len < 1024)
                 machine.frames = try a.realloc(machine.frames, machine.frames.len * 2);
-            const needed = @min(max_values, machine.used + def.body.values.len + ir.max_arguments);
+            const needed = @min(max_values, machine.used + def.definition.body.values.len + ir.max_arguments);
             if (needed > machine.scratch.len)
                 machine.scratch = try a.realloc(machine.scratch, @min(max_values, @max(needed, machine.scratch.len * 2)));
-            try machine.enter(@intCast(slot.index + 1), def.body, def.data);
+            try machine.enterPrepared(@intCast(slot.index + 1), def);
         },
     };
     return .{ .bits = bits, .slots = machine.scratch };
@@ -1485,7 +1486,7 @@ const Graph = struct {
     // @extern function addresses have a symbol but no Zig declaration.
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
     factory_constants: Sema.FactoryConstants = .empty,
-    instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
+    instances: std.array_hash_map.Custom(Key, ir.Machine.Callee, Context, true) = .empty,
     shared: std.AutoHashMapUnmanaged(ir.Ref, Shared) = .empty,
     pending: ?Memo.Pending = null,
     memo_words: ?[]const RecordOutput.Word = null,

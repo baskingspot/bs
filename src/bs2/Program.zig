@@ -79,6 +79,9 @@ const LocalRecords = struct {
     error_params: std.AutoHashMapUnmanaged(Inst.Index, *const Result) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
     arrays: std.AutoHashMapUnmanaged(Signature.NestedArray, *const Signature.NestedArray) = .empty,
+    // Only ZIR facts survive edits to an imported row type. A set bit
+    // repeats the preceding initializer, not its previously encoded bytes.
+    repeated_rows: std.AutoHashMapUnmanaged(Inst.Index, std.bit_set.Dynamic) = .empty,
     signature_members: std.AutoHashMapUnmanaged(SignatureMember, ?Inst.Index) = .empty,
 };
 
