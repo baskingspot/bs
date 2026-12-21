@@ -11,6 +11,48 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime anonymous struct holds direct and factory functions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(x: u8) u8 { return x * 2; }
+        \\fn offset(comptime T: type, comptime n: T) fn (T) T {
+        \\    return struct { fn add(x: T) T { return x + n; } }.add;
+        \\}
+        \\fn use(comptime ops: anytype) u8 { return ops.apply(ops.shift(16)); }
+        \\export fn run() u8 {
+        \\    const options = comptime .{ .apply = twice, .shift = offset(u8, 5) };
+        \\    return use(options);
+        \\}
+    , "run", 42);
+}
+
+test "result type captures a function table specialized on a local enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) fn(u8) error{Bad}!T {
+        \\    return struct { fn parse(x: u8) error{Bad}!T { return if (x == 1) .b else error.Bad; } }.parse;
+        \\}
+        \\fn Result(comptime ops: anytype) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn read(self: @This()) u8 {
+        \\            const choice = ops.parse(self.n) catch return 0;
+        \\            return if (choice == .b) 42 else 1;
+        \\        }
+        \\    };
+        \\}
+        \\fn apply(comptime ops: anytype) Result(ops) { return .{ .n = 1 }; }
+        \\export fn run() u8 {
+        \\    const Choice = enum { a, b };
+        \\    const ops = comptime .{ .parse = make(Choice) };
+        \\    const result = apply(ops);
+        \\    return result.read();
+        \\}
+    , "run", 42);
+}
+
 test "repeated frozen receivers do not expand every array element per use" {
     var s = Session.init(gpa);
     defer s.deinit();

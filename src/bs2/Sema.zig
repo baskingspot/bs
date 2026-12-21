@@ -20688,6 +20688,30 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 _ = try s.knownStorage(value.sequence);
                 return value;
             }
+            // Preserve callback identities across the comptime boundary, including
+            // functions returned by factories that capture local types.
+            if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .struct_init_anon) table: {
+                const fields = try s.readAnonymous(body[body.len - 2]);
+                var remaining = fields;
+                for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+                    .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .dbg_stmt => {},
+                    .call, .field_call => {
+                        for (remaining, 0..) |field, index| {
+                            if (field.operand != step.toRef()) continue;
+                            remaining = remaining[index + 1 ..];
+                            break;
+                        } else break :table;
+                    },
+                    else => break :table,
+                };
+                const labels = try s.arena.alloc([]const u8, fields.len);
+                const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
+                for (fields, labels, values) |field, *label, *value| {
+                    label.* = field.name;
+                    value.* = .{ .function = .{ .returned = try s.functionArgument(field.operand, 0) } };
+                }
+                return .{ .function_record = .{ .names = .{ .labels = labels }, .values = values } };
+            }
             // Literal views own no runtime storage. Keep their pointers in
             // this frame, without interpreting them as integer addresses.
             if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .struct_init_anon) literal: {
