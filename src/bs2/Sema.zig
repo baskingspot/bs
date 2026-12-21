@@ -23124,6 +23124,15 @@ pub const NamedParams = struct {
         return child.factoryLayout(result.factory);
     }
 
+    pub fn signaturePointee(params: *NamedParams, call: Inst.Index) !*const Program.Record {
+        const s = params.sema;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const scope = if (params.enclosing) |e| e.container() else null;
+        const record = try PointerLayout.factoryCallRecord(s, s.symbols, params.file, scope, call, &reached);
+        if (params.call) |deps| try deps.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+        return record;
+    }
+
     // Signature containers are evaluated before entering the function body.
     // Bind only their captures, never the as-yet uninitialized argument slots.
     pub fn signatureRecord(params: *NamedParams, decl: Program.Decl, owner: Inst.Index, args: []const Program.Argument) !*const Program.Record {

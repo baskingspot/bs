@@ -37,6 +37,23 @@ test "nested stores through a tagged field check the active record before writin
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
 }
 
+test "anonymous signature field holds an optional mutable factory pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\fn update(x: anytype, options: struct { buf: ?*Box(u32) = null }) u32 {
+        \\    if (options.buf) |buf| buf.n += x;
+        \\    return x;
+        \\}
+        \\export fn start() u32 {
+        \\    var box: Box(u32) = .{ .n = 32 };
+        \\    _ = update(@as(u32, 3), .{ .buf = &box });
+        \\    return box.n + update(@as(u32, 7), .{});
+        \\}
+    , "start", 42);
+}
+
 test "factory array pointer parameter has a captured float child" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

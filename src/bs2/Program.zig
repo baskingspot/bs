@@ -7019,13 +7019,18 @@ pub const Factory = struct {
                         .optional = optional_ptr,
                     } };
             }
-            if (@TypeOf(resolver) == @TypeOf(null) or f.origin != .file or ptr.elem != body[2].toRef() or
+            if (@TypeOf(resolver) == @TypeOf(null) or ptr.elem != body[2].toRef() or
                 p.tag(body[1]) != .dbg_stmt or
                 (p.tag(body[2]) != .field_call and p.tag(body[2]) != .call) or
-                (ptr.passing != .read_only and (optional_ptr or ptr.passing != .slice))) return error.UnsupportedSignature;
-            const child = try resolver.generatedRecord(p.decls.values()[f.origin.file], body[2], f, null);
+                (ptr.passing != .read_only and ptr.passing != .writable and (optional_ptr or ptr.passing != .slice))) return error.UnsupportedSignature;
+            const child = switch (f.origin) {
+                // Only the forwarding check above proves that a writable
+                // back-pointer names this exact enclosing specialization.
+                .file => |index| if (ptr.passing != .writable) try resolver.generatedRecord(p.decls.values()[index], body[2], f, null) else return error.UnsupportedSignature,
+                .local => |local| if (local.signature_slot != null) try resolver.signaturePointee(body[2]) else return error.UnsupportedSignature,
+            };
             if (ptr.passing == .slice) return .{ .slice = .{ .elem = .{ .record = child }, .writable = false } };
-            return .{ .record_pointer = .{ .target = null, .captured = child, .writable = false, .optional = optional_ptr } };
+            return .{ .record_pointer = .{ .target = null, .captured = child, .writable = ptr.passing == .writable, .optional = optional_ptr } };
         }
         if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and field.ty == body[0].toRef()) {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
