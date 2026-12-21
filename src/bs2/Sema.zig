@@ -12301,9 +12301,7 @@ const LayoutQuery = struct {
                         break :reified .{ .nested_struct = schema };
                     } else if (elem == .incomplete) declared: {
                         const identity = elem.incomplete orelse return error.UnsupportedCapture;
-                        const owner = s.instructionOwner(identity) orelse return error.UnsupportedCapture;
-                        if (owner.file.program.tag(owner.index) != .extended or identity.extended.opcode != .struct_decl) return error.UnsupportedCapture;
-                        if (owner.file.program.zir.getStructDecl(owner.index).captures.len != 0) return error.UnsupportedCapture;
+                        const owner = s.uncapturedStruct(identity) orelse return error.UnsupportedCapture;
                         const schema = try s.evaluation.scratch.create(Program.StructFields);
                         schema.* = .{ .declared = .{ .file = owner.file, .inst = owner.index } };
                         break :declared .{ .nested_struct = schema };
@@ -36613,6 +36611,13 @@ fn incompleteName(s: *Sema, identity: *const Inst.Data) ![]const u8 {
     return s.containerName(t.file, t.index);
 }
 
+fn uncapturedStruct(s: *const Sema, identity: *const Inst.Data) ?NominalType {
+    const owner = s.instructionOwner(identity) orelse return null;
+    if (owner.file.program.tag(owner.index) != .extended or identity.extended.opcode != .struct_decl) return null;
+    if (owner.file.program.zir.getStructDecl(owner.index).captures.len != 0) return null;
+    return owner;
+}
+
 fn instructionOwner(s: *const Sema, identity: *const Inst.Data) ?NominalType {
     for (s.files.by_path.values()) |file| {
         const data = file.program.zir.instructions.items(.data);
@@ -52839,9 +52844,12 @@ fn incompleteElementLayout(s: *Sema, seq: Sequence) !struct { ns: Files.Namespac
     const ns = s.incomplete_types.get(key) orelse blk: {
         // A separately analyzed factory method inherits the element identity,
         // not the caller's map of incomplete types.
-        const ctx = s.caller.context(s.symbols) orelse return error.UnsupportedBody;
-        for (ctx.factory.args) |arg| if (s.capturedElementStruct(arg, key)) |ns| break :blk ns;
-        return error.UnsupportedBody;
+        if (s.caller.context(s.symbols)) |ctx| {
+            for (ctx.factory.args) |arg| if (s.capturedElementStruct(arg, key)) |ns| break :blk ns;
+        }
+        // A generic consumer of a factory field has no factory context.
+        const owner = s.uncapturedStruct(key) orelse return error.UnsupportedBody;
+        break :blk Files.Namespace.init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
     };
     const layout = try PointerLayout.resolve(s, ns, 1);
     try s.visit(layout.reached);

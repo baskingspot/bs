@@ -52,6 +52,39 @@ test "return a tagged union from an indexed array field after advancing the inde
     , "start", 42);
 }
 
+test "anytype loop recovers the record element of a forwarded factory field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Child = struct { id: u32 };
+        \\const Row = struct { children: lib.List(Child) };
+        \\fn sum(list: anytype) u32 {
+        \\    var n: u32 = 0;
+        \\    for (list.items) |item| n += item.id;
+        \\    return n;
+        \\}
+        \\fn total(row: Row) u32 { return sum(row.children); }
+        \\export fn start() u32 {
+        \\    var buf = [_]Child{ .{ .id = 8 }, .{ .id = 34 } };
+        \\    const list: lib.List(Child) = .{ .items = &buf, .capacity = 2 };
+        \\    return total(.{ .children = list });
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice, capacity: usize,
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "qualified union slice fields check identity and const when borrowing a parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
