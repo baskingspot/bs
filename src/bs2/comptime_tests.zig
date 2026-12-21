@@ -2411,6 +2411,42 @@ test "a comptime copy of an inferred root record owns its field stores" {
     try tests.checkSource(&s, "const original = Info{ .version = 7 };" ++ body, "start", 81);
 }
 
+test "an imported constant retains the record returned by a qualified constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const data = @import("data.zig");
+        \\fn get() lib.Item { return data.item; }
+        \\export fn start() u8 { return get().n; }
+    ;
+    const lib =
+        \\pub const Item = struct {
+        \\    n: u8,
+        \\    pub fn make(n: u8) Item { return .{ .n = n
+    ;
+    const data =
+        \\const lib = @import("lib.zig");
+        \\pub const item = lib.Item.make(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " }; } };" },
+        .{ .path = "data.zig", .bytes = data ++ "19);" },
+    };
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[1].bytes = lib ++ " + 4 }; } };";
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[2].bytes = data ++ "false);";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    try testing.expectEqual(32, s.diagnostic.?.location.column);
+    files[2].bytes = data ++ "3);";
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = "pub const Item = extern struct { n: u8, pub extern fn make(n: u8) Item; };";
+    try testing.expectError(error.ComptimeExtern, s.beginFiles(&files, "start"));
+    try testing.expectEqual(31, s.diagnostic.?.location.column);
+}
+
 test "a namespace constant infers a record from a static constructor" {
     var s = Session.init(gpa);
     defer s.deinit();

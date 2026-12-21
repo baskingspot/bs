@@ -14598,6 +14598,7 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
 const Projection = union(enum) {
     scalar: ScalarValue,
     aggregate: Comptime.Aggregate,
+    record: *const Comptime.RecordOutput,
     optional_int: Comptime.OptionalInt,
     records: []const Local,
     tag: struct { ty: *const Enum, number: Literal },
@@ -15081,6 +15082,10 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     return .{ .tag = .{ .ty = ty, .number = decode(try ty.runtimeTag(), evaluated.bits) } };
                 }
                 if (evaluated.result == .aggregate and evaluated.result.aggregate.site != null) return .{ .aggregate = evaluated.result.aggregate };
+                // A qualified call can reveal its record type only during evaluation.
+                // Keep the frozen result until a value read needs an address.
+                if (init_value.ty == null and evaluated.result == .record and !evaluated.result.record.contains_types)
+                    return .{ .record = evaluated.result.record };
                 const scalar = try evaluatedScalar(evaluated);
                 if (key) |name| try s.factory_constants.?.put(s.arena, name, scalar);
                 break :blk scalar;
@@ -18294,6 +18299,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         .aggregate => |shape| {
             try s.visit(walk.reached.items);
             return s.frozenAggregate(shape);
+        },
+        .record => |output| {
+            try s.visit(walk.reached.items);
+            return .{ .record = .{ .ty = output.ty, .ptr = try s.materializeRecord(output), .frozen = output } };
         },
         .optional_int => |opt| {
             try s.visit(walk.reached.items);
