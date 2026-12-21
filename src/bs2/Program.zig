@@ -6348,6 +6348,20 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         };
         return signature;
     }
+    // A named vector result needs the same expansion for fixed and generic calls.
+    if (@TypeOf(resolver) != @TypeOf(null) and !info.inferred_error_set and info.ret_ty_body.len == 2 and p.tag(info.ret_ty_body[0]) == .decl_val) vector: {
+        const name = try p.declName(result_ref);
+        if (enclosing) |scope| {
+            if (scope.source != null or scope.factory != null) break :vector;
+            resolver.vector_result = try p.lexicalVector(scope.owner, name);
+        } else {
+            const alias_decl = p.decls.get(name) orelse break :vector;
+            const init = (try p.result(alias_decl.value_body orelse break :vector)).toIndex() orelse break :vector;
+            if (p.tag(init) != .vector_type) break :vector;
+            const ty = try resolver.signatureType(result_ref);
+            if (ty == .vector) resolver.vector_result = ty.vector;
+        }
+    }
     for (info.param_body[0..info.total_params_len]) |param| {
         // Both implicit comptime parameters and @TypeOf dependencies can
         // appear in an otherwise ordinary parameter list.
@@ -6418,12 +6432,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         const peer = info.ret_ty_is_generic and body.len == 2;
         const expand = switch (p.tag(last)) {
             .vector_type => !info.inferred_error_set,
-            .decl_val => blk: {
-                if (@TypeOf(resolver) == @TypeOf(null)) break :blk false;
-                if (enclosing == null or enclosing.?.source != null or enclosing.?.factory != null or info.inferred_error_set) break :blk false;
-                resolver.vector_result = try p.lexicalVector(enclosing.?.owner, try p.declName(last.toRef())) orelse break :blk false;
-                break :blk true;
-            },
+            .decl_val => @TypeOf(resolver) != @TypeOf(null) and resolver.vector_result != null,
             .typeof_builtin, .block => peer,
             .extended => switch (p.data(last).extended.opcode) {
                 .reify_tuple => true,
@@ -8719,6 +8728,12 @@ pub const Signature = struct {
         return lane;
     }
 
+    fn vectorPointee(sig: *Signature, index: usize, v: Vector) !Element {
+        const lane = try v.storageLane();
+        if (sig.c_abi or try v.lane.bits() != lane.layout().size * 8) return error.UnsupportedSignature;
+        return .{ .scalar = try sig.vectorLane(index, v) };
+    }
+
     fn vectorParameter(sig: *Signature, index: usize, source: usize, v: Vector) !Scalar {
         if (v.indirect()) {
             sig.indirect_vectors[index] = @intCast(source);
@@ -9203,7 +9218,11 @@ pub const Signature = struct {
                     if (try p.recordType(i)) |record| return sig.setElement(index, .{ .record = record });
                 }
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-                const elem = try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
+                const elem = try resolver.fileRecord(i.toRef(), .pointer_param) orelse return error.UnsupportedSignature;
+                if (elem == .vector) {
+                    if (ptr.many or param.optional or ptr.aligned != null) return error.UnsupportedSignature;
+                    return sig.setElement(index, try sig.vectorPointee(index, elem.vector));
+                }
                 if (ptr.many and elem == .row) return error.UnsupportedSignature;
                 return sig.setElement(index, elem);
             }
@@ -12565,15 +12584,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (p.zir.getStructDecl(resolver.enclosing.?.owner).layout == .@"packed") break :blk try resolver.resolve(&sig, index, ref, &passing);
                 break :blk identity;
             }
+            if (p.tag(i) == .vector_type) break :blk try sig.vectorPointee(index, try p.literalVector(i));
             if (p.tag(i) == .decl_val) if (try resolver.siblingType(ref, .parameter)) |sibling| switch (sibling) {
                 .record => break :blk .{ .record = sibling.record },
                 .enum_type => |e| break :blk try resolver.enumElement(index, e),
                 .union_type => break :blk try resolver.pointerIdentity(ref),
-                .vector => |v| if (!c_abi) {
-                    const lane = try v.storageLane();
-                    if (try v.lane.bits() != lane.layout().size * 8) return error.UnsupportedSignature;
-                    break :blk .{ .scalar = try sig.vectorLane(index, v) };
-                },
+                .vector => |v| break :blk try sig.vectorPointee(index, v),
                 else => {},
             };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
@@ -12585,7 +12601,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if (p.tag(i) == .decl_val or namespace.structIndex(&p.zir, ref) != null)
                 if (try p.recordType(i)) |record| break :blk .{ .record = record };
-            break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
+            const child = try resolver.fileRecord(ref, .pointer_param) orelse return error.UnsupportedSignature;
+            break :blk if (child == .vector) try sig.vectorPointee(index, child.vector) else child;
         } else if ((passing.isSlice() and ref.toIndex() == null) or
             (decl.linkage == .normal and passing.isMany() and (ref == .u0_type or ref == .void_type)))
             try p.element(ref)

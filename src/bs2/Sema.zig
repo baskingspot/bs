@@ -22332,6 +22332,10 @@ pub const NamedParams = struct {
     }
 
     fn scopedPointerIdentity(params: *NamedParams, ref: Inst.Ref, scope: ?names.Container) !Program.Element {
+        return params.pointerChild(ref, scope, false);
+    }
+
+    fn pointerChild(params: *NamedParams, ref: Inst.Ref, scope: ?names.Container, comptime allow_vector: bool) !Program.Element {
         var fields: [names.max_fields][]const u8 = undefined;
         const p = &params.file.program;
         const target = try names.read(&p.zir, ref, null, &fields);
@@ -22340,11 +22344,12 @@ pub const NamedParams = struct {
         else
             scope;
         if (try params.containerIdentity(target, enclosing)) |elem| return elem;
-        // Scalars and arrays depend on the alias value, not a container identity.
+        // Structural types depend on the alias value, not a container identity.
         return switch (try params.signatureType(ref)) {
             .integer => |int| if (int.bits() <= 64) .{ .scalar = .{ .integer = int } } else error.UnsupportedSignature,
             .parameter_scalar => |ty| .{ .scalar = ty },
             .array => |a| .{ .row = .{ .leaf = a, .rows = null } },
+            .vector => |v| if (allow_vector) .{ .vector = v } else error.UnsupportedSignature,
             else => error.UnsupportedSignature,
         };
     }
@@ -22440,7 +22445,7 @@ pub const NamedParams = struct {
         return elem;
     }
 
-    pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, callback, field }) anyerror!?(if (role == .value) *const Program.Record else Program.Element) {
+    pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, pointer_param, callback, field }) anyerror!?(if (role == .value) *const Program.Record else Program.Element) {
         const s = params.sema;
         if (role == .value) if (try params.capturedSignature(ref)) |ty| return if (ty == .record) ty.record else null;
         if (role == .callback) if (ref.toIndex()) |i| {
@@ -22452,7 +22457,8 @@ pub const NamedParams = struct {
         };
         // selfType already handled complete receivers. Direct @This() has
         // no alias to follow, but denotes the same namespace as a named one.
-        if (role == .pointer) if (ref.toIndex()) |i| {
+        const pointer_role = role == .pointer or role == .pointer_param;
+        if (pointer_role) if (ref.toIndex()) |i| {
             const owner = &params.file.program;
             // A sibling integer alias depends on the callee's factory arguments.
             if (owner.tag(i) == .decl_val) if (params.enclosing) |scope| if (scope.factory) |f| {
@@ -22493,12 +22499,12 @@ pub const NamedParams = struct {
         } else try names.read(&params.file.program.zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const lexical = if (role == .pointer and params.enclosing != null) blk: {
+        const lexical = if (pointer_role and params.enclosing != null) blk: {
             const owner = &params.file.program;
             break :blk try namespace.lexicalScope(&owner.zir, &owner.decls, params.enclosing.?.owner, target);
         } else null;
         const ns = s.files.bindScoped(.alias, s.arena, params.file, lexical, target, &reached, &origin) catch |err| switch (err) {
-            error.ExpectedNamespace => return if (role == .pointer or role == .callback) try params.pointerIdentity(ref) else null,
+            error.ExpectedNamespace => return if (pointer_role or role == .callback) try params.pointerChild(ref, if (params.enclosing) |e| e.container() else null, role == .pointer_param) else null,
             error.UnknownNamespace => {
                 if (role != .value or target.start != .decl or target.fields.len != 1) return err;
                 const scope = params.enclosing orelse return err;
@@ -63066,6 +63072,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         else => {},
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .vector_storage) return s.assignVector(dest.vector_storage, store.rhs, 0);
+    if (s.locals.get(base_ref)) |dest| if (dest == .vector_ptr) {
+        const addr = dest.vector_ptr;
+        if (base_ref == store.lhs or addr.is_volatile or addr.slots.writer == .none) return error.TypeMismatch;
+        return s.assignVector(addr.slots, store.rhs, 0);
+    };
     if (s.locals.get(base_ref)) |dest| if (dest == .vector_out) {
         if (base_ref == store.lhs) return error.TypeMismatch;
         return s.storeVectorPayload(dest.vector_out.ptr, dest.vector_out.ty, store.rhs, 0);
@@ -84078,8 +84089,15 @@ const CallArguments = struct {
             const lane = sig.scalars[index];
             if (sig.passing[index].isSingle()) {
                 const value = if (op.value) |v| v.* else try s.infer(arg, depth + 1, null);
-                if (value != .vector_ptr or value.vector_ptr.is_volatile) return error.TypeMismatch;
-                const seq = value.vector_ptr.slots;
+                const seq = switch (value) {
+                    .vector_ptr => |addr| if (!addr.is_volatile) addr.slots else return error.TypeMismatch,
+                    .vector_storage => |slots| blk: {
+                        var borrow = slots;
+                        if (s.locals.contains(arg) and !s.immutableDestination(arg)) borrow.writer = arg;
+                        break :blk borrow;
+                    },
+                    else => if (value.hasLanes() and s.immutableDestination(arg)) try s.vectorArray(value) else return error.TypeMismatch,
+                };
                 if (!seq.elem.same(.{ .scalar = lane }) or try seq.fixedLen(s) != len) return error.TypeMismatch;
                 if (sig.passing[index].writableSingle() and seq.writer == .none) return error.TypeMismatch;
                 try s.includeSequence(a, arg, seq);
@@ -89035,7 +89053,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     }
                 };
             }
-            if ((returns_vector or fold_vector) and instance[index] == .fixed and sig.vector_lens[index] != 0 and
+            if ((returns_vector or fold_vector) and instance[index] == .fixed and sig.vector_lens[index] != 0 and sig.passing[index] == .value and
                 (sig.scalars[index] == .integer or (folding and sig.scalars[index] == .float)))
             {
                 const value = try op.vectorValue(s, sig.scalars[index], sig.vector_lens[index], depth);

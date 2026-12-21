@@ -25,6 +25,64 @@ test "vector peers use the explicit cast type without evaluating the other arm" 
     , "start", 42);
 }
 
+test "vector parameters borrow mutable and const vectors through pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const V = @Vector(4, u64);
+        \\export fn start() u64 {
+        \\    var a: V = .{ 1, 3, 7, 9 };
+        \\    var b: V = .{ 2, 5, 11, 13 };
+        \\    update(&a, &b);
+        \\    return a[2] + b[3];
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "fn update(a: *V, b: *const V) void { a.* = a.* + b.*; }", "start", 31);
+    try tests.checkSource(&s, source ++ "fn update(a: *@Vector(4, u64), b: *const V) void { a.* = b.*; }", "start", 24);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn update(a: *V, b: *const V) void { b.* = a.*; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn update(_: *@Vector(2, u64), _: *V) void {}", "start"));
+    try tests.checkSource(&s, source ++
+        \\fn update(a: *V, b: *const V) void { a.* = copy(b); }
+        \\fn copy(x: *const V) V { return x.*; }
+    , "start", 24);
+    try tests.checkSource(&s, source ++
+        \\fn update(a: *V, b: *const V) void { a.* = add(a.*, b.*); }
+        \\fn add(x: V, y: V) V { return x + y; }
+    , "start", 31);
+}
+
+test "vector parameters borrow const locals without granting writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const V = @Vector(4, u32);
+        \\export fn start() u32 {
+        \\    const x: V = .{ 3, 5, 7, 11 };
+        \\    return read(&x);
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "fn read(x: *const V) u32 { return x.*[2]; }", "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(x: *V) u32 { return x.*[2]; }", "start"));
+}
+
+test "vector parameters borrow inferred storage across generic vector returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(4, u32);
+        \\fn scale(x: V, comptime n: comptime_int) V { return x << @splat(n); }
+        \\fn update(a: *V) void { a.* = scale(a.*, 1); }
+        \\export fn start() u32 {
+        \\    const x: V = .{ 3, 5, 7, 11 };
+        \\    var y = @shuffle(u32, x, undefined, [_]i32{ 2, 3, 0, 1 });
+        \\    update(&y);
+        \\    return y[1];
+        \\}
+    , "start", 22);
+}
+
 test "a named vector coerces to a by-value array argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
