@@ -51011,7 +51011,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.initUnionField(dst, u, .optional, init_field, stores, depth);
                 continue;
             }
-            field.ty = .{ .optional_record = try info.optionalPayload(s, .snapshot) };
+            field.ty = .{ .optional_record = try info.optionalLayout(s) };
         }
         const previous_record = s.contextual_record;
         defer s.contextual_record = previous_record;
@@ -59479,7 +59479,9 @@ const PointerLayout = struct {
             return record;
         }
 
-        const PayloadAccess = enum { alias, snapshot, local };
+        // Snapshots use optionalLayout and copyRecordFields. Only access to
+        // the original payload needs to restrict which fields can be borrowed.
+        const PayloadAccess = enum { alias, local };
 
         fn optionalPayload(f: Field, s: *Sema, access: PayloadAccess) !*const Program.Record {
             const record = try f.optionalLayout(s);
@@ -59489,11 +59491,8 @@ const PointerLayout = struct {
 
         fn checkPayload(record: *const Program.Record, access: PayloadAccess) !void {
             if (!record.publishesBorrow()) return;
-            const pointers = access == .snapshot and !record.hasBorrow(.slice);
             for (record.fields) |field| switch (field.ty) {
                 .scalar, .packed_record => {},
-                .context => if (!pointers) return error.UnsupportedSignature,
-                .record_pointer => |ptr| if (!pointers or ptr.writable or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return error.UnsupportedSignature,
                 .record, .record_storage => |child| if (access != .alias) try checkPayload(child, access) else return error.UnsupportedSignature,
                 .slice => |slice| if (access == .alias and (slice.writable or slice.elem != .scalar)) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
@@ -97206,7 +97205,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             }
             if (try info.optionalArray(&s.files.by_path.get(record.ty.file).?.program)) |array|
                 break :blk s.loadOptionalArray(try s.fieldPtr(record.ptr, f.offset), array, !record.borrows_local and s.values.items[record.ptr].kind == .parameter);
-            const child = try info.optionalPayload(s, .snapshot);
+            const child = try info.optionalLayout(s);
             var value = try s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child);
             // A snapshot copies descriptors, not the storage they reference.
             const incoming = record.borrow == .none and (s.values.items[record.ptr].kind == .parameter or (record.frozen_row and record.writer == null));

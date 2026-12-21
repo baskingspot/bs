@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional field snapshots mix a pointer with a slice array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Arena = struct { count: *u8 };
+        \\const Preview = struct { arena: Arena, shell: []const u8, parts: [2][]const u8 };
+        \\const State = struct { preview: ?Preview = null };
+        \\fn init(p: Preview, yes: bool) State {
+        \\    const preview = if (yes) p else null;
+        \\    return .{ .preview = preview };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    var p = Preview{ .arena = .{ .count = &n }, .shell = "a", .parts = .{ "x", "!" } };
+        \\    const state = init(p, true);
+        \\    p.shell = "changed";
+        \\    if (init(p, false).preview != null) return 1;
+        \\    const saved = state.preview orelse return 2;
+        \\    saved.arena.count.* += 5;
+        \\    return n + saved.parts[1][0] + @as(u8, @intCast(saved.shell.len));
+        \\}
+    , "start", 42);
+}
+
 test "a local optional field pointer capture updates the nested slice owner in place" {
     var s = Session.init(gpa);
     defer s.deinit();
