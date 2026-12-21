@@ -9,6 +9,21 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a type selector distinguishes a function alias from a namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\const Impl = struct { pub fn f() u8 { return 37; } };
+        \\const handler = foo;
+        \\fn foo() void {}
+        \\const Selected: type = b: {
+        \\    if (@TypeOf(handler) != type) break :b Impl;
+        \\    break :b handler;
+        \\};
+        \\export fn start() u8 { return Selected.f(); }
+    , "start", 37);
+}
+
 test "constant array with an imported element type" {
     var s = Session.init(gpa);
     defer s.deinit();

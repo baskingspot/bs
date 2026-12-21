@@ -893,7 +893,15 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
             const owner = &bound.file.program;
             if (owner.tree.nodeTag(bound.decl.src_node) == .fn_decl) return op == .neq;
             if (ty == .type_type) {
-                const def = try files.predicateDecl(.member_type, p, value, budget);
+                const def = files.predicateDecl(.member_type, p, value, budget) catch |err| {
+                    if (err != error.ExpectedNamespace) return err;
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = try names.read(&p.zir, value, null, &fields);
+                    var origin: Origin = .empty;
+                    const alias = try files.bind(.alias, budget.scratch, files.by_path.get(p.file_path).?, path, budget.reached, &origin);
+                    if (alias == null) return op == .neq;
+                    return err;
+                };
                 if (namespace.containerIndex(&def.file.program.zir, def.ref) == null) return error.UnsupportedExpression;
                 return op == .eq;
             }
