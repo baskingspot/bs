@@ -4960,6 +4960,33 @@ test "for returns through the shortened buffer before restoring the slice" {
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "an inner while breaks to a block in the current outer iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn run(stop: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        done: {
+        \\            var j: u8 = 0;
+        \\            while (j < 3) : (j += 1) {
+        \\                total += 1;
+        \\                switch (j) {
+        \\                    1 => if (stop == i) break :done,
+        \\                    else => {},
+        \\                }
+        \\            }
+        \\            total += 10;
+        \\        }
+        \\        total += 20;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return run(0); }
+    , "start", 55);
+}
+
 test "a terminating inner while unwinds only the scopes each transfer leaves" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

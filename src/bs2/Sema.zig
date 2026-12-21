@@ -67744,7 +67744,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const field = if (destination != null and destination.? == .field) destination.?.field else null;
     const outer_block = if (candidate) |v| v.outer else null;
     const slice_exit = if (destination != null and destination.? == .slice_exit) destination.?.slice_exit else null;
-    const branch_label = if (destination == null and s.loop_continue == null) s.catch_label else null;
+    // A break can bypass the label's tail only when this loop exits into
+    // the same iteration that owns the label, even inside another loop.
+    const branch_label = if (destination == null and s.catch_label != null and s.catch_label.?.loop == s.loop_continue) s.catch_label else null;
     const outer_label = if (slice_exit) |dest| dest.owner else if (destination != null and destination.? == .void_label) destination.?.void_label else if (branch_label) |label| label.target else null;
     var value = if (outer_block == null) candidate else null;
     var buf: [2]Ast.Node.Index = undefined;
@@ -68430,6 +68432,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         try s.initialScalar(ty, store.rhs);
                     try s.bindVariable(store.lhs, .{ .ty = ty, .ref = seed_ref });
                 } else {
+                    errdefer if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == node) s.statementFailure(node);
                     if (try s.assignStatement(node, store, result, 0)) return error.UnsupportedBody;
                 }
             },
@@ -70367,6 +70370,34 @@ fn invalidControl(s: *Sema, action: Ast.Node.Index, condition: Ast.Node.Index) a
     return error.ComptimeControlFlow;
 }
 
+// Evaluate the final call before running the block's defers. The caller
+// tests its saved status only after those cleanups have finished.
+fn errorConditionBlock(s: *Sema, block: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32) !struct { Emitted, *ErrorNames } {
+    const p = &s.file.program;
+    var buf: [2]Ast.Node.Index = undefined;
+    const stmts = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
+    const body = p.blockBody(block);
+    if (stmts.len == 0 or body.len == 0 or valueTarget(p, body) != @backingInt(block)) return error.UnsupportedBody;
+    const last = stmts[stmts.len - 1];
+    if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
+    const operand = p.tree.nodeData(last).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
+    if (!error_flow.callSyntax(p.tree, operand)) return error.UnsupportedBody;
+    const call = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+    const base = s.deferred.items.len;
+    const count = s.variables.count();
+    const outer = s.exit_defers;
+    s.exit_defers = &.{};
+    defer {
+        s.exit_defers = outer;
+        s.deferred.shrinkRetainingCapacity(base);
+        s.variables.shrinkRetainingCapacity(count);
+    }
+    if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body, result, depth + 1, null)) return error.UnsupportedBody;
+    const value = try s.callWithErrorNames(call, depth + 1);
+    try s.leaveScope(base);
+    return value;
+}
+
 // A null result denotes an explicit comptime block, whose wrapper returns
 // the failing instruction rather than a function result.
 fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Program.Result, depth: u32) anyerror!bool {
@@ -70399,6 +70430,8 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             try s.savedWithErrorNames(operand)
         else if (error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr))
             try s.callWithErrorNames(operand, depth)
+        else if (p.tag(operand) == .block)
+            try s.errorConditionBlock(operand, branch_ast.ast.cond_expr, result orelse return unsupported, depth)
         else
             return unsupported;
         var body = success.body;
@@ -71122,6 +71155,7 @@ const CatchLabel = struct {
     record_exit: ?RecordExit = null,
     errors_only: bool = false,
     target: Inst.Index,
+    loop: ?*const LoopHeader = null,
     base: usize,
     depth: u32,
     slice_exit: ?SliceExit = null,
@@ -71280,7 +71314,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             scope.void_operand = p.tree.nodeData(statements[statements.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
         }
         const previous = s.catch_label;
-        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth, .errors_only = errors_only };
+        var label: CatchLabel = .{ .target = block, .loop = s.loop_continue, .base = s.deferred.items.len, .depth = s.runtime_depth, .errors_only = errors_only };
         if (exit != null and exit.? == .record) label.record_exit = exit.?.record;
         if (previous) |parent| label.slice_exit = parent.slice_exit;
         s.catch_label = &label;
@@ -71300,11 +71334,11 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
         if (errors_only and !terminated) return error.UnsupportedBody;
         if (label.pending.items.len == 0) return terminated;
         s.variables.shrinkRetainingCapacity(outer);
+        // An expanded return before the first break still guards the whole
+        // join. A return inside a break's fallthrough would cross that join.
+        if (pending != s.early_returns.items.len and s.early_returns.items[s.early_returns.items.len - 1].split >= label.pending.items[0].split)
+            return error.UnsupportedBody;
         if (caught) |failure| {
-            // A try before the first break still guards the entire catch.
-            // Carry the inline return past the breaks with a separate flag.
-            if (pending != s.early_returns.items.len and s.early_returns.items[s.early_returns.items.len - 1].split >= label.pending.items[0].split)
-                return error.UnsupportedBody;
             var returned = [2]ir.Ref{ try s.coerce(.{ .literal = 1 }, byte), s.inline_result orelse return error.UnsupportedBody };
             s.inline_result = null;
             while (label.pending.pop()) |edge| {
@@ -71314,7 +71348,6 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             try s.resumeGuardedReturn(returned[0], returned[1]);
             return false;
         }
-        if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         if (terminated) {
             // A return or repeat contributes no definitions to the label.
             // Start the continuation with the last break's definitions.

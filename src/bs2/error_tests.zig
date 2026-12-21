@@ -11038,6 +11038,48 @@ test "a captured void catch returns or fills a labeled field in a returned aggre
     , "start", 42);
 }
 
+test "a while arm tests a labeled call after its defer and forwards unmatched errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Skip, Fail };
+        \\fn attempt(mode: u8, n: *u8) E!void {
+        \\    n.* += 2;
+        \\    if (mode == 1) return error.Skip;
+        \\    if (mode == 2) return error.Fail;
+        \\}
+        \\const Mode = union(enum) { skip, use: u8 };
+        \\fn run(m: Mode) E!u8 {
+        \\    var n: u8 = 0;
+        \\    done: {
+        \\        while (n < 2) {
+        \\            switch (m) {
+        \\                .skip => break :done,
+        \\                .use => |mode| if (blk: {
+        \\                    n += 1;
+        \\                    defer n *= 3;
+        \\                    break :blk attempt(mode, &n);
+        \\                }) {
+        \\                    n += 1;
+        \\                    break :done;
+        \\                } else |err| switch (err) {
+        \\                    error.Skip => {},
+        \\                    else => |other| return other,
+        \\                },
+        \\            }
+        \\        }
+        \\        n += 5;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run(.{ .use = 0 }) catch return 1) != 10) return 2;
+        \\    if ((run(.{ .use = 1 }) catch return 3) != 14) return 4;
+        \\    return run(.{ .use = 2 }) catch |err| if (err == error.Fail) return 42 else return 5;
+        \\}
+    , "start", 42);
+}
+
 test "optional error switch narrows the captured else and only runs the selected labeled exit" {
     var s = Session.init(gpa);
     defer s.deinit();
