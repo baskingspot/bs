@@ -22485,6 +22485,7 @@ pub const NamedParams = struct {
         }
         if (body.len < 4 or Program.generic.captureSlot(p.zir, body[0]) == null or p.tag(body[body.len - 3]) != .field_ptr) return null;
         if (try p.scalarBody(body) != field.ty) return null;
+        if (try params.capturedTypePath(f, field.ty, .record_field)) |ty| return .{ .record = ty.record };
         const value = try s.factoryProjection(params.file, field.ty.toIndex().?, &walk, 0) orelse return null;
         if (value != .type_value) return error.TypeMismatch;
         if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
@@ -23124,7 +23125,10 @@ pub const NamedParams = struct {
 
     fn capturedSignature(params: *NamedParams, ref: Inst.Ref) anyerror!?NamedType {
         const scope = params.enclosing orelse return null;
-        const f = scope.factory orelse return null;
+        return params.capturedTypePath(scope.factory orelse return null, ref, .signature);
+    }
+
+    fn capturedTypePath(params: *NamedParams, factory: *const Program.Factory, ref: Inst.Ref, comptime use: enum { signature, record_field }) anyerror!?NamedType {
         const p = &params.file.program;
         const i = ref.toIndex() orelse return null;
         if (p.tag(i) != .field_ptr_load) return null;
@@ -23133,10 +23137,16 @@ pub const NamedParams = struct {
         const lhs, const first = try factoryProjectionBase(p, field, &selectors);
         if (first == selectors.len) return null;
         const ptr = lhs.toIndex() orelse return null;
+        var f = factory;
         const base = switch (p.tag(ptr)) {
             .ref => p.data(ptr).un_tok.operand.toIndex() orelse return null,
-            .decl_ref => blk: {
-                const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), p.data(ptr).str_tok.get(p.zir)) orelse return null;
+            .decl_ref, .extended => blk: {
+                const alias = if (p.tag(ptr) == .decl_ref) p.data(ptr).str_tok.get(p.zir) else alias: {
+                    const parent, const name = try capturedSibling(p, f, lhs) orelse return null;
+                    f = parent;
+                    break :alias name;
+                };
+                const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), alias) orelse return null;
                 break :blk try Program.Factory.memberInitializer(p, idx) orelse return null;
             },
             else => return null,
@@ -23146,6 +23156,7 @@ pub const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const name = p.zir.nullTerminatedString(field.field_name_start);
         const member = try s.capturedTypeMember(params.file, try f.capture(p, slot), selectors[first..], name, &reached);
+        if (use == .record_field and try Program.Factory.structDecl(&member.file.program, member.decl, .layout_only) == null) return null;
         const enclosing: ?names.Container = if (member.owner) |owner| .{ .owner = owner, .scope = .file } else null;
         var origin: Files.Origin = .empty;
         const ty = try s.files.memberType(s.arena, member.file, enclosing, .decl(name), &reached, &origin);

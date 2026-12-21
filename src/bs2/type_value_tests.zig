@@ -850,6 +850,40 @@ test "a returned receiver resolves a factory alias in its fallible sibling recor
     , "start", 16);
 }
 
+test "a sibling record field follows a captured namespace alias to a public record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Source = struct { pub const items = @import("items.zig"); };
+        \\fn Store(comptime S: type) type {
+        \\    return struct {
+        \\        const Catalog = S;
+        \\        const Row = struct {
+        \\            n: u8,
+        \\            fn open(self: Row) error{Empty}!Check {
+        \\                return .{ .item = .{ .n = self.n } };
+        \\            }
+        \\        };
+        \\        const Check = struct { item: Catalog.items.Item };
+        \\    };
+        \\}
+        \\const Small = Store(Source);
+        \\export fn start() u8 {
+        \\    const row = Small.Row{ .n = 42 };
+        \\    const check = row.open() catch return 0;
+        \\    return check.item.n;
+        \\}
+    ;
+    const item = "const Item = struct { n: u8, pub const limit = 50; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "items.zig", .bytes = "pub " ++ item },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = item;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
 test "a fallible sibling record uses an imported factory alias as a field" {
     var s = Session.init(gpa);
     defer s.deinit();
