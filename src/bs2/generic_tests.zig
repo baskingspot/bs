@@ -1265,6 +1265,59 @@ test "reified field arrays freeze optional defaults before the next iteration" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "probe"));
 }
 
+test "nested reified defaults keep each iteration's flag and reflected field layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const std = @import("std");
+        \\fn Entry(comptime Extra: type, comptime flag: bool) type {
+        \\    const info = @typeInfo(Extra).@"struct";
+        \\    var names: [2][:0]const u8 = undefined;
+        \\    var types: [2]type = undefined;
+        \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    const active: bool = flag;
+        \\    names[0] = "active";
+        \\    types[0] = bool;
+        \\    attrs[0] = .{ .default_value_ptr = @ptrCast(&active) };
+        \\    for (info.field_names, info.field_types, info.field_attrs) |name, T, a| {
+        \\        names[1] = name;
+        \\        types[1] = T;
+        \\        attrs[1] = .{ .@"comptime" = a.@"comptime", .@"align" = a.@"align", .default_value_ptr = a.default_value_ptr };
+        \\    }
+        \\    return @Struct(.auto, null, &names, &types, &attrs);
+        \\}
+        \\const Kind = enum {
+        \\    first, second,
+        \\    const Options = blk: {
+        \\        const info = @typeInfo(Kind).@"enum";
+        \\        var types: [2]type = undefined;
+        \\        var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\        for (info.field_values, 0..) |value, i| {
+        \\            const T = Entry(struct { count: u32 align(8) = 120 }, value == 0);
+        \\            const item: T = .{};
+        \\            types[i] = T;
+        \\            attrs[i] = .{ .default_value_ptr = @ptrCast(&item) };
+        \\        }
+        \\        break :blk @Struct(.auto, null, info.field_names, &types, &attrs);
+        \\    };
+        \\};
+        \\export fn probe() u32 {
+        \\    const opts = Kind.Options{};
+        \\    if (!opts.first.active or opts.second.active) return 0;
+        \\    return opts.second.count + @alignOf(@TypeOf(opts));
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "probe", 128);
+}
+
 test "qualified literal reads a reified member block's default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
