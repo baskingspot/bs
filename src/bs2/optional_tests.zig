@@ -205,6 +205,30 @@ test "optional array capture returns a record with fixed rows" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ ".{ 1, 37 } }).value; }", "start"));
 }
 
+test "optional array initializer dereferences a constant record field across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Page = struct {
+        \\    const width = 3;
+        \\    const Options = struct { line: ?[width]u8 = null };
+        \\    fn read(title: []const u8, options: Options) u8 {
+        \\        if (title.len != 4) return 0;
+        \\        if (options.line) |line| return line[2];
+        \\        return 0;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    return Page.read(card.name, .{ .line = card.text.* });
+        \\}
+        \\const Card = struct { name: []const u8, text: *const [Page.width]u8 };
+        \\const card = Card{ .name = "card", .text =
+    ;
+    try tests.checkSource(&s, source ++ "\"ab*\" };", "start", 42);
+    try tests.checkSource(&s, source ++ "\"ab!\" };", "start", 33);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "\"ab\" };", "start"));
+}
+
 test "optional factory parameter carries null and array payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

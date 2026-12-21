@@ -5713,12 +5713,29 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
         const ty = for (schema) |field| {
             if (std.mem.eql(u8, field.name, part)) break field.ty;
         } else return error.MissingMember;
-        name = try p.declName(ty);
         const ref = for (literal.fields) |item| {
             if (std.mem.eql(u8, item.name, part)) break item.operand;
         } else return error.MissingMember;
         errdefer s.expressionFailure(file, root.decl.src_node, ref);
         value = ref.toIndex() orelse return error.TypeMismatch;
+        if (index + 1 == path.len and p.tag(value) == .str) {
+            const bytes = p.data(value).str.get(p.zir);
+            try s.visit(reached.items);
+            const ptr = try pointer.decode(&p.zir, ty) orelse return error.UnsupportedSignature;
+            if (ptr.passing == .slice and ptr.elem == .u8_type) return s.comptimeBytes(bytes);
+            if (ptr.passing != .read_only) return error.TypeMismatch;
+            const array = try p.arrayType(ptr.elem);
+            if (array.elem_type != .u8_type or array.sentinel != .none) return error.UnsupportedSignature;
+            var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+            const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = container.fields_baseline_src_node } };
+            if (bytes.len != try q.length(array.len, 0)) return error.TypeMismatch;
+            try s.visit(walk.reached.items);
+            // The field's type drops the string literal's sentinel.
+            var local = try s.inlineString(.{ .literal = bytes });
+            local.sequence.sentinel = null;
+            return local;
+        }
+        name = try p.declName(ty);
     }
     unreachable;
 }
@@ -91817,8 +91834,9 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
         // argument. A direct copy already snapshots into its destination.
         .load, .deref => blk: {
             if (call != null) break :blk try s.infer(arg, depth, null);
-            const base = try s.localAt(p.data(i).un_node.operand, depth + 1) orelse return error.UnsupportedBody;
-            if (p.tag(i) == .load) break :blk base;
+            const operand = p.data(i).un_node.operand;
+            if (p.tag(i) == .load) break :blk try s.localAt(operand, depth + 1) orelse return error.UnsupportedBody;
+            const base = try s.derefBase(i, depth + 1) orelse return error.UnsupportedBody;
             if (base != .sequence or !base.sequence.array_ptr or !base.sequence.elem.same(elem)) return error.TypeMismatch;
             if (sentinel != null and sentinel != base.sequence.exactSentinel(s)) return error.TypeMismatch;
             return base.sequence;
