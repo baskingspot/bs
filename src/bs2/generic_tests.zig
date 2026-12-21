@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred error union returns a slice of specialized records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = struct { value: u8 };
+        \\fn Item(comptime T: type) type { return struct { id: T }; }
+        \\fn select(items: []Item(Id), fail: bool) ![]Item(Id) {
+        \\    if (fail) return error.Missing;
+        \\    return items;
+        \\}
+        \\export fn start() usize {
+        \\    var items = [_]Item(Id){ .{ .id = .{ .value = 7 } }, .{ .id = .{ .value = 40 } } };
+        \\    const result = select(&items, false) catch return 1;
+        \\    _ = select(result, true) catch return result[1].id.value + result.len;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "array result computes its length and specializes its record element independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11565,8 +11565,18 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         }
     }
     if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and decl.linkage == .normal and info.inferred_error_set and !info.ret_ty_is_generic and body.len >= 4) {
-        if (try p.factoryRecordExpr(decl, body[0 .. body.len - 1], try p.result(body), resolver)) |record|
+        const payload = try p.result(body);
+        const expr = body[0 .. body.len - 1];
+        if (try p.factoryRecordExpr(decl, expr, payload, resolver)) |record|
             return .{ .error_record = .{ .payload = record, .errors = null } };
+        const child = expr[0 .. expr.len - 1];
+        const child_tag = p.tag(child[child.len - 1]);
+        if (expr[expr.len - 1].toRef() == payload and (child_tag == .call or child_tag == .field_call)) {
+            if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSlice()) {
+                if (try p.factoryRecordExpr(decl, child, ptr.elem, resolver)) |record|
+                    return .{ .error_slice = .{ .payload = .{ .elem = .{ .record = record }, .passing = ptr.passing }, .errors = null } };
+            };
+        }
     }
     const plain = if (info.inferred_error_set) null else try p.privateScalar(result_ref);
     return if (plain) |scalar| blk: {
