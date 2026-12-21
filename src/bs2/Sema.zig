@@ -1954,6 +1954,7 @@ const Local = union(enum) {
     selected_lanes: struct { lane: Int, mask: ir.Ref, selection: vector_scan.Selection },
     reflected_pointer: pointer.Reflection,
     optional_pointer_type: pointer.Reflection,
+    optional_pointer_info: pointer.Reflection,
     pointer_info: pointer.Reflection,
     array_info: Program.ArrayType,
     address_array_info: Program.TypeValue.AddressArray,
@@ -5169,7 +5170,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
-    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
+    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .optional_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .inline_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple or local == .anonymous or local == .tuple_ref or local == .record_list) {
         var remaining: usize = Comptime.max_values;
@@ -12685,10 +12686,15 @@ const LayoutQuery = struct {
         const child = try p.typeOperand(p.data(i).un_node.operand);
         const idx = child.toIndex() orelse return null;
         if (p.tag(idx) != .ptr_type or p.data(idx).ptr_type.size != .slice) return null;
-        const ty = try q.resolveType(child, depth + 1);
-        if (ty != .pointer) return error.UnsupportedExpression;
-        const ptr = ty.pointer;
-        const slice = try pointer.Reflection.init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel);
+        // Resolve the element, not the whole slice: a nested slice has no
+        // integer-element runtime pointer type, but reflection preserves it.
+        const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedExpression;
+        const elem = try q.resolveType(ptr.elem, depth + 1);
+        const slice = try pointer.Reflection.init(elem, .slice, .{
+            .is_const = !ptr.passing.isMutableSlice(),
+            .is_volatile = false,
+            .allow_zero = ptr.passing.allowZero(),
+        }, if (ptr.passing.terminated()) 0 else null);
         return slice;
     }
 
@@ -95707,7 +95713,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     }
     if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type or binding == .indirect_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
-    if (binding == .optional_pointer_type) return .{ .optional_info = binding.optional_pointer_type.runtimeType() orelse return error.UnsupportedExpression };
+    if (binding == .optional_pointer_type) return .{ .optional_pointer_info = binding.optional_pointer_type };
     if (binding == .struct_type) return .{ .struct_info = try s.structSchema(binding.struct_type) };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {
@@ -96406,7 +96412,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
         .nominal_type => if (value.nominal_type.pointer_mutable != null) value else null,
-        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .inline_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .optional_pointer_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -97118,8 +97124,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return s.structInfoList(info.struct_info, name);
         }
-        if (info == .optional_info) {
+        if (info == .optional_info or info == .optional_pointer_info) {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            if (info == .optional_pointer_info) return pointerTypeValue(info.optional_pointer_info);
             if (info.optional_info == .optional_schema) return s.schemaChild(info.optional_info.optional_schema);
             return .{ .type_value = info.optional_info };
         }

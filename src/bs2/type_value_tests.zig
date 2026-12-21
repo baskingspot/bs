@@ -5600,6 +5600,29 @@ test "file block projections freeze arrays again after a layout edit" {
     try tests.checkSource(&s, "const Elem = struct { a: u32, b: u16 align(16) };\n" ++ body, "start", 58);
 }
 
+test "paired field reflection preserves an optional slice's slice element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn valid(T: type) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            for (info.field_types, info.field_attrs) |F, a| {
+        \\                if (!a.@"comptime" and !valid(F)) return false;
+        \\            }
+        \\            return true;
+        \\        },
+        \\        .optional => |o| valid(o.child),
+        \\        .pointer => |p| p.size == .slice and p.child == []u16,
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intFromBool(comptime valid(S)); }
+    ;
+    try tests.checkSource(&s, "const S = struct { comptime skip: u8 = 3, rows: ?[]const []u16 };\n" ++ body, "start", 1);
+    try tests.checkSource(&s, "const S = struct { comptime skip: u8 = 3, rows: ?[]const []const u16 };\n" ++ body, "start", 0);
+}
+
 test "ordinary comptime for pairs reflected types with edited field alignments" {
     var s = Session.init(gpa);
     defer s.deinit();
