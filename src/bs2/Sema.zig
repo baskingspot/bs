@@ -36481,6 +36481,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             }
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .type_info) return error.TypeMismatch;
             if (try s.optionalAggregateValue(binding, cast.operand, null)) |value| return value;
+            if (binding == .optional_tagged_type) {
+                const slot = try s.unionInput(i, cast.operand, &.{ .fields = binding.optional_tagged_type, .optional = true }, depth + 1);
+                return .{ .optional_union_slot = slot };
+            }
             if (binding == .union_type) {
                 const dest = s.nominalIdentity(binding) orelse return error.TypeMismatch;
                 const value = try s.infer(cast.operand, depth + 1, null);
@@ -47873,8 +47877,10 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
         if (p.tag(alloc) != .alloc and p.tag(alloc) != .alloc_mut) break :location ref;
         break :location try p.typeOperand(p.data(alloc).un_node.operand);
     };
-    if (try s.initializerUnion(union_ref)) |variants| {
+    const union_child = if (p.tag(target) == .optional_type) try p.typeOperand(p.data(target).un_node.operand) else union_ref;
+    if (try s.initializerUnion(union_child)) |variants| {
         const result = try s.unionMemberValue(variants, name, depth, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
+        if (p.tag(target) == .optional_type) return .{ .optional_union_slot = try s.unionInputValue(result, variants) };
         return result;
     }
     if (p.tag(target) == .elem_type) if (try s.localPackedType(ref)) |record| {
@@ -112174,12 +112180,17 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const source = try s.taggedSlot(ty, arm_value.tagged_field);
         arm_value = .{ .union_slot = source };
     }
-    if (arm_value == .union_value or arm_value == .union_slot) {
-        const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
+    if (arm_value == .union_value or arm_value == .union_slot or arm_value == .optional_union_slot) {
+        const ty = try s.unionShapeOf(arm_value) orelse return error.UnsupportedExpression;
         if (ty.kind != .tagged and ty.kind != .ordinary) return error.UnsupportedExpression;
-        var slot = try s.unionSlot(ty, null);
-        try s.initUnionSlot(slot, arm_value);
-        if (arm_value == .union_slot) slot.borrows_local = arm_value.union_slot.borrows_local;
+        // An optional already carries an address or zero. Copying its
+        // payload here would read an absent union before the join.
+        var slot = if (arm_value == .optional_union_slot) arm_value.optional_union_slot else blk: {
+            var fresh = try s.unionSlot(ty, null);
+            try s.initUnionSlot(fresh, arm_value);
+            if (arm_value == .union_slot) fresh.borrows_local = arm_value.union_slot.borrows_local;
+            break :blk fresh;
+        };
         const pending = s.early_returns.items.len;
         const width = if (s.inline_depth != 0 and s.body_result != null) s.body_result.?.storage().integer() else null;
         const supplied: [3]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slot.ptr } else undefined;
@@ -112191,11 +112202,14 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (other == .optional_union_slot) {
             const rhs = other.optional_union_slot;
             if (rhs.ty != ty or !std.meta.eql(rhs.storage, slot.storage)) return error.TypeMismatch;
-            if (rhs.writable or rhs.alignment != null or pending != s.early_returns.items.len) return error.UnsupportedBody;
+            if (slot.writable or slot.alignment != null or rhs.writable or rhs.alignment != null or pending != s.early_returns.items.len) return error.UnsupportedBody;
             slot.ptr = try s.merge(split, yes, try s.endArm(rhs.ptr), .qword);
-            slot.borrows_local = rhs.borrows_local;
+            slot.borrows_local = slot.borrows_local or rhs.borrows_local;
+            slot.address_only = slot.address_only or rhs.address_only;
+            slot.tagged = slot.tagged orelse rhs.tagged;
             return .{ .optional_union_slot = slot };
         }
+        if (arm_value == .optional_union_slot) return error.UnsupportedExpression;
         const ptr = if (other == .tagged_field) blk: {
             const field = other.tagged_field;
             if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;

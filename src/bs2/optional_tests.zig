@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional union conditional distinguishes a null tag from absence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { null, number: u32 };
+        \\fn read(force: bool, value: Value) u8 {
+        \\    const result: ?Value = if (force) .null else if (value != .null) value else null;
+        \\    const present = result orelse return 1;
+        \\    if (present == .null) return 2;
+        \\    return @intCast(present.number);
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(false, .null) != 1) return 3;
+        \\    if (read(true, .{ .number = 7 }) != 2) return 4;
+        \\    return read(false, .{ .number = 42 });
+        \\}
+    , "start", 42);
+}
+
 test "an orelse guard joins the original slice with a trimmed switch result" {
     var s = Session.init(gpa);
     defer s.deinit();
