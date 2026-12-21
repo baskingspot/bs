@@ -238,6 +238,65 @@ test "nested union field addresses retain the enclosing factory's array length" 
     try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
 }
 
+test "nested union initialization preserves the projected record declaration and arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const boxes =
+        \\fn Parts(comptime T: type) type {
+        \\    return union {
+        \\        a: Part, b: Other,
+        \\        pub const width = T.width;
+        \\        pub const Part = extern struct { bytes: [width]u8 };
+        \\        pub const Other = extern struct { bytes: [width]u8 };
+        \\    };
+        \\}
+        \\fn Box(comptime T: type, comptime U: type) type {
+        \\    return struct {
+        \\        pub const A = Parts(T);
+        \\        pub const B = Parts(U);
+        \\        choice: union {
+        \\            small: struct { part: A.Part },
+        \\            large: struct { bytes: [A.width]u8 },
+        \\        },
+        \\    };
+        \\}
+        \\fn Key(comptime n: comptime_int) type {
+        \\    return struct { pub const width = 2; bytes: [n]u8 };
+        \\}
+        \\const X = Key(1);
+        \\const Y = Key(3);
+        \\pub const Item = union(enum) { a: Box(X, Y), b: Box(Y, X) };
+    ;
+    const head =
+        \\const Item = @import("boxes.zig").Item;
+        \\fn make(comptime T: type) T { return .{ .bytes = .{ 17, 42 } }; }
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    @memset(@as(*[@sizeOf(Item)]u8, @ptrCast(&item)), 0);
+        \\    switch (item) {
+        \\        inline else => |*p| {
+        \\            const P = @TypeOf(p.*).
+    ;
+    const tail =
+        \\) } };
+        \\            const ptr = &p.choice.small;
+        \\            return ptr.part.bytes[1];
+        \\        },
+        \\    }
+        \\}
+    ;
+    const init = "; p.choice = .{ .small = .{ .part = make(P.";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "A" ++ init ++ "Part" ++ tail },
+        .{ .path = "boxes.zig", .bytes = boxes },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "A" ++ init ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "B" ++ init ++ "Part" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "tagged union payloads preserve captured records through nested factory aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

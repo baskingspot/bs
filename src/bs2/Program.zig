@@ -2794,9 +2794,9 @@ pub const Record = struct {
             x = x.parent orelse break;
             y = y.parent orelse return false;
         }
-        if (y.parent != null or (!mixed_views and !a.same(b))) return false;
+        if (y.parent != null) return false;
         if (x.origin == .local) {
-            if (mixed_views) return false;
+            if (mixed_views or !a.same(b)) return false;
             if (y.origin != .local or !std.mem.eql(u8, x.origin.local.prefix, y.origin.local.prefix)) return false;
             // The prefix identifies the enclosing specialization. Its runtime
             // parameters do not participate in the captured record type.
@@ -2809,19 +2809,27 @@ pub const Record = struct {
                 };
                 if (!captured_record) return false;
             }
-        } else if (y.origin != .file or x.origin.file != y.origin.file) return false;
-        return true;
+            return true;
+        }
+        if (y.origin != .file or x.origin.file != y.origin.file) return false;
+        // A projected field can retain the source literal instead of the
+        // member name. Only replay needs those to identify the declaration.
+        return mixed_views or a.sameFields(b);
     }
 
     // Scalar defaults replay their reads. Callback defaults also compare
     // names because replay would otherwise rebind the old target.
     pub fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
-        if (a.kind != b.kind) return false;
-        if (!TupleField.same(a.tuple_schema orelse &.{}, b.tuple_schema orelse &.{})) return false;
         if (!std.mem.eql(u8, a.file, b.file)) return false;
         if (!std.mem.eql(u8, a.literal, b.literal)) return false;
-        if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
+        if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout)) return false;
+        return a.sameFields(b);
+    }
+
+    fn sameFields(a: *const Record, b: *const Record) bool {
+        if (a.kind != b.kind or a.fields.len != b.fields.len) return false;
+        if (!TupleField.same(a.tuple_schema orelse &.{}, b.tuple_schema orelse &.{})) return false;
         for (a.fields, b.fields) |x, y| {
             if (x.fixed != y.fixed or (x.default_body == null) != (y.default_body == null)) return false;
             if (x.empty_slice_default != y.empty_slice_default) return false;
