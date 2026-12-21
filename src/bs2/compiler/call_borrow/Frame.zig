@@ -1191,13 +1191,15 @@ const Address = struct {
     }
 
     inline fn sameOrigin(p: *const Address, q: Address) bool {
-        return p.base == q.base and p.second == q.second and p.third == q.third and
-            p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
-            p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
-            p.fragment_only == q.fragment_only and p.allocator == q.allocator and
-            p.snapshot == q.snapshot and p.capture == q.capture and p.union_input == q.union_input and
-            p.library_table == q.library_table and p.inline_context == q.inline_context and
-            p.owner == q.owner and p.arena_context == q.arena_context and p.scoped_writer == q.scoped_writer;
+        // Most paths differ in the load prefix. Return directly rather than
+        // threading that mismatch through every remaining boolean in Debug.
+        if (p.base != q.base or p.second != q.second or p.third != q.third) return false;
+        if (p.prefix != q.prefix or p.child_prefix != q.child_prefix or p.grandchild_prefix != q.grandchild_prefix) return false;
+        if (p.field_key != q.field_key or p.projected != q.projected or p.data != q.data or p.numeric_field != q.numeric_field) return false;
+        if (p.fragment_only != q.fragment_only or p.allocator != q.allocator) return false;
+        if (p.snapshot != q.snapshot or p.capture != q.capture or p.union_input != q.union_input) return false;
+        if (p.library_table != q.library_table or p.inline_context != q.inline_context) return false;
+        return p.owner == q.owner and p.arena_context == q.arena_context and p.scoped_writer == q.scoped_writer;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -1338,12 +1340,14 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
     entry.variant = variant;
     entry.header = header;
     var siblings: usize = 0;
+    const can_widen = (offset == .any or offset.forwardOnly()) and from.base < outside and from.via != .direct;
     for (list.items) |*old| {
         if (old.block != .any and old.block != entry.block) continue;
-        const widen = (offset == .any or offset.forwardOnly()) and old.block == offset and from.base < outside and
-            (from.first == .direct) == (old.from.first == .direct) and from.via != .direct and old.from.via != .direct;
+        if (old.from.base != from.base or old.from.links != from.links) continue;
+        const widen = can_widen and old.block == offset and old.from.via != .direct and
+            (from.first == .direct) == (old.from.first == .direct);
         if (!widen and (!old.from.via.covers(from.via) or !old.from.first.covers(from.first) or old.from.offset != from.offset)) continue;
-        if (old.variant != variant or old.header != header or !old.from.sameSource(from)) continue;
+        if (old.variant != variant or old.header != header or !old.from.sameOrigin(from)) continue;
         // Every load in this range sees the same set of possible writes.
         // Keep the destination's lower bound while widening source fields
         // at the same depth of the same input, as in insert.
@@ -1952,17 +1956,19 @@ const Scan = struct {
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
-            if (old.to.base == e.to.base and old.from.base == e.from.base and
-                old.interior == e.interior and old.variant == e.variant and
+            if (old.to.base != e.to.base or old.from.base != e.from.base) continue;
+            if (old.from.via != e.from.via or old.from.first != e.from.first) continue;
+            if (old.from.second.fieldBit() != second or old.from.third.fieldBit() != third) continue;
+            if (old.to.destinationPath() != e.to.destinationPath()) continue;
+            if (e.to.via == .direct and old.to.offset != e.to.offset) continue;
+            if (old.interior == e.interior and old.variant == e.variant and
                 old.to.inline_context == e.to.inline_context and old.from.inline_context == e.from.inline_context and
                 old.from.capture == e.from.capture and old.to.capture == e.to.capture and
                 old.to.allocator == e.to.allocator and old.from.allocator == e.from.allocator and
-                old.from.second.fieldBit() == second and old.from.third.fieldBit() == third and
                 (old.to.links == 0) == (e.to.links == 0) and (old.from.links == 0) == (e.from.links == 0) and
                 old.to.owner == e.to.owner and old.from.owner == e.from.owner and
                 (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
-                old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
                 // Reserve one path budget for distinguishing link fields.
                 // Beyond it, widen indirect destinations instead of taking
                 // the product of all fields with every source path. Use
@@ -1970,9 +1976,7 @@ const Scan = struct {
                 (s.effect_slots[i] > max_paths or (old.to.first.fieldBit() == e.to.first.fieldBit() and
                     old.to.second.fieldBit() == e.to.second.fieldBit() and old.to.third.fieldBit() == e.to.third.fieldBit() and
                     old.to.offset.fieldBit() == e.to.offset.fieldBit())) and
-                (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
-                old.from.first == e.from.first and
                 std.meta.eql(old.requires, e.requires)) break;
         }
         return &s.effect_slots[i];
