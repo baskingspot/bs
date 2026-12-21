@@ -43439,6 +43439,10 @@ fn contextRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     if (s.locals.get(child)) |local| if (local == .record_type) return local.record_type.record;
     const i = child.toIndex() orelse return null;
+    if (Program.generic.captureSlot(p.zir, i) != null) {
+        const binding = try s.findLocal(child) orelse return null;
+        return if (binding == .record_type) binding.record_type.record else null;
+    }
     if (namespace.projection(&p.zir, child) != null) if (try s.localContainer(child)) |owner| {
         if (p.data(owner).extended.opcode != .struct_decl) return null;
         return s.bodyRecord(owner);

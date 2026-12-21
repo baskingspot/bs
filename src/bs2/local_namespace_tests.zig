@@ -26,6 +26,33 @@ test "factory argument names a namespace member specialized with another factory
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "nested method initializes its captured record with a generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn empty(comptime R: type, _: anytype) R {
+        \\    return .{ .a = @splat(0), .b = @splat(2) };
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Pair = struct {
+        \\            a: T,
+        \\            b: T,
+        \\            fn make() error{Bad}!Pair {
+        \\                var p: Pair = empty(Pair, .{});
+        \\                p.a[1] = 40;
+        \\                return p;
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const p = Box([3]u8).Pair.make() catch return 0;
+        \\    return p.a[1] + p.b[2];
+        \\}
+    , "start", 42);
+}
+
 test "nested method sizes an array through a captured type alias" {
     var s = Session.init(gpa);
     defer s.deinit();
