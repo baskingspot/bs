@@ -505,6 +505,7 @@ pub const Decl = struct {
 
     fn writeAddress(writer: *Io.Writer, a: Program.Element.Address) !void {
         try writer.print("A{d}:{d}:{d}:{?d}", .{ @backingInt(a.passing), @intFromBool(a.optional), a.layers, if (a.child) |int| @backingInt(int) else null });
+        if (a.len != 0) try writer.print(":{d}", .{a.len});
     }
 
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
@@ -528,6 +529,7 @@ pub const Decl = struct {
                 try writer.print("S{d}{d}{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), @intFromBool(ptr.is_volatile), @intFromBool(ptr.allow_zero), if (ptr.alignment) |a| a.toByteUnits() else 0 });
                 switch (ptr.child) {
                     .scalar => |child| try writeScalar(writer, child),
+                    .vector => |child| try writeType(writer, .{ .vector = child.expand() }),
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .address => |a| try writeAddress(writer, a),
                     .empty_tuple => try writer.writeAll("()"),

@@ -590,7 +590,7 @@ const Cursor = struct {
             .elem = ty.pointee(),
             .passing = ty.passing,
             .optional = ty.optional,
-            .array_len = ty.string_len,
+            .array_len = if (ty.passing == .const_array) ty.len else 0,
             .sentinel_bits = if (ty.passing == .const_array) 0 else null,
             .local_storage = local,
         };
@@ -631,6 +631,7 @@ const Cursor = struct {
         if (!cursor.passing.isSingle() or cursor.field_alignment != null) return error.UnsupportedSignature;
         return switch (cursor.elem) {
             .address => |a| a.wrap(cursor.passing, cursor.optional),
+            .vector => |v| .fromVector(v, cursor.passing, cursor.optional),
             .scalar => |ty| .fromScalar(ty, cursor.passing, cursor.optional),
             else => error.UnsupportedSignature,
         };
@@ -12315,7 +12316,7 @@ const LayoutQuery = struct {
                         .child = .{ .integer = byte },
                         .passing = .const_array,
                         .optional = false,
-                        .string_len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange,
+                        .len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange,
                     } };
                 };
                 if (q.scalar == null and q.file == q.sema.file) if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
@@ -12669,6 +12670,22 @@ const LayoutQuery = struct {
         return (try q.singleReflection(one, depth)).runtimeType() orelse error.UnsupportedSignature;
     }
 
+    // Resolve the vector in its declaring scope before a generic result or
+    // output parameter needs the slot's runtime type in another function.
+    fn optionalPointee(q: LayoutQuery, schema: Program.TypeValue, depth: u32) !Program.TypeValue {
+        const p = &q.file.program;
+        const i = schema.optional_schema.child.toIndex().?;
+        if (p.tag(i) != .ptr_type) return schema;
+        const ptr = p.data(i).ptr_type;
+        if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero) return schema;
+        const elem = pointer.plainChild(&p.zir, ptr) catch return schema;
+        const child = (try p.typeOperand(elem)).toIndex() orelse return schema;
+        if (p.tag(child) != .vector_type) return schema;
+        const v = (try q.vectorType(child, depth + 1)).vector;
+        const address = Program.Element.Address.fromVector(v, .forSingle(ptr.flags.is_mutable, false), true) catch return schema;
+        return singleAddressType(address);
+    }
+
     fn singleReflection(q: LayoutQuery, one: Single, depth: u32) anyerror!pointer.Reflection {
         if (depth >= 64) return error.ExpressionTooDeep;
         const operand = one.child;
@@ -12678,7 +12695,7 @@ const LayoutQuery = struct {
         else if (q.scalar == null and ref.toIndex() != null and q.file.program.isTupleDecl(ref.toIndex().?))
             Program.TypeValue{ .tuple_record = .{ .file = q.file.path, .inst = ref.toIndex().?, .layout = null } }
         else if (try optionalSchema(q.file, if (q.scalar) |ctx| ctx.walk.owner() else null, ref)) |schema|
-            schema
+            try q.optionalPointee(schema, depth)
         else if (try q.pointerOrOptionalType(ref, depth + 1)) |ty|
             ty
         else
@@ -35674,6 +35691,7 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
             const child = switch (ptr.child) {
                 .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
                 .address => |a| try s.typeSpelling(singleAddressType(a)),
+                .vector => |v| try s.typeSpelling(.{ .vector = v.expand() }),
                 .incomplete => |id| blk: {
                     if (ptr.allow_zero) return error.UnsupportedExpression;
                     break :blk if (id) |identity| try s.incompleteName(identity) else "anyopaque";
@@ -77941,6 +77959,7 @@ fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
     return .{ .single_pointer = .{
         .child = switch (a.pointee()) {
             .address => |child| .{ .address = child },
+            .vector => .{ .vector = .{ .len = a.len, .lane = a.child.? } },
             .scalar => |child| .{ .scalar = child },
             else => .{ .incomplete = null },
         },
@@ -78092,7 +78111,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
         ptr.alignment = slot.alignment;
         return .{ .type_value = ptr.typeValue() };
     }
-    if (local == .address_slot and (local.address_slot.cursor.elem == .scalar or local.address_slot.cursor.elem == .address)) {
+    if (local == .address_slot and (local.address_slot.cursor.elem == .scalar or local.address_slot.cursor.elem == .address or local.address_slot.cursor.elem == .vector)) {
         const slot = local.address_slot;
         const ptr = Program.Result.Single.init(.{ .address = try slot.cursor.addressType() }, .forSingle(slot.writable, false));
         return .{ .type_value = ptr.typeValue() };
@@ -82366,7 +82385,7 @@ const FieldAddress = struct {
     }
 
     fn value(a: FieldAddress) Local {
-        if (a.elem == .address or a.elem == .union_storage) return .{ .field_address = a };
+        if (a.elem == .address or a.elem == .union_storage or a.elem == .vector) return .{ .field_address = a };
         if (a.elem == .incomplete) return .{ .incomplete_pointer = .{ .identity = a.elem.incomplete, .ptr = a.ptr, .writable = a.writable, .alignment = a.alignment, .local = a.local, .base = a.writer } };
         if (a.elem == .record) return .{ .record = .{
             .ty = a.elem.record,
@@ -92506,7 +92525,7 @@ fn oneElement(s: *Sema, arg: Inst.Ref, value: Local, sentinel: ?u64) !Sequence {
 
 fn pointerTargetAlignment(s: *Sema, elem: Program.Element, alignment: ?std.mem.Alignment) !usize {
     return switch (elem) {
-        .scalar, .record, .packed_record => alignmentBytes(elem, alignment),
+        .scalar, .record, .packed_record, .address => alignmentBytes(elem, alignment),
         .incomplete => |identity| if (alignment) |a| a.toByteUnits() else try s.recordAlignment(identity orelse return error.UnsupportedSignature),
         else => error.UnsupportedSignature,
     };
@@ -94946,6 +94965,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                 .child = switch (ptr.child) {
                     .scalar => |scalar| try scalarTypeValue(scalar),
                     .address => |a| singleAddressType(a),
+                    .vector => |v| .{ .vector = v.expand() },
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
                     .incomplete => |id| if (id == null) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,

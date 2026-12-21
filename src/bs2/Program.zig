@@ -2922,10 +2922,16 @@ pub const Element = union(enum) {
         child: ?Scalar, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
         optional: bool,
-        string_len: u32 = 0, // .const_array is *const [string_len:0]u8
+        len: u32 = 0, // String length for .const_array, lane count for a vector.
         // Each inner single pointer contributes its own writable and optional
-        // bits, nearest first. The terminal pair is 1 for T and 2 for ?T.
+        // bits, nearest first. The terminal is 1 for T, 2 for ?T, 3 for @Vector(len, T).
         layers: u16 = 1,
+
+        pub fn fromVector(v: Vector, passing: pointer.Passing, optional: bool) !Address {
+            const a: Address = .{ .child = try v.storageLane(), .passing = passing, .optional = optional, .layers = 3, .len = v.len };
+            if (!std.meta.eql(a.pointee().vector, v)) return error.UnsupportedSignature;
+            return a;
+        }
 
         pub fn fromScalar(s: Scalar, passing: pointer.Passing, optional: bool) !Address {
             if (s == .integer or s == .float or s == .boolean) return .{ .child = s, .passing = passing, .optional = optional };
@@ -2938,6 +2944,7 @@ pub const Element = union(enum) {
             if (!inner.passing.isSingle() or inner.passing.isVolatile() or inner.passing.allowZero() or inner.layers > 0x3fff) return error.UnsupportedSignature;
             return .{
                 .child = inner.child,
+                .len = inner.len,
                 .passing = passing,
                 .optional = optional,
                 .layers = (inner.layers << 2) | (@as(u16, @intFromBool(inner.optional)) << 1) | @intFromBool(inner.passing.writableSingle()),
@@ -2949,9 +2956,11 @@ pub const Element = union(enum) {
         }
 
         pub fn pointee(a: Address) Element {
+            if (a.layers == 3) return .{ .vector = (Vector.Numeric{ .len = a.len, .lane = a.child.? }).expand() };
             if (a.layers == 2) return .{ .scalar = .{ .optional = .{ .integer = a.child.?.integer } } };
             if (a.layers != 1) return .{ .address = .{
                 .child = a.child,
+                .len = a.len,
                 .passing = .forSingle(a.layers & 1 != 0, false),
                 .optional = a.layers & 2 != 0,
                 .layers = a.layers >> 2,
@@ -5111,6 +5120,25 @@ pub const Vector = struct {
     len: u32,
     lane: Lane,
 
+    // Pointer children cannot embed Lane, which can itself contain a pointer.
+    pub const Numeric = struct {
+        len: u32,
+        lane: Scalar,
+
+        pub fn expand(v: Numeric) Vector {
+            return .{ .len = v.len, .lane = switch (v.lane) {
+                .integer => |int| if (intRef(int)) |ref| .{ .ref = ref } else |_| .{ .small = int },
+                .float => |width| .{ .ref = switch (width) {
+                    .word => .f16_type,
+                    .dword => .f32_type,
+                    .qword => .f64_type,
+                    .byte => unreachable,
+                } },
+                else => unreachable,
+            } };
+        }
+    };
+
     // Bound SSA expansion independently of the source-controlled branch quota.
     pub const max_lanes = 256;
 
@@ -5197,7 +5225,7 @@ pub const TypeValue = union(enum) {
     const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
+        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5220,6 +5248,7 @@ pub const TypeValue = union(enum) {
             const passing: pointer.Passing = .forSingle(ptr.writable, false);
             return switch (ptr.child) {
                 .address => |a| a.wrap(passing, ptr.optional),
+                .vector => |v| .fromVector(v.expand(), passing, ptr.optional),
                 .scalar => |s| .fromScalar(s, passing, ptr.optional),
                 .incomplete => |id| if (id == null) .{ .child = null, .passing = passing, .optional = ptr.optional } else error.UnsupportedSignature,
                 else => error.UnsupportedSignature,
@@ -8040,7 +8069,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool, layers: u16, string_len: u32 }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool, layers: u16, len: u32 }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -10195,7 +10224,7 @@ pub const Signature = struct {
             sig.address_params.set(index);
             if (elem.address.child) |scalar| sig.scalars[index] = scalar else sig.incomplete.set(index);
             // The outer passing mode describes the table, not its entries.
-            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers, .string_len = elem.address.string_len } };
+            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers, .len = elem.address.len } };
             return;
         }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
@@ -10293,7 +10322,7 @@ pub const Signature = struct {
                 .passing = @fromBackingInt(@intCast(info.address.passing)),
                 .optional = info.address.optional,
                 .layers = info.address.layers,
-                .string_len = info.address.string_len,
+                .len = info.address.len,
             } },
             .passing = sig.passing[index],
             .alignment = sig.alignments[index],

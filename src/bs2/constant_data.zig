@@ -44,7 +44,7 @@ pub const Table = struct {
             const i = op.toIndex() orelse return null;
             if (p.tag(i) != .str) return null;
             const len = p.data(i).str.get(p.zir).len;
-            if (array.elem.address.passing == .const_array and len != array.elem.address.string_len) return error.ArrayLengthMismatch;
+            if (array.elem.address.passing == .const_array and len != array.elem.address.len) return error.ArrayLengthMismatch;
             size = std.math.cast(u32, size + @as(usize, len) + 1) orelse return error.OutOfRange;
         }
         const bytes = try arena.alloc(u8, @max(1, size));
