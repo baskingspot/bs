@@ -458,13 +458,21 @@ pub const Future = struct {
                 if (!initializedPair(f, l.slot, producer, .group)) return null;
                 break :init l.slot + 5;
             } else l.end;
-            // A rejected group submission still leaves earlier tasks outstanding.
-            const scope: Scope = if (l.method == .concurrent) concurrentScope(l, f, producer, block) orelse return null else .{
+            var scope: Scope = if (l.method == .concurrent) concurrentScope(l, f, producer, block) orelse return null else .{
                 .success = block,
                 .after = @intCast(l.end - 1),
                 .receiver = l.slot,
                 .kind = if (group) .group else .future,
             };
+            // A rejected submission starts no task. Start this loan on the
+            // zero-status edge only. Earlier loans still traverse both edges,
+            // including a failed retry on a loop back edge.
+            if (l.method == .groupConcurrent) {
+                if (successBlock(f, block, producer)) |success| {
+                    scope.success = success;
+                    scope.after = null;
+                }
+            }
             const slot = scope.receiver.?;
             const start = if (l.method == .concurrent) scope.after.? + 1 else after;
             if (!privateSlot(f, slot, start, false)) return null;
@@ -492,15 +500,18 @@ pub const Future = struct {
                 else => {},
             };
             if (!try scope.released(scratch, f, bindings)) return null;
-            // A result declared after the group but before its first tuple in
-            // the same block cannot be allocated again without reinitializing
-            // the group. Keep the earlier cutoff across control-flow edges.
-            const same_block = block == 0 or f.blocks[block - 1].end <= l.slot;
+            // Storage in the group's block cannot be allocated again without
+            // reinitializing the group, even if its initializer (e.g. @splat)
+            // splits control flow before submission. Exclude the tuple itself.
+            const stable_end = for (f.blocks) |b| {
+                if (!group) break l.slot;
+                if (l.slot < b.end) break @min(b.end, f.arguments[call.start + 2]);
+            } else return null;
             return .{
                 .producer = producer,
                 .entry = entry.data,
                 .slot = slot,
-                .stable_end = if (group and same_block) f.arguments[call.start + 2] else l.slot,
+                .stable_end = stable_end,
                 .completions = completions,
                 .method = l.method,
             };

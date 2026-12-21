@@ -14162,6 +14162,24 @@ test "a fallible group launch needs completion even when a later submission fail
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
+    const first = "group.concurrent(io, add, .{&item}) catch |err| switch (err) { error.Busy => return err };";
+    const done = "group.cancel(io); return error.Busy; }";
+    files[0].bytes = head ++ first ++ done;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++
+        \\    item.n += 2;
+        \\    var values: [5]u32 = @splat(item.n);
+        \\    try group.concurrent(io, read, .{&values[3]});
+        \\    group.cancel(io);
+        \\    return error.Busy;
+        \\}
+        \\fn read(n: *u32) void { result = n.*; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ first ++ "try group.concurrent(io, add, .{&item});" ++ done;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "group.concurrent(io, add, .{&item}) catch { group.cancel(io); return error.Busy; }; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ submit ++ "group.cancel(io); }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ "defer group.cancel(io); for (0..2) |_| { item.n += 1; var copy = item; try group.concurrent(io, add, .{&copy}); } }";
