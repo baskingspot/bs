@@ -10936,6 +10936,24 @@ test "nested union parameters resolve qualified record aliases in the declaring 
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "imported union literal with an explicit tag type" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\export fn start() u8 {
+        \\    const item = Item{ .b = 42 };
+        \\    return item.b;
+        \\}
+        },
+        .{ .path = "item.zig", .bytes =
+        \\pub const Tag = enum { a, b };
+        \\pub const Item = union(Tag) { a: u32, b: u8 };
+        },
+    }, "start", 42);
+}
+
 test "imported union argument accepts a contextual empty record payload" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -46882,7 +46882,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             if (def.extended()) |owner| if (!isPacked(&def.file.program, def.ref)) {
                 const program = &def.file.program;
                 if (program.data(owner).extended.opcode == .union_decl) switch (program.zir.getUnionDecl(owner).kind) {
-                    .tagged_enum, .@"extern" => {
+                    .tagged_enum, .tagged_explicit, .tagged_enum_explicit, .@"extern" => {
                         try s.visit(walk.reached.items);
                         return s.unionLiteral(site, try s.namedUnion(def.file, owner), literal.fields, stores, depth);
                     },
