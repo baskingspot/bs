@@ -179,9 +179,13 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     var failure_path: [Dir.max_path_bytes]u8 = undefined;
     session.failure_path = &failure_path;
     var revision: Revision = .init(init.arena.allocator(), root);
-    const host: Host = .{ .process = init };
+    const host: Host = .{
+        .process = init,
+        .published = if (command == .build_exe and opts.emit == .path) opts.emit.path else null,
+    };
     const manifest = if (cache) |c| c.manifest else null;
     const cached = if (manifest) |path| host.reuse(&revision, opts, path) catch null else null;
+    if (cached) |hit| if (hit == .published) return 0;
     if (cached == null) if (cache) |*c| {
         revision.input_hash = .{};
         revision.syntax = &c.syntax;
@@ -576,6 +580,9 @@ const Revision = struct {
 const Host = struct {
     process: std.process.Init,
     history: ?*c_sources.History = null,
+    // Direct build-exe owns a persistent output. Run always publishes the
+    // verified bytes itself, even when given an explicit destination.
+    published: ?[]const u8 = null,
 
     fn currentPath(h: Host, arena: Allocator) ![]const u8 {
         return std.process.currentPathAlloc(h.process.io, arena);
@@ -694,7 +701,18 @@ const Host = struct {
         }
     }
 
-    fn validate(h: Host, r: *Revision, opts: *const cli.Build, entry: executable_cache.Entry) !?[]const u8 {
+    const Hit = union(enum) { published, image: []u8, maker: protocol.Result };
+
+    fn readChecked(h: Host, scratch: *std.ArrayList(u8), path: []const u8, size: u64) !?[]const u8 {
+        if (size >= 1 << 28) return null;
+        // Read one byte past the reported size so growth cannot hide a suffix.
+        scratch.clearRetainingCapacity();
+        try scratch.resize(h.process.gpa, @intCast(size + 1));
+        const bytes = try Dir.cwd().readFile(h.process.io, path, scratch.items);
+        return if (bytes.len == size) bytes else null;
+    }
+
+    fn validate(h: Host, r: *Revision, opts: *const cli.Build, entry: executable_cache.Entry) !?Hit {
         const arena = r.arena;
         const io = h.process.io;
         const cwd = Dir.cwd();
@@ -707,11 +725,8 @@ const Host = struct {
             // An old import may no longer be needed. Never wait for a pipe
             // or consume a device just to check the previous watch list.
             const stat = try cwd.statFile(io, input[1..], .{});
-            if (stat.kind != .file or stat.size >= 1 << 28) return null;
-            // Read one byte past the reported size so growth cannot hide a suffix.
-            try scratch.resize(h.process.gpa, @intCast(stat.size + 1));
-            const bytes = try cwd.readFile(io, input[1..], scratch.items);
-            if (bytes.len != stat.size) return null;
+            if (stat.kind != .file) return null;
+            const bytes = try h.readChecked(&scratch, input[1..], stat.size) orelse return null;
             hash.addBytes(input[1..]);
             executable_cache.hashContent(&hash, bytes);
             if (first and !std.mem.eql(u8, &hash.peekBin(), &entry.first)) return null;
@@ -719,13 +734,28 @@ const Host = struct {
         }
         if (entry.uses_library) hash.addBytes(try h.library(r, opts.zig_lib_dir));
         if (!std.mem.eql(u8, &hash.peekBin(), &entry.sources)) return null;
-        const output = try cacheOutput(arena, opts.cache_dir, if (opts.listen) |l| l.name else "exe", entry.output);
-        if ((try cwd.statFile(io, output, .{ .follow_symlinks = false })).kind != .file) return null;
+        const output = h.published orelse try cacheOutput(arena, opts.cache_dir, if (opts.listen) |l| l.name else "exe", entry.output);
+        const stat = try cwd.statFile(io, output, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return null;
         try cwd.access(io, output, .{ .execute = true });
-        return output;
+        if (h.published != null) {
+            const bytes = try h.readChecked(&scratch, output, stat.size) orelse return null;
+            if (!std.mem.eql(u8, &directDigest(bytes), &entry.output)) return null;
+            return .published;
+        }
+        if (opts.listen != null) {
+            const exe = try cwd.openFile(io, output, .{});
+            defer exe.close(io);
+            const actual = try digestFile(io, exe, std.crypto.hash.Blake3.init(.{}));
+            if (!std.mem.eql(u8, &actual, &entry.output)) return null;
+            return .{ .maker = .{ .file_system_inputs = entry.inputs, .errors = .empty, .artifact = .{ .digest = entry.output, .cache_hit = true } } };
+        }
+        // Publish exactly the bytes we verified, never reopen the path.
+        const image = try cwd.readFileAlloc(io, output, h.process.gpa, .limited(1 << 28));
+        if (std.mem.eql(u8, &directDigest(image), &entry.output)) return .{ .image = image };
+        h.process.gpa.free(image);
+        return null;
     }
-
-    const Hit = union(enum) { image: []u8, maker: protocol.Result };
 
     // Read the declaration payload from the same open file only on a miss,
     // including a missing input or a missing or damaged cached executable.
@@ -756,21 +786,9 @@ const Host = struct {
             r.declarations = if (r.restored) |old| old.bytes else &.{};
             if (r.declarations.len != 0) r.previous_inputs = entry.inputs;
         };
-        const output = try h.validate(r, opts, entry) orelse return null;
-        if (opts.listen != null) {
-            const exe = try Dir.cwd().openFile(io, output, .{});
-            defer exe.close(io);
-            const actual = try digestFile(io, exe, std.crypto.hash.Blake3.init(.{}));
-            if (!std.mem.eql(u8, &actual, &entry.output)) return null;
-            hit = true;
-            return .{ .maker = .{ .file_system_inputs = entry.inputs, .errors = .empty, .artifact = .{ .digest = entry.output, .cache_hit = true } } };
-        }
-        // Publish exactly the bytes we verified, never reopen the path.
-        const image = try Dir.cwd().readFileAlloc(io, output, h.process.gpa, .limited(1 << 28));
-        hit = std.mem.eql(u8, &directDigest(image), &entry.output);
-        if (hit) return .{ .image = image };
-        h.process.gpa.free(image);
-        return null;
+        const result = try h.validate(r, opts, entry);
+        hit = result != null;
+        return result;
     }
 
     fn readEdit(h: Host, arena: Allocator, path: []const u8, header: *const [executable_cache.Entry.header]u8, payload_len: usize) !?executable_cache.Entry.Edit {
@@ -802,8 +820,10 @@ const Host = struct {
 
     fn storeDirect(h: Host, r: *Revision, opts: *const cli.Build, path: []const u8, image: []const u8) void {
         const digest = directDigest(image);
-        const output = cacheOutput(r.arena, opts.cache_dir, "exe", digest) catch return;
-        h.publishCache(output, image, .Exe) catch return;
+        if (h.published == null) {
+            const output = cacheOutput(r.arena, opts.cache_dir, "exe", digest) catch return;
+            h.publishCache(output, image, .Exe) catch return;
+        }
         h.storeManifest(r, path, digest) catch return;
     }
 
@@ -1203,6 +1223,22 @@ test "direct hits verify the selected library and return only the original bytes
     defer testing.allocator.free(hit.image);
     try testing.expectEqualSlices(u8, image, hit.image);
     try testing.expectEqual(0, fresh.declarations.len);
+
+    // The same manifest can verify the published image without taking the
+    // run copy. A same-size overwrite with the original mtime must miss.
+    const path = try Dir.path.join(arena, &.{ dir, "app" });
+    const build_host: Host = .{ .process = process, .published = path };
+    var published: Revision = .init(arena, root);
+    const exe = try tmp.dir.createFile(io, "app", .{ .permissions = .executable_file });
+    defer exe.close(io);
+    try exe.writeStreamingAll(io, image);
+    const stamp_before = (try exe.stat(io)).mtime;
+    try testing.expect((try build_host.reuse(&published, &command.run, manifest)).? == .published);
+    try exe.writePositionalAll(io, &.{image[image.len - 1] ^ 1}, image.len - 1);
+    try exe.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp_before } });
+    try testing.expect(try build_host.reuse(&published, &command.run, manifest) == null);
+    try testing.expectEqualStrings(revision.declarations, published.declarations);
+
     try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = "pub const n = 27;" });
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try testing.expectEqualStrings(revision.declarations, fresh.declarations);
