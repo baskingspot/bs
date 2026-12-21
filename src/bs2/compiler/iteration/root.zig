@@ -820,8 +820,19 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 counter = true;
                 continue;
             }
-            if (tree.tokenTag(local.ast.mut_token) != .keyword_var) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+            if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
+                const binding = try Stores.constantBinding(&zir, inst, body[pos + 1 ..]);
+                const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                if (z.data(ptr).un_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
+                pos += 1;
+                if (pos + 1 < body.len and z.tag(body[pos + 1]) == .dbg_var_ptr) {
+                    pos += 1;
+                    if (z.data(body[pos]).str_op.operand != binding.ref) return error.UnsupportedBody;
+                }
+                n += 1;
+                continue;
+            }
             // In a comptime scope AstGen omits the debug binding. The
             // store itself completes the declaration.
             if (scope == .runtime_body and local.comptime_token == null and z.tag(ptr) == .alloc_comptime_mut and

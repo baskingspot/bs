@@ -544,9 +544,10 @@ pub const Stores = struct {
     pub const empty: Stores = .{ .values = .empty };
 
     /// A result-location initializer writes through the allocation, but later
-    /// reads name the const pointer AstGen makes after validation.
-    pub fn constantBinding(zir: *const Zir, validation: Inst.Index, rest: []const Inst.Index) !struct { ty: Inst.Ref, ref: Inst.Ref } {
-        const dest = destination(zir, validation);
+    /// reads name the const pointer AstGen makes after the final write.
+    pub fn constantBinding(zir: *const Zir, write: Inst.Index, rest: []const Inst.Index) !struct { ty: Inst.Ref, ref: Inst.Ref } {
+        const inst = zir.instructions.get(@backingInt(write));
+        const dest = if (inst.tag == .store_node) zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.lhs else destination(zir, write);
         const alloc = zir.instructions.get(@backingInt(dest.toIndex() orelse return error.UnsupportedBody));
         if (alloc.tag != .alloc or rest.len == 0) return error.UnsupportedBody;
         const binding = zir.instructions.get(@backingInt(rest[0]));

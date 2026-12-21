@@ -4563,6 +4563,32 @@ test "nested for else carries the unique prefix across input bytes" {
     }
 }
 
+test "loop constants read defaults through their result pointer with and without debug bindings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Item = struct { value: u8 = 7 };
+        \\const Kind = enum { a, b };
+        \\const total = blk: {
+        \\    var sum: u8 = 0;
+        \\    const info = @typeInfo(Kind).@"enum";
+        \\    for (info.field_names) |_| {
+        \\        const item: Item = .{};
+        \\        sum += item.value;
+        \\    }
+        \\    break :blk sum;
+        \\};
+        \\export fn probe() u8 {
+        \\    var n: u8 = total;
+        \\    for (0..3) |_| {
+        \\        const item: Item = .{};
+        \\        n += item.value;
+        \\    }
+        \\    return n;
+        \\}
+    , "probe", 35);
+}
+
 test "a mutable aggregate initializer runs on every loop iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -10406,6 +10406,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     };
                     if (s.assignStatement(stmt, operands, result, depth) catch |err| return s.assignmentFailure(stmt, operands.lhs, err)) return true;
                     count += 1;
+                } else if (s.evaluation.depth != 0 and p.tag(inst) == .store_node and p.tree.nodeTag(stmt) == .simple_var_decl and
+                    p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) == .keyword_const and
+                    index + 1 < body.len and p.tag(body[index + 1]) == .make_ptr_const and
+                    (index + 2 == body.len or p.tag(body[index + 2]) != .dbg_var_ptr))
+                {
+                    try s.bindConstAggregate(inst, body[index + 1 ..], &components);
+                    count += 1;
                 } else store = p.storeOperands(inst);
                 continue;
             },
@@ -56283,8 +56290,10 @@ fn singleStore(p: *const Program, node: Ast.Node.Index, body: []const Inst.Index
 const ConditionalStore = struct { split: ir.Ref, fallback: ?Inst.Ref = null };
 
 fn bindConstAggregate(s: *Sema, inst: Inst.Index, rest: []const Inst.Index, stores: *aggregate.Stores) !void {
-    const binding = try aggregate.Stores.constantBinding(&s.file.program.zir, inst, rest);
-    const value = try s.typedAggregate(binding.ty, inst.toRef(), stores) orelse return error.UnsupportedBody;
+    const p = &s.file.program;
+    const binding = try aggregate.Stores.constantBinding(&p.zir, inst, rest);
+    const rhs = if (p.tag(inst) == .store_node) p.storeOperands(inst).rhs else inst.toRef();
+    const value = try s.typedAggregate(binding.ty, rhs, stores) orelse return error.UnsupportedBody;
     try s.locals.put(s.arena, binding.ref, value);
     if (value == .tuple or value == .anonymous) try s.borrowConst(binding.ref);
 }
@@ -69011,6 +69020,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 count += 1;
                 if (declaration) {
                     const alloc = store.lhs.toIndex().?;
+                    if (p.tag(alloc) == .alloc) {
+                        try s.bindConstAggregate(inst, parts[0][pos + 1 ..], &components);
+                        continue;
+                    }
                     const target = p.data(alloc).un_node.operand;
                     if (store.rhs == .undef and p.tag(alloc) == .alloc_mut and try s.bindUndefinedPacked(store.lhs, target)) continue;
                     // Implicit comptime locals need fresh aggregate storage on each trip too.
