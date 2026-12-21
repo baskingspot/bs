@@ -14321,6 +14321,12 @@ test "a fallible group launch needs completion even when a later submission fail
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ first ++ "try group.concurrent(io, add, .{&item});" ++ done;
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    // The async task remains pending when the pool rejects the next launch.
+    const mixed = "group.async(io, add, .{&item});" ++ first ++ done;
+    files[0].bytes = head ++ mixed;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "defer group.cancel(io);" ++ mixed;
+    try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ "group.concurrent(io, add, .{&item}) catch { group.cancel(io); return error.Busy; }; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ submit ++ "group.cancel(io); }";
