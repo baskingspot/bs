@@ -44,6 +44,37 @@ test "array result computes its length and specializes its record element indepe
     , "start", 42);
 }
 
+test "factory method takes the nested record captured from its tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Machine(comptime T: type) type {
+        \\    return struct {
+        \\        const Mode = union(enum) {
+        \\            idle,
+        \\            reading: Cursor,
+        \\            const Cursor = struct { bytes: []const u8, pos: usize };
+        \\        };
+        \\        mode: Mode = .idle,
+        \\        bias: T,
+        \\        fn next(self: *@This()) T {
+        \\            switch (self.mode) {
+        \\                .idle => return 0,
+        \\                .reading => |cursor| return self.read(cursor),
+        \\            }
+        \\        }
+        \\        fn read(self: *@This(), cursor: Mode.Cursor) T {
+        \\            return self.bias + cursor.bytes[cursor.pos];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var m = Machine(u8){ .bias = 1, .mode = .{ .reading = .{ .bytes = "a)", .pos = 1 } } };
+        \\    return m.next();
+        \\}
+    , "start", 42);
+}
+
 test "borrow a comptime call's array result as a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

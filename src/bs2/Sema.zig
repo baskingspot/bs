@@ -23513,8 +23513,12 @@ pub const NamedParams = struct {
                     return .{ .union_type = try s.namedUnion(params.file, scope.owner) };
                 if (try params.siblingType(ref, use)) |ty| return ty;
             }
-            if (scope.source == null and scope.factory == null and p.tag(i) == .field_ptr_load) {
-                if (try params.lexicalType(scope, ref)) |ty| return ty;
+            if (p.tag(i) == .field_ptr_load) {
+                if (scope.factory) |outer| {
+                    if (try params.unionMemberRecord(outer, i)) |record| return .{ .record = record };
+                } else if (scope.source == null) {
+                    if (try params.lexicalType(scope, ref)) |ty| return ty;
+                }
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
                 if (scope.factory) |f| if (f.nominal) |n| return s.factoryNominal(n);
@@ -24239,12 +24243,31 @@ pub const NamedParams = struct {
         };
     }
 
+    fn unionMemberRecord(params: *NamedParams, outer: *const Program.Factory, i: Inst.Index) !?*const Program.Record {
+        const p = &params.file.program;
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (p.tag(field.lhs.toIndex() orelse return null) != .decl_ref) return null;
+        const member = try outer.signatureMember(p, field.lhs) orelse return null;
+        const decl = p.zir.getDeclaration(member);
+        const owner = namespace.container(&p.zir, decl) orelse return null;
+        if (p.data(owner).extended.opcode != .union_decl) return null;
+        try p.checkDecl(decl);
+        // Match the capture's full specialization: factory, union, then payload.
+        const factory = try params.unionFactory(owner, outer);
+        return factory.memberRecord(params.sema.evaluation.symbols, p, p.zir.nullTerminatedString(field.field_name_start), params);
+    }
+
+    fn unionFactory(params: *NamedParams, inst: Inst.Index, outer: *const Program.Factory) !*Program.Factory {
+        const factory = try params.sema.evaluation.symbols.create(Program.Factory);
+        factory.* = .init(outer.origin, inst, &.{}, &.{});
+        factory.parent = outer;
+        return factory;
+    }
+
     pub fn specializedTagged(params: *NamedParams, name: []const u8, inst: Inst.Index, outer: *const Program.Factory) !*const Program.Record.Tagged {
         const s = params.sema;
         const arena = s.evaluation.symbols;
-        const factory = try arena.create(Program.Factory);
-        factory.* = .init(outer.origin, inst, &.{}, &.{});
-        factory.parent = outer;
+        const factory = try params.unionFactory(inst, outer);
         const tagged = try params.file.program.declaredVariants(arena, name, inst, Variants{ .sema = s, .file = params.file, .slice_element = true, .specialization = factory });
         try s.visit(&.{});
         return tagged;
