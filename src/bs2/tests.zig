@@ -5566,6 +5566,23 @@ test "inline for runs the else block only on exhaustion" {
     , "start", 42);
 }
 
+test "guarded comptime continue joins the next expansion before loop exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn find(n: usize) usize {
+        \\    var out: usize = 0;
+        \\    inline for (1..4) |i| {
+        \\        if (i != n) comptime continue;
+        \\        out += i;
+        \\        comptime break;
+        \\    } else out = 9;
+        \\    return out;
+        \\}
+        \\export fn start() usize { return find(1) * 100 + find(2) * 10 + find(4); }
+    , "start", 129);
+}
+
 test "explicit comptime exits select the inline loop's break or exhaustion path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

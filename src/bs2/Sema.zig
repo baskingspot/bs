@@ -10661,17 +10661,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const unroll = scope.continue_block != null;
                 const node = if (unroll and p.tree.nodeTag(stmt) == .@"comptime") p.tree.nodeData(stmt).node else stmt;
                 if (node != stmt and (p.tree.nodeTag(node) == .@"break" or p.tree.nodeTag(node) == .@"continue")) {
-                    const steps = p.comptimeBody(block.toRef()) orelse return unsupported;
-                    for (steps[0 .. steps.len - 1]) |part| switch (p.tag(part)) {
-                        .dbg_stmt, .restore_err_ret_index_unconditional => {},
-                        .check_comptime_control_flow => if (p.data(part).un_node.operand.toIndex() != scope.continue_block) return unsupported,
-                        else => return unsupported,
-                    };
-                    const action = steps[steps.len - 1];
-                    const target = try p.exitTarget(action, .break_inline);
-                    if (target != scope.target and target != scope.continue_block) return unsupported;
-                    if (p.data(action).@"break".operand != .void_value) return unsupported;
-                    scope.ends_break = target == scope.target;
+                    const loop = s.inline_loop orelse return unsupported;
+                    if (loop.target != scope.target) return unsupported;
+                    scope.ends_break = !try loop.comptimeStep(p, block);
                     return false;
                 }
                 const wrapped = if (unroll) null else iteration.guardedComptimeBreak(p.tree, node);
@@ -68528,7 +68520,13 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
 // Close these diamonds inside out once the fallthrough value is known.
 fn afterGuard(s: *Sema, split: ir.Ref) !void {
     if (s.inline_transfer) |exit| {
-        if (exit.step) return error.UnsupportedCondition;
+        if (exit.step) {
+            if (exit.loop != s.inline_loop or exit.loop.value != null or s.inline_result != null) return error.UnsupportedCondition;
+            const skip = try s.coerce(.{ .literal = 0 }, byte);
+            try exit.loop.continues.append(s.arena, .{ .split = split, .yes = try s.endArm(skip), .vars = exit.vars, .taken = skip });
+            s.inline_transfer = null;
+            return s.beginElse(split);
+        }
         // When the arm ends in a break, earlier breaks to the same loop
         // must join its final state before the guard's false edge starts.
         var vars = exit.vars;
@@ -70971,9 +70969,24 @@ const InlineLoop = struct {
     no_descriptor: ?ir.Ref = null,
     has_return: bool = false,
     pending: std.ArrayList(Arm) = .empty,
+    continues: std.ArrayList(Arm) = .empty,
 
     const Arm = struct { split: ir.Ref, yes: ir.Ref, vars: Variables, taken: ir.Ref, returned: ?[2]ir.Ref = null };
     const Transfer = struct { loop: *InlineLoop, step: bool, ref: ?ir.Ref, vars: Variables };
+
+    fn comptimeStep(loop: *InlineLoop, p: *const Program, block: Inst.Index) !bool {
+        const steps = p.comptimeBody(block.toRef()) orelse return error.UnsupportedBody;
+        for (steps[0 .. steps.len - 1]) |part| switch (p.tag(part)) {
+            .dbg_stmt, .restore_err_ret_index_unconditional => {},
+            .check_comptime_control_flow => if (p.data(part).un_node.operand.toIndex() != loop.step) return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
+        };
+        const action = steps[steps.len - 1];
+        const target = try p.exitTarget(action, .break_inline);
+        if (target != loop.target and target != loop.step) return error.UnsupportedBody;
+        if (p.data(action).@"break".operand != .void_value or loop.value != null) return error.UnsupportedBody;
+        return target == loop.step;
+    }
 
     fn find(start: *InlineLoop, target: Inst.Index) ?*InlineLoop {
         var current: ?*InlineLoop = start;
@@ -71224,7 +71237,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             defer s.deferred.shrinkRetainingCapacity(base);
             if (try s.statementsBeforeReturn(body[0 .. body.len - @intFromBool(returns)], updates.parts[0], result, 1, &scope)) {
                 if (s.inline_transfer == null or s.inline_transfer.?.loop != &loop) {
-                    if (loop.pending.items.len != 0) return error.UnsupportedBody;
+                    if (loop.pending.items.len != 0 or loop.continues.items.len != 0) return error.UnsupportedBody;
                     return true;
                 }
                 const exit = s.inline_transfer.?;
@@ -71235,6 +71248,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
                 };
             } else {
                 if (returns and !scope.ends_break) {
+                    if (loop.continues.items.len != 0) return error.UnsupportedBody;
                     const last = updates.parts[0][updates.parts[0].len - 1];
                     if (loop.pending.items.len == 0) {
                         try s.lowerReturn(last, result);
@@ -71250,7 +71264,17 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
                 try s.leaveScope(base);
             }
         }
-        if (scope.ends_break) {
+        // A runtime guard can skip the tail of this expansion. Join those
+        // edges before the next trip, keeping only the tail's break pending.
+        if (loop.continues.items.len != 0) {
+            s.variables.shrinkRetainingCapacity(outer);
+            var taken = try s.coerce(.{ .literal = @intFromBool(scope.ends_break) }, byte);
+            while (loop.continues.pop()) |arm| {
+                if (loop.pending.getLastOrNull()) |last| if (last.split > arm.split) return error.UnsupportedBody;
+                taken = try s.joinDecision(arm.split, arm.yes, arm.vars, s.variables, arm.taken, taken);
+            }
+            if (scope.ends_break) try loop.forward(s, taken);
+        } else if (scope.ends_break) {
             s.variables.shrinkRetainingCapacity(outer);
             try loop.finish(s);
             return false;
@@ -73225,6 +73249,14 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (try p.breakTarget(last) != block) return error.UnsupportedBody;
         const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(expr) != .block_comptime) return error.UnsupportedBody;
+        const inner_node = p.tree.nodeData(target).node;
+        if (p.tree.nodeTag(inner_node) == .@"continue" or p.tree.nodeTag(inner_node) == .@"break") {
+            const loop = s.inline_loop orelse return error.UnsupportedBody;
+            const step = try loop.comptimeStep(p, expr);
+            try s.leaveScope(loop.base);
+            s.inline_transfer = .{ .loop = loop, .step = step, .ref = null, .vars = s.variables };
+            return true;
+        }
         if (error_flow.callSyntax(p.tree, p.tree.nodeData(target).node)) {
             return s.comptimeVoidCall(target, expr);
         }
