@@ -36,6 +36,8 @@ pub const Invocation = struct {
 pub const Entry = struct {
     output: Digest,
     sources: Digest,
+    /// Checkpoint of sources after the first file, for early misses only.
+    first: Digest,
     /// Only rediscover the library if this build actually read from it.
     uses_library: bool = false,
     /// Maker's NUL-separated watch list, borrowed from the encoded entry.
@@ -44,13 +46,14 @@ pub const Entry = struct {
     declarations: []const u8 = &.{},
 
     const size = Cache.bin_digest_len;
-    const header = 3 * size + 4 + 1;
+    const header = 4 * size + 4 + 1;
 
     fn checksum(e: Entry, path: []const u8) Digest {
         var hash: Cache.HashHelper = .{};
         hash.addBytes(path);
         hash.add(e.output);
         hash.add(e.sources);
+        hash.add(e.first);
         hash.add(e.uses_library);
         hash.addBytes(e.inputs);
         hash.addBytes(e.declarations);
@@ -65,21 +68,22 @@ pub const Entry = struct {
         if (e.inputs.len > max_size - header or e.declarations.len > remaining(e.inputs)) return error.RecordTooLarge;
         var count: [4]u8 = undefined;
         std.mem.writeInt(u32, &count, @intCast(e.inputs.len), .little);
-        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), &count, &.{@intFromBool(e.uses_library)}, e.inputs, e.declarations });
+        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.first, &e.checksum(path), &count, &.{@intFromBool(e.uses_library)}, e.inputs, e.declarations });
     }
 
     pub fn decode(path: []const u8, bytes: []const u8) ?Entry {
         if (bytes.len <= header or bytes.len > max_size or bytes[header - 1] > 1) return null;
-        const count = std.mem.readInt(u32, bytes[3 * size ..][0..4], .little);
+        const count = std.mem.readInt(u32, bytes[4 * size ..][0..4], .little);
         if (count > bytes.len - header) return null;
         const entry: Entry = .{
             .output = bytes[0..size].*,
             .sources = bytes[size..][0..size].*,
+            .first = bytes[2 * size ..][0..size].*,
             .uses_library = bytes[header - 1] == 1,
             .inputs = bytes[header..][0..count],
             .declarations = bytes[header + count ..],
         };
-        if (!std.mem.eql(u8, &entry.checksum(path), bytes[2 * size .. 3 * size])) return null;
+        if (!std.mem.eql(u8, &entry.checksum(path), bytes[3 * size .. 4 * size])) return null;
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
         while (paths.next()) |input| {
             if (input.len < 2 or input[0] != cwd_prefix) return null;
@@ -120,7 +124,7 @@ test "each resolved input and argument boundary contributes to the invocation" {
 }
 
 test "a manifest belongs to one invocation and rejects truncation and damaged fields" {
-    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .inputs = "\x01app.zig\x00\x01src/two words.zig", .declarations = "\x00\x01other.zig\xff" };
+    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .first = @splat(8), .inputs = "\x01app.zig\x00\x01src/two words.zig", .declarations = "\x00\x01other.zig\xff" };
     const bytes = try entry.encode(testing.allocator, "one");
     defer testing.allocator.free(bytes);
     try testing.expectEqualDeep(entry, Entry.decode("one", bytes).?);

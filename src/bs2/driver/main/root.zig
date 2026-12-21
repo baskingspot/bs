@@ -278,6 +278,7 @@ const Revision = struct {
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
     input_hash: ?std.Build.Cache.HashHelper = null,
+    first_input: ?std.Build.Cache.BinDigest = null,
     declarations: []const u8 = &.{},
     cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
@@ -397,6 +398,7 @@ const Revision = struct {
             if (r.input_hash) |*hash| {
                 hash.addBytes(input);
                 hash.addBytes(bytes);
+                if (r.first_input == null) r.first_input = hash.peekBin();
             }
             requested = if (command.checkOnly()) try session.supply(bytes) else try session.supplyAndGenerate(bytes);
         }
@@ -650,20 +652,30 @@ const Host = struct {
         const arena = r.arena;
         const io = h.process.io;
         const cwd = Dir.cwd();
-        if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return null;
-        const data = try cwd.readFileAlloc(io, path, arena, .limited(executable_cache.max_size));
+        const manifest = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+        if (manifest.kind != .file or manifest.size > executable_cache.max_size) return null;
+        const data = try cwd.readFile(io, path, try arena.alloc(u8, @intCast(manifest.size + 1)));
+        if (data.len != manifest.size) return null;
         const entry = executable_cache.Entry.decode(path, data) orelse return null;
         r.declarations = entry.declarations;
         var hash: std.Build.Cache.HashHelper = .{};
+        var scratch: std.ArrayList(u8) = .empty;
+        defer scratch.deinit(h.process.gpa);
+        var first = true;
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
         while (paths.next()) |input| {
             // An old import may no longer be needed. Never wait for a pipe
             // or consume a device just to check the previous watch list.
-            if ((try cwd.statFile(io, input[1..], .{})).kind != .file) return null;
-            const bytes = try h.readSource(h.process.gpa, input[1..]);
-            defer h.process.gpa.free(bytes);
+            const stat = try cwd.statFile(io, input[1..], .{});
+            if (stat.kind != .file or stat.size >= 1 << 28) return null;
+            // Read one byte past the reported size so growth cannot hide a suffix.
+            try scratch.resize(h.process.gpa, @intCast(stat.size + 1));
+            const bytes = try cwd.readFile(io, input[1..], scratch.items);
+            if (bytes.len != stat.size) return null;
             hash.addBytes(input[1..]);
             hash.addBytes(bytes);
+            if (first and !std.mem.eql(u8, &hash.peekBin(), &entry.first)) return null;
+            first = false;
         }
         if (entry.uses_library) hash.addBytes(try h.library(r, opts.zig_lib_dir));
         if (!std.mem.eql(u8, &hash.peekBin(), &entry.sources)) return null;
@@ -718,6 +730,7 @@ const Host = struct {
         const entry: executable_cache.Entry = .{
             .output = digest,
             .sources = hash.peekBin(),
+            .first = r.first_input.?,
             .uses_library = r.zig_lib_dir != null,
             .inputs = r.inputs.items,
             .declarations = r.declarations,
@@ -902,6 +915,12 @@ test "direct hits verify the selected library and return only the original bytes
     image[image.len - 1] ^= 1;
     try Dir.cwd().writeFile(io, .{ .sub_path = output, .data = image });
     try testing.expect(try host.reuseDirect(&fresh, &command.run, manifest) == null);
+
+    // A changed root must miss before even statting its obsolete imports.
+    try tmp.dir.deleteFile(io, "std/std.zig");
+    try testing.expectError(error.FileNotFound, host.lookup(&fresh, &command.run, manifest));
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub fn main() u8 { return 0; }" });
+    try testing.expect(try host.lookup(&fresh, &command.run, manifest) == null);
 }
 
 test "fresh Maker sessions revalidate the watched files and the published executable" {
