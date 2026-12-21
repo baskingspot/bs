@@ -23018,8 +23018,9 @@ test "mutable tagged union slice from a factory field" {
         \\    return items[4].b;
         \\}
         \\export fn start() u8 {
+        \\    const items: []const Item = &.{ .{ .a = 11 }, .{ .b = 2 } };
         \\    var buf: Buffer(5) = undefined;
-        \\    buf.count = 2;
+        \\    buf.count = items[1].b;
         \\    return @intCast(writeRead(&buf.items) + buf.count);
         \\}
     };

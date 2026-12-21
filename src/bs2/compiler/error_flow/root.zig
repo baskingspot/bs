@@ -537,7 +537,8 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     if (inst.tag != .@"try" and inst.tag != .try_ptr) return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
     const tags = zir.instructions.items(.tag);
-    const lhs = tree.nodeData(node).node;
+    var lhs = tree.nodeData(node).node;
+    while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
     const by_ref = inst.tag == .try_ptr and tree.nodeTag(lhs) != .deref;
     const call = unionOperand(zir, unwrap.data.operand, by_ref) orelse return error.UnsupportedBody;
     const source: @FieldType(TryCall, "source") = switch (tree.nodeTag(lhs)) {

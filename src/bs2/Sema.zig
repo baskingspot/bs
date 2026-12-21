@@ -12905,7 +12905,7 @@ const LayoutQuery = struct {
             const elem = try q.sema.unionSliceElement(try q.sema.namedUnion(def.file, owner));
             return elem;
         }
-        if (kind != .tagged_enum) return null;
+        if (!taggedUnionDecl(&def.file.program, owner)) return null;
         var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &reached };
         const tagged = try params.taggedStorage(def.file, owner, def.union_name.?, &reached);
         const elem = try params.taggedElement(tagged);

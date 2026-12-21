@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try in the final break of a comptime value block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn size(b: bool) error{Bad}!usize { if (b) return error.Bad; return 42; }
+        \\fn work() !usize {
+        \\    const n = comptime z: {
+        \\        @setEvalBranchQuota(2000);
+        \\        break :z try size(
+    ;
+    const tail =
+        \\        );
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() usize { return work() catch 0; }
+    ;
+    try tests.checkSource(&s, head ++ "false" ++ tail, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "true" ++ tail, "start"));
+}
+
 test "while catch null joins an optional record with the failed poll" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -256,7 +277,7 @@ test "recursive try passes a tagged union alongside a writable pointer" {
         \\    const n = switch (state) { .initial => @as(u8, 3), .hit => |h| h.n };
         \\    if (n == 0) return;
         \\    out.* += 14;
-        \\    try walk(out, .{ .hit = .{ .n = n - 1 } });
+        \\    try (walk(out, .{ .hit = .{ .n = n - 1 } }));
         \\}
         \\export fn start() u8 { var n: u8 = 0; walk(&n, .initial) catch return 1; return n; }
     , "start", 42);

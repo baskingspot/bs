@@ -383,7 +383,16 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
             if (tree.tokenTag(colon) != .colon or
                 !std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) nested_break = true;
         },
-        .keyword_try => if (label != null) return error.UnsupportedBody,
+        .keyword_try => if (label != null) {
+            // The final break's operand uses nestedTry, which traps on error.
+            // Statement tries instead need an enclosing return destination.
+            var buf: [2]Ast.Node.Index = undefined;
+            const statements = tree.blockStatements(&buf, node).?;
+            const last = statements[statements.len - 1];
+            if (tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
+            const value = tree.nodeData(last).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
+            if (tree.nodeMainToken(value) != token) return error.UnsupportedBody;
+        },
         .keyword_continue => continues += 1,
         .keyword_return, .keyword_defer, .keyword_errdefer => {
             // A local method has its own control flow, outside the wrapper.
