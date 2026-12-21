@@ -28,16 +28,20 @@ test "comptime packed parameter supplies bits to a local variable" {
         \\                }
         \\                raw >>= 7;
         \\            } else unreachable;
-        \\            break :b len;
+        \\            break :b read(.{buf[0..len]});
         \\        };
         \\        return result;
         \\    }
         \\};
+        \\inline fn read(args: anytype) u32 {
+        \\    const bytes = args[0];
+        \\    return bytes.len * 1000 + @as(u32, bytes[0]) * 10 + bytes[1];
+        \\}
         \\export fn start() u32 {
         \\    const h: Header = .{ .kind = .bytes, .field = 37 };
         \\    return h.bits();
         \\}
-    , "start", 2);
+    , "start", 3702);
 }
 
 test "packed field widths switch on the factory's captured enum" {

@@ -82288,7 +82288,17 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 continue;
             }
             if (seq.array and seq.initializer != null) continue;
-            if (seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) continue;
+            if (seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) {
+                // The length is part of the inferred field type, even when a
+                // comptime loop computed it in this frame.
+                if (s.evaluation.depth != 0 and s.query_depth == 0 and s.runtime_depth == 0 and !s.replaying and
+                    s.knownInt(.typed(usize_type, seq.len)) == null)
+                {
+                    const len = try s.evaluation.prefixWord(s, seq.len);
+                    element.sequence.len = try s.coerce(.{ .literal = len }, usize_type);
+                }
+                continue;
+            }
             if (!seq.array and !seq.array_ptr and use == .argument and seq.needsTupleExpansion()) continue;
             _ = try seq.sliceInfo(s);
             continue;
