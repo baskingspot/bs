@@ -456,7 +456,7 @@ const Sequence = struct {
     }
 
     fn needsTupleExpansion(seq: Sequence) bool {
-        return seq.elem == .record or seq.elem == .slice or seq.elem == .enumeration or seq.elem.same(.{ .scalar = .boolean });
+        return seq.elem == .record or seq.elem == .incomplete or seq.elem == .slice or seq.elem == .enumeration or seq.elem.same(.{ .scalar = .boolean });
     }
 
     fn sliceInfo(seq: Sequence, s: *Sema) !pointer.Info {

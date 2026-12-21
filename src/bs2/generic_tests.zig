@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tuple argument preserves a factory slice of nested records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return struct { const Slice = []T; items: Slice, capacity: usize }; }
+        \\const Box = struct { list: List(S), const S = struct { n: u64 }; };
+        \\fn count(args: anytype) usize { return args[0].len; }
+        \\fn read(b: *Box) usize { return count(.{b.list.items}); }
+        \\export fn start() u8 {
+        \\    var a = [2]Box.S{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    var b = Box{ .list = .{ .items = &a, .capacity = 2 } };
+        \\    return @intCast(40 + read(&b));
+        \\}
+    , "start", 42);
+}
+
 test "expanded generic returns an array of records with slice fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
