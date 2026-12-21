@@ -5,6 +5,23 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file alias follows edits to a qualified string slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const options = @import("opt.zig");
+        \\const text = options.value;
+        \\fn first(bytes: []const u8) u8 { return bytes[0]; }
+        \\export fn start() u8 { return first(text); }
+        },
+        .{ .path = "opt.zig", .bytes = "pub const value: []const u8 = \"*abc\";" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const value: []const u8 = \"+abc\";";
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
 test "a nested method follows edits to an imported factory alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

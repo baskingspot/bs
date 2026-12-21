@@ -6679,6 +6679,23 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     };
     try s.checkDeclAttributes(s.file, bound.decl);
     try s.file.program.checkDecl(bound.decl);
+    // Keep the caller's spelling for replay, but borrow the imported string's symbol and slice type.
+    if (bound.enclosing == null and bound.decl.kind == .@"const" and bound.decl.type_body == null) alias: {
+        const p = &s.file.program;
+        const body = bound.decl.value_body orelse break :alias;
+        const ref = try p.result(body);
+        if (p.tag(ref.toIndex() orelse break :alias) != .field_ptr_load) break :alias;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.read(&p.zir, ref, null, &fields) catch break :alias;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const found = s.files.bind(.scalar, s.arena, s.file, path, &reached, &origin) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break :alias,
+        };
+        if (found.field == null and found.receiver == null and try found.file.program.constantString(found.decl) != null)
+            return s.qualifiedData(target, order, found, reached);
+    }
     return s.dataBinding(target, .lexical, order, bound, .empty, null);
 }
 
