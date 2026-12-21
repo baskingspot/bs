@@ -9464,7 +9464,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
     if (statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"continue") {
         const loop = s.loop_continue orelse return error.UnsupportedBody;
         if (try p.voidTarget(body[body.len - 1]) != loop.targets.step) return error.UnsupportedBody;
-        var value: LoopValue = .{ .depth = depth, .arg_type = null };
+        var value: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = true };
         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = inst, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
         s.inline_loop = &dest;
         defer s.inline_loop = dest.parent;
@@ -38816,10 +38816,13 @@ fn optionalRecordField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     return if (dest.field.field.optional_child != null) dest else null;
 }
 
-fn optionalFieldStorage(s: *Sema, i: Inst.Index) !?Local {
+fn optionalFieldStorage(s: *Sema, i: Inst.Index, depth: u32) !?Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    const base = s.locals.get(referenceBase(p, field.lhs)) orelse return null;
+    const base = s.locals.get(referenceBase(p, field.lhs)) orelse blk: {
+        if (p.tag(field.lhs.toIndex() orelse return null) != .field_ptr) return null;
+        break :blk try s.localAt(field.lhs, depth + 1) orelse return null;
+    };
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const ty, const ptr, const offset, const writable, const local = switch (base) {
         .record => |r| blk: {
@@ -67685,16 +67688,26 @@ const LoopValue = struct {
         if (v.address != null) return error.TypeMismatch;
         if (local == .sequence and v.allow_descriptor) {
             const seq = local.sequence;
-            if (seq.array or seq.array_ptr or seq.present != null or seq.table != null) return error.UnsupportedExpression;
+            if (seq.array or seq.present != null or seq.table != null) return error.UnsupportedExpression;
             const ty = try seq.sliceType(s);
             const cursor = try s.newCursor(seq.elem, ty.passing, false);
             cursor.field_alignment = ty.alignment;
             cursor.sentinel_bits = ty.sentinel_bits;
+            // Store both words even for an array pointer: a later slice peer
+            // needs its length. Equal array extents keep the pointer type.
+            if (seq.array_ptr) {
+                if (seq.allow_zero) return error.UnsupportedExpression;
+                cursor.array_len = try seq.fixedLen(s);
+                cursor.passing = if (seq.writer == .none) .const_array else .mutable_array;
+            }
             if (v.slice) |prior| {
                 if (!prior.elem.same(ty.elem) or prior.field_alignment != ty.alignment or prior.sentinel_bits != ty.sentinel_bits) return error.TypeMismatch;
-                if (prior.passing != ty.passing) {
+                if (prior.passing.isArray() and seq.array_ptr and prior.array_len == cursor.array_len) {
+                    if (prior.passing == .const_array) cursor.passing = .const_array;
+                } else if (prior.passing != cursor.passing or seq.array_ptr) {
                     if (prior.passing.allowZero() != ty.passing.allowZero()) return error.TypeMismatch;
-                    cursor.passing = try pointer.Passing.forSlice(true, ty.sentinel_bits != null).qualified(ty.passing.allowZero());
+                    const writable = prior.passing.isWritableSequence() and seq.writer != .none;
+                    cursor.passing = try pointer.Passing.forSlice(!writable, ty.sentinel_bits != null).qualified(ty.passing.allowZero());
                 }
                 cursor.local_storage = prior.local_storage;
             } else {
@@ -75148,7 +75161,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 const field = try s.indexedField(source, depth + 1);
                 try s.locals.put(s.arena, ptr, field);
             };
-            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalFieldStorage(source)) |field| {
+            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalFieldStorage(source, depth)) |field| {
                 try s.locals.put(s.arena, ptr, field);
                 if (field == .optional_slot) return field.optional_slot.present(s);
                 // Null has no initialized length. Test only the address word.

@@ -2612,6 +2612,35 @@ test "destructure keeps block locals through the stores and cleanup" {
     , "start", 28);
 }
 
+test "nested optional pointer and slice breaks preserve the local borrow across continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Names = struct { short: ?u8, long: ?[]const u8 };
+        \\const Param = struct { names: Names };
+    ;
+    const loop =
+        \\    for (params) |p| {
+        \\        const text = blk: {
+        \\            if (p.names.short) |*s| break :blk @as(*const [1]u8, s);
+        \\            if (p.names.long) |l| break :blk l;
+        \\            continue;
+        \\        };
+    ;
+    const call =
+        \\export fn start() u8 {
+        \\    return pick(&.{
+        \\        .{ .names = .{ .short = null, .long = null } },
+        \\        .{ .names = .{ .short = 9, .long = null } },
+        \\        .{ .names = .{ .short = null, .long = "x!" } },
+        \\    })
+    ;
+    try tests.checkSource(&s, types ++ "fn pick(params: []const Param) u8 { var sum: u8 = 0;" ++ loop ++
+        "sum += text[text.len - 1]; } return sum; }" ++ call ++ "; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "fn pick(params: []const Param) []const u8 {" ++ loop ++
+        "return text; } unreachable; }" ++ call ++ "[0]; }", "start"));
+}
+
 test "optional capture breaks to a pointer before a mutating fallback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1416,7 +1416,6 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 try addresses.append(scratch, .{ .evaluated = .{ .offset = writer.offset + field.offset, .binding = binding } });
                 continue;
             }
-            if (writer.source == .nested_literal) return error.UnsupportedSignature;
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) == .struct_init_ref) {
                 if (field.ty != .record_pointer or field.ty.record_pointer.writable) return error.TypeMismatch;
@@ -1426,9 +1425,20 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
                 slot.offset += writer.offset;
                 // The result type names the table; the constructor names its callbacks.
                 const table = try defaults.argumentRecord(path.start.decl) orelse return error.UnsupportedSignature;
-                try addresses.append(scratch, .{ .named = .{ .field = slot, .name = path.start.decl, .literal = .{ .index = i, .table = table, .source = writer.decl } } });
+                var source = writer.decl;
+                if (writer.source == .nested_literal) {
+                    const scope = writer.scope orelse return error.UnsupportedSignature;
+                    source.enclosing = if (scope.inst == .main_struct_inst) null else .{
+                        .owner = scope.inst,
+                        .prefix = try scratch.print("{s}:{s}", .{ scope.file, scope.name }),
+                        .source = null,
+                        .factory = scope.factory,
+                    };
+                }
+                try addresses.append(scratch, .{ .named = .{ .field = slot, .name = path.start.decl, .literal = .{ .index = i, .table = table, .source = source } } });
                 continue;
             }
+            if (writer.source == .nested_literal) return error.UnsupportedSignature;
             if (writer.source == .file_decl) {
                 var slot = field;
                 slot.offset += writer.offset;

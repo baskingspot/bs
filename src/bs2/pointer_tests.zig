@@ -2669,6 +2669,22 @@ test "a fallible writer forwards only the local handle beside another context" {
     }
 }
 
+test "a nested default callback table resolves methods in the declaring record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ops = struct { get: *const fn (*Child) u8 };
+        \\const Child = struct { ops: *const Ops, n: u8 };
+        \\const Parent = struct {
+        \\    n: u8,
+        \\    child: Child = .{ .n = 42, .ops = &.{ .get = get } },
+        \\    fn get(c: *Child) u8 { return c.n; }
+        \\};
+        \\fn init() Parent { return .{ .n = 1 }; }
+        \\export fn start() u8 { var p = init(); return p.child.ops.get(&p.child); }
+    , "start", 42);
+}
+
 test "a private copy checks the constructor and helpers reached through its embedded receiver" {
     const head = local_handle ++
         \\    return .{ .bytes = try use(h, bytes) };
