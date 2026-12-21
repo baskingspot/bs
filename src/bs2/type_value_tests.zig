@@ -14166,6 +14166,31 @@ test "comptime type arrays preserve reified struct identity" {
     , "start", 42);
 }
 
+test "a nested record default resolves its tag annotation in the enclosing type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Scope = struct {
+        \\    const Tag = enum(u8) { namespace = 42, other = 1 };
+        \\    const Wrong = enum(u8) { namespace = 42, other = 1 };
+        \\    tag: Tag,
+        \\    const Namespace = struct {
+        \\        const base_tag:
+    ;
+    const tail =
+        \\ = .namespace;
+        \\        base: Scope = Scope{ .tag = base_tag },
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const ns: Scope.Namespace = .{};
+        \\    return @intFromEnum(ns.base.tag);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Tag" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Wrong" ++ tail, "start"));
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

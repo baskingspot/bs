@@ -46933,9 +46933,14 @@ fn backingConstant(s: *Sema, ty: *const Enum, owner: *const Files.File, index: I
     return tag;
 }
 
-fn checkTagOwner(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !void {
+fn checkTagOwner(s: *Sema, file: *const Files.File, scope: ?names.Container, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !void {
     var fields: [names.max_fields][]const u8 = undefined;
     const target = try names.read(&file.program.zir, ref, null, &fields);
+    if (scope) |container| {
+        const member, _ = try s.fieldElementType(file, container.owner, target, &walk.reached);
+        if (member.file != ty.key.file or member.ref != ty.key.index.toRef()) return error.TypeMismatch;
+        return;
+    }
     const def = try s.typeDefinition(file, target, &walk.reached);
     if (def.file != ty.key.file or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
 }
@@ -46971,7 +46976,7 @@ fn tagInitializer(s: *Sema, start: *const Files.File, ty: *const Enum, initializ
         };
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-        if (decl.type_body) |body| try s.checkTagOwner(file, ty, try p.scalarBody(body), walk);
+        if (decl.type_body) |body| try s.checkTagOwner(file, scope, ty, try p.scalarBody(body), walk);
         const body = try s.files.selectedBody(s.arena, p, decl.value_body orelse return error.UnsupportedExpression, &walk.reached);
         ref = try p.scalarBody(body);
     } else return error.NameTooDeep;
@@ -46990,7 +46995,7 @@ fn tagInitializer(s: *Sema, start: *const Files.File, ty: *const Enum, initializ
         .extended, .declaration, .struct_init_field_type => true,
         else => false,
     };
-    if (!implied) try s.checkTagOwner(file, ty, item.lhs, walk);
+    if (!implied) try s.checkTagOwner(file, scope, ty, item.lhs, walk);
     return try s.tagMember(file, ty, p.zir.nullTerminatedString(item.field_name_start)) orelse error.MissingMember;
 }
 
@@ -61635,7 +61640,7 @@ const PointerLayout = struct {
                 if (platform.field != .endian) return error.UnsupportedSignature;
                 const ty = try s.resolveType(def.file, endian_path, reached);
                 if (ty != .enum_type) return error.TypeMismatch;
-                try s.checkTagOwner(def.file, ty.enum_type, ref, &walk);
+                try s.checkTagOwner(def.file, null, ty.enum_type, ref, &walk);
                 if (!ty.enum_type.fields.contains(@tagName(platform.field.endian))) return error.MissingMember;
                 option.value = .{ .tag = .{
                     .file = ty.enum_type.key.file.path,
