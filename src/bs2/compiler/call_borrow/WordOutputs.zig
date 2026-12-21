@@ -131,35 +131,38 @@ const Path = struct {
 pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []const ir.Block, args: []const ir.Ref, slot: ir.Ref, width: ir.Width) !bool {
     // Only exact private stores count. A later discard or an alias could
     // invalidate a store even on a path we stopped following.
-    if (std.mem.findScalar(ir.Ref, args, slot) != null) return false;
+    const origin = for (blocks, 0..) |b, i| {
+        if (b.end > slot) break i;
+    } else blocks.len;
+    for (args) |arg| if (address(values, arg) == slot) return false;
     var stored = false;
     var poisoned = false;
-    for (values[slot..]) |v| switch (v.kind) {
-        .alloc, .constant, .data, .merge, .loop_param, .load, .trace_push, .trace_restore, .trace_save, .bounds, .overflow, .check_overflow => {},
+    for (values[slot..], slot..) |v, i| switch (v.kind) {
+        .alloc, .constant, .data, .merge, .loop_param, .load, .trace_push, .trace_restore, .trace_save, .overflow, .check_overflow => {},
         .store => |st| {
-            if (st.value == slot) return false;
-            if (st.ptr == slot) {
+            if (address(values, st.value) == slot) return false;
+            if (address(values, st.ptr) == slot) {
                 if (st.offset != 0 or v.width != width) return false;
                 stored = true;
             }
         },
-        .poison => |p| if (p.dst == slot) {
+        .poison => |p| if (address(values, p.dst) == slot) {
+            // A later block can run again after a store via a back edge.
+            if (origin < blocks.len and i >= blocks[origin].end) return false;
             if (poisoned or stored or p.local != null) return false;
             poisoned = true;
         },
-        .binary => |b| if (b.lhs == slot or b.rhs == slot) return false,
-        .shift => |b| if (b.operand == slot or b.count == slot) return false,
-        .narrow => |n| if (n.operand == slot) return false,
-        .copy, .widen, .widen_signed => |r| if (r == slot) return false,
-        .copy_bytes => |c| if (c.dst == slot or c.src == slot) return false,
-        .call => |c| if (c.target == slot or c.abi.extended_result != null) return false,
+        .bounds => |b| if (address(values, b.index) == slot) return false,
+        .binary => |b| if (address(values, b.lhs) == slot or address(values, b.rhs) == slot) return false,
+        .shift => |b| if (address(values, b.operand) == slot or address(values, b.count) == slot) return false,
+        .narrow => |n| if (address(values, n.operand) == slot) return false,
+        .copy, .widen, .widen_signed => |r| if (address(values, r) == slot) return false,
+        .copy_bytes => |c| if (address(values, c.dst) == slot or address(values, c.src) == slot) return false,
+        .call => |c| if ((c.target != null and address(values, c.target.?) == slot) or c.abi.extended_result != null) return false,
         else => return false,
     };
     if (!stored) return false;
-    const origin = for (blocks, 0..) |b, i| {
-        if (b.end > slot) break i;
-    } else blocks.len;
-    for (blocks[origin..]) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == slot) return false;
+    for (blocks[origin..]) |b| if (b.exit == .jump and b.exit.jump.len == 1 and address(values, b.exit.jump.value) == slot) return false;
     const incoming = try arena.alloc(Path, blocks.len + 1);
     defer arena.free(incoming);
     const facts = try arena.alloc(Tags, values.len);
@@ -185,8 +188,8 @@ pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []co
             defer first = end;
             if (path.tags == 0) continue;
             for (values[first..end]) |v| switch (v.kind) {
-                .store => |st| if (st.ptr == slot) break,
-                .load => |l| if (l.ptr == slot) return false,
+                .store => |st| if (address(values, st.ptr) == slot) break,
+                .load => |l| if (address(values, l.ptr) == slot) return false,
                 else => {},
             } else {
                 if (i == blocks.len) return false;
@@ -232,6 +235,90 @@ pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []co
 
 const TestBinding = struct { call_ref: ?ir.Ref, try_split: ?ir.Ref = null };
 const word: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .scalar = true, .size = 8, .alignment = 8 } } };
+
+test "expanded output follows concrete success and failure paths through a loop" {
+    const zero: ir.Value = .{ .width = .qword, .kind = .{ .constant = 0 } };
+    const store: ir.Value = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 1 } } };
+    const poison: ir.Value = .{ .width = .qword, .kind = .{ .poison = .{ .dst = 4, .bytes = 3 } } };
+    const load: ir.Value = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = 0 } } };
+    // Status 0 and 1 each select a store and the next status. 2 exits.
+    var values = [_]ir.Value{
+        zero,
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 2 } },
+        .{ .width = .qword, .kind = .{ .constant = 8 } },
+        word,
+        poison,
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 5 } } },
+        zero,
+        zero,
+        zero,
+        zero,
+        .{ .width = .qword, .kind = .{ .merge = .{ .branch = 2, .yes = 3, .no = 4 } } },
+        load,
+    };
+    var blocks = [_]ir.Block{
+        .{ .end = 6, .exit = .{ .enter = .carry(1, 0, 1) } },
+        .{ .end = 8, .exit = .{ .branch = .{ .lhs = 6, .op = .neq, .rhs = 2, .signed = false, .yes = 2, .no = 6 } } },
+        .{ .end = 8, .exit = .{ .branch = .{ .lhs = 6, .op = .eq, .rhs = 0, .signed = false, .yes = 3, .no = 4 } } },
+        .{ .end = 9, .exit = .{ .jump = .{ .target = 5, .value = 0 } } },
+        .{ .end = 11, .exit = .{ .jump = .{ .target = 5, .value = 0 } } },
+        .{ .end = 12, .exit = .{ .repeat = .carry(1, 1, 1) } },
+        .{ .end = 13, .exit = .{ .ret = 12 } },
+    };
+    var args = [_]ir.Ref{ 0, 11 };
+    const f: ir.Function = .{ .values = &values, .blocks = &blocks, .arguments = &args, .result = .qword };
+    var buffer: [512]u8 = undefined;
+    var storage = std.heap.FixedBufferAllocator.init(&buffer);
+    const Header = enum { unchanged, discard, write };
+    const Cleanup = enum { none, direct, alias };
+    for (0..3) |start| for (0..3) |success| for (0..3) |failure| for (0..4) |writes| for (std.enums.values(Header)) |header| for (std.enums.values(Cleanup)) |cleanup| {
+        storage.reset();
+        args[0] = @intCast(start);
+        blocks[3].exit.jump.value = @intCast(success);
+        blocks[4].exit.jump.value = @intCast(failure);
+        values[5] = if (header == .discard) zero else poison;
+        values[7] = switch (header) {
+            .unchanged => zero,
+            .discard => poison,
+            .write => store,
+        };
+        values[8] = if (writes & 1 != 0) store else zero;
+        values[9] = if (cleanup == .none) zero else load;
+        if (cleanup == .alias) values[9].kind.load.ptr = if (header == .discard) 7 else 5;
+        values[10] = if (writes & 2 != 0) store else zero;
+        try f.validate();
+
+        // Execute until exit or a repeated (status, initialized) pair.
+        var seen: [2][2]bool = @splat(@splat(false));
+        var status = start;
+        var initialized = false;
+        var unsafe_cleanup = false;
+        while (true) {
+            if (header != .unchanged) initialized = header == .write;
+            if (status == 2) break;
+            const visited = &seen[status][@intFromBool(initialized)];
+            if (visited.*) break;
+            visited.* = true;
+            if (status == 1 and !initialized) unsafe_cleanup = true;
+            if (writes & (@as(usize, 1) << @intCast(status)) != 0) initialized = true;
+            status = if (status == 0) success else failure;
+        }
+        // While lowering the failure arm, the other jump and back edge are open.
+        var prefix = blocks[0..4].*;
+        prefix[1].exit.branch.no = 0;
+        prefix[3].exit.jump.target = 0;
+        values[6].kind.loop_param.back = 0;
+        const early = try expanded(storage.allocator(), values[0..9], &prefix, args[0..1], 4, .qword);
+        values[6].kind.loop_param.back = 5;
+        try std.testing.expectEqual(header == .write, early);
+        const proven = try expanded(storage.allocator(), values[0..12], blocks[0..6], &args, 4, .qword);
+        const safe = (cleanup == .none or !unsafe_cleanup) and (status != 2 or initialized);
+        if (header != .discard and (writes != 0 or header == .write)) {
+            try std.testing.expectEqual(safe, proven);
+        } else try std.testing.expect(!proven or safe);
+    };
+}
 
 test "private outputs survive unrelated stores but not address publication or reuse" {
     var w: WordOutputs = .{};
