@@ -925,7 +925,20 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .sub, .sub_wrap => if (f.values[op.rhs].kind == .constant) .from(0 -% f.values[op.rhs].kind.constant) else .any,
                     else => .any,
                 };
-                if (op.pointer_check == .offset and op.op == .add and offset == .any) offset = .forward;
+                if (op.pointer_check == .offset and op.op == .add) {
+                    if (offset == .any) offset = .forward;
+                    // A cursor stored back into its own slot can advance
+                    // repeatedly. Keep its stride before widening merges
+                    // neighboring fields such as slice pointers and lengths.
+                    const stride = @backingInt(offset);
+                    if (stride > 8 and stride <= std.math.maxInt(i16) and i + 1 < f.blocks[bi].end) {
+                        const src = f.values[op.lhs].kind;
+                        const dst = f.values[i + 1].kind;
+                        if (src == .load and dst == .store and dst.store.value == i and
+                            src.load.ptr == dst.store.ptr and src.load.offset == dst.store.offset)
+                            offset = @fromBackingInt(stride << 16);
+                    }
+                }
                 break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset, .variant = op.variant, .field_key = op.field_key, .refinement = if (op.pointer_check == .parent) .parent else .none };
             },
             .call => |c| blk: {

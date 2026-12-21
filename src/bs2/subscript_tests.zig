@@ -6707,6 +6707,31 @@ test "nested slice coercion cannot grant writes to either level" {
     try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0][0] = 1; }" ++ main, "main"));
 }
 
+test "advancing a nested slice borrows the table and rows but can publish lengths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Box = struct { n: usize, row: []const u8, table: []const []const u8 };
+        \\export fn start() usize {
+        \\    var box = Box{ .n = 0, .row = "", .table = &.{} };
+        \\    pass(&box, 35);
+        \\    return box.n;
+        \\}
+        \\fn pass(box: *Box, byte: u8) void { consume(box, &.{"a", "bc", "d", "e", "f", &.{byte}}); }
+        \\fn consume(box: *Box, rows: []const []const u8) void {
+        \\    box.row = "saved";
+        \\    var rest = rows;
+        \\    while (rest.len > 1) {
+        \\        box.n += rest[0].len;
+        \\        rest = rest[1..];
+        \\    }
+        \\    box.n += rest[0].len + rest[0][0];
+    ;
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "box.row = rest[0]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "box.table = rest; }", "start"));
+}
+
 test "a temporary slice table can lend its children but not its own address" {
     var s = Session.init(gpa);
     defer s.deinit();
