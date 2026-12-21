@@ -81415,7 +81415,7 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
 
 fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
-        .scalar, .tag, .optional, .single, .address_ptr, .many, .record_many, .optional_many, .descriptor_ptr, .indirect_optional, .context, .optional_context => {},
+        .scalar, .tag, .optional, .packed_record, .single, .address_ptr, .many, .record_many, .optional_many, .descriptor_ptr, .indirect_optional, .context, .optional_context => {},
         .record_pointer => |ptr| if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false,
         .array => |a| switch (a.elem) {
             .scalar, .optional_record_address => {},

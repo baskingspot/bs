@@ -20055,6 +20055,18 @@ test "conditional generic writes through paired byte views survive caller and ca
     }
 }
 
+test "anytype tuple forwards a slice and packed field in one record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u8) { low: u4, high: u4 };
+        \\const Item = struct { bytes: []const u8, flags: Flags };
+        \\fn read(args: anytype) u8 { return args[0].bytes[1] + args[0].flags.high; }
+        \\fn relay(item: Item) u8 { return read(.{item}); }
+        \\export fn start() u8 { return relay(.{ .bytes = "X!", .flags = .{ .low = 2, .high = 9 } }); }
+    , "start", 42);
+}
+
 test "anytype tuples forward both words of a runtime integer between scalar fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
