@@ -2327,6 +2327,10 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
                     // The context can outlive an owned receiver even when
                     // its inline bytes are the only local source.
                     p.check_context = true;
+                } else if (arg.base == null and arg.local_address and !other) {
+                    // An unbound record pointer can lend its own slice only
+                    // if the resolved callee cannot retain it in the context.
+                    p.mark.set(i);
                 } else if (arg.base != null and !arg.owned and !arg.local_address and !arg.local) {
                     p.mark.set(i);
                 } else return error.UnsupportedBody;
@@ -2698,6 +2702,8 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
                     expected.require_unused.set(slot);
                 } else if (dest.local_sequence or (dest.base != null and dest.owned)) {
                     expected.check_context = true;
+                } else if (source == i and dest.base == null and dest.local_address) {
+                    expected.mark.set(i);
                 } else {
                     if (dest.base == null or dest.local_address or dest.local) return error.UnsupportedBody;
                     expected.mark.set(i);
@@ -2783,6 +2789,11 @@ test "call effects match every possible source to destination transfer" {
     for (shapes) |ty| for (flags) |writable| for (flags) |local| {
         var a: Argument = .{ .ty = ty, .writable = writable, .local = local };
         for (inputs) |seq| try check(&.{a}, seq, null);
+        if (ty != null and local) {
+            var projected = a;
+            projected.local_address = true;
+            for (inputs) |seq| try check(&.{projected}, seq, null);
+        }
         if (!local and ty != null) {
             var sequence = a;
             sequence.local_sequence = true;

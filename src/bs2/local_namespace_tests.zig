@@ -385,6 +385,22 @@ test "an erased callback captures slice and enum parameter types across equal la
     const tail = " item = Item.init(39); return run(read, .{ &item, 3 }); }";
     try tests.checkSource(&s, alias ++ "var" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(alias ++ "const" ++ tail, "start"));
+    const handle = head ++
+        \\const Item = struct { buf: []u8, context: ?*anyopaque };
+        \\var saved: usize = 0;
+        \\fn read(item: *Item, offset: u8) u8 {
+    ;
+    const body =
+        \\    return item.buf[0] + offset;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{39};
+        \\    var item = Item{ .buf = &buf, .context = null };
+        \\    return run(read, .{ &item, 3 });
+        \\}
+    ;
+    try tests.checkSource(&s, handle ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(handle ++ "saved = @intFromPtr(item.buf.ptr);" ++ body, "start"));
     const tags =
         \\const Item = struct { n: u8 };
         \\const Index = enum(u8) { none = 255, _ };
