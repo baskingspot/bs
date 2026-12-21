@@ -1816,9 +1816,7 @@ pub const Function = struct {
                     .comptime_snapshot => |r| blk: {
                         const len = scratch[r.len];
                         if (r.seal) |s| break :blk try mem.seal(scratch[r.src], len, s.alignment, s.ty);
-                        const dst = try mem.alloc(@max(1, len), 1);
-                        try mem.move(dst, scratch[r.src], len);
-                        break :blk dst;
+                        break :blk try mem.immutableCopy(scratch[r.src], len, 1);
                     },
                     .store_widened_bytes => |r| blk: {
                         const bytes: [8]u8 = try mem.loadBytes(scratch[r.src], 8);

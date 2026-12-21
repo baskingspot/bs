@@ -183,6 +183,37 @@ const ComptimeRecord = struct {
         return error.MissingMember;
     }
 };
+// A comptime record can contain a pointer with no runtime address. Walk
+// its frozen words until the caller selects a value that can be emitted.
+const LoanRecord = struct {
+    output: *const Comptime.RecordOutput,
+    ty: *const Program.Record,
+    offset: u32 = 0,
+    count: ?u32 = null,
+
+    fn member(r: LoanRecord, s: *Sema, name: []const u8) !Local {
+        if (r.count != null) return error.TypeMismatch;
+        const field = r.ty.fields[try r.ty.fieldIndex(name)];
+        if (field.fixed) return error.UnsupportedBody;
+        const offset = r.offset + field.offset;
+        switch (field.ty) {
+            .record => |ty| return .{ .loan_record = .{ .output = r.output, .ty = ty, .offset = offset } },
+            .array => |a| if (a.elem == .record) return .{ .loan_record = .{ .output = r.output, .ty = a.elem.record, .offset = offset, .count = a.count() } },
+            .slice => |v| if (!v.optional and v.elem.same(.byte)) {
+                const word = r.output.wordAt(offset);
+                const bytes = word.bytes orelse return error.UnsupportedBody;
+                return if (word.borrowed_bytes) .{ .loan_bytes = bytes } else s.comptimeBytes(bytes);
+            },
+            .scalar => |ty| if (ty == .integer or ty == .boolean) {
+                const word = r.output.wordAt(offset);
+                if (word.poison) return error.Uninitialized;
+                return .typed(ty, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
+            },
+            else => {},
+        }
+        return error.UnsupportedBody;
+    }
+};
 const Table = enum(u64) { parameters = 1 << 32, _ };
 const Descriptor = struct {
     ptr: ir.Ref,
@@ -2024,6 +2055,8 @@ const Local = union(enum) {
     array_record: struct { owner: Inst.Index, ty: Program.Anonymous, cells: []ComptimeArray },
     record_state: RecordState,
     type_record: *const Comptime.RecordOutput,
+    loan_record: LoanRecord,
+    loan_bytes: []const u8,
     record_states: struct { ty: *const Program.Record, items: []RecordState, writable: bool },
     comptime_address: ComptimeAddress,
     comptime_slice: *ComptimeSlice,
@@ -20175,6 +20208,7 @@ fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
 }
 
 fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput, ownership: enum { returned, borrowed }) !void {
+    if (output.contains_loans) return error.RuntimeArgument;
     if (output.contains_types and s.evaluation.depth == 0) return error.RuntimeArgument;
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
@@ -20331,6 +20365,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     }
     if (value.result == .record) {
         const output = value.result.record;
+        if (output.contains_loans) return .{ .comptime_record = .{ .loan_record = .{ .output = output, .ty = output.ty } } };
         if (output.contains_types and s.evaluation.depth == 0) return .{ .comptime_record = .{ .type_record = output } };
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
     }
@@ -20729,6 +20764,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         s.error_names = null;
         break :blk try s.comptimeResult(i);
     };
+    if (value == .comptime_record) return value.comptime_record;
     if (value == .null_value) return .null_value;
     if (value == .undefined_value) return .undefined_value;
     if (value == .aggregate) return s.frozenAggregate(value.aggregate);
@@ -37938,6 +37974,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             }
             const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs, null) orelse break :blk try s.importedData(base, .value);
             const obj = try s.projectionBase(field.lhs, storage);
+            if (obj == .loan_record) return try obj.loan_record.member(s, name);
             if (obj == .options) return try s.optionMember(inst, obj.options, name);
             if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null))
                 return try s.loadLocalMember(inst, field.lhs, obj, name);
@@ -54592,6 +54629,22 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             break :blk try s.infer(operand, depth + 1, null);
         };
     const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    if (storage == .loan_record or storage == .loan_bytes) {
+        if (op != .elem_ptr_load and op != .elem_ptr_node) return error.UnsupportedBody;
+        const len = if (storage == .loan_bytes) storage.loan_bytes.len else storage.loan_record.count orelse return error.TypeMismatch;
+        const index = s.tupleIndex(start_ref, depth, len) catch |err| {
+            if (err != error.RuntimeArgument) return err;
+            return s.typeDiagnostic(node, "runtime value contains reference to comptime var", .{}, &.{"comptime var pointers are not available at runtime"});
+        };
+        if (storage == .loan_bytes) {
+            if (op != .elem_ptr_load) return error.UnsupportedBody;
+            return .typed(.{ .integer = byte }, try s.add(try s.constant(storage.loan_bytes[index], byte)));
+        }
+        var row = storage.loan_record;
+        row.offset += @as(u32, @intCast(index)) * row.ty.layout.size;
+        row.count = null;
+        return .{ .loan_record = row };
+    }
     const single = storage == .pointer or storage == .incomplete_pointer or (storage == .record and storage.record.borrow != .none);
     if (single and op == .slice_start) return s.typeDiagnostic(node, "slice of single-item pointer must be bounded", .{}, &.{});
     const volatile_slice = storage == .qualified_address and storage.qualified_address.slice_len != null and (op == .slice_start or op == .slice_end or (op == .slice_length and op.slice_length.sentinel == .none));
@@ -95577,6 +95630,8 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (!seq.array and std.mem.eql(u8, name, "ptr")) return .{ .slice_ptr = seq.many(s) };
     }
     if (obj == .options) return s.optionMember(i, obj.options, name);
+    if (obj == .loan_record) return obj.loan_record.member(s, name);
+    if (obj == .loan_bytes and std.mem.eql(u8, name, "len")) return .{ .integer = .typed(usize_type, try s.coerce(.{ .literal = obj.loan_bytes.len }, usize_type)) };
     if (obj == .comptime_record) {
         const record = obj.comptime_record;
         const values = record.values orelse return error.UndefinedValue;

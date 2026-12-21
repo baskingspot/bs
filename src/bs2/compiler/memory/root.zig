@@ -97,15 +97,22 @@ pub const Memory = struct {
     /// retain their original permissions.
     pub fn seal(m: *Memory, src: u64, len: usize, alignment: usize, ty: u32) !u64 {
         const s = m.seals orelse return error.InvalidSize;
+        if (len == 0) return error.InvalidSize;
+        try s.types.ensureUnusedCapacity(s.arena, 1);
+        const dst = try m.immutableCopy(src, len, alignment);
+        s.types.putAssumeCapacity(dst, ty);
+        return dst;
+    }
+
+    pub fn immutableCopy(m: *Memory, src: u64, len: usize, alignment: usize) !u64 {
+        if (len == 0) return m.input(&[_]?u8{null}, alignment);
         // Validate before allocating, but don't retain a slice across growth.
         _ = try m.range(src, len);
-        try s.types.ensureUnusedCapacity(s.arena, 1);
         const dst = try m.alloc(len, alignment);
         for (m.cells[m.used - len .. m.used], try m.range(src, len)) |*cell, source| {
             cell.value = source.value;
             cell.read_only = true;
         }
-        s.types.putAssumeCapacity(dst, ty);
         return dst;
     }
 
@@ -135,6 +142,13 @@ pub const Memory = struct {
         const end = m.cells[offset].end;
         if (end == 0 or width > end - offset or (m.tagged and address >> 32 != end)) return error.OutOfBounds;
         return m.cells[offset..][0..width];
+    }
+
+    /// Consult the allocation tag, since an empty slice can point one past the end.
+    pub fn immutableBacking(m: *const Memory, address: u64) bool {
+        std.debug.assert(m.tagged);
+        const end = address >> 32;
+        return end != 0 and end <= m.used and m.cells[end - 1].read_only;
     }
 
     pub fn poison(m: *Memory, dst: u64, len: usize) !void {

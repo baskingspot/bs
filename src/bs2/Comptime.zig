@@ -344,6 +344,7 @@ pub const RecordOutput = struct {
         global: ?*const Sema.Binding = null,
         interior: ?u32 = null,
         poison: bool,
+        borrowed_bytes: bool = false,
 
         pub fn scalar(offset: u32, width: ir.Width, bits: u64) Word {
             return .{ .offset = offset, .width = width, .bits = bits, .bytes = null, .poison = false };
@@ -353,6 +354,7 @@ pub const RecordOutput = struct {
     ty: *const Program.Record,
     words: std.ArrayList(Word),
     contains_types: bool = false,
+    contains_loans: bool = false,
     storage: ?constant_data.Table = null,
 
     pub fn snapshot(out: *const RecordOutput, arena: Allocator) !*RecordOutput {
@@ -661,7 +663,18 @@ pub const RecordOutput = struct {
                     binding.* = parent.inlineData(.{ .string = .{ .literal = str.base } });
                     word.global = binding;
                     word.bits = str.start;
-                } else word.bytes = try readBytes(arena, mem, ptr, len);
+                } else {
+                    // Retain the bytes for constant projections only. A global
+                    // would expose the pointer even if its first use folds.
+                    if (!graph.record_argument and graph.outputs.result == .record and
+                        !(len == 0 and ptr == Sema.zeroSizeAddress(1)) and !mem.immutableBacking(ptr))
+                    {
+                        if (graph.file_initializer != null) return error.UnsupportedBody;
+                        word.borrowed_bytes = true;
+                        out.contains_loans = true;
+                    }
+                    word.bytes = try readBytes(arena, mem, ptr, len);
+                }
                 try out.words.append(arena, word);
                 try out.words.append(arena, .scalar(base + 8, .qword, len));
                 continue;
@@ -999,7 +1012,7 @@ const Memo = struct {
         var words: ?[]RecordOutput.Word = null;
         if (result == .record) {
             const out = result.record;
-            if (out.storage != null) return;
+            if (out.storage != null or out.contains_loans) return;
             for (out.words.items) |w| if (w.global != null or w.interior != null) return;
             words = try copyWords(ctx.scratch, out.words.items);
         }

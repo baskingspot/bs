@@ -1793,8 +1793,58 @@ test "comptime slice stores can read inner scratch after the call returns" {
     ;
     try tests.checkSource(&s, head ++ "state.saved.ptr = data.ptr;" ++ tail, "start", 42);
     try tests.checkSource(&s, head ++ "state.saved.ptr = bytes.ptr;" ++ tail, "start", 43);
+    try tests.checkSource(&s, head ++ "state.saved = bytes;" ++ tail, "start", 43);
     try tests.checkSource(&s, head ++ "const other = State{ .saved = data }; state.* = other;" ++ tail, "start", 42);
     try tests.checkSource(&s, head ++ "const other = State{ .saved = bytes }; state.* = other;" ++ tail, "start", 43);
+}
+
+test "comptime scratch cannot back a runtime index or a global record" {
+    const head =
+        \\const Row = struct { text: []const u8 };
+        \\fn send(state: *State) void {
+        \\    var buf: [2]u8 = undefined;
+        \\    buf[0] = 42;
+        \\    buf[1] = 17;
+        \\    save(state,
+    ;
+    const local =
+        \\const State = struct { text: []const u8, row: Row, rows: [2]Row };
+        \\fn make() State {
+        \\    var state: State = .{ .text = "!", .row = .{ .text = "!" }, .rows = .{ .{ .text = "!" }, .{ .text = "!" } } };
+        \\    send(&state);
+        \\    return state;
+        \\}
+    ;
+    const global =
+        \\const State = struct { row: Row, items: [2][]const u8 };
+        \\fn make() State {
+        \\    var state: State = .{ .items = .{ "!", "!" }, .row = .{ .text = "!" } };
+        \\    send(&state);
+        \\    return state;
+        \\}
+    ;
+    inline for (.{ local, global }, 0..) |source, index| {
+        const paths = if (index == 0) .{ ".text", ".row.text", ".rows[1].text" } else .{ ".row.text", ".items[1]" };
+        var s = Session.init(gpa);
+        defer s.deinit();
+        inline for (paths) |path| {
+            const tail = "); } fn save(state: *State, data: []const u8) void { state" ++ path ++ " = data; }" ++ source;
+            const runtime = if (index == 0)
+                "fn read(i: usize) u8 { const saved = comptime make(); return saved" ++ path ++ "[i]; } export fn start() u8 { return read(0); }"
+            else
+                "const saved = make(); export fn start() u8 { return saved" ++ path ++ "[0]; }";
+            try tests.checkSource(&s, head ++ "&buf" ++ tail ++ "export fn start() u8 { return comptime make()" ++ path ++ "[0]; }", "start", 42);
+            try tests.checkSource(&s, head ++ "\"*\"" ++ tail ++ runtime, "start", 42);
+            if (index == 0) {
+                const bound = head ++ "&buf" ++ tail ++ "export fn start() u8 { const saved = comptime make(); return saved" ++ path;
+                try tests.checkSource(&s, bound ++ "[1]; }", "start", 17);
+                try testing.expectError(error.IndexOutOfBounds, s.begin(bound ++ "[2]; }", "start"));
+                try tests.checkSource(&s, head ++ "&buf" ++ tail ++ "fn read(i: usize) u8 { const saved = comptime make(); return saved.rows[0].text[i]; } export fn start() u8 { return read(0); }", "start", 33);
+                try testing.expectError(error.TypeMismatch, s.begin(head ++ "&buf" ++ tail ++ runtime, "start"));
+                try testing.expectEqualStrings("runtime value contains reference to comptime var", s.diagnostic.?.reason.lowering);
+            } else try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&buf" ++ tail ++ runtime, "start"));
+        }
+    }
 }
 
 test "comptime callbacks may retain local bytes through an erased context" {
