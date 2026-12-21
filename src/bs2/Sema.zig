@@ -53456,7 +53456,7 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
             s.runtime_depth -= 1;
         };
         var tuple = try s.tupleDestinations(sw, cases, ds.variables);
-        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .selection = .{ .sw = sw, .cases = cases } });
+        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .selection = .{ .sw = sw, .cases = cases, .dest = &tuple } });
         if (next <= index) return error.UnsupportedBody;
         if (guard != null) {
             // A catch in a live arm may still leave this label. Carry its
@@ -53540,6 +53540,7 @@ const TupleDestinations = struct {
     nodes: []const Ast.Node.Index,
     fields: []Destructure.FieldStore,
     owner: Inst.Index,
+    has_prefix: bool = false,
     peers: ?[]?Program.Scalar = null,
     target: ?Inst.Index = null,
 };
@@ -53569,7 +53570,7 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
                     try s.breakStores(sw, nodes, inner.exit)
                 else
                     try s.switchTupleStores(sw, sw, arm, nodes);
-                return .{ .nodes = nodes, .owner = sw, .fields = stores.fields };
+                return .{ .nodes = nodes, .owner = sw, .fields = stores.fields, .has_prefix = stores.prefix.len != 0 };
             },
         }
     }
@@ -54118,6 +54119,7 @@ fn inferredPointerExit(s: *Sema, ref: Inst.Ref) !?Program.Result {
 const SwitchPeers = struct {
     sw: Inst.Index,
     cases: switch_cases.Switch,
+    dest: *TupleDestinations,
     arms: std.ArrayList([]const Destructure.FieldStore) = .empty,
 
     fn fieldType(source: *SwitchPeers, s: *Sema, nodes: []const Ast.Node.Index, index: usize) !Program.Scalar {
@@ -54161,12 +54163,26 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             .alloc_inferred, .alloc_inferred_mut => .none,
             else => return error.UnsupportedBody,
         };
-        if (operand == .none and peers != null and peers.? == .captured) {
-            if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
-            // An arm-local operand has no type until its capture and prefix run.
-            peers.?.captured[index] = .void_value;
-            try s.variables.put(s.arena, field.lhs, .{ .ty = .void_value, .ref = null });
-            continue;
+        if (operand == .none and peers != null) {
+            const deferred = switch (peers.?) {
+                .captured => |types| types,
+                .selection => |sw| blk: {
+                    if (!sw.dest.has_prefix or field.rhs.toIndex() == null or p.tag(field.rhs.toIndex().?) != .field_ptr_load) break :blk null;
+                    if (sw.dest.peers == null) {
+                        sw.dest.peers = try s.arena.alloc(?Program.Scalar, nodes.len);
+                        @memset(sw.dest.peers.?, null);
+                    }
+                    break :blk sw.dest.peers;
+                },
+                .conditional => null,
+            };
+            if (deferred) |types| {
+                if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
+                // An arm-local operand has no type until its capture and prefix run.
+                types[index] = .void_value;
+                try s.variables.put(s.arena, field.lhs, .{ .ty = .void_value, .ref = null });
+                continue;
+            }
         }
         if (p.tag(alloc) == .alloc) if ((try p.typeOperand(operand)).toIndex()) |i| {
             if (try s.isArrayType(i)) {

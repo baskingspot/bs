@@ -210,6 +210,30 @@ test "switch joins arrays of slices from a declaration and a union capture" {
     , "start", 'C' + 'E');
 }
 
+test "switch destructure infers a nested field after its arm initializes the record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { ast: struct { token: u32 } };
+        \\fn value(flag: bool, item: Item) u8 {
+        \\    const Kind = enum { decl, field };
+        \\    const kind: Kind, const token = switch (flag) {
+        \\        true => blk: {
+        \\            var full = item;
+        \\            full.ast.token += 1;
+        \\            break :blk .{ .field, full.ast.token };
+        \\        },
+        \\        false => .{ .decl, @as(u32, 2) },
+        \\    };
+        \\    return if (kind == .field) @intCast(token) else @intCast(token + 1);
+        \\}
+        \\export fn start() u8 {
+        \\    const item: Item = .{ .ast = .{ .token = 38 } };
+        \\    return value(true, item) + value(false, item);
+        \\}
+    , "start", 42);
+}
+
 test "loop switch destructure copies a mutable record and preserves its enum peer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
