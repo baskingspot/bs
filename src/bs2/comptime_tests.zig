@@ -4367,6 +4367,46 @@ test "a typed file alias forwards frozen metadata only within comptime" {
     try testing.expectError(error.RuntimeArgument, s.supply(head ++ "export fn start(i: usize) u8 { return @bitSizeOf(t.get(i).?.T); }"));
 }
 
+test "storing a struct in a type array does not demand its layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hidden = struct { field: @compileError("unexpected layout") };
+        \\fn Selected() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = Hidden;
+        \\    types[1] = u16;
+        \\    return types[1];
+        \\}
+        \\export fn start() u8 { return @sizeOf(Selected()) + 40; }
+    , "start", 42);
+}
+
+test "a parallel loop writes a type subslice from optional metadata and preserves its neighbors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, type_table ++
+        \\const Meta = struct { T: ?type };
+        \\const t: Table(Meta) = .make(.{ .{Meta{ .T = null }}, .{Meta{ .T = u16 }} });
+        \\fn Param(comptime name: []const u8) type {
+        \\    if (t.get(name.len)) |row| return row.T orelse void;
+        \\    return u32;
+        \\}
+        \\fn Selected() type {
+        \\    var names: []const [:0]const u8 = &.{};
+        \\    names = names ++ [1][:0]const u8{""};
+        \\    names = names ++ [1][:0]const u8{"x"};
+        \\    names = names ++ [1][:0]const u8{"xy"};
+        \\    var types: [names.len + 2]type = undefined;
+        \\    types[0] = u8;
+        \\    for (types[1 .. types.len - 1], names) |*ty, name| ty.* = Param(name);
+        \\    types[names.len + 1] = u64;
+        \\    return [@sizeOf(types[0]) + 2 * @sizeOf(types[1]) + @sizeOf(types[2]) + 3 * @sizeOf(types[3]) + @sizeOf(types[4])]u8;
+        \\}
+        \\export fn start() u8 { return @sizeOf(Selected()) + 17; }
+    , "start", 42);
+}
+
 test "a type constructor appends sentinel strings and a tuple to a comptime slice" {
     var s = Session.init(gpa);
     defer s.deinit();

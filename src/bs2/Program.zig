@@ -13979,7 +13979,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             if ((p.tag(ptr) != .alloc_comptime_mut and p.tag(ptr) != .alloc_mut) or p.data(ptr).un_node.operand != .type_type) return error.UnsupportedExpression;
         },
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal, .decl_literal_no_coerce => {},
-        .optional_payload_safe => if (result_ref != i.toRef()) return error.UnsupportedExpression,
+        .optional_payload_safe, .optional_payload_unsafe => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .elem_ptr_load => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .@"try" => if (result_ref != i.toRef()) {
             const cast = result_ref.toIndex() orelse return error.UnsupportedExpression;

@@ -934,10 +934,31 @@ pub fn prefixSlice(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror!
     return bytes;
 }
 
+pub fn prefixString(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror!Program.Argument.String {
+    var str: Program.Argument.String = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .string = .{ .len = len, .out = &str } });
+    return str;
+}
+
+fn metadataRow(ctx: *const Comptime, site: Program.StructFields.Declaration, id: u64) !Metadata {
+    if (id >= ctx.metadata_rows.items.len) return error.TypeMismatch;
+    const row = ctx.metadata_rows.items[id];
+    if (!std.meta.eql(site, row.site)) return error.TypeMismatch;
+    return row;
+}
+
+pub fn prefixMetadata(ctx: *Comptime, s: *Sema, value: ir.Ref, status: ir.Ref, site: Program.StructFields.Declaration) anyerror!?Metadata {
+    var row: ?Metadata = null;
+    _ = try ctx.runPrefix(s, s, value, .{ .metadata = .{ .status = status, .site = site, .out = &row } });
+    return row;
+}
+
 const Prefix = union(enum) {
     word,
+    metadata: struct { status: ir.Ref, site: Program.StructFields.Declaration, out: *?Metadata },
     bytes: []u8,
     slice: struct { len: ir.Ref, bytes: *[]const u8 },
+    string: struct { len: ir.Ref, out: *Program.Argument.String },
     record: *RecordOutput,
     finish_type,
 };
@@ -1003,6 +1024,14 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const run = try execute(a, &graph, parent, wrapper, null);
     // The pointer belongs to this execution. Copy before the arena is released.
     if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
+    if (mode == .metadata and try graph.mem.load(run.slots[mode.metadata.status], 1) == 0) {
+        mode.metadata.out.* = try ctx.metadataRow(mode.metadata.site, run.bits);
+    }
+    if (mode == .string) {
+        const len = run.slots[mode.string.len];
+        if (len > max_values) return error.NoSpaceLeft;
+        mode.string.out.* = try graph.freezeString(s.arena, run.bits, len);
+    }
     if (mode == .slice) {
         const len = run.slots[mode.slice.len];
         if (len > max_values) return error.NoSpaceLeft;
@@ -1468,10 +1497,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         },
         .optional_metadata => |m| blk: {
             if (try graph.mem.load(slots[m.status], 1) != 0) break :blk .{ .optional_metadata = null };
-            if (bits >= ctx.metadata_rows.items.len) return error.TypeMismatch;
-            const row = ctx.metadata_rows.items[bits];
-            if (!std.meta.eql(m.site, row.site)) return error.TypeMismatch;
-            break :blk .{ .optional_metadata = row };
+            break :blk .{ .optional_metadata = try ctx.metadataRow(m.site, bits) };
         },
         .wide => |w| blk: {
             const absent = try graph.mem.load(slots[w.status], 1) != 0;

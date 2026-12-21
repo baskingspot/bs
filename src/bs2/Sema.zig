@@ -56787,7 +56787,7 @@ fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
     const operand = try s.expression(ref, depth + 1, usize_type);
     // A helper can receive an index loaded through a pointer while borrowing
     // a comptime array. Its closed prefix includes the caller's last store.
-    const index = s.knownInt(operand) orelse if (s.borrows_comptime_record and s.runtime_depth == 0 and s.evaluation.depth != 0 and s.query_depth == 0 and !s.replaying)
+    const index = s.knownInt(operand) orelse if ((s.borrows_comptime_record or s.type_result) and s.runtime_depth == 0 and s.evaluation.depth != 0 and s.query_depth == 0 and !s.replaying)
         try s.evaluation.prefixWord(s, try s.coerce(operand, usize_type))
     else
         return error.RuntimeArgument;
@@ -58974,16 +58974,18 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
-    if (base == .comptime_array and (base.comptime_array.slots == .tuples or base.comptime_array.slots == .scalars or base.comptime_array.slots == .types) and (op == .elem_ptr_load or op == .elem_ptr_node))
+    if (base == .comptime_array and (base.comptime_array.slots == .tuples or base.comptime_array.slots == .scalars) and (op == .elem_ptr_load or op == .elem_ptr_node))
         return base.comptime_array.read(s, try s.tupleIndex(start_ref, depth, base.comptime_array.len()));
-    if (base == .comptime_array and (base.comptime_array.slots == .numbers or base.comptime_array.slots == .records)) {
+    if (base == .comptime_array and (base.comptime_array.slots == .numbers or base.comptime_array.slots == .records or base.comptime_array.slots == .types)) {
         var view = base.comptime_array;
-        if (op == .elem_ptr_load or (op == .elem_ptr_node and view.slots == .records))
+        if (op == .elem_ptr_load or (op == .elem_ptr_node and view.slots != .numbers))
             return view.read(s, try s.tupleIndex(start_ref, depth, view.len()));
         const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, view.len());
-        if (view.slots == .records) {
-            view.slots.records.values = view.slots.records.values[start..end];
-        } else view.slots.numbers = view.slots.numbers[start..end];
+        switch (view.slots) {
+            .records => |*rows| rows.values = rows.values[start..end],
+            inline .types, .numbers => |*items| items.* = items.*[start..end],
+            else => unreachable,
+        }
         view.slice = true;
         return .{ .comptime_array = view };
     }
@@ -60305,6 +60307,7 @@ const InlineArray = struct {
 
     const Type = union(enum) {
         operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
+        declared: Program.StructFields.Declaration,
         record: Program.Argument.RecordType,
         optional_record: *const Program.Record,
         optional_enum: *const Enum,
@@ -60312,6 +60315,14 @@ const InlineArray = struct {
         slice: pointer.Reflection,
         optional_slice: pointer.Reflection,
         value: Program.TypeValue,
+
+        // Storing a declaration in a type array does not require its layout.
+        // Resolve it only when the element is read or used in a tuple.
+        fn resolved(t: Type, s: *Sema) !Type {
+            if (t != .declared) return t;
+            const file = s.files.by_path.getIndex(t.declared.file.path).?;
+            return .{ .value = .tupleRecord(try s.resolveValueRecord(.init(file, t.declared.inst, null))) };
+        }
     };
     const Attributes = struct {
         alignment: ?std.mem.Alignment = null,
@@ -60472,7 +60483,8 @@ const InlineArray = struct {
 
     fn read(a: InlineArray, s: *Sema, index: usize) !Local {
         return switch (a.slots) {
-            .types => |items| switch (items[index] orelse return error.Uninitialized) {
+            .types => |items| switch (try (items[index] orelse return error.Uninitialized).resolved(s)) {
+                .declared => unreachable,
                 .value => |t| .{ .type_value = t },
                 .operand => |op| if (op.scope == null) try s.typeBinding(op.ref) else return error.UnsupportedSignature,
                 .reified => |r| .{ .struct_type = .{ .reified = r } },
@@ -70795,7 +70807,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         .enum_type => |e| .{ .value = .{ .tuple_enum = e } },
                         .optional_enum_type => |e| .{ .optional_enum = e },
                         .optional_record_type => |r| .{ .optional_record = r },
-                        .nominal_type => |ty| .{ .value = try ty.tupleField() },
+                        .nominal_type => |ty| if (ty.structDeclaration()) |decl|
+                            .{ .declared = decl }
+                        else
+                            .{ .value = try ty.tupleField() },
                         .factory => |scope| .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } },
                         .record_type => |r| .{ .record = r },
                         .union_type => |u| blk: {
@@ -70806,8 +70821,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                             if (ty == .reified) break :blk .{ .reified = ty.reified };
                             if (ty == .record) break :blk .{ .record = try s.recordTypeArgument(ty.record.ty) orelse return error.UnsupportedSignature };
                             if (ty != .declared) return error.UnsupportedSignature;
-                            const file = s.files.by_path.getIndex(ty.declared.file.path).?;
-                            break :blk .{ .value = .tupleRecord(try s.resolveValueRecord(.init(file, ty.declared.inst, null))) };
+                            break :blk .{ .declared = ty.declared };
                         },
                         else => return error.TypeMismatch,
                     };
@@ -74249,7 +74263,7 @@ const ForInputs = struct {
                 },
                 .comptime_array => |a| {
                     if (!elem.by_ref) {
-                        if (a.slots != .tuples and ((a.slots != .numbers and a.slots != .records) or !a.slice)) return error.UnsupportedBody;
+                        if (a.slots != .tuples and ((a.slots != .numbers and a.slots != .records and a.slots != .types) or !a.slice)) return error.UnsupportedBody;
                     } else if (base != elem.iterable) return error.UnsupportedBody;
                     f.unroll = true;
                     item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
@@ -86497,6 +86511,11 @@ fn bindCallOrExit(s: *Sema, i: Inst.Index, result: CallResult) !bool {
 fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) !Local {
     if (result == .emitted and result.emitted.optional_type_result) return error.RuntimeArgument;
     if (result == .emitted and result.emitted.optional_metadata_result != null) {
+        if (s.type_result and s.runtime_depth == 0 and s.query_depth == 0 and !s.replaying) {
+            const call = result.emitted;
+            const row = try s.evaluation.prefixMetadata(s, call.value, call.result_ptr.?, call.optional_metadata_result.?) orelse return .null_value;
+            return s.presentValue(try s.thawMetadata(row));
+        }
         // A nested null check needs only the status. Never expose the row ID as a usize.
         const status = try s.loadScalar(result.emitted.result_ptr.?, .{ .integer = byte });
         return .{ .metadata_absent = status.integer.value.ref };
@@ -86793,7 +86812,8 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
         if (entry == .record or entry == .optional_record) break true;
     } else false;
     for (fields, layouts, a.slots.types, 0..) |*field, *layout, slot, index| {
-        const ty: Program.Record.FieldType = switch (slot orelse return error.Uninitialized) {
+        const ty: Program.Record.FieldType = switch (try (slot orelse return error.Uninitialized).resolved(s)) {
+            .declared => unreachable,
             .value => |v| blk: {
                 if (v == .optional) {
                     try name.writer.print("{s};", .{try s.typeSpelling(v)});
@@ -86813,7 +86833,8 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                 // identity in the tuple schema used by @call.
                 const schema = try s.evaluation.scratch.alloc(TupleField, a.len());
                 for (a.slots.types, schema) |entry, *f| {
-                    f.* = .{ .ty = switch (entry orelse return error.Uninitialized) {
+                    f.* = .{ .ty = switch (try (entry orelse return error.Uninitialized).resolved(s)) {
+                        .declared => unreachable,
                         .value => |value| value,
                         .operand => |item| if (item.scope == null) .{ .ref = item.ref } else return error.UnsupportedSignature,
                         .record, .optional_record, .optional_enum, .reified, .slice, .optional_slice => return error.UnsupportedSignature,
@@ -91597,7 +91618,7 @@ const PendingExpansion = struct {
         const payload: ?*const Program.generic.Signature = if (pending.payload) |*g| g else null;
         // A closed runtime prefix can still contain effects. Give the type
         // constructor a private graph unless finishFold can replay the prefix.
-        if (pending.kind == .type_value and !pending.inline_result and inputs.len == 0 and s.evaluation.depth == 0 and
+        if (pending.kind == .type_value and !pending.inline_result and inputs.len == 0 and (s.evaluation.depth == 0 or s.type_result) and
             pending.decl.enclosing == null and named.canIsolateType(pending.instance) and
             (s.blocks.items.len != 0 or !immutablePrefix(s.values.items)))
         {
@@ -97727,7 +97748,13 @@ fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
 fn discardFold(child: *Sema, parent: *const Sema) !void {
     // Byte parameters and reflected names can materialize string addresses.
     // A folded return keeps the observation but emits no relocation.
-    try child.queries.appendSlice(child.arena, child.bindings.items[parent.bindings.items.len..]);
+    for (child.bindings.items[parent.bindings.items.len..]) |binding| {
+        // finishType already analyzed the reached calls. A query would
+        // also demand runtime bodies for comptime-only metadata lookups.
+        if (binding.dependency.kind == .call and binding.dependency.export_name == null) {
+            try child.evaluations.append(child.arena, .{ .order = binding.dependency.order, .reached = binding.reached });
+        } else try child.queries.append(child.arena, binding);
+    }
     child.bindings.shrinkRetainingCapacity(parent.bindings.items.len);
     child.rewindValues(parent.values.items.len);
 }
@@ -97836,7 +97863,13 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
     const seq = try s.sequenceArgument(arg, .{ .scalar = .{ .integer = byte } }, .slice, depth);
     // sequenceAs gives a borrowed [0]u8 an undefined address, not data.
     if (isAddress(p, i) and s.knownInt(.typed(usize_type, seq.len)) == 0) return .whole("");
-    return s.storageView(seq);
+    return s.storageView(seq) catch |err| switch (err) {
+        error.RuntimeArgument => if (s.borrowedLoop() and seq.writer == .none and !seq.allow_zero and seq.alignment == null)
+            s.evaluation.prefixString(s, seq.ptr, seq.len)
+        else
+            return err,
+        else => return err,
+    };
 }
 
 fn knownSlice(s: *Sema, rhs: Inst.Ref, elem: Program.Element) !Sequence {
