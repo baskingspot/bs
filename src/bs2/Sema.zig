@@ -75645,14 +75645,15 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     // A state transition can guard a read several iterations after the
     // store. Check initialization on the actual path, not at the header.
+    var body_only: [ir.max_loop_values]bool = @splat(false);
     if (s.evaluation.depth == 0) {
-        for (writes.scratch.slice()) |key| {
+        for (writes.scratch.slice(), 0..) |key, scratch_index| {
             const v = s.variables.getPtr(key).?;
             const labeled_exit = writes.outer_break and branch_label != null;
-            // A conditional loop can exit by break or by failing its next
-            // header test. Only the path taken knows if it ran at all.
-            const mixed_exit = !always and writes.local_break;
-            const integer = (limit != null or labeled_exit or mixed_exit) and v.plainInteger();
+            const integer = (limit != null or labeled_exit or always or writes.local_break) and v.plainInteger();
+            // For an unconditional loop the break edges still prove whether
+            // a value exists after the loop. Preserve any enclosing slot.
+            body_only[scratch_index] = integer and always and !labeled_exit and limit == null and v.loop_scratch == null;
             const enum_tag = v.enum_type != null and v.ty == .integer;
             // Floats with known trip counts use the definite-assignment proof below.
             const dynamic_float = v.ty == .float and limit != null and s.knownInt(.typed(usize_type, limit.?)) == null;
@@ -76331,7 +76332,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     s.trace_targets = outer_trace;
     s.trace_scope = outer_scope;
     for (writes.discarded.slice()) |key| s.variables.getPtr(key).?.ref = null;
-    for (writes.scratch.slice()) |key| s.variables.getPtr(key).?.ref = null;
+    for (writes.scratch.slice(), 0..) |key, scratch_index| {
+        const v = s.variables.getPtr(key).?;
+        v.ref = null;
+        if (body_only[scratch_index]) v.loop_scratch = null;
+    }
     for (outputs) |output| {
         if (output.defined == true) s.variables.getPtr(output.key).?.ref = output.ref;
     }

@@ -2725,6 +2725,29 @@ test "conditional loop checks scratch after break and exhaustion" {
     try tests.checkSource(&s, source ++ "0); }", "start", error.ReachedUnreachable);
 }
 
+test "an unconditional loop checks integer scratch on the iteration that reads it" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn run(skip: bool) u32 {
+        \\    var depth: u32 = undefined;
+        \\    var ready = skip;
+        \\    while (true) {
+        \\        if (ready) {
+        \\            depth -= 1;
+        \\            if (depth == 42) break;
+        \\        } else {
+        \\            depth = 44;
+        \\            ready = true;
+        \\        }
+        \\    }
+        \\    return depth;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return run(false); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return run(true); }", "start", error.ReachedUnreachable);
+}
+
 test "loop scratch survives only when every break defines it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
