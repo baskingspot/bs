@@ -1761,6 +1761,12 @@ const Snapshot = struct {
                     for (unit.relocations) |r| try live.put(scratch, r.target, {});
                     for (unit.retention.calls_indirect.items) |call| {
                         if (!call.auto) continue;
+                        if (call.method) |method| {
+                            if (s.tableMethod(unit.relocations[method.binding], method.offset)) |target| {
+                                try live.put(scratch, target, {});
+                                continue;
+                            }
+                        }
                         if (calls.erased(call.shape)) {
                             any = true;
                         } else try calls.matched.put(scratch, call.shape.?, true);

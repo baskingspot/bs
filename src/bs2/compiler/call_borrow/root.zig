@@ -931,7 +931,7 @@ pub const Projection = struct {
 // use of its allocation, including writes on back edges. A direct call
 // also needs the resolved callee's retention check on each revision.
 pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: anytype) bool {
-    return checkField(f, p, bindings, site, null);
+    return checkField(f, p, bindings, site, null, false);
 }
 
 // The caller snapshots the slice outside any enclosing loop. The
@@ -948,11 +948,11 @@ pub fn initialTable(f: ir.Function, ptr: ir.Ref, bindings: anytype) ?ir.Ref {
     } else return null;
     for (f.blocks) |block| if (block.end == base + 1) return null;
     const p: Projection = .{ .base = base, .region = .{ .field = 0 } };
-    if (!checkField(f, p, bindings, null, init.store.value)) return null;
+    if (!checkField(f, p, bindings, null, init.store.value, false)) return null;
     return init.store.value;
 }
 
-fn checkField(f: ir.Function, p: Projection, bindings: anytype, site: anytype, initial: ?ir.Ref) bool {
+fn checkField(f: ir.Function, p: Projection, bindings: anytype, site: anytype, initial: ?ir.Ref, comptime by_value: bool) bool {
     const base = p.base;
     if (f.values[base].kind != .alloc) return false;
     var found = false;
@@ -967,10 +967,14 @@ fn checkField(f: ir.Function, p: Projection, bindings: anytype, site: anytype, i
             if (c.abi.extended_result) |result| if (p.names(f, result.ptr)) return false;
             const args = f.arguments[c.start..][0..c.len];
             if (!p.passed(f, args)) continue;
-            if (initial != null) return false;
             if (c.target != null or index >= bindings.len) return false;
             const dep = &bindings[index].dependency;
             if (dep.kind != .call or dep.function_address or dep.kind.call.c_abi) return false;
+            if (initial != null) {
+                if (!by_value or bindings[index].call_ref != @as(ir.Ref, @intCast(i))) return false;
+                for (args, 0..) |arg, slot| if (arg == base and !dep.kind.call.recordValueSlot(slot)) return false;
+                continue;
+            }
             // A non-retaining body can still copy the sibling pointer over
             // this word as bytes. Require proof for every occurrence.
             if (site) |location| {
@@ -2447,7 +2451,39 @@ pub const Retention = struct {
 pub const Callbacks = struct {
     pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8, pointers: Inputs, optional_pointers: Inputs = .empty };
     pub const AllocatorMethod = enum { alloc, resize, remap, free };
-    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool, auto: bool, allocator: ?AllocatorMethod, record_receiver: bool = false };
+    pub const Call = struct {
+        shape: ?Callbacks.Shape,
+        guarded: bool,
+        auto: bool,
+        allocator: ?AllocatorMethod,
+        record_receiver: bool = false,
+        target: ?ir.Ref = null,
+        method: ?Method = null,
+    };
+    pub const Method = struct { binding: u32, offset: u32 };
+
+    // Keep the binding, not the symbol: a reused body may get a new table.
+    // The entry store dominates the load. Check every use, including back
+    // edges, so only by-value copies can leave the frame.
+    pub fn method(f: ir.Function, bindings: anytype, ref: ir.Ref) ?Method {
+        const target = f.values[ref];
+        if (target.kind != .load or target.width != .qword or target.kind.load.is_volatile) return null;
+        const load = target.kind.load;
+        const table = f.values[load.ptr];
+        if (table.kind == .data) return .{ .binding = table.kind.data, .offset = load.offset };
+        if (table.kind != .load or table.width != .qword or table.kind.load.is_volatile) return null;
+        const field = table.kind.load;
+        if (f.values[field.ptr].kind != .alloc or field.ptr >= f.blocks[0].end) return null;
+        for (f.values[field.ptr..@min(load.ptr, f.blocks[0].end)]) |v| {
+            if (v.kind != .store or v.kind.store.ptr != field.ptr or v.kind.store.offset != field.offset) continue;
+            const source = f.values[v.kind.store.value].kind;
+            if (source != .data) return null;
+            const p: Projection = .{ .base = field.ptr, .region = .{ .field = field.offset } };
+            if (!checkField(f, p, bindings, null, v.kind.store.value, true)) return null;
+            return .{ .binding = source.data, .offset = load.offset };
+        }
+        return null;
+    }
     // A cast can supply any target, but only through the destination
     // prototype. Its word count is not available until call lowering.
     pub const Cast = struct { params: u8, shape: ?Callbacks.Shape, direct: bool };

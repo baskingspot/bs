@@ -71482,6 +71482,10 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
+    for (s.retention.calls_indirect.items) |*call| {
+        const target = call.target orelse continue;
+        if (call.auto and target < f.values.len) call.method = call_borrow.Callbacks.method(f, s.bindings.items, target);
+    }
     // Calls and unrelated stack uses can defeat the prefix proof. Check
     // actual transfers after resolving callees, including integer inputs.
     if (s.loop_address) |loop| if (!call_borrow.privateStack(f, loop.block, s.return_ptr)) {
@@ -86857,6 +86861,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) {
         try s.retention.calls_indirect.append(s.symbols, .{
+            .target = callee.ptr,
             .shape = s.callbackShape(sig, frame.layout.count),
             .record_receiver = blk: {
                 if (sig.count == 0 or !sig.runtime(0) or sig.callbacks.isSet(0) or sig.named_params.isSet(0) or !sig.passing[0].isSingle()) break :blk false;

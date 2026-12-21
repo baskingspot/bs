@@ -13244,6 +13244,22 @@ test "retention follows the installed callback rather than an overridden default
     try testing.expectError(error.UnsupportedBody, s.begin(call, "start"));
     try tests.checkSource(&s, idle, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(address, "start"));
+
+    // Both tables are reachable, but only one supplies this call.
+    const pair = callbacks ++ "\n" ++
+        \\fn other(_: R) void {}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    var out = View{ .bytes = &buf };
+        \\    const b = R{ .ops = &.{} };
+        \\    other(b);
+    ;
+    const init = " a = R{ .ops = &.{ .cb = safe } }; other(a); ";
+    const invoke = "return a.ops.cb(&out); }";
+    try tests.checkSource(&s, pair ++ "const" ++ init ++ invoke, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(pair ++ "const" ++ init ++ "return b.ops.cb(&out); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(pair ++ "var" ++ init ++ "a.ops = b.ops;" ++ invoke, "start"));
+    try tests.checkSource(&s, pair ++ "const" ++ init ++ invoke, "start", 42);
 }
 
 test "a reused caller lends a local view only while the opaque destination is unused" {
