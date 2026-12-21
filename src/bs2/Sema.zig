@@ -4924,21 +4924,36 @@ fn checkParameterCapture(s: *Sema, captures: []const Inst.Capture, i: Inst.Index
     return error.UnsupportedCapture;
 }
 
-fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
+// The common small scope has no index. Read both columns from one view
+// and compare ZIR references directly, without copying Local to test a tag.
+fn lookupLocal(s: *const Sema, ref: Inst.Ref) ?*const Local {
+    if (s.locals.index_header != null) return s.locals.getPtr(ref);
+    const entries = s.locals.entries.slice();
+    for (entries.items(.key), 0..) |key, i| {
+        if (key == ref) return &entries.items(.value)[i];
+    }
+    return null;
+}
+
+inline fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
+    return s.readLocal(ref, s.lookupLocal(ref));
+}
+
+fn readLocal(s: *Sema, ref: Inst.Ref, binding: ?*const Local) anyerror!?Local {
     if (ref == .undef_bool or ref == .undef_usize or ref == .undef_u1) return error.Uninitialized;
-    if (s.locals.get(ref)) |local| {
-        if (local == .undef or local == .undef_integer or local == .undef_error or local == .undef_union or local == .undef_function or local == .undef_callback) return error.Uninitialized;
-        if (local == .comptime_slice) {
+    if (binding) |local| {
+        if (local.* == .undef or local.* == .undef_integer or local.* == .undef_error or local.* == .undef_union or local.* == .undef_function or local.* == .undef_callback) return error.Uninitialized;
+        if (local.* == .comptime_slice) {
             const value = try local.comptime_slice.read();
             return value;
         }
         // A borrowed field or recovered parent may outlive a descriptor write.
-        if (local == .record and local.record.borrow != .none) if (local.record.writer) |base| {
-            var value = local;
-            value.record.borrows_local = s.locals.get(base).?.record.borrows_local;
+        if (local.* == .record and local.record.borrow != .none) if (local.record.writer) |base| {
+            var value = local.*;
+            value.record.borrows_local = s.lookupLocal(base).?.record.borrows_local;
             return value;
         };
-        return local;
+        return local.*;
     }
     if (s.caller.enclosing) |e| if (ref.toIndex()) |i| {
         const p = &s.file.program;
@@ -37248,16 +37263,19 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
-    if (s.cursorAt(ref)) |cursor| {
-        const local = try s.loadCursor(ref, cursor);
-        return local;
-    }
-    if (try s.findLocal(ref)) |local| return if (local == .record_pointer_slot) try s.loadRecordSlot(local.record_pointer_slot) else local;
+    const binding = s.lookupLocal(ref);
+    if (binding) |local| if (local.* == .cursor) {
+        const value = try s.loadCursor(ref, local.cursor);
+        return value;
+    };
+    if (try s.readLocal(ref, binding)) |local| return if (local == .record_pointer_slot) try s.loadRecordSlot(local.record_pointer_slot) else local;
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .ref) if (s.pointerLocal(ref)) |ptr| return ptr;
     const base = referenceBase(p, ref);
-    if (try s.findLocal(base)) |local| return local;
-    if (base != ref and (base == .zero or base == .one or base == .negative_one)) return numberLocal(try p.integerLiteral(s.arena, base));
+    if (base != ref) {
+        if (try s.findLocal(base)) |local| return local;
+        if (base == .zero or base == .one or base == .negative_one) return numberLocal(try p.integerLiteral(s.arena, base));
+    }
     if (base == .empty_tuple) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
@@ -39481,8 +39499,8 @@ fn bindCursor(s: *Sema, ref: Inst.Ref, seq: Sequence, optional: bool) !void {
 }
 
 fn cursorAt(s: *const Sema, ref: Inst.Ref) ?*Cursor {
-    const local = s.locals.get(ref) orelse return null;
-    return if (local == .cursor) local.cursor else null;
+    const local = s.lookupLocal(ref) orelse return null;
+    return if (local.* == .cursor) local.cursor else null;
 }
 
 fn storeCursorAddress(s: *Sema, cursor: *Cursor, ptr: ir.Ref, local_storage: bool) !void {
@@ -39906,7 +39924,7 @@ fn pointerBase(s: *const Sema, ref: Inst.Ref) Inst.Ref {
 
 fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     const base = s.pointerBase(ref);
-    if (s.locals.get(base)) |v| return v;
+    if (s.lookupLocal(base)) |v| return v.*;
     const i = base.toIndex() orelse return null;
     const p = &s.file.program;
     // Destructured const bindings load their inferred location before
