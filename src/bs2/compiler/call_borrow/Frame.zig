@@ -1360,7 +1360,7 @@ const Address = struct {
 
     // After the first load, any second load and all deeper loads
     // together denote exactly the descendants of that first pointer.
-    fn destinationPath(p: Address) Offset {
+    inline fn destinationPath(p: *const Address) Offset {
         if (p.first != .direct and (p.via == .any or p.via == .deeper)) return .deep;
         return p.via;
     }
@@ -1370,10 +1370,10 @@ const Address = struct {
     }
 
     inline fn sameSource(p: *const Address, q: Address) bool {
-        return p.links == q.links and p.sameOrigin(q);
+        return p.links == q.links and p.sameOrigin(&q);
     }
 
-    inline fn sameOrigin(p: *const Address, q: Address) bool {
+    inline fn sameOrigin(p: *const Address, q: *const Address) bool {
         // Most paths differ in the load prefix. Return directly rather than
         // threading that mismatch through every remaining boolean in Debug.
         if (p.base != q.base or p.second != q.second or p.third != q.third) return false;
@@ -1543,7 +1543,7 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
         const widen = can_widen and old.block == offset and old.from.via != .direct and
             (from.first == .direct) == (old.from.first == .direct);
         if (!widen and (!old.from.via.covers(from.via) or !old.from.first.covers(from.first) or old.from.offset != from.offset)) continue;
-        if (old.variant != variant or old.header != header or !old.from.sameOrigin(from)) continue;
+        if (old.variant != variant or old.header != header or !old.from.sameOrigin(&from)) continue;
         // Every load in this range sees the same set of possible writes.
         // Keep the destination's lower bound while widening source fields
         // at the same depth of the same input, as in insert.
@@ -1578,7 +1578,8 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var item = value;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.via != item.via or old.first != item.first or !old.sameOrigin(item)) continue;
+        if (old.via != item.via or old.first != item.first) continue;
+        if (!old.sameOrigin(&item)) continue;
         if (old.links != item.links) {
             // Only join recursive tails at the same ordered prefix. Zero
             // means the walk ends there. Append the wider set so callers
@@ -2159,11 +2160,12 @@ const Scan = struct {
         while (i < into.items.len) : (i += 1) try s.readLinks(into, into.items[i], numeric_field, links);
     }
 
-    inline fn effectSlot(s: *Scan, e: Effect) *u16 {
+    inline fn effectSlot(s: *Scan, e: *const Effect) *u16 {
         // Keep distinct destination fields and first loads separate. Reading
         // the same offset through two pointers doesn't read a third pointer.
         // Use the high bits of the products: field offsets are often aligned.
-        const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.destinationPath());
+        const path = e.to.destinationPath();
+        const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else path);
         const src = e.from.base ^ @backingInt(e.from.via);
         // Recursive summaries often share the first load. The later source
         // fields can widen only within the same fieldBit equivalence class.
@@ -2177,8 +2179,15 @@ const Scan = struct {
             if (old.to.base != e.to.base or old.from.base != e.from.base) continue;
             if (old.from.via != e.from.via or old.from.first != e.from.first) continue;
             if (old.from.second.fieldBit() != second or old.from.third.fieldBit() != third) continue;
-            if (old.to.destinationPath() != e.to.destinationPath()) continue;
+            if (old.to.destinationPath() != path) continue;
             if (e.to.via == .direct and old.to.offset != e.to.offset) continue;
+            // Reserve one path budget for distinguishing link fields.
+            // Beyond it, widen indirect destinations instead of taking
+            // the product of all fields with every source path. Use
+            // the entry's index so rebuilding the table agrees on replay.
+            if (s.effect_slots[i] <= max_paths and (old.to.first.fieldBit() != e.to.first.fieldBit() or
+                old.to.second.fieldBit() != e.to.second.fieldBit() or old.to.third.fieldBit() != e.to.third.fieldBit() or
+                old.to.offset.fieldBit() != e.to.offset.fieldBit())) continue;
             if (old.interior == e.interior and old.variant == e.variant and
                 old.to.inline_context == e.to.inline_context and old.from.inline_context == e.from.inline_context and
                 old.from.capture == e.from.capture and old.to.capture == e.to.capture and
@@ -2187,13 +2196,6 @@ const Scan = struct {
                 old.to.owner == e.to.owner and old.from.owner == e.from.owner and
                 (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
-                // Reserve one path budget for distinguishing link fields.
-                // Beyond it, widen indirect destinations instead of taking
-                // the product of all fields with every source path. Use
-                // the entry's index so rebuilding the table agrees on replay.
-                (s.effect_slots[i] > max_paths or (old.to.first.fieldBit() == e.to.first.fieldBit() and
-                    old.to.second.fieldBit() == e.to.second.fieldBit() and old.to.third.fieldBit() == e.to.third.fieldBit() and
-                    old.to.offset.fieldBit() == e.to.offset.fieldBit())) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
                 std.meta.eql(old.requires, e.requires)) break;
         }
@@ -2228,12 +2230,12 @@ const Scan = struct {
         // Reuse an existing read of every field at this depth. The
         // destination, guard and remaining constraints still join below.
         const slot = lookup: {
-            if (to.via == .direct or !Offset.any.covers(from.via)) break :lookup s.effectSlot(e);
+            if (to.via == .direct or !Offset.any.covers(from.via)) break :lookup s.effectSlot(&e);
             e.from.via = .any;
-            const any = s.effectSlot(e);
+            const any = s.effectSlot(&e);
             if (any.* != 0 or from.via == .any) break :lookup any;
             e.from.via = from.via;
-            break :lookup s.effectSlot(e);
+            break :lookup s.effectSlot(&e);
         };
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
@@ -2387,7 +2389,9 @@ const Scan = struct {
     }
 
     fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
-        into.clearRetainingCapacity();
+        // Reuse the scratch buffer without filling the previous paths with
+        // undefined on every substitution. Only appended paths are read.
+        into.items.len = 0;
         const owner: Owner = blk: {
             if (p.owner == .none or p.owner.isLocal()) break :blk .none;
             const slot = @backingInt(p.owner) >> 16;
@@ -2411,9 +2415,9 @@ const Scan = struct {
             const actual = arg.requirePrefix(p.prefix, p.field_key) orelse continue;
             if (p.inline_context and (if (p.first == .direct) p.via else p.first) == .zero and s.libraryTable(actual)) continue;
             if (p.first != .direct) {
-                s.intermediate.clearRetainingCapacity();
+                s.intermediate.items.len = 0;
                 try s.read(&s.intermediate, actual.shift(p.first), false);
-                if (p.via == .deeper) s.children.clearRetainingCapacity();
+                if (p.via == .deeper) s.children.items.len = 0;
                 for (s.intermediate.items) |child| {
                     const receiver = child.requirePrefix(p.child_prefix, 0) orelse continue;
                     switch (p.via) {
@@ -2429,7 +2433,7 @@ const Scan = struct {
                         // In that case its children can supply the buffer,
                         // but only a further load can supply its contents.
                         receiver = backing(receiver) orelse {
-                            s.intermediate.clearRetainingCapacity();
+                            s.intermediate.items.len = 0;
                             try s.read(&s.intermediate, receiver.shift(.any), false);
                             for (s.intermediate.items) |buffer| try s.descendants(into, buffer, p.numeric_field, 0xff);
                             continue;
@@ -2438,7 +2442,7 @@ const Scan = struct {
                     if (p.links == 0) {
                         try s.read(into, receiver.shift(p.third), p.numeric_field);
                     } else {
-                        s.intermediate.clearRetainingCapacity();
+                        s.intermediate.items.len = 0;
                         try s.read(&s.intermediate, receiver.shift(p.third), false);
                         for (s.intermediate.items) |v| try s.descendants(into, v, p.numeric_field, p.links);
                     }
@@ -2490,7 +2494,7 @@ const Scan = struct {
         const Stamp = struct { memory: usize, arguments: usize };
         const seen = try s.scratch.alloc(?Stamp, f.calls.len);
         @memset(seen, null);
-        for (s.summary.effects.items, 1..) |e, index| s.effectSlot(e).* = @intCast(index);
+        for (s.summary.effects.items, 1..) |*e, index| s.effectSlot(e).* = @intCast(index);
         for (0..128) |_| {
             s.progress = false;
             for (f.steps) |step| {
