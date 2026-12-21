@@ -571,6 +571,7 @@ pub const Decl = struct {
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .address => |a| try writeAddress(writer, a),
                     .empty_tuple => try writer.writeAll("()"),
+                    .declared => |d| try writer.print("D{d}:{s}:{d};", .{ d.file.path.len, d.file.path, @backingInt(d.inst) }),
                     .incomplete => |identity| if (identity == null) try writer.writeAll("anyopaque") else return error.UnsupportedSignature,
                     .type_value => try writer.writeAll("type"),
                 }

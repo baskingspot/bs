@@ -93644,6 +93644,14 @@ fn factoryOptions(s: *Sema, output: *const Comptime.RecordOutput) !Program.Argum
 }
 
 fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
+    if (local == .nominal_type and local.nominal_type.pointer_mutable != null) {
+        const t = local.nominal_type;
+        const writable = t.pointer_mutable.?;
+        if (t.factory != null or t.alignment != null or namespace.structIndex(&t.file.program.zir, t.index.toRef()) == null) return error.UnsupportedSignature;
+        const decl: Program.StructFields.Declaration = .{ .file = t.file, .inst = t.index };
+        if (decl.schema().captures.len != 0) return error.UnsupportedCapture;
+        return .{ .type_arg = .{ .single_pointer = .{ .child = .{ .declared = decl }, .writable = writable, .optional = false, .is_volatile = false, .alignment = null } } };
+    }
     if (local == .error_union_type) {
         const eu = local.error_union_type;
         const is_void = eu.payload.* == .type_value and eu.payload.type_value.is(.void_type);
@@ -97568,6 +97576,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
             };
             break :blk .{ .pointer_info = .{
                 .child = switch (ptr.child) {
+                    .declared => |d| return .{ .nominal_type = .{ .file = d.file, .index = d.inst, .pointer_mutable = ptr.writable } },
                     .scalar => |scalar| try scalarTypeValue(scalar),
                     .address => |a| singleAddressType(a),
                     .vector => |v| .{ .vector = v.expand() },

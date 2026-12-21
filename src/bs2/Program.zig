@@ -5290,9 +5290,9 @@ pub const TypeValue = union(enum) {
     };
 
     const SinglePointer = struct {
-        // The caller's container instruction is an identity only. The
-        // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: ArrayType, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
+        // An incomplete identity alone cannot name a factory specialization.
+        // Keep the declaring file and instruction for frozen pointer arguments.
+        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: ArrayType, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data, declared: StructFields.Declaration },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5322,6 +5322,7 @@ pub const TypeValue = union(enum) {
                 else
                     error.UnsupportedSignature,
                 .scalar => |s| .fromScalar(s, passing, ptr.optional),
+                .declared => |d| .{ .child = null, .identity = &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)], .passing = passing, .optional = ptr.optional },
                 .incomplete => |id| .{ .child = null, .identity = id, .passing = passing, .optional = ptr.optional },
                 else => error.UnsupportedSignature,
             };
@@ -6933,10 +6934,11 @@ pub const Factory = struct {
         if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
         if (ty == .single_pointer and !ptr.passing.terminated()) {
             const a = ty.single_pointer;
-            if (a.child == .incomplete and !a.optional and !a.is_volatile and !a.allow_zero and a.alignment == null) {
-                if (a.child.incomplete) |id| return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = a.writable } }, .passing = ptr.passing } };
+            const address = try a.addressElement();
+            if (!a.optional and (a.child == .incomplete or a.child == .declared)) {
+                if (address.identity) |id| return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = a.writable } }, .passing = ptr.passing } };
             }
-            return .{ .slice = .{ .elem = .{ .address = try a.addressElement() }, .passing = ptr.passing } };
+            return .{ .slice = .{ .elem = .{ .address = address }, .passing = ptr.passing } };
         }
         if (ty == .vector and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .vector = ty.vector }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
