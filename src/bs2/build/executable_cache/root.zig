@@ -34,34 +34,38 @@ pub const Invocation = struct {
 pub const Entry = struct {
     output: Digest,
     sources: Digest,
+    /// Only rediscover the library if this build actually read from it.
+    uses_library: bool = false,
     /// Maker's NUL-separated watch list, borrowed from the encoded entry.
     inputs: []const u8,
 
     const size = Cache.bin_digest_len;
-    const header = 3 * size;
+    const header = 3 * size + 1;
 
     fn checksum(e: Entry, path: []const u8) Digest {
         var hash: Cache.HashHelper = .{};
         hash.addBytes(path);
         hash.add(e.output);
         hash.add(e.sources);
+        hash.add(e.uses_library);
         hash.addBytes(e.inputs);
         return hash.peekBin();
     }
 
     pub fn encode(e: Entry, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
         if (e.inputs.len > max_size - header) return error.RecordTooLarge;
-        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), e.inputs });
+        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), &.{@intFromBool(e.uses_library)}, e.inputs });
     }
 
     pub fn decode(path: []const u8, bytes: []const u8) ?Entry {
-        if (bytes.len <= header or bytes.len > max_size) return null;
+        if (bytes.len <= header or bytes.len > max_size or bytes[header - 1] > 1) return null;
         const entry: Entry = .{
             .output = bytes[0..size].*,
             .sources = bytes[size..][0..size].*,
+            .uses_library = bytes[header - 1] == 1,
             .inputs = bytes[header..],
         };
-        if (!std.mem.eql(u8, &entry.checksum(path), bytes[2 * size .. header])) return null;
+        if (!std.mem.eql(u8, &entry.checksum(path), bytes[2 * size .. 3 * size])) return null;
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
         while (paths.next()) |input| {
             if (input.len < 2 or input[0] != cwd_prefix) return null;

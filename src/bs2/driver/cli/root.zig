@@ -12,12 +12,12 @@ const import_path = @import("import_path");
 const translate_c = @import("translate_c");
 
 pub const usage =
-    \\Usage: bs2 build-exe <root.zig> [options] [-fno-emit-bin | -femit-bin[=<path>]]
+    \\Usage: bs2 build-exe <root.zig> [options] [--cache-dir <dir>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build-lib [root.zig] [file.o]... [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] [--name <name>] [--listen=- [--cache-dir <dir>]]
-    \\       bs2 run <root.zig> [options] [--name <name>] [-fno-emit-bin | -femit-bin[=<path>]] [-- args...]
+    \\       bs2 run <root.zig> [options] [--cache-dir <dir>] [--name <name>] [-fno-emit-bin | -femit-bin[=<path>]] [-- args...]
     \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
     \\                [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
@@ -135,6 +135,7 @@ pub const Build = struct {
     root: []const u8,
     graph: Graph,
     zig_lib_dir: ?[]const u8,
+    cache_dir: []const u8,
     c_sources: []const cc.Source,
     c_options: []const cc.Option,
     objects: []const []const u8,
@@ -421,7 +422,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         invalid_arg.* = option.flag();
         return error.UnsupportedOption;
     };
-    if (!listen and maker.count() != 0) return error.UnsupportedOption;
+    const cache_dir = maker.fetchRemove(.@"--cache-dir");
+    if (!listen and (maker.count() != 0 or (cache_dir != null and (!executable or is_test)))) return error.UnsupportedOption;
     if (listen and emit == .path) return error.ListenWithExplicitOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     var listener: ?Listen = null;
@@ -433,7 +435,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         if (listen) {
             listener = .{
                 .name = basename,
-                .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache",
+                .cache_dir = cache_dir orelse ".zig-cache",
                 .docs = if (docs) .{ .root_name = name, .dependencies = dependencies } else null,
             };
         } else if (run or is_test) {
@@ -446,6 +448,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .root = file,
         .graph = graph,
         .zig_lib_dir = zig_lib_dir,
+        .cache_dir = cache_dir orelse ".zig-cache",
         .c_sources = c_sources.items,
         .c_options = c_options.items,
         .objects = objects.items,
@@ -668,7 +671,12 @@ test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
     }
     try testing.expectError(error.DuplicateOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "a", "--zig-lib-dir", "b" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "test", "a.zig", "--zig-lib-dir" }));
-    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--cache-dir", "cache" }));
+    const run = (try parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--cache-dir", "cache" })).run;
+    try testing.expectEqualStrings("cache", run.cache_dir);
+    try testing.expectEqualStrings(".zig-cache", (try parse(a, &.{ "build-exe", "a.zig" })).build_exe.cache_dir);
+    inline for (.{ "test", "build-obj", "build-lib" }) |cmd| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ cmd, "a.zig", "--cache-dir", "cache" }));
+    }
 }
 
 test "Maker repeats the root target across a diamond with private options modules" {

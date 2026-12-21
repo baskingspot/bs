@@ -321,7 +321,20 @@ pub fn build(b: *std.Build) void {
     const debug_docs = if (optimize == .debug) docs_wasm else docsWasm(b, zig_lib_dir, .debug);
     driver.addAnonymousImport("docs_wasm", .{ .root_source_file = debug_docs });
     const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
-    b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
+    const install_driver = b.step("bs2", "Install the experimental Debug compiler");
+    if (target.result.os.tag == .linux) {
+        // Zig's self-hosted ELF linker ignores --build-id. Stamp a separate
+        // output so the linked image in Zig's cache stays untouched.
+        const stamp = b.addRunArtifact(b.addExecutable(.{ .name = "stamp_bs2", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bs2/driver/main/stamp.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }) }));
+        stamp.addArtifactArg2(driver_exe, .{});
+        install_driver.dependOn(&b.addInstallBinFile(stamp.addOutputFileArg2("bs2", .{}), "bs2").step);
+    } else {
+        install_driver.dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
+    }
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
     b.step("test-bs2-driver", "Replay compiler server updates").dependOn(&driver_tests.step);
     // Both hosts exercise the same compiler as the session fixtures. Give
