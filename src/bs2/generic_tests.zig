@@ -1722,7 +1722,7 @@ test "a reified record default retains an empty mutable slice and its sibling" {
     }, "start", 42);
 }
 
-test "a reified nested slice retains its element type and empty default" {
+test "reified nested and integer slices retain their element types and empty defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &.{
@@ -1740,8 +1740,11 @@ test "a reified nested slice retains its element type and empty default" {
         \\}
         \\export fn start() u8 {
         \\    const R = Row([]const u8);
+        \\    const N = Row(usize);
         \\    const r = R{};
         \\    if (@FieldType(R, "items") != []const []const u8) return 0;
+        \\    const n = N{};
+        \\    if (@FieldType(N, "items") != []const usize or n.items.len != 0) return 1;
         \\    return @sizeOf(R) + @as(u8, @intCast(r.items.len));
         \\}
         },

@@ -51453,7 +51453,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         const overridden = parent_overridden or supplied;
         if (bytes_default) |bytes| {
             if (overridden) continue;
-            if (field.ty == .slice and field.ty.slice.elem == .slice) {
+            if (field.ty == .slice and !field.ty.slice.elem.same(.byte)) {
                 if (bytes.len != 0) return error.UnsupportedSignature;
                 try s.writeEmptySliceField(ptr, offset + field.offset, field.ty.slice);
             } else if (field.ty == .slice) {
@@ -56173,7 +56173,7 @@ const InlineArray = struct {
         const Default = union(enum) {
             scalar: struct { ty: Program.TypeValue, bits: Literal },
             optional_enum: struct { ty: *const Enum, bits: Literal },
-            empty_slice: Program.Element.Slice,
+            empty_slice: Program.Element,
             null_slice: pointer.Reflection,
             record: struct { ty: *const Program.Record, bytes: []const u8 },
         };
@@ -56240,10 +56240,11 @@ const InlineArray = struct {
                 const peer = try PointerPeer.from(s, value);
                 return .{ .null_slice = (try peer.typeValue()).optional_pointer_type };
             }
-            if (value == .sequence and value.sequence.elem == .slice) {
+            if (value == .sequence) {
                 const seq = value.sequence;
+                if (seq.elem != .slice and !(seq.elem == .scalar and seq.elem.scalar == .integer)) return error.UnsupportedSignature;
                 if (seq.array or seq.array_ptr or seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or try seq.fixedLen(s) != 0) return error.UnsupportedSignature;
-                return .{ .empty_slice = seq.elem.slice };
+                return .{ .empty_slice = seq.elem };
             }
             if (value == .optional_enum) {
                 const e = value.optional_enum;
@@ -93313,8 +93314,8 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             else if (t == .tuple_enum and layout == .auto) blk: {
                 const e = t.tuple_enum;
                 break :blk .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = try e.runtimeTag(), .captured = e } };
-            } else if (layout == .auto and t == .pointer and std.meta.eql(t.pointer, try pointer.Info.fromPassing(byte, .slice, null)))
-                .{ .slice = .{ .elem = .byte, .writable = false } }
+            } else if (layout == .auto and t == .pointer and std.meta.eql(t.pointer, try pointer.Info.fromPassing(t.pointer.child, .slice, null)))
+                .{ .slice = .{ .elem = .{ .scalar = .{ .integer = t.pointer.child } }, .writable = false } }
             else
                 .{ .scalar = try t.scalar() },
             .slice, .optional_slice => |ptr| try s.reifiedSliceField(ptr, field.ty == .optional_slice),
@@ -93336,7 +93337,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                     field.default = 0;
                 },
                 .empty_slice => |elem| {
-                    if (runtime != .slice or runtime.slice.optional or runtime.slice.writable or runtime.slice.alignment != null or !runtime.slice.elem.same(.{ .slice = elem })) return error.TypeMismatch;
+                    if (runtime != .slice or runtime.slice.optional or runtime.slice.writable or runtime.slice.alignment != null or !runtime.slice.elem.same(elem)) return error.TypeMismatch;
                     field.bytes_default = "";
                 },
                 .scalar => |v| {
