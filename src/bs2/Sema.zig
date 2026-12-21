@@ -99839,6 +99839,13 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     }
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
         .slice => if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes),
+        .sentinel_slice => |slice| if (!slice.optional and slice.passing == .slice_z and slice.end == .zero_byte) {
+            if (output.wordAt(f.offset).bytes) |bytes| {
+                var value = try s.inlineString(.{ .literal = bytes });
+                value.sequence.array_ptr = false;
+                return value;
+            }
+        },
         .optional_tag => |tag| return s.constantOptionalTag(try s.fieldEnum(record.ty, .{ .tag = tag }), optionalTagBits(output, f)),
         .scalar, .tag => {
             const word = output.wordAt(f.offset);

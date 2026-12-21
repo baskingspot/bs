@@ -3231,6 +3231,26 @@ test "runtime sentinel array pointer depends on a comptime namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "[4:1]" ++ tail, "start"));
 }
 
+test "inline record captures forward frozen sentinel strings to comptime parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime text: [:0]const u8) u8 { return text[0] + text[text.len]; }
+        \\export fn start() u8 {
+    ;
+    const rows =
+        \\    const rows = [_]struct { id: usize, name: [:0]const u8 }{
+        \\        .{ .id = 1, .name = "A" }, .{ .id = 2, .name = second },
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    inline for (rows) |row| sum += read(row.name);
+        \\    return sum;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const second = \"bee\";" ++ rows, "start", 163);
+    try testing.expectError(error.RuntimeArgument, s.begin(source ++ "var second: [:0]const u8 = \"bee\"; _ = &second;" ++ rows, "start"));
+}
+
 test "dependent sentinel array pointer forwards to a comptime sentinel slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
