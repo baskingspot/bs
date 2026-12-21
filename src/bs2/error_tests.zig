@@ -49,6 +49,17 @@ test "while discards a void success payload and stops polling on break" {
     , "start", 42);
 }
 
+test "a noreturn catch fallback preserves an indirect integer payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop(msg: []const u8) noreturn { _ = msg; unreachable; }
+        \\fn parse(x: usize) !usize { if (x == 0) return error.Invalid; return x; }
+        \\fn check(x: usize) usize { const n = parse(x) catch stop("invalid"); return n + 2; }
+        \\export fn start() usize { return check(40); }
+    , "start", 42);
+}
+
 test "inline try and assignment survive a noreturn fallback" {
     var s = Session.init(gpa);
     defer s.deinit();

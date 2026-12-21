@@ -104417,7 +104417,7 @@ const ValueArm = struct {
 
     fn fallbackCall(arm: ValueArm, p: *const Program, peer: ValueArm) ?Inst.Index {
         const payload = peer.ref.toIndex() orelse return null;
-        if (p.tag(payload) != .optional_payload_unsafe) return null;
+        if (p.tag(payload) != .optional_payload_unsafe and p.tag(payload) != .err_union_payload_unsafe) return null;
         const call = arm.ref.toIndex() orelse return null;
         return if (error_flow.isCall(p.tag(call))) call else null;
     }
@@ -104867,8 +104867,8 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
             .enum_literal, .int, .int_big, .float, .float128 => true,
             else => false,
         } else false);
-    // A fallback call can itself return an optional. Let its result drive
-    // peer coercion without moving the call off the null edge.
+    // A fallback call may return an optional or never return. Resolve it
+    // before peer coercion, keeping the call on the null or error edge.
     if (second.fallbackCall(p, first_arm) != null or first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
         (s.optionalPeer(second.ref) and !s.optionalPeer(first_arm.ref)) or (s.bareErrorPeer(second.ref) and !s.bareErrorPeer(first_arm.ref)))
     {
