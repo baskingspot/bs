@@ -2205,6 +2205,21 @@ test "optional sentinel slice fields distinguish the null default from an empty 
     , "start", 42);
 }
 
+test "anonymous type arguments retain optional sentinel slice defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, value: [:0]const u8) u8 {
+        \\    var opts = T{};
+        \\    if (opts.output != null) return 1;
+        \\    opts.output = value;
+        \\    const text = opts.output orelse return 2;
+        \\    return @intCast(text.len + text[0]);
+        \\}
+        \\export fn start() u8 { return read(struct { output: ?[:0]const u8 = null }, "(x"); }
+    , "start", 42);
+}
+
 test "a return guard in a labeled optional arm runs its statements only on the returning edge" {
     var s = Session.init(gpa);
     defer s.deinit();

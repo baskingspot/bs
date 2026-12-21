@@ -8655,6 +8655,9 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 switch (old.kind) {
                     .data => |array| {
                         if (next != .data or array.alignment != next.data.alignment or array.len() != next.data.len() or !array.elem.same(next.data.elem)) break;
+                        // Equal layouts cannot identify an unnamed nested record
+                        // after an alias edit. Reuse only the same cached type.
+                        if (array.elem == .record and !array.elem.record.fileOwned() and array.elem.record != next.data.elem.record) break;
                         // Ordinary indexing only observes presence and the zero guarantee.
                         if (array.sentinel != next.data.sentinel) {
                             if (old.observed == .sentinel or (array.sentinel orelse 0) == 0 or (next.data.sentinel orelse 0) == 0) break;
@@ -92519,25 +92522,14 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
         if (passing.isSlice()) seq.array_ptr = false;
         seq.alignment = alignment;
     }
-    const writable = passing.isWritableSequence();
-    // A pointer to a sentinel-free [0]T needs no storage. Do not let a
-    // stack address escape or apply this coercion to an empty subslice.
+    // A sentinel-free [0]T needs no storage, but its element still passes
+    // through normal slice coercion. Equal layouts can name different types.
     if (passing.isSlice() and !passing.terminated() and value.sequence.array_ptr and value.sequence.sentinel == null and isAddress(p, arg.toIndex().?) and
         s.knownInt(.typed(usize_type, value.sequence.len)) == 0 and value.sequence.elem.same(elem))
     {
         // Linux checks the address even for a zero-byte write.
         const boundary = alignmentBytes(elem, if (elem == .incomplete and alignment == null) value.sequence.alignment else alignment);
         value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
-        return .{
-            .elem = elem,
-            .array = false,
-            .ptr = value.sequence.ptr,
-            .backing = try value.sequence.backingArray(s),
-            .len = value.sequence.len,
-            .alignment = alignment,
-            .allow_zero = passing.allowZero(),
-            .writer = if (writable) arg else .none,
-        };
     }
     return s.coerceSequence(arg, value.sequence, target);
 }

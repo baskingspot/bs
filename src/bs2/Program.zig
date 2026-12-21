@@ -371,6 +371,14 @@ pub fn literalSentinelSlice(p: *const Program, body: []const Inst.Index, ref: In
     return info;
 }
 
+fn optionalSentinelBytes(p: *const Program, field: aggregate.Field) !bool {
+    const i = field.ty.toIndex() orelse return false;
+    if (p.tag(i) != .optional_type) return false;
+    const body = field.type_body;
+    const ptr = try p.literalSentinelSlice(body[0 .. body.len - 1], p.data(i).un_node.operand) orelse return false;
+    return ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0;
+}
+
 pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
     if (try p.literalSentinelSlice(body, ref)) |ptr| {
         if (ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0) return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
@@ -1686,7 +1694,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             try context.?.fieldType(p, arena, f, resolver)
         else if (p.alignedIntegerPointer(f.type_body) catch return null) |one|
             .{ .single = one }
-        else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
+        else if (p.optionalSentinelBytes(f) catch return null) blk: {
+            if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return null;
+            break :blk .{ .sentinel_slice = .{ .optional = true, .end = .zero_byte } };
+        } else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
                 if (slice == .slice and context == null and try p.undefinedDefault(body)) break :blk slice;
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
@@ -6975,12 +6986,6 @@ pub const Factory = struct {
 
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) anyerror!Record.FieldType {
         const body = field.type_body;
-        if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type) {
-            const child = p.data(i).un_node.operand;
-            if (try p.literalSentinelSlice(body[0 .. body.len - 1], child)) |ptr| {
-                if (ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0) return .{ .sentinel_slice = .{ .optional = true, .end = .zero_byte } };
-            }
-        };
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
         const optional_ptr = body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef();
