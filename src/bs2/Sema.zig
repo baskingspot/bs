@@ -2833,6 +2833,7 @@ inline_result: ?ir.Ref,
 inline_type_record: ?*const Comptime.RecordOutput = null,
 inline_undefined: ?ir.Ref = null,
 inline_borrows_local: bool,
+freezing_return: bool = false,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
 switch_loop: ?*SwitchLoop = null,
 loop_continue: ?*const LoopHeader = null,
@@ -60601,7 +60602,7 @@ const PointerLayout = struct {
         // Field types and namespace constants are independent evaluations.
         // Leave the failing budget in place for the diagnostic.
         const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-        const result = try s.expand(owner, info, &signature, &named, &.{}, kind, &.{}, null, null, false, false);
+        const result = try s.expand(null, owner, info, &signature, &named, &.{}, kind, &.{}, null, null, false, false);
         s.evaluation.budget.restore(saved);
         return result;
     }
@@ -74970,6 +74971,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             return err;
         };
         if (record.borrows_local) borrow: {
+            // An expanded file initializer shares the interpreter frame.
+            // RecordOutput checks the actual pointers after the final store,
+            // including ones a setter may have overwritten with snapshots.
+            if (s.freezing_return and s.query_depth == 0 and result == .record) break :borrow;
             if (s.inline_comptime_start != null and s.query_depth == 0 and p.inlineBody(s.caller.decl) != null) {
                 s.inline_borrows_local = true;
                 break :borrow;
@@ -86727,7 +86732,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // bs2 expands it here. Explicit inline and comptime calls share it.
     const budget = if (pending.runtime_call) s.evaluation.budget.beginDeclaration(if (pending.instance.len == 0) Comptime.default_quota else s.evaluation.budget.branches.quota) else null;
     const before = s.evaluation.budget.branches;
-    var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
+    var expanded = s.expand(i, pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
         // The inline call owns the return join, even across files. Keep
         // the condition in the callee and the primary span in the caller.
         const failure = if (err == error.RuntimeReturn) failure: {
@@ -92146,9 +92151,12 @@ fn childFailure(s: *Sema, child: *const Sema) void {
     s.error_file = child.error_file orelse child.caller.file;
 }
 
-fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_result: bool) !CallResult {
+fn expand(s: *Sema, call: ?Inst.Index, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_result: bool) !CallResult {
     const kind = result_kind;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
+    const ctx = s.evaluation;
+    if (call) |i| child.freezing_return = ctx.depth != 0 and s.query_depth == 0 and
+        ctx.active_receivers[ctx.depth - 1] == &s.file.program.zir.instructions.items(.data)[@backingInt(i)];
     child.discard_result = discard_result;
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;

@@ -469,7 +469,7 @@ pub const RecordOutput = struct {
                     continue;
                 }
                 if (graph.seals.types.contains(ptr)) {
-                    if (!graph.outputs.returned or storage.forwarded != null) return error.UnsupportedBody;
+                    if ((!graph.outputs.returned and graph.file_initializer == null) or storage.forwarded != null) return error.UnsupportedBody;
                     const offset = try storage.add(graph, parent, ptr, ty, remaining);
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;

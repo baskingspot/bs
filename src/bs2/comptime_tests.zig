@@ -84,6 +84,45 @@ test "nested comptime return reads a tuple slice from the enclosing interpreter 
     try tests.checkSource(&s, source ++ "\nconst n = 57;", "run", 57);
 }
 
+test "file aggregate returns a nested snapshot built from local tuples" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Data = struct { ptr: [*]const u8 };
+        \\const Keys = struct { data: *const Data };
+        \\fn fill(out: *Keys, src: []const u8, dst: []u8) void {
+        \\    _ = out;
+        \\    dst[0] = src[1];
+        \\}
+        \\inline fn freeze(comptime rows: anytype) Keys {
+        \\    comptime {
+        \\        var result: Keys = undefined;
+        \\        var keys: [rows.len]u8 = undefined;
+        \\        fill(&result, rows[0][0], &keys);
+    ;
+    const tail =
+        \\        return result;
+        \\    }
+        \\}
+        \\const Result = struct {
+        \\    keys: Keys, bias: u8,
+        \\    fn get(self: Result) u8 { return self.keys.data.ptr[0] + self.bias; }
+        \\};
+        \\fn make(comptime input: anytype) Result {
+        \\    const Pair = struct { []const u8, u8 };
+        \\    comptime var rows: [1]Pair = undefined;
+        \\    const bytes = [2]u8{ 17, input.n };
+        \\    rows[0] = .{ &bytes, 2 };
+        \\    const keys = freeze(rows);
+        \\    return Result{ .keys = keys, .bias = 7 };
+        \\}
+        \\const value = make(.{ .n = 35 });
+        \\export fn run() u8 { return value.get(); }
+    ;
+    try tests.checkSource(&s, head ++ "const final = keys; result.data = &.{ .ptr = &final };" ++ tail, "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "result.data = &.{ .ptr = &keys };" ++ tail, "run"));
+}
+
 test "comptime variable initializer reads a factory capture" {
     var s = Session.init(gpa);
     defer s.deinit();
