@@ -32680,6 +32680,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (try s.inlineElement(ptr)) |elem| if (elem.array.slots == .scalars) return elem.array.read(s, elem.index);
             if (s.pointerLocal(ptr)) |local| {
                 if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
+                if (local == .scalar_ptr) return s.readPointer(local.scalar_ptr, i);
                 if (local == .vector_ptr and !local.vector_ptr.is_volatile) return s.loadVector(local.vector_ptr.slots);
             }
             if (s.locals.get(ptr)) |local| {
@@ -32704,7 +32705,6 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                     .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = local.function_slot.ptr, .offset = 0 } } }),
                 } };
                 if (local == .field_address and local.field_address.elem == .scalar and local.field_address.elem.scalar == .void_value) return .void_value;
-                if (local == .scalar_ptr) return s.loadScalar(local.scalar_ptr.ptr, local.scalar_ptr.ty);
                 if (local == .single_slot) return s.loadOptionalSingle(local.single_slot.*);
                 if (local == .optional_single) switch (p.tag(ptr.toIndex() orelse return error.UnsupportedExpression)) {
                     .make_ptr_const, .resolve_inferred_alloc => return local,

@@ -22902,6 +22902,19 @@ test "a large record keeps a late stack pointer separate from a published field"
     testing.allocator.free(try s.compile(head ++ "last" ++ tail, "start"));
 }
 
+test "compound assignment loads through a float pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(x: *f64, y: f64) void { x.* += y; }
+        \\export fn start() u8 {
+        \\    var n: f64 = 39.5;
+        \\    add(&n, 2.5);
+        \\    return @intFromFloat(n);
+        \\}
+    , "start", 42);
+}
+
 test "generic call forwards a factory slice field outside its declaring scope" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
