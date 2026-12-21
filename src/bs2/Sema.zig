@@ -36786,7 +36786,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .abs, .add, .sub, .array_cat, .array_init_anon, .as_node, .block, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => try s.infer(base, depth + 1, null),
+        .abs, .add, .sub, .array_cat, .array_init_anon, .as_node, .block, .switch_block_err_union, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => try s.infer(base, depth + 1, null),
         .struct_init, .struct_init_ref => blk: {
             const literal = try s.readStructOrRef(p, inst);
             const record = try s.localPackedType(literal.ty) orelse {

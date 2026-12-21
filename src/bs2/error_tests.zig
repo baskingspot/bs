@@ -9,6 +9,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dereferencing a catch switch copies the successful array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Empty, Failed};
+        \\fn get(n: u8, bytes: *[3]u8) E!*[3]u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    if (n == 1) return error.Failed;
+        \\    return bytes;
+        \\}
+        \\fn select(n: u8, bytes: *[3]u8) E!u8 {
+        \\    const item = (get(n, bytes) catch |err| switch (err) {
+        \\        error.Empty => return 11,
+        \\        error.Failed => |e| return e,
+        \\    }).*;
+        \\    bytes[1] = 7;
+        \\    return item[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 2, 42, 9 };
+        \\    if ((select(0, &buf) catch return 1) != 11) return 2;
+        \\    if (select(1, &buf)) |_| return 3 else |e| if (e != error.Failed) return 4;
+        \\    if ((select(2, &buf) catch return 5) != 42) return 6;
+        \\    return buf[1] + 35;
+        \\}
+    , "start", 42);
+}
+
 test "inferred catch switch binds a slice only when the final if does not run" {
     var s = Session.init(gpa);
     defer s.deinit();
