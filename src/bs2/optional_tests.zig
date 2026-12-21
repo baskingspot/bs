@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record return copies an optional union alongside a union call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: []const u8, b: []const u8 };
+        \\const R = struct { x: ?U, y: U };
+        \\fn make(bytes: []const u8) U { return .{ .b = bytes }; }
+        \\fn copy(r: R) error{Oops}!R { return .{ .x = r.x, .y = make(r.y.a) }; }
+        \\export fn start() u8 {
+        \\    const none = copy(.{ .x = null, .y = .{ .a = "-" } }) catch return 3;
+        \\    if (none.x != null) return 4;
+        \\    const r = copy(.{ .x = .{ .a = "Y" }, .y = .{ .a = "*" } }) catch return 1;
+        \\    if (r.x.?.a[0] != 'Y') return 2;
+        \\    return r.y.b[0];
+        \\}
+    , "start", 42);
+}
+
 test "casts to a reflected optional slice distinguish null from a present payload" {
     var s = Session.init(gpa);
     defer s.deinit();

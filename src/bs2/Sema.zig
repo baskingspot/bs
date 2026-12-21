@@ -50797,8 +50797,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (record.projected or init_field.operand == .undef) return error.UnsupportedBody;
                 if (info.underaligned) return error.UnsupportedUnionAlignment;
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
-                try s.initUnionField(dst, u, false, init_field, stores, depth);
-                try s.storePresence(dst, u.storage.layout, .{ .known = true });
+                try s.initUnionField(dst, u, .optional, init_field, stores, depth);
                 continue;
             }
             field.ty = .{ .optional_record = try info.optionalPayload(s) };
@@ -51093,7 +51092,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 if (info.tagged_union) |u| {
                     if (record.projected) return error.UnsupportedBody;
-                    try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, info.underaligned, init_field, stores, depth);
+                    try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, if (info.underaligned) .underaligned else .plain, init_field, stores, depth);
                     continue;
                 }
                 if (try info.callback()) |cb| {
@@ -64000,7 +63999,7 @@ fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const ag
     return source;
 }
 
-fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is_underaligned: bool, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, kind: enum { plain, underaligned, optional }, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
     const operand = field.operand;
     const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr };
     if (operand == .undef) return s.poison(ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
@@ -64018,12 +64017,23 @@ fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is
             try s.locals.put(s.arena, field.result_location, .{ .union_type = slot.ty });
         break :blk try s.infer(operand, depth + 1, null);
     };
+    if (kind == .optional) {
+        // An optional snapshot uses a null pointer for absence. Only the
+        // present arm can copy its payload into the inline field.
+        if (value == .optional_union_slot) {
+            const src = value.optional_union_slot;
+            const present = try s.runtimeCompare(.neq, src.ptr, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
+            try s.initUnionSlot(slot, .{ .union_slot = src });
+            return s.storePresence(ptr, slot.storage.layout, present);
+        }
+        try s.storePresence(ptr, slot.storage.layout, .{ .known = true });
+    }
     if (value == .union_slot) {
-        if (is_underaligned) return error.UnsupportedUnionAlignment;
+        if (kind == .underaligned) return error.UnsupportedUnionAlignment;
         return s.initUnionSlot(slot, value);
     }
     if (value != .union_value) return error.UnsupportedUnionType;
-    if (is_underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
+    if (kind == .underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
     if (value.union_value.payload.* == .field_address) {
         const addr = value.union_value.payload.field_address;
         if (addr.local or addr.borrows_local) return error.UnsupportedUnionType;
