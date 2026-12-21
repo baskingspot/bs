@@ -103011,11 +103011,24 @@ const ValueArm = struct {
     success: ?*const ValueBranch = null,
     incoming: ?*const Variables = null,
     guard: ?Inst.Index = null,
+    nested_if: bool = false,
     body: []const Inst.Index = &.{},
     label: ?*const Label = null,
     unwrap: ?struct { binding: Inst.Ref, payload: Inst.Ref } = null,
 
     const Label = struct { target: Inst.Index, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice };
+
+    fn branchValue(s: *Sema, label: *const Label, block: Inst.Index) anyerror!Local {
+        const p = &s.file.program;
+        const cond = try p.conditional(block);
+        const yes = try readBranch(p, label, block, cond.yes);
+        const no = try readBranch(p, label, block, cond.no);
+        const edge = try s.conditionBranch(block, cond.condition, label.depth);
+        if (edge == .runtime) return s.joinArms(label.target, edge.runtime, yes, no, label.depth, label.scalar, label.slice);
+        const selected = if (edge.known) yes else no;
+        try selected.bind(s);
+        return s.conditionalOperand(selected.ref, label.depth + 1, label.scalar, label.slice);
+    }
 
     fn read(p: *const Program, label: *const Label, body: []const Inst.Index) !ValueArm {
         if (body.len == 0 or try p.breakTarget(body[body.len - 1]) != label.target) return error.UnsupportedExpression;
@@ -103025,9 +103038,16 @@ const ValueArm = struct {
     fn readBranch(p: *const Program, label: *const Label, block: Inst.Index, body: []const Inst.Index) !ValueArm {
         if (body.len == 0) return error.UnsupportedExpression;
         if (try p.breakTarget(body[body.len - 1]) != block) return read(p, label, body);
+        // A bare else-if forwards its block result, but both inner breaks
+        // still target the original label. Join them only on this edge.
+        const result = try p.result(body);
+        if (result != .void_value) {
+            const inner = result.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(inner) != .block) return error.UnsupportedExpression;
+            return .{ .ref = result, .label = label, .nested_if = true };
+        }
         // A nested if with a terminating then arm has an implicit void
         // break. Only its else operand reaches the enclosing label.
-        if (try p.result(body) != .void_value) return error.UnsupportedExpression;
         for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
             const inner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
             var arm = try read(p, label, (try p.conditional(inner)).no);
@@ -103082,6 +103102,17 @@ const ValueArm = struct {
         // Both peer orders must use the enclosing label, even when the
         // second peer is read directly as a scalar rather than inferred.
         const label = arm.label orelse return;
+        if (arm.nested_if) {
+            if (label.depth >= 64) return error.ExpressionTooDeep;
+            const block = arm.ref.toIndex().?;
+            const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+            const taken = (p.tree.fullIf(node) orelse return error.UnsupportedExpression).ast.then_expr;
+            var buf: [2]Ast.Node.Index = undefined;
+            if (!callBreak(p.tree, p.tree.blockStatements(&buf, taken) orelse &.{taken})) return error.UnsupportedExpression;
+            var inner = label.*;
+            inner.depth += 1;
+            return s.bindConst(arm.ref, try branchValue(s, &inner, block));
+        }
         if (try s.breakSwitchOperand(arm.ref, label)) |value| try s.bindConst(arm.ref, value);
     }
 
@@ -103241,14 +103272,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             }
             for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
                 const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
-                const cond = try p.conditional(block);
-                const yes = try ValueArm.readBranch(p, &label, block, cond.yes);
-                const no = try ValueArm.readBranch(p, &label, block, cond.no);
-                const edge = try s.conditionBranch(block, cond.condition, depth);
-                if (edge == .runtime) return s.joinArms(i, edge.runtime, yes, no, depth, arg_type, slice);
-                const selected = if (edge.known) yes else no;
-                try selected.bind(s);
-                return s.conditionalOperand(selected.ref, depth + 1, arg_type, slice);
+                return ValueArm.branchValue(s, &label, block);
             };
         }
         if (stmts.len != 0 and body.len != 0 and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"continue")

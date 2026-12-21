@@ -246,6 +246,26 @@ test "loop transfer skips labeled switch destructure and its tail" {
     , "start", 75);
 }
 
+test "labeled if chain joins two literal breaks with a runtime byte" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(c: u8) u8 {
+        \\    const value = blk: {
+        \\        if (c == 1) { break :blk '\n'; }
+        \\        else if (c == 2) { break :blk 0; }
+        \\        else { break :blk c; }
+        \\    };
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(1) != 10) return 1;
+        \\    if (pick(2) != 0) return 2;
+        \\    return pick(42);
+        \\}
+    , "start", 42);
+}
+
 test "a labeled block conditionally writes before breaking with a bound enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
