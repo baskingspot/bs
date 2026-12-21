@@ -8016,6 +8016,98 @@ test "merged errors preserve a generic record with a projected field type" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Unknown" ++ tail, "start"));
 }
 
+test "merged errors see a private alias in the enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Store = struct {
+        \\    const Common = error{Busy};
+        \\    pub const Entry = struct { pub const Fail = Common || error{Empty}; };
+        \\};
+        \\fn get() Store.Entry.Fail!void { return error.Busy; }
+        \\export fn start() u8 { get() catch return 42; return 0; }
+    , "start", 42);
+}
+
+test "merged errors follow a selected factory and its captured sibling" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Entry = struct { pub const Fail = Peer.Fail || error{Busy}; };
+        \\        pub const Peer = struct { pub const Fail = error{Empty}; };
+        \\        value: T,
+        \\    };
+        \\}
+        \\const Small = Box(u8);
+        \\const Mode = enum { small, large };
+        \\fn Pick(comptime mode: Mode) type {
+        \\    return switch (mode) { .small => Small, else => @compileError("unknown") };
+        \\}
+        \\const Failure = error{Closed} || Pick(.small).Entry.Fail;
+        \\fn run() Failure!void { return error.Empty; }
+        \\export fn start() u8 {
+        \\    run() catch |e| switch (e) { error.Empty => return 42, error.Busy, error.Closed => return 1 };
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "merged errors select both named tags of an open enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct {
+        \\    pub const Mode = enum(u8) { a = 9, b = 2, _ };
+        \\    pub const A = struct { pub const Fail = error{First}; };
+        \\    pub const B = struct { pub const Fail = error{Second}; };
+        \\};
+        \\fn Pick(comptime mode: Types.Mode) type {
+        \\    return switch (mode) { .a => Types.A, .b => Types.B, else => @compileError("unknown") };
+        \\}
+        \\const Failure = Pick(.a).Fail || Pick(.b).Fail;
+        \\fn run() Failure!void { return error.Second; }
+        \\export fn start() u8 {
+        \\    run() catch |e| switch (e) { error.First => return 1, error.Second => return 42 };
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "merged errors follow the selected type's nested declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Mode = enum { read, write, other };
+        \\const Reader = struct { pub const Op = struct { pub const Fail = error{Empty}; }; };
+        \\const Writer = struct { pub const Op = struct { pub const Fail = error{Full}; }; };
+        \\fn Device(comptime mode: Mode) type {
+        \\    return switch (mode) {
+        \\        .read => Reader,
+        \\        .write => Writer,
+        \\        else => @compileError("unsupported mode"),
+        \\    };
+        \\}
+        \\const Port = struct {
+        \\    const Failure = error{Closed} || Device(.
+    ;
+    const tail =
+        \\).Op.Fail;
+        \\    fn send() Failure!void { return error.Full; }
+        \\};
+        \\export fn start() u8 {
+        \\    Port.send() catch |e| switch (e) {
+        \\        error.Full => return 42,
+        \\        error.Closed => return 1,
+        \\    };
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "write" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "read" ++ tail, "start"));
+}
+
 test "file container method resolves a sibling merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();

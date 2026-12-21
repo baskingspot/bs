@@ -22263,7 +22263,7 @@ pub const NamedParams = struct {
                 return builder.finish(s.symbols);
             }
         };
-        const set = try s.importSet(params.file, target, argument, s.next_order, params.call);
+        const set = try s.importSet(params.file, target, argument, null, params.call);
         if (params.call == null) s.next_order += 1;
         return .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} };
     }
@@ -25634,7 +25634,7 @@ const SetWalk = struct {
     fn path(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, fields: [][]const u8) !names.Path {
         if (body.len == 0 or body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
         for (body) |step| switch (p.tag(step)) {
-            .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+            .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
             else => return error.UnsupportedSignature,
         };
         return names.read(&p.zir, ref, null, fields) catch return error.UnsupportedSignature;
@@ -25709,6 +25709,74 @@ const SetWalk = struct {
         };
     }
 
+    // Only a direct return switch can be resolved without evaluating a function body.
+    fn selectedPath(w: *SetWalk, file: *const Files.File, decl: Program.Decl, tag: []const u8, fields: [][]const u8) !names.Path {
+        const s = w.sema;
+        const owner = &file.program;
+        try owner.checkDecl(decl);
+        if (!owner.isFunctionDecl(decl) or decl.linkage != .normal) return error.UnsupportedSignature;
+        const func = (try owner.result(decl.value_body.?)).toIndex() orelse return error.UnsupportedSignature;
+        var params: [1]Program.generic.Parameter = undefined;
+        try Program.generic.comptimeParameters(owner.zir, func, &params);
+        const body = owner.zir.getFnInfo(func).body;
+        if (params[0].optional or params[0].ty != .ref or body.len != 5 or owner.tag(body[0]) != .dbg_stmt or
+            owner.tag(body[1]) != .switch_block or owner.tag(body[2]) != .dbg_stmt or owner.tag(body[3]) != .restore_err_ret_index_fn_entry or
+            owner.tag(body[4]) != .ret_node or owner.data(body[4]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
+        const block = owner.zir.getSwitchBlock(body[1]);
+        if (block.main_operand != params[0].inst.toRef() or block.has_continue or switch_cases.hasCapture(block)) return error.UnsupportedSignature;
+        const ty = try s.typeDefinition(file, try names.read(&owner.zir, params[0].ty.ref, null, fields), &w.reached);
+        const inst = ty.extended() orelse return error.UnsupportedSignature;
+        if (ty.file.program.data(inst).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+        const selected = try owner.selectCapturedEnum(s.arena, block, &ty.file.program, inst, tag) orelse return error.UnsupportedSignature;
+        const arm = selected.body;
+        const cast = (try selected.expression(owner.zir, body[1])).toIndex() orelse return error.UnsupportedSignature;
+        if (arm.len < 3 or arm[arm.len - 2] != cast or owner.tag(cast) != .as_node) return error.UnsupportedSignature;
+        const as = owner.zir.extraData(Inst.As, owner.data(cast).pl_node.payload_index).data;
+        if (as.dest_type != .type_type) return error.UnsupportedSignature;
+        return path(owner, arm[0 .. arm.len - 2], as.operand, fields);
+    }
+
+    // Consume Selector(.tag).Nested.Error as one operand, not as a set named Selector.
+    pub fn visitProjection(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, scope: ?names.Container, steps: []const Inst.Index) !usize {
+        const call = try names.setCall(&p.zir, steps[2]);
+        if (call.callee != steps[0].toRef() or p.tag(steps[3]) != .ref or p.data(steps[3]).un_tok.operand != steps[2].toRef()) return error.UnsupportedSignature;
+        const literal = try p.factoryEnumLiteral(call.argument, steps[2]) orelse return error.UnsupportedSignature;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const s = w.sema;
+        const file = s.files.by_path.get(p.file_path).?;
+        var origin: Files.Origin = .empty;
+        const target = try names.read(&p.zir, call.callee, null, &fields);
+        const bound = try s.files.bindScoped(.call, s.arena, file, scope, target, &w.reached, &origin);
+        if (bound.member != null or bound.factory_method != null or bound.receiver != null) return error.UnsupportedSignature;
+        const base = try w.selectedPath(bound.file, bound.file.program.decls.values()[bound.index], literal.enum_arg, &fields);
+        var n = base.fields.len;
+        @memmove(fields[0..n], base.fields);
+        for (steps[4..], 4..) |i, pos| {
+            if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_load) return error.UnsupportedSignature;
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (field.lhs != steps[pos - 1].toRef() or n == fields.len) return error.UnsupportedSignature;
+            fields[n] = p.zir.nullTerminatedString(field.field_name_start);
+            if (std.mem.findScalar(u8, fields[n], ':') != null) return error.ExpectedName;
+            n += 1;
+            if (p.tag(i) == .field_ptr_load) {
+                const result = s.files.bind(.scalar, s.arena, bound.file, .init(base.start, fields[0..n]), &w.reached, &origin) catch |err| {
+                    if (err != error.ExpectedNamespace) return err;
+                    const enclosing = try s.memberFactory(bound.file, null, .init(base.start, fields[0 .. n - 1]), null) orelse return err;
+                    const source = enclosing.factory_file.?;
+                    const member = try factoryMemberDecl(bound.file, source, enclosing.factory.?, fields[n - 1]);
+                    const saved = w.params;
+                    defer w.params = saved;
+                    w.params = &.{ .sema = s, .file = source, .enclosing = enclosing.* };
+                    try builder.visit(&source.program, member, enclosing.container(), w);
+                    return pos;
+                };
+                try w.visitBound(builder, result);
+                return pos;
+            }
+        }
+        return error.UnsupportedSignature;
+    }
+
     pub fn visitField(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, scope: ?names.Container, i: Inst.Index) !void {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         if (field.lhs.toIndex()) |lhs| if (Program.generic.captureSlot(p.zir, lhs)) |slot| {
@@ -25748,7 +25816,7 @@ const SetWalk = struct {
 
 // Calls rebind their signatures. A leaf must replay the path itself, including
 // every namespace reached through aliases, even when membership is unchanged.
-fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, order: u32, call: ?*std.ArrayList(Files.Namespace)) !error_sets.Set {
+fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, replay_order: ?u32, call: ?*std.ArrayList(Files.Namespace)) !error_sets.Set {
     var walk: SetWalk = .{ .sema = s };
     var builder: Program.SetBuilder = .empty;
     if (argument) |arg| try walk.apply(&builder, owner, target, .{ .named = arg }) else try walk.visit(&builder, &owner.program, null, target);
@@ -25757,7 +25825,8 @@ fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?
         try reached.appendSlice(s.arena, walk.reached.items);
     } else {
         try s.imports.append(s.arena, .{
-            .read = .{ .target = try target.clone(s.arena), .order = order, .query = .{ .error_set = .{ .set = set, .argument = if (argument) |arg| try arg.clone(s.arena) else null } }, .result = true },
+            // A type factory may have recorded dependencies while resolving the set.
+            .read = .{ .target = try target.clone(s.arena), .order = replay_order orelse s.next_order, .query = .{ .error_set = .{ .set = set, .argument = if (argument) |arg| try arg.clone(s.arena) else null } }, .result = true },
             .reached = walk.reached.items,
         });
     }
@@ -28483,7 +28552,7 @@ fn bindRootContainer(s: *Sema, index: usize, ref: Inst.Ref, ty: Local) !void {
 }
 
 fn namedErrorSet(s: *Sema, path: names.Path) !error_sets.Set {
-    const set = try s.importSet(s.file, path, null, s.next_order, null);
+    const set = try s.importSet(s.file, path, null, null, null);
     s.next_order += 1;
     try s.registerErrors(set);
     return set;

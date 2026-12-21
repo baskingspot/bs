@@ -442,6 +442,12 @@ pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fi
     return arms[0..n];
 }
 
+pub fn selectOpenEnumTag(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize) !Selection {
+    var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
+    defer seen.deinit(arena);
+    return selectNamed(zir, block, fields, &seen, false, active, null);
+}
+
 pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, active: usize, labels: anytype) !Selection {
     var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
     defer seen.deinit(arena);

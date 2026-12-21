@@ -4500,24 +4500,37 @@ pub const SetBuilder = struct {
         // Path setup instructions cannot themselves be sets. Check the root
         // and both operands so a bare import never becomes an empty set.
         try b.operand(p, root);
-        for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-            .error_set_decl => try b.merge.add((try ErrorSet.literal(p, i)).members),
+        var steps = body[0 .. body.len - 1];
+        while (steps.len != 0) : (steps = steps[1..]) switch (p.tag(steps[0])) {
+            .error_set_decl => try b.merge.add((try ErrorSet.literal(p, steps[0])).members),
             .decl_val => {
-                const name = p.data(i).str_tok.get(p.zir);
+                if (steps.len >= 5 and p.tag(steps[1]) == .dbg_stmt and p.tag(steps[2]) == .call) {
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.QualifiedSet;
+                    const last = try resolver.visitProjection(b, p, scope, steps);
+                    steps = steps[last..];
+                    continue;
+                }
+                const name = p.data(steps[0]).str_tok.get(p.zir);
                 switch (try names.lookup(&p.zir, &p.decls, scope, name)) {
                     .sibling => |member| try b.visit(p, p.zir.getDeclaration(member), scope, resolver),
                     .file => |index| try b.visit(p, p.decls.values()[index], null, resolver),
-                    .missing => return error.UnsupportedSignature,
+                    .missing => {
+                        const container = scope orelse return error.UnsupportedSignature;
+                        if (container.scope != .file) return error.UnsupportedSignature;
+                        const outer = try namespace.lexicalScope(&p.zir, &p.decls, container.owner, .decl(name)) orelse return error.UnsupportedSignature;
+                        const member = (try namespace.siblingDecl(&p.zir, outer, .decl(name))).?;
+                        try b.visit(p, p.zir.getDeclaration(member), outer, resolver);
+                    },
                 }
             },
             .decl_ref, .field_ptr, .import, .ref => {},
-            .extended => if (generic.captureSlot(p.zir, i) == null) return error.UnsupportedSignature,
+            .extended => if (generic.captureSlot(p.zir, steps[0]) == null) return error.UnsupportedSignature,
             .field_ptr_load => {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.QualifiedSet;
-                try resolver.visitField(b, p, scope, i);
+                try resolver.visitField(b, p, scope, steps[0]);
             },
             .merge_error_sets => {
-                const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                const bin = p.zir.extraData(Inst.Bin, p.data(steps[0]).pl_node.payload_index).data;
                 try b.operand(p, bin.lhs);
                 try b.operand(p, bin.rhs);
             },
@@ -7439,14 +7452,17 @@ pub fn parameterType(p: *const Program, param: Inst.Index) !Inst.Ref {
     return p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len));
 }
 
-// An exhaustive enum has the same labels as a union of void fields. The
-// enum and switch can belong to different files, each with its own ZIR.
+// The enum and switch can belong to different files, each with its own ZIR.
 pub fn selectCapturedEnum(p: *const Program, arena: Allocator, block: Zir.UnwrappedSwitchBlock, owner: *const Program, inst: Inst.Index, member: []const u8) !?switch_cases.Selection {
     const e = owner.zir.getEnumDecl(inst);
-    if (e.nonexhaustive) return null;
+    if (e.nonexhaustive and (block.has_continue or switch_cases.hasCapture(block))) return null;
     var fields: switch_cases.UnionFields = .empty;
     for (e.field_names) |name| try fields.put(arena, owner.zir.nullTerminatedString(name), .void_type);
-    const selected = try switch_cases.selectUnion(arena, p.zir, block, &fields, fields.getIndex(member) orelse return error.MissingMember, null);
+    const active = fields.getIndex(member) orelse return error.MissingMember;
+    const selected = if (e.nonexhaustive)
+        try switch_cases.selectOpenEnumTag(arena, p.zir, block, &fields, active)
+    else
+        try switch_cases.selectUnion(arena, p.zir, block, &fields, active, null);
     return selected;
 }
 
@@ -7651,7 +7667,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
 }
 
 // Sema validates the name and all computed tags in the parameter's scope.
-fn factoryEnumLiteral(p: *const Program, expr: []const Inst.Index, call: Inst.Index) !?Argument {
+pub fn factoryEnumLiteral(p: *const Program, expr: []const Inst.Index, call: Inst.Index) !?Argument {
     if (expr.len != 2 or p.tag(expr[0]) != .decl_literal or try p.result(expr) != expr[0].toRef()) return null;
     const field = p.zir.extraData(Inst.Field, p.data(expr[0]).pl_node.payload_index).data;
     if (field.lhs != call.toRef()) return null;
