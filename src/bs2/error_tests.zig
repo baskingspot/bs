@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an expanded switch joins try failures before using the selected slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(fail: bool, bytes: []const u8) error{Bad}![]const u8 {
+        \\    if (fail) return error.Bad;
+        \\    return bytes;
+        \\}
+        \\inline fn pick(n: u8, fail: bool) error{Bad}!u8 {
+        \\    const bytes = switch (n) {
+        \\        0 => try read(fail, "A"),
+        \\        else => try read(fail, "BC"),
+        \\    };
+        \\    return bytes[bytes.len - 1];
+        \\}
+        \\fn run(n: u8, fail: bool) u8 { return pick(n, fail) catch 7; }
+        \\export fn start() u8 {
+        \\    if (run(0, false) != 'A' or run(1, false) != 'C') return 1;
+        \\    if (run(0, true) != 7 or run(1, true) != 7) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "fallible record resolves an imported reified field across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();

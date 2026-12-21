@@ -84726,6 +84726,10 @@ const CallArguments = struct {
         if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return .none;
         if (!writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
         const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
+        // An explicit record pointer can project into a local just like a
+        // method receiver. Follow the enclosing storage across loop back edges.
+        const projection = s.values.items[ptr].kind;
+        if (!has_receiver and writer.ty != null and writer.local and projection == .binary and projection.binary.op == .add) return .frame;
         if (!writer.owned) {
             // A union payload has no record binding. Follow the projection to
             // its stack allocation and check the entire frame for publication.
@@ -103599,7 +103603,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     };
     const arms = try s.arena.alloc(Arm, sw.cases.len);
     const pending = s.early_returns.items.len;
-    const guarded = s.inline_depth != 0 and context == .scalar and arms.len != 0;
+    const guarded = s.inline_depth != 0 and (context == .scalar or context == .slice) and arms.len != 0;
     // The flag and empty result must dominate even the first prong's try.
     var exits = false;
     const taken = if (guarded) try s.coerce(.{ .literal = 1 }, byte) else undefined;
@@ -103710,7 +103714,14 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             if (!value.pointerPeer()) return error.TypeMismatch;
             if (value == .sequence) writer = value.sequence.writer;
             const seq = try sequences.arm(s, value);
-            arm.* = .{ .split = split, .yes = try s.endArm(seq.ptr), .second = seq.len, .table = seq.table };
+            // A failed try exits this prong before either slice word exists.
+            // Join it here, before starting the next prong's control flow.
+            if (guarded and s.early_returns.items.len > pending) {
+                exits = true;
+                s.values.items[unused].width = .qword;
+                const words = try s.joinReturnArms(pending, 4, .{ taken, undefined, unused, unused }, .{ active, empty, seq.ptr, seq.len orelse unused }, s.variables);
+                arm.* = .{ .split = split, .yes = try s.endArm(words[2]), .second = words[3], .table = seq.table, .exits = words[0..2].* };
+            } else arm.* = .{ .split = split, .yes = try s.endArm(seq.ptr), .second = seq.len, .table = seq.table };
             try s.beginElse(split);
             continue;
         }
@@ -103903,11 +103914,22 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             if (joined.facts.kind == .single and joined.facts.optional) return error.UnsupportedExpression;
             const address_only = joined.facts.addressOnly();
             if (!address_only and joined.facts.is_volatile) return error.UnsupportedExpression;
+            var guarded_slice: ?[4]ir.Ref = null;
+            if (guarded and (exits or s.early_returns.items.len > pending)) {
+                s.values.items[unused_tail].width = .qword;
+                guarded_slice = try s.joinReturnArms(pending, 4, .{ taken, undefined, unused_tail, unused_tail }, .{ active, empty, tail.ptr, tail.len orelse unused_tail }, s.variables);
+            }
             var seq: Sequence = undefined;
             var it = std.mem.reverseIterator(arms);
             while (it.next()) |arm| {
                 const ptr = s.blocks.items[arm.yes].exit.jump.value;
                 if (arm.is_null) s.values.items[ptr] = try s.constant(0, usize_type);
+                if (guarded_slice) |rhs| {
+                    const status = arm.exits orelse [2]ir.Ref{ active, empty };
+                    guarded_slice = try s.mergeWords(arm.split, arm.yes, try s.endArm(rhs[0]), 4, .{ status[0], status[1], ptr, arm.second orelse ptr }, rhs);
+                    if (arm.table != tail.table) tail.table = null;
+                    continue;
+                }
                 if (address_only) {
                     tail.ptr = try s.merge(arm.split, arm.yes, try s.endArm(tail.ptr), .qword);
                     continue;
@@ -103915,6 +103937,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
                 const head: PointerPeers.Arm = .{ .ptr = ptr, .len = arm.second orelse ptr, .table = arm.table };
                 seq = try s.mergeSequence(arm.split, arm.yes, try s.endArm(tail.ptr), head, tail, joined, writer, null);
                 tail = .sequence(seq);
+            }
+            if (guarded_slice) |words| {
+                try s.resumeGuardedReturn(words[0], words[1]);
+                tail.ptr = words[2];
+                const len = if (joined.facts.len) |n| try s.coerce(.{ .literal = n }, usize_type) else words[3];
+                if (!address_only) seq = joinedSequence(tail.table, joined, writer, tail.ptr, len);
             }
             if (address_only) return joined.addressValue(tail.ptr);
             return if (joined.facts.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
