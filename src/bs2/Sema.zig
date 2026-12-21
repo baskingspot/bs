@@ -2839,6 +2839,7 @@ checking_defaults: std.ArrayList(*const Program.Record),
 // Most expanded calls bind only a few locals. Keep their keys contiguous
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
+spare_locals: std.array_hash_map.Auto(Inst.Ref, Local) = .empty,
 // A binding owns its slot even if another binding shares its SSA value.
 const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, extended: @FieldType(Local, "extended_slot"), enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
@@ -71873,6 +71874,18 @@ fn leaveScope(s: *Sema, base: usize) !void {
     s.exit_defers = &.{};
 }
 
+// Unlike variables returned to a join, the arm's local table dies on exit.
+// Reuse its storage for siblings instead of retaining a full copy per arm
+// in the declaration arena. A nested arm must take a distinct table.
+fn forkLocals(s: *Sema) !void {
+    var copy = s.spare_locals.move();
+    try copy.entries.resize(s.arena, s.locals.count());
+    @memcpy(copy.keys(), s.locals.keys());
+    @memcpy(copy.values(), s.locals.values());
+    try copy.reIndex(s.arena);
+    s.locals = copy;
+}
+
 // Arm-local bindings disappear, but stores into outer records survive.
 fn restoreLocals(s: *Sema, outer: @FieldType(Sema, "locals")) void {
     var it = outer.iterator();
@@ -71887,6 +71900,7 @@ fn restoreLocals(s: *Sema, outer: @FieldType(Sema, "locals")) void {
         if (inner == .record and !inner.record.owns_table) entry.value_ptr.record.owns_table = false;
         if (inner == .record and inner.record.borrows_local) entry.value_ptr.record.borrows_local = true;
     }
+    s.spare_locals = s.locals;
     s.locals = outer;
 }
 
@@ -71903,7 +71917,7 @@ fn emitActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool
 fn runActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool) anyerror!void {
     if (s.deferred.items.len == base and actions.len == 0) return;
     const locals = s.locals;
-    s.locals = try locals.clone(s.arena);
+    try s.forkLocals();
     defer s.restoreLocals(locals);
     const p = &s.file.program;
     const location = s.location;
@@ -72426,7 +72440,7 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     s.variables = try incoming.clone(s.arena);
     defer s.variables = incoming;
     const locals = s.locals;
-    s.locals = try locals.clone(s.arena);
+    try s.forkLocals();
     defer s.restoreLocals(locals);
     const pending = s.early_returns.items.len;
     // A nested block can return even when AstGen ends the arm with a
