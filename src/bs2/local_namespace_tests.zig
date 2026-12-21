@@ -2200,6 +2200,38 @@ fn build(s: *Session, source: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "a local type exposes an anonymous constant with constructed record fields" {
+    const prefix =
+        \\const Kind = enum { slow, fast };
+        \\const Option = struct {
+        \\    count: u8,
+        \\    kind: Kind,
+        \\    fn make(n: u8, k: Kind) Option { return .{ .count = n, .kind = k }; }
+        \\};
+        \\fn get(comptime T: type, comptime key: []const u8) ?Option {
+        \\    if (@hasField(@TypeOf(T.defaults), key)) return @field(T.defaults, key);
+        \\    return null;
+        \\}
+        \\test {
+        \\    const Config = struct {
+        \\        a: u8,
+        \\        pub const defaults = .{ .a = Option.make(37, .fast), .b = Option.make(
+    ;
+    const suffix =
+        \\, .slow) };
+        \\    };
+        \\    const opt = get(Config, "a").?;
+        \\    if (opt.count != 37 or opt.kind != .fast or get(Config, "c") != null) return error.Wrong;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try build(&s, prefix ++ "9" ++ suffix, &.{});
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+    try testing.expectError(error.ArgumentOutOfRange, build(&s, prefix ++ "300" ++ suffix, &.{}));
+}
+
 test "file loops discover factory tests by declaration and type" {
     const source =
         \\fn Cases(comptime Element: type) type {

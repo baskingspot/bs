@@ -94656,12 +94656,58 @@ fn nestedNamespace(s: *Sema, caller: *const Files.File, t: NominalType, name: []
 fn nominalRecordMember(s: *Sema, bound: Files.ScalarDecl) !?Local {
     const p = &bound.file.program;
     const initializer = (try p.result(bound.decl.value_body orelse return null)).toIndex() orelse return null;
+    if (p.tag(initializer) == .struct_init_anon) {
+        const value = try s.anonymousMember(bound, initializer);
+        return value;
+    }
     if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty) return null;
     const scope = try s.containerMethodScope(bound.file.path, bound.owner orelse .main_struct_inst);
     if (scope != .file_namespace) return null;
     var walk: ScalarWalk = .{};
     try walk.reached.append(s.arena, scope.file_namespace);
     return s.recordConstant(bound, &walk);
+}
+
+fn anonymousMember(s: *Sema, bound: Files.ScalarDecl, root: Inst.Index) !Local {
+    const file = bound.file;
+    const p = &file.program;
+    const decl = bound.decl;
+    if (decl.kind != .@"const" or decl.type_body != null) return error.UnsupportedExpression;
+    try p.checkDecl(decl);
+    const body = decl.value_body.?;
+    for (body[0 .. body.len - 1]) |step| {
+        if (step == root or p.tag(step) == .int) continue;
+        if (bound.factory != null) {
+            if (Program.generic.captureSlot(p.zir, step) == null) return error.UnsupportedExpression;
+            continue;
+        }
+        switch (p.tag(step)) {
+            .decl_ref, .decl_val, .field_ptr, .field_ptr_load, .dbg_stmt => {},
+            .call, .field_call => if (p.callStatement(step)) return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        }
+    }
+    var walk: ScalarWalk = if (bound.factory) |f| .specialization(file, f) else .{};
+    if (bound.factory == null) try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, bound.owner orelse .main_struct_inst, null));
+    const n = p.zir.extraData(Inst.StructInitAnon, p.data(root).pl_node.payload_index).data.fields_len;
+    const literal = try aggregate.structInit(&p.zir, root, try s.arena.alloc(aggregate.InitField, n));
+    const labels = try s.evaluation.scratch.alloc([]const u8, n);
+    const values = try s.arena.alloc(Local, n);
+    // A lookup selects one field, but all constructors belong to the same
+    // constant declaration and share its branch quota.
+    const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
+    defer s.evaluation.budget.restore(saved);
+    for (literal.fields, labels, values) |field, *label, *value| {
+        label.* = field.name;
+        if (field.operand.toIndex()) |operand| if (error_flow.isCall(p.tag(operand))) {
+            value.* = try s.constructedRecord(try s.initializerOwner(bound, &walk, root), operand);
+            continue;
+        };
+        value.* = try s.scalarLocal(try s.scalarExpr(file, field.operand, &walk, 0, decl.src_node));
+    }
+    try s.visit(walk.reached.items);
+    const ty: Program.Anonymous = .{ .labels = labels, .fields = try s.inferredTupleFields(values), .site = .{ .file = file, .inst = root } };
+    return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
 }
 
 fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Local {
@@ -95296,7 +95342,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         }
         const t: NominalType = .{ .file = file, .index = record.inst };
         if (decl.value_body) |body| if ((try file.program.result(body)).toIndex()) |ref| switch (file.program.tag(ref)) {
-            .struct_init, .struct_init_empty => if (record.inst != .main_struct_inst) {
+            .struct_init, .struct_init_empty, .struct_init_anon => if (record.inst != .main_struct_inst) {
                 if (try s.nominalRecordMember(nominalBinding(t, decl))) |value| return value;
             },
             .field_ptr_load, .decl_val, .import => return s.memberAlias(t, name, decl),
@@ -95350,24 +95396,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             if (child.parent == null) return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
         };
         if (decl.value_body) |body| if ((try owner.result(body)).toIndex()) |init_inst| switch (owner.tag(init_inst)) {
-            .struct_init_anon => {
-                if (decl.kind != .@"const" or decl.type_body != null) return error.UnsupportedExpression;
-                for (body[0 .. body.len - 1]) |step| {
-                    if (step != init_inst and owner.tag(step) != .int and Program.generic.captureSlot(owner.zir, step) == null) return error.UnsupportedExpression;
-                }
-                const n = owner.zir.extraData(Inst.StructInitAnon, owner.data(init_inst).pl_node.payload_index).data.fields_len;
-                const literal = try aggregate.structInit(&owner.zir, init_inst, try s.arena.alloc(aggregate.InitField, n));
-                const labels = try s.evaluation.scratch.alloc([]const u8, n);
-                const values = try s.arena.alloc(Local, n);
-                var walk: ScalarWalk = .specialization(file, f);
-                for (literal.fields, labels, values) |field, *label, *value| {
-                    label.* = field.name;
-                    value.* = try s.scalarLocal(try s.scalarExpr(file, field.operand, &walk, 0, decl.src_node));
-                }
-                try s.visit(walk.reached.items);
-                const ty: Program.Anonymous = .{ .labels = labels, .fields = try s.inferredTupleFields(values), .site = .{ .file = file, .inst = init_inst } };
-                return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
-            },
+            .struct_init_anon => return s.anonymousMember(.{ .file = file, .decl = decl, .index = null, .owner = f.owner, .factory = f }, init_inst),
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
             .block => if (try s.factoryRecordConstant(scope, decl)) |value| return value,
             .call => if (decl.type_body) |annotation| {
