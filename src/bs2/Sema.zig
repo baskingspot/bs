@@ -60656,6 +60656,11 @@ const PointerLayout = struct {
                     const elem = try Program.Scalar.fromRef(array.elem_type);
                     if (std.math.cast(u32, len)) |n| field.value = .{ .array = .{ .elem = .{ .scalar = elem }, .len = n } };
                     layout.* = try elem.layout().array(len);
+                } else if (p.tag(array.elem_type.toIndex().?) == .array_type) {
+                    const elem = try q.storageElement(array.elem_type, false);
+                    if (elem != .row) return error.UnsupportedSignature;
+                    field.value = .{ .array = .{ .elem = elem, .len = std.math.cast(u32, len) orelse return error.Overflow } };
+                    layout.* = try elem.layout().array(len);
                 } else {
                     // An undefined array of named elements needs only its extent.
                     const specialized = if (named == null) try siblingFactoryLayout(s, ns, array.elem_type, field, .element, &reached) else null;

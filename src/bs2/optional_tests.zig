@@ -182,6 +182,29 @@ test "optional array capture peers a call with a declared fallback" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "const fallback = [3]u32{ 4, 2, 7 };", "start"));
 }
 
+test "optional array capture returns a record with fixed rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const depth = 1;
+        \\const Page = struct {
+        \\    const width = 3;
+        \\    const Options = struct { line: ?[width]u8 = null };
+        \\    rows: [depth + 1][width]u8,
+        \\    value: u8,
+        \\    fn make(options: Options) Page {
+        \\        if (options.line) |line| return .{ .rows = undefined, .value = line[2] };
+        \\        return .{ .rows = undefined, .value = 5 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    if (Page.make(.{}).rows.len != 2) return 0;
+        \\    return Page.make(.{}).value + Page.make(.{ .line =
+    ;
+    try tests.checkSource(&s, source ++ ".{ 1, 2, 37 } }).value; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ ".{ 1, 37 } }).value; }", "start"));
+}
+
 test "optional factory parameter carries null and array payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
