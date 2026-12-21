@@ -8,6 +8,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline switch assignment skips the store and loop tail on continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { skip, take };
+        \\fn fill(comptime mode: Mode) u8 {
+        \\    var slot: u8 = 9;
+        \\    inline for (0..1) |_| {
+        \\        slot = switch (mode) {
+        \\            .skip => continue,
+        \\            .take => 30,
+        \\        };
+        \\        slot += 3;
+        \\    }
+        \\    return slot;
+        \\}
+        \\export fn start() u8 { return fill(.skip) + fill(.take); }
+    , "start", 42);
+    try testing.expectError(error.ComptimeControlFlow, s.compile(
+        \\fn fill(mode: bool) u8 {
+        \\    var slot: u8 = 9;
+        \\    inline for (0..1) |_| {
+        \\        slot = switch (mode) { false => continue, true => 30 };
+        \\    }
+        \\    return slot;
+        \\}
+        \\export fn start() u8 { return fill(false); }
+    , "start"));
+}
+
 test "record switch capture preserves input slice provenance" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

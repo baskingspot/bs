@@ -66431,6 +66431,29 @@ fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Prog
         try s.runtimeStore(.{ .file = s.file, .node = node });
         return error.RuntimeArgument;
     }
+    // An inline continue contributes no value to the assignment. Check the
+    // labels first, then demand only the selected prong in the store's context.
+    if (tag == .assign and s.inline_loop != null) if (store.rhs.toIndex()) |rhs| if (p.tag(rhs) == .switch_block) {
+        const block = p.zir.getSwitchBlock(rhs);
+        var dest = s.inline_loop;
+        while (dest) |loop| : (dest = loop.parent) {
+            const step = loop.step orelse continue;
+            const body = switch_cases.exitArm(p.zir, block, step) orelse continue;
+            const action = iteration.checkedContinue(p.zir, body, s.baseline, step) orelse continue;
+            const site = p.data(rhs).pl_node.src_node.toAbsolute(s.baseline);
+            const key, const sw = try s.decodeSwitch(rhs, depth, .known_statement);
+            const arm = sw.select(s.knownInt(key)) orelse return s.invalidControl(action, p.tree.fullSwitch(site).?.ast.condition);
+            try s.bindSwitchCapture(key, sw, arm);
+            defer s.endSwitchCapture(sw);
+            if (p.tag(arm.body[arm.body.len - 1]) == .break_inline) {
+                const target = try switch_cases.statement(arm.index, p.tree, site);
+                return s.selectedStatements(rhs, target, arm.body, result, depth);
+            }
+            if (depth >= 64) return error.ExpressionTooDeep;
+            const value = s.armOperand(try arm.selectedResult(p.zir, rhs));
+            return s.assignStatement(node, .{ .lhs = store.lhs, .rhs = value }, result, depth + 1);
+        }
+    };
     if (tag == .assign) if (try s.inferredGlobalField(store.lhs)) |field| {
         const value = try s.tupleOperand(field.ty, store.rhs, depth);
         s.checkTupleField(field, value) catch |err| {
