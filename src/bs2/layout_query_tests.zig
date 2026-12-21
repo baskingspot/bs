@@ -1504,7 +1504,7 @@ test "mutable copy of an imported file record defers the slice element layout" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
-test "nested result sizes its pointer array from the factory and cannot publish local bytes" {
+test "nested result sizes its pointer array from the factory for caller and local bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const root =
@@ -1560,7 +1560,7 @@ test "nested result sizes its pointer array from the factory and cannot publish 
     files[0].bytes = root ++ "const State = struct { table: lib.Table(struct { id: u64, cost: u32, tag: u8 }) };";
     try tests.checkFiles(&s, &files, "start", 47);
     files[1].bytes = prefix ++ "var local = [_]u8{ 9, 1, 7, bytes[3], 5, 6 }; var ptr: [*]u8 = &local;" ++ suffix;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "inline switch selects the same imported record for size and aligned slice stride" {
@@ -2270,7 +2270,7 @@ test "a reflected nested slice field borrows the table and its rows" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "out.* = &.{ \"A\", \"B\" };" ++ tail, "start", 'B');
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var rows = [_][]const u8{ \"A\", \"B\" }; out.* = &rows;" ++ tail, "start"));
+    s.gpa.free(try s.compile(head ++ "var rows = [_][]const u8{ \"A\", \"B\" }; out.* = &rows;" ++ tail, "start"));
 }
 
 test "fixed aggregates compare in logical order including subfield writes" {
@@ -4365,8 +4365,7 @@ test "a list method receives a union specialized by its caller's factory" {
     ;
     try tests.checkFiles(&s, &files, "start", 4294967367);
 
-    // The returned slot can outlive run. Storing a static byte view is fine,
-    // but retaining a view of run's stack must fail before emitting code.
+    // Both stores compile. Only the static view remains valid after run returns.
     const bytes = machine ++
         \\        const Value = union(enum) { empty, data: Word, bytes: []const u8 };
         \\        pub fn run(self: *Self, x: u64) u64 {
@@ -4377,7 +4376,7 @@ test "a list method receives a union specialized by its caller's factory" {
     const image = try s.compileFiles(&files, "start");
     defer s.gpa.free(image);
     files[1].bytes = bytes ++ "var buf = [_]u8{ @truncate(x), 17 };" ++ store;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    s.gpa.free(try s.compileFiles(&files, "start"));
 
     // Both lists capture the same union instruction. Their payload sizes
     // depend on different options, then change without editing the list.

@@ -1547,7 +1547,7 @@ test "factory method returns a borrowed element at the captured stride" {
     const body = " { return &self.items[self.items.len - 1]; }";
     try tests.checkSource(&s, head ++ " *T" ++ body ++ tail, "start", 31);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " *const T" ++ body ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    s.gpa.free(try s.compile(head ++
         \\ *T {
         \\            var buf = [_]T{ self.items[0] };
         \\            var tmp = Self.init(&buf);
@@ -1600,10 +1600,11 @@ test "fallible factory pointers preserve stride and borrows through forwarding a
     defer s.deinit();
     try tests.checkSource(&s, head ++ "return self.get(fail);" ++ tail, "start", 0);
     try tests.checkSource(&s, head ++ "return try self.get(fail);" ++ tail, "start", 0);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf = [_]T{ self.items[0] }; if (fail) return error.OutOfMemory; return &buf[0];" ++ tail, "start"));
+    // The pointers into buf expire on return, including through try.
+    s.gpa.free(try s.compile(head ++ "var buf = [_]T{ self.items[0] }; if (fail) return error.OutOfMemory; return &buf[0];" ++ tail, "start"));
     const local = head ++ "var buf = [_]T{ self.items[0] }; var tmp = Self.init(&buf);";
-    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp.get(fail);" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const p = try tmp.get(fail); return p;" ++ tail, "start"));
+    s.gpa.free(try s.compile(local ++ "return tmp.get(fail);" ++ tail, "start"));
+    s.gpa.free(try s.compile(local ++ "const p = try tmp.get(fail); return p;" ++ tail, "start"));
 }
 
 test "fallible factory slices preserve the captured element and error path" {
@@ -1688,8 +1689,8 @@ test "fallible slice transfer snapshots the descriptor before resetting the rece
     defer s.deinit();
     try tests.checkSource(&s, head ++ "return try self.take(fail);" ++ tail, "start", 0);
     const local = head ++ "var buf = [_]T{ self.items[0] }; var tmp = Self.init(&buf);";
-    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp.take(fail);" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return try tmp.take(fail);" ++ tail, "start"));
+    s.gpa.free(try s.compile(local ++ "return tmp.take(fail);" ++ tail, "start"));
+    s.gpa.free(try s.compile(local ++ "return try tmp.take(fail);" ++ tail, "start"));
 }
 
 test "optional enum factory arguments distinguish aliases and direct method calls" {

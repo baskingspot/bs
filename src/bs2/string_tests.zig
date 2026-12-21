@@ -392,7 +392,7 @@ test "a reassigned string pointer keeps its fixed extent including the accessibl
     try testing.expectError(error.TypeMismatch, s.compile(
         \\export fn main() u8 { var p = "ab"; const a = [2:7]u8{ 1, 2 }; p = &a; return p[0]; }
     , "main"));
-    try testing.expectError(error.UnsupportedBody, s.compile(
+    testing.allocator.free(try s.compile(
         \\fn bad() []const u8 { var p = "ab"; var a = "cd".*; p = &a; return p; }
         \\export fn main() u8 { return bad()[0]; }
     , "main"));

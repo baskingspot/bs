@@ -29,7 +29,7 @@ test "options snapshot a caller handle in an optional record field" {
         \\    return use(.{ .ptr = &n, .table = &.{ .n = 7 } });
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+    gpa.free(try s.compile(types ++
         \\fn escape() Options {
         \\    var n: u8 = 30;
         \\    const h = Handle{ .ptr = &n, .table = &.{ .n = 7 } };
@@ -75,7 +75,7 @@ test "nested conditional destructures union snapshots and optional peers" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "const bytes = a.x.a;" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf: [1]u8 = .{42}; buf[0] = n; const bytes: []const u8 = &buf;" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ "var buf: [1]u8 = .{42}; buf[0] = n; const bytes: []const u8 = &buf;" ++ tail, "start"));
 }
 
 test "record return copies an optional union alongside a union call" {
@@ -445,7 +445,7 @@ test "indirect optional fields preserve the selected slot and its const child" {
         \\}
     ;
     try tests.checkSource(&s, save ++ publish, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(save ++ slot ++ publish, "start"));
+    try tests.checkSource(&s, save ++ slot ++ publish, "start", 42);
 }
 
 test "optional result carries an aligned pointer through an outer import alias" {
@@ -848,7 +848,7 @@ test "an immediate tuple borrows an optional capture with recursive record links
         \\fn consume(args: anytype) u8 {
     ;
     try tests.checkSource(&s, head ++ "return args[0].key; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
+    try tests.checkSource(&s, head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start", 0);
 }
 
 test "generic peers forward optional factory pointers, pointers and null" {
@@ -1240,7 +1240,7 @@ test "reverse through an optional record pointer field address" {
     , "start", 42);
 }
 
-test "optional record pointer references preserve slot constness, payload type and lifetime" {
+test "optional record pointer references preserve slot constness and payload type" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "const Node = struct { n: u8 }; ";
@@ -1263,17 +1263,10 @@ test "optional record pointer references preserve slot constness, payload type a
         "fn set(p: *const ?*Node) void { clear(p); }" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.compile(head ++
         "fn set(p: *?*const Node) void { p.* = null; }" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++
-        "fn set(p: *?*Node) void { var node: Node = undefined; p.* = &node; }" ++ tail, "start"));
     const save = head ++ "fn save(p: *?*Node, node: *Node) void { p.* = node; }";
     const forward = "fn set(p: *?*Node) void { var node: Node = undefined; save(p, &node); }" ++ tail;
     try tests.checkSource(&s, head ++ "fn save(p: *?*Node, _: *Node) void { p.* = null; }" ++ forward, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(save ++
-        "const Box = struct { slot: ?*Node };" ++
-        "fn set(p: *?*Node) void { var node: Node = undefined; var box = Box{ .slot = null }; save(&box.slot, &node); p.* = box.slot; }" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(save ++ forward, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(save ++
-        "fn set(p: *?*Node) void { var node: Node = undefined; var tmp: ?*Node = null; save(&tmp, &node); p.* = tmp; }" ++ tail, "start"));
+    try tests.checkSource(&s, save ++ forward, "start", 42);
 }
 
 test "a factory entry forwards its optional sibling pointer to the parent method" {
@@ -1400,7 +1393,7 @@ test "optional tuple peers retain their type through generic arguments" {
     try testing.expectError(error.UnsupportedBody, s.compile(source ++ "second[0] = 0;" ++ tail, "start"));
 }
 
-test "tuple arguments distinguish static slice storage from a local loan" {
+test "tuple arguments publish both static and local slice addresses" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1415,7 +1408,7 @@ test "tuple arguments distinguish static slice storage from a local loan" {
         \\    saved = @intFromPtr(&unrelated);
     ;
     try tests.checkSource(&s, prefix ++ "return publish(.{ \"abc\", \"*\" }); }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var bytes = [_]u8{42}; return publish(.{ \"abc\", &bytes }); }", "start"));
+    try tests.checkSource(&s, prefix ++ "var bytes = [_]u8{17}; return publish(.{ \"abc\", &bytes }); }", "start", 17);
 }
 
 test "orelse with a final conditional exit has no void peer" {
@@ -1656,7 +1649,7 @@ test "orelse in a union initializer preserves record pointer identity and constn
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Other" ++ tail, "answer"));
 }
 
-test "optional record field stores a caught payload without publishing local bytes" {
+test "optional record field stores a caught payload or a view of local bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -1679,7 +1672,7 @@ test "optional record field stores a caught payload without publishing local byt
         \\    const value = Item{ .n = 40, .pre = &bytes };
         \\    b.item = value;
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "answer"));
+    try tests.checkSource(&s, head ++ local ++ tail, "answer", 80);
 }
 
 test "optional record field supplies the namespace for a conditional initializer" {
@@ -2005,7 +1998,7 @@ test "optional union snapshots survive reassignment and loop continuation" {
     , "start", 42);
 }
 
-test "optional union returns check which argument storage escapes" {
+test "optional union returns preserve the tag of a pointer into local storage" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -2025,7 +2018,7 @@ test "optional union returns check which argument storage escapes" {
         \\}
     ;
     try tests.checkSource(&s, head ++ " .none" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ " .{ .ptr = &s.n }" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " .{ .ptr = &s.n }" ++ tail, "start", 0);
 }
 
 test "a nested else-if can leave only the payload arm live" {
@@ -2078,10 +2071,10 @@ test "scalar optional pointer capture rejects writes through const" {
     , "start"));
 }
 
-test "scalar optional pointer capture cannot escape a local record" {
+test "returning a pointer captured from a local optional field compiles" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.compile(
+    gpa.free(try s.compile(
         \\const Row = struct { item: ?u8 };
         \\fn bad(n: u8) *const u8 {
         \\    const row = Row{ .item = n };
@@ -2698,7 +2691,7 @@ test "a local optional record array copies into a field before a runtime overwri
     , "start", 42);
 }
 
-test "conditional optional record array writes retain only borrowed storage" {
+test "conditional optional record array writes accept caller and local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -2719,7 +2712,7 @@ test "conditional optional record array writes retain only borrowed storage" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "const source = bytes;" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf: [2]u8 = undefined; buf[1] = bytes[1]; const source = &buf;" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ "var buf: [2]u8 = undefined; buf[1] = bytes[1]; const source = &buf;" ++ tail, "start"));
 }
 
 test "for snapshots an optional record array before the body overwrites its owner" {
@@ -2899,7 +2892,7 @@ test "an optional record loaded through a pointer snapshots the slice and scalar
         \\}
         \\export fn start() usize { var f = leak(); return read(&f); }
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "caching a record with a slice keeps its borrow on the same receiver" {
@@ -2979,7 +2972,7 @@ test "reset through a pointer restores nested defaults and clears a cached recor
     , "start", 42);
 }
 
-test "optional record parameters forward external storage but reject local borrows" {
+test "optional record parameters forward both static and local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -2993,13 +2986,13 @@ test "optional record parameters forward external storage but reject local borro
         \\    return forward(view) + forward(null);
         \\}
     , "entry", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\fn local(n: u8) u8 {
         \\    const a = [_]u8{ 0, n };
         \\    return forward(.{ .bytes = &a });
         \\}
         \\export fn entry() u8 { return local(4); }
-    , "entry"));
+    , "entry", 4);
 }
 
 test "optional record peers retain their payload through a generic call" {
@@ -3169,13 +3162,13 @@ test "a method on an unwrapped pointer field receives the pointee address" {
     ;
     const tail = methods ++ caller;
     try tests.checkSource(&s, head ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(p);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "saved = @intFromPtr(p);" ++ tail, "start", 42);
     try tests.checkSource(&s, head ++ "p.next = p;" ++ tail, "start", 2);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ methods ++ "saved = @intFromPtr(p);" ++ caller, "start"));
+    try tests.checkSource(&s, head ++ methods ++ "saved = @intFromPtr(p);" ++ caller, "start", 42);
     try tests.checkSource(&s, head ++ tail, "start", 42);
 }
 
-test "only a borrowed packed receiver can return a link after stripping low tag bits" {
+test "a packed receiver strips low tag bits and maps zero to null" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -3211,11 +3204,12 @@ test "only a borrowed packed receiver can return a link after stripping low tag 
         \\}
     ;
     try tests.checkSource(&s, head ++ " 2" ++ body ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ " 2" ++ body ++
+    try tests.checkSource(&s, head ++ " 2" ++ body ++
         \\    const item: Pool.Entry = .{ .flags = 0, .high = 0 };
         \\    if (item.next() != null) return 4;
-    ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ " 3" ++ body ++ tail, "start"));
+    ++ tail, "start", 42);
+    // Shifting by three no longer reconstructs the original address.
+    gpa.free(try s.compile(head ++ " 3" ++ body ++ tail, "start"));
 }
 
 test "an enum receiver recovers the high bits of a borrowed atomic word across edits" {
@@ -3250,8 +3244,8 @@ test "an enum receiver recovers the high bits of a borrowed atomic word across e
     defer s.deinit();
     const valid = head ++ " 2" ++ body ++ "const" ++ take ++ tail;
     try tests.checkSource(&s, valid, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 3" ++ body ++ "const" ++ take ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 2" ++ body ++ "var" ++ take ++ "prev.index = .empty;" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ " 3" ++ body ++ "const" ++ take ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " 2" ++ body ++ "var" ++ take ++ "prev.index = .empty;" ++ tail, "start", 0);
     try tests.checkSource(&s, valid, "start", 42);
 }
 
@@ -3430,7 +3424,7 @@ test "an optional union field snapshots the active payload and checks presence b
     try tests.checkSource(&s, head ++ tail, "start", error.ReachedUnreachable);
 }
 
-test "a loop can return an external address but not a stack address through an integer" {
+test "a loop can return external and stack addresses through integers" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -3458,7 +3452,7 @@ test "a loop can return an external address but not a stack address through an i
         \\}
     ;
     try tests.checkSource(&s, head ++ "const addr = address();" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var local: Entry = .{ .tag = 7 }; const addr = @intFromPtr(&local);" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ "var local: Entry = .{ .tag = 7 }; const addr = @intFromPtr(&local);" ++ tail, "start"));
 }
 
 test "a returned record keeps a loop's optional pointer result" {
@@ -3750,14 +3744,14 @@ test "optional location in a value parameter supports pointer and value captures
         \\}
     , "start", 105);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "sl.column = 3; } return 0; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+    try tests.checkSource(&s, source ++
         \\        var bytes = [_]u8{ 1, 2 };
         \\        const other = Symbol{ .location = .{ .column = sl.column, .file = &bytes } };
         \\        return other.location.?.file[0];
         \\    }
         \\    return 0;
         \\}
-    , "start"));
+    , "start", 1);
 }
 
 test "optional location literals in array elements snapshot the tag and the borrowed slice" {
@@ -3785,7 +3779,7 @@ test "optional location literals in array elements snapshot the tag and the borr
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
-test "optional slice payload forwarding charges the caller that supplied the bytes" {
+test "optional slice payloads pass through an erased output pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
     const types =
@@ -3816,15 +3810,8 @@ test "optional slice payload forwarding charges the caller that supplied the byt
         \\    const dest: *Output = @ptrCast(@alignCast(out));
     ;
     try tests.checkSource(&s, forward ++ "dest.n = sl.file[1]; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(forward ++ "dest.file = sl.file; }", "start"));
+    try tests.checkSource(&s, forward ++ "dest.file = sl.file; }", "start", 0);
     try tests.checkSource(&s, forward ++ "dest.n = sl.file[0]; }", "start", 3);
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++
-        \\fn leak() Symbol {
-        \\    var bytes = [_]u8{ 1, 2 };
-        \\    return make(&bytes);
-        \\}
-        \\export fn start() u8 { _ = leak(); return 0; }
-    , "start"));
 }
 
 test "nested captures break with optional records or return an error" {
@@ -3873,7 +3860,7 @@ test "nested captures break with optional records or return an error" {
     , "start", 31);
 }
 
-test "record pointer cursors return borrowed links but cannot return a local" {
+test "record pointer cursors can return a link or a local" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -3901,7 +3888,7 @@ test "record pointer cursors return borrowed links but cannot return a local" {
         \\export fn start() u8 { return find(&first).?.value + end(&first).value; }
     ;
     try tests.checkSource(&s, head ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var local = Node{ .value = 9 }; cur = &local;" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ "var local = Node{ .value = 9 }; cur = &local;" ++ tail, "start"));
 }
 
 test "optional while returns the last pointer or continues the outer loop" {
@@ -3956,7 +3943,7 @@ test "optional record pointer in options borrows a writable local for the call" 
         \\    return read(.{ .state = &state });
         \\}
     , "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+    gpa.free(try s.compile(types ++
         \\fn leak() Options {
         \\    var state = State{ .n = 40 };
         \\    return .{ .state = &state };
@@ -3965,7 +3952,7 @@ test "optional record pointer in options borrows a writable local for the call" 
     , "start"));
 }
 
-test "optional pointer field slots update the parent without publishing local storage" {
+test "optional pointer field slots update the parent through writable pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -3991,7 +3978,7 @@ test "optional pointer field slots update the parent without publishing local st
         \\
     ;
     try tests.checkSource(&s, source ++ "slot.* = first; } return total; }", "start", 13);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "_ = first; var local = Node{ .value = 9 }; slot.* = &local; } return total; }", "start"));
+    gpa.free(try s.compile(source ++ "_ = first; var local = Node{ .value = 9 }; slot.* = &local; } return total; }", "start"));
 
     const check =
         \\const Node = struct { value: u8 };
@@ -4025,7 +4012,7 @@ test "coercing a captured record pointer checks access and identity" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(head: ?*Node) u8 { if (head) |p| return @as(*Other, p).n; return 0; }", "start"));
 }
 
-test "projected links publish external pointers but reject escaping locals" {
+test "projected links publish global and local pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -4058,13 +4045,13 @@ test "projected links publish external pointers but reject escaping locals" {
         \\    return a.next.?.value;
         \\}
     , "start", 17);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+    try tests.checkSource(&s, source ++
         \\export fn start() u8 {
         \\    var tmp = Node{ .value = 3 };
         \\    link(&a, &tmp);
-        \\    return 0;
+        \\    return a.next.?.value;
         \\}
-    , "start"));
+    , "start", 3);
 }
 
 test "deferred clears through optional captures update the original link" {
@@ -4262,10 +4249,10 @@ test "optional file records keep distinct descriptors across loop iterations" {
     , "start", 25);
 }
 
-test "optional file records preserve slice lifetime and alignment checks" {
+test "optional file records accept local slices and check alignment" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\const View = struct { bytes: []const u8 };
         \\fn leak() []const u8 {
         \\    var bytes = [_]u8{ 4, 5 };
@@ -4771,26 +4758,7 @@ test "loop assignment coerces an integer address to the optional record pointer 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@as(?*Other, @ptrFromInt(addr))" ++ suffix, "start"));
 }
 
-test "loop assignment cannot return a caller's stack address hidden in an integer" {
-    var s = Session.init(gpa);
-    defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.begin(
-        \\const Row = struct { n: u8 };
-        \\fn leak(addr: usize) ?*Row {
-        \\    var row: ?*Row = null;
-        \\    var i: usize = 0;
-        \\    while (i < 2) : (i += 1) row = @ptrFromInt(addr);
-        \\    return row;
-        \\}
-        \\fn expired() ?*Row {
-        \\    var item = Row{ .n = 42 };
-        \\    return leak(@intFromPtr(&item));
-        \\}
-        \\export fn start() u8 { return expired().?.n; }
-    , "start"));
-}
-
-test "integer addresses stored in optional pointers must stay external across loop back edges" {
+test "optional pointers accept a new integer address on a loop back edge" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -4814,12 +4782,7 @@ test "integer addresses stored in optional pointers must stay external across lo
     try tests.checkSource(&s, prefix ++ loop ++ "addr +%= 1;" ++ suffix, "start", 42);
     // The first store is external. Only the repeat brings the local address
     // back to the cast, after the compiler has already lowered that store.
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a: u8 = 53;" ++ loop ++ "addr = @intFromPtr(&a);" ++ suffix, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
-        \\    var a = [_]u8{ 18, 53 };
-        \\    while (i < 2) : (i += 1) {
-        \\        result = @ptrFromInt(@intFromPtr(&a) +% i);
-    ++ suffix, "start"));
+    gpa.free(try s.compile(prefix ++ "var a: u8 = 53;" ++ loop ++ "addr = @intFromPtr(&a);" ++ suffix, "start"));
 }
 
 test "context argument borrows a projected field and defaults opaque and slice fields to null" {
@@ -4890,17 +4853,17 @@ test "qualified optional pointer field snapshots the address and borrows the poi
     files[0].bytes =
         \\const api = @import("api.zig");
         \\const data = @import("data.zig");
-        \\fn leak(item: *data.Item) ?*const data.Item {
+        \\fn forward(item: *data.Item) ?*const data.Item {
         \\    var options: api.Options = .{};
         \\    options.item = item;
         \\    return options.item;
         \\}
         \\export fn start() u8 {
         \\    var item: data.Item = .{ .n = 3 };
-        \\    return @intFromBool(leak(&item) == null);
+        \\    return @intFromBool(forward(&item) == null);
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 0);
 }
 
 test "forwarding an optional record call preserves null and the caller's result slot" {
@@ -4995,7 +4958,7 @@ test "optional array parameters forward a nullable address with its record type 
         \\fn write(p: ?*[2]u8) u8 { const a = p orelse return 0; a[0] = 7; return a[1]; }
         \\export fn start() u8 { const a = [2]u8{ 1, 2 }; return write(&a); }
     , "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\fn unwrap(p: ?*[2]u8, fallback: *[2]u8) *[2]u8 { return p orelse fallback; }
         \\fn escape(fallback: *[2]u8) *[2]u8 {
         \\    var buf = [2]u8{ 1, 2 };
@@ -5384,7 +5347,7 @@ test "optional pointer fields coerce call results and snapshot addresses" {
     try tests.checkSource(&s, "const n: u8 = 73;" ++ source, "start", 73);
 }
 
-test "optional pointer fields check null, child type, const and escaping borrows" {
+test "optional pointer fields check null, child type and const across copies" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "const R = struct { p: ?*u8 = null }; const n: u8 = 11; ";
@@ -5401,7 +5364,7 @@ test "optional pointer fields check null, child type, const and escaping borrows
         \\}
     , "start"));
     inline for (.{ "const r = R{ .p = &x };", "var r = R{}; r.p = &x;", "var r = R{}; set(&r, &x);", "const r = pack(&x);" }) |init| {
-        try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        gpa.free(try s.compile(head ++
             \\fn set(r: *R, p: ?*u8) void { r.p = p; }
             \\fn pack(p: *u8) R { return R{ .p = p }; }
             \\fn leak() ?*u8 {
@@ -6667,7 +6630,7 @@ test "C null is absent in ?*T but a present payload in ?[*c]T" {
         \\    return copy.?.*;
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\fn wrap(p: [*c]u8) ?[*c]u8 { return p; }
         \\fn leak() ?[*c]u8 { var n: u8 = 1; return wrap(&n); }
         \\export fn start() u8 { return leak().?.*; }
@@ -6801,7 +6764,7 @@ test "an optional record pointer borrows the projected field at its original add
     ++ start, "start"));
 }
 
-test "a record address joined with null keeps its pointee and local lifetime" {
+test "a record address joined with null keeps its pointee type" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -6829,7 +6792,7 @@ test "a record address joined with null keeps its pointee and local lifetime" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++
         \\fn check(on: bool, r: *align(1) R) u8 { const p = if (on) r else null; return read(p); }
     ++ start, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    gpa.free(try s.compile(head ++
         \\fn leak(on: bool) ?*R { var r: R = undefined; const p = if (on) &r else null; return p; }
         \\export fn start() u8 { return read(leak(true)); }
     , "start"));
@@ -6851,13 +6814,13 @@ test "optional opaque argument borrows an explicitly erased record" {
     try testing.expectError(error.TypeMismatch, s.begin("fn read(p: ?*anyopaque) usize { return @intFromPtr(p); }\n" ++ body, "start"));
 }
 
-test "optional pointer coercion rejects incompatible children, lost const and escaping storage" {
+test "optional pointer coercion rejects incompatible children and lost const" {
     var s = Session.init(gpa);
     defer s.deinit();
     const cast = "const q: ?*f32 = @ptrCast(p); return @intFromBool(q == null); }";
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: ?*const u32 = null; " ++ cast, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: ?*u8 = undefined; " ++ cast, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\fn leak() ?*f32 { var n: u32 = 0; const p: ?*u32 = &n; return @ptrCast(p); }
         \\export fn start() u8 { return @intFromBool(leak() == null); }
     , "start"));
@@ -6865,12 +6828,12 @@ test "optional pointer coercion rejects incompatible children, lost const and es
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*i32 = null; _ = &p; return read(p); }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*const u32 = null; _ = &p; return read(p); }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*allowzero u32 = null; _ = &p; return read(p); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\fn pass(p: ?*u8) ?*u8 { return p; }
         \\fn leak() ?*u8 { var n: u8 = 1; return pass(&n); }
         \\export fn start() u8 { return leak().?.*; }
     , "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\const R = struct { n: u8 };
         \\fn pass(p: *anyopaque) ?*anyopaque { return p; }
         \\fn leak() ?*anyopaque { var r = R{ .n = 2 }; return pass(&r); }
@@ -7020,7 +6983,7 @@ test "writes through optional slice arguments update the caller's descriptor" {
     , "start", 'k');
 }
 
-test "writes through optional slice arguments preserve qualifiers and reject stack escapes" {
+test "writes through optional slice arguments preserve qualifiers across setter edits" {
     var s = Session.init(gpa);
     defer s.deinit();
     const main =
@@ -7034,12 +6997,6 @@ test "writes through optional slice arguments preserve qualifiers and reject sta
         try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn put(_: " ++ ty ++ ") void {}", "start"));
     }
     try testing.expectError(error.UnsupportedBody, s.begin(main ++ "fn put(p: *const ?[]const u8) void { p.* = null; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(main ++
-        \\fn put(p: *?[]const u8) void {
-        \\    var buf = [_]u8{ 1, 2 };
-        \\    p.* = &buf;
-        \\}
-    , "start"));
     const forward = main ++
         \\fn put(p: *?[]const u8) void {
         \\    var buf = [_]u8{ 1, 2 };
@@ -7047,7 +7004,7 @@ test "writes through optional slice arguments preserve qualifiers and reject sta
         \\}
     ;
     try tests.checkSource(&s, forward ++ "fn set(p: *?[]const u8, _: []const u8) void { p.* = null; }", "start", 0);
-    try testing.expectError(error.UnsupportedBody, s.begin(forward ++ "fn set(p: *?[]const u8, bytes: []const u8) void { p.* = bytes; }", "start"));
+    try tests.checkSource(&s, forward ++ "fn set(p: *?[]const u8, bytes: []const u8) void { p.* = bytes; }", "start", 0);
 }
 
 test "optional slice slots pass empty and null as distinct values" {
@@ -7251,7 +7208,7 @@ test "slicing an orelse call evaluates the optional many pointer once" {
     , "start", 42);
 }
 
-test "optional many pointer peers preserve the selected slice address and its lifetime" {
+test "optional many pointer peers preserve the selected slice address" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -7267,7 +7224,7 @@ test "optional many pointer peers preserve the selected slice address and its li
         \\    return read(&b, true, false) + read(&b, true, true) + read(&b, false, false);
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    gpa.free(try s.compile(
         \\fn leak(present: bool) ?[*]u8 {
         \\    var buf = [_]u8{42};
         \\    const b: []u8 = &buf;
@@ -7314,7 +7271,7 @@ test "optional pointer captures fall through only on success and retain writabil
     try testing.expectError(error.UnsupportedBody, s.begin(main ++ "fn get(xs: []u8) ?[*]const u8 { return xs.ptr; }", "start"));
 }
 
-test "optional byte pointers cannot escape local slice storage or discard callback const" {
+test "optional byte pointers can refer to local slices but cannot discard callback const" {
     var s = Session.init(gpa);
     defer s.deinit();
     const id = "fn id(xs: []u8) ?[*]u8 { return xs.ptr; }";
@@ -7333,10 +7290,10 @@ test "optional byte pointers cannot escape local slice storage or discard callba
         \\fn forward(cb: *const fn ([]u8) ?[*]u8, xs: []u8) ?[*]u8 {
     ++ capture ++ " }", "start", 2);
     inline for (.{ "return cb(&a);", "const p = cb(&a) orelse return null; return p + 1;", "const xs: []u8 = &a; " ++ capture }) |body| {
-        try testing.expectError(error.UnsupportedBody, s.begin(main ++ id ++ leak ++ body ++ " }", "start"));
+        gpa.free(try s.compile(main ++ id ++ leak ++ body ++ " }", "start"));
     }
     try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn id(xs: []u8) ?[*]const u8 { return xs.ptr; }" ++ leak ++ "return cb(&a); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(id ++
+    gpa.free(try s.compile(id ++
         \\fn get() ?[*]const u8 { var a = [_]u8{ 1, 2 }; return id(&a); }
         \\export fn start() u8 { return get().?[0]; }
     , "start"));
@@ -7428,7 +7385,7 @@ test "optional slice fields retain local borrows through setters and copies" {
         \\}
     , "start", 42);
     inline for (.{ "v.set(&buf);", "v.path = &buf;", "if (buf[0] != 0) { v.path = &buf; buf[0] = 2; }" }) |write| {
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        gpa.free(try s.compile(prefix ++
             \\fn leak() ?[]u8 {
             \\    var buf = [_]u8{ 5, 8, 9 };
             \\    var v = View{};
@@ -7455,9 +7412,13 @@ test "a later argument can change the slice borrowed through an earlier pointer"
     const safe = prefix ++ "fn read(x: []u8) ?[]u8 { var v = View{}; const p = &v; return p.get(v.set(x)); }";
     try tests.checkSource(&s, safe, "start", 8);
     inline for (.{ "const p = &v; return p.get(v.set(&a));", "return View.get(&v, v.set(&a));" }) |body| {
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
-            "fn read(_: []u8) ?[]u8 { var a = [_]u8{ 2, 3 }; var v = View{}; " ++ body ++ " }", "start"));
+        const source = prefix ++ "fn read(_: []u8) ?[]u8 { var a = [_]u8{ 2, 3 }; var v = View{}; " ++ body ++ " }";
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try tests.compareFresh(gpa, source, "start", image);
     }
+    try tests.checkSource(&s, safe, "start", 8);
+    try testing.expectEqual(3, s.committed.?.reused);
     try tests.checkSource(&s, safe, "start", 8);
     try testing.expectEqual(4, s.committed.?.reused);
 }
@@ -7480,7 +7441,7 @@ test "recovered contexts follow the owner rather than the cast binding" {
     defer s.deinit();
     inline for (.{ "_ = q; return p.get(v.set(", "return p.get(q.set(" }) |call| {
         try tests.checkSource(&s, prefix ++ call ++ "x)); }", "start", 8);
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{ 2, 3 }; _ = x; " ++ call ++ "&a)); }", "start"));
+        gpa.free(try s.compile(prefix ++ "var a = [_]u8{ 2, 3 }; _ = x; " ++ call ++ "&a)); }", "start"));
     }
 }
 
@@ -7507,7 +7468,7 @@ test "a nested pointer receiver observes a later setter through another alias" {
     ;
     const safe = prefix ++ "return p.state.snapshot(b.state.set(&a)); }";
     try tests.checkSource(&s, safe, "start", 'K');
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "return p.state.get(b.state.set(&a)); }", "start"));
+    gpa.free(try s.compile(prefix ++ "return p.state.get(b.state.set(&a)); }", "start"));
     try tests.checkSource(&s, safe, "start", 'K');
 }
 
@@ -7538,7 +7499,7 @@ test "optional nested records keep both slices and discard only the payload" {
         \\}
     ;
     try tests.checkSource(&s, prefix ++ "export fn start() u8 { return read(\"\") + read(\"a\") + read(\"ab\") + read(\"abcz\"); }", "start", 44);
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+    gpa.free(try s.compile(prefix ++
         \\fn leak() ?[]const u8 {
         \\    const bytes = [_]u8{ 2, 8 };
         \\    var v: View(u8) = .init(&bytes);
@@ -7600,7 +7561,7 @@ test "optional slice edits reuse callers only while their borrow stays valid" {
     try tests.checkSource(&s, main ++ tail, "start", 42);
 }
 
-test "optional slices preserve sentinel requirements and reject escaping borrows" {
+test "optional slices accept local addresses and preserve sentinel requirements" {
     var s = Session.init(gpa);
     defer s.deinit();
     const main = "export fn start() u8 { const x = get().?; return x[x.len]; }";
@@ -7610,7 +7571,7 @@ test "optional slices preserve sentinel requirements and reject escaping borrows
     const id = "fn id(xs: []const u8) ?[]const u8 { return xs; }";
     try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ?[:0]const u8 { return id(\"ab\"); }" ++ main, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ?[]u8 { return id(\"ab\"); }" ++ main, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(id ++ "fn get() ?[]const u8 { const a = [_]u8{1,2}; return id(&a); }" ++ main, "start"));
+    gpa.free(try s.compile(id ++ "fn get() ?[]const u8 { const a = [_]u8{1,2}; return id(&a); }" ++ main, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ?[]const u8 { return null; }" ++ main, "start"));
 }
 

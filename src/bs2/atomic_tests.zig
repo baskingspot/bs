@@ -206,17 +206,17 @@ test "nullable list retries capture the previous head" {
     , "start", 42);
 }
 
-test "nullable list exchange checks cell identity, access and replacement lifetime" {
+test "nullable list exchange checks cell identity and access with a local replacement" {
     var s = Session.init(gpa);
     defer s.deinit();
     const end = " return 0; } export fn start() u8 { return run(&pool); }";
     const run = list ++ "fn run(p: *Pool) u8 { ";
     try testing.expectError(error.TypeMismatch, s.begin(run ++ "_ = @atomicRmw(?*State, &p.state.head, .Xchg, null, .acquire);" ++ end, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(list ++ "fn run(p: *const Pool) u8 { _ = @atomicRmw(?*Node, &p.state.head, .Xchg, null, .acquire);" ++ end, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(run ++
+    try tests.checkSource(&s, run ++
         \\var local: Node = .{ .next = null, .id = 1 };
         \\_ = @atomicRmw(?*Node, &p.state.head, .Xchg, &local, .release);
-    ++ end, "start"));
+    ++ end, "start", 0);
 }
 
 test "compare exchange retries with the observed value and breaks after a branch hint" {
@@ -427,7 +427,7 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     const edited = try std.mem.joinZ(gpa, "", &.{ cell[0..end], "return old; } }; }" });
     defer gpa.free(edited);
     files[1].bytes = edited;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    gpa.free(try s.compileFiles(&files, "start"));
     files[1].bytes = cell;
     const retry =
         \\    var head: ?*Node = &first;
@@ -462,9 +462,8 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     files[0].bytes = scoped;
     try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++ register ++ storage ++ retry;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
-    try testing.expectEqual(1 + std.mem.countScalar(u8, root ++ register ++ storage, '\n') + 3, s.diagnostic.?.location.line);
-    try testing.expectEqual("        head = ".len + 1, s.diagnostic.?.location.column);
+    // register returns before start reads the locally allocated node.
+    gpa.free(try s.compileFiles(&files, "start"));
     files[0].bytes = scoped;
     try tests.checkFiles(&s, &files, "start", 77);
     files[0].bytes = root ++
@@ -474,7 +473,7 @@ test "nullable pointer exchanges distinguish failure with null from success" {
         \\    return 0;
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 0);
 }
 
 test "a local nullable pointer exchange carries the old cell's borrow through retries" {
@@ -509,15 +508,20 @@ test "a local nullable pointer exchange carries the old cell's borrow through re
         \\    var cell: ?*Node = p;
         \\    return @cmpxchgStrong(?*Node, &cell, null, &local, .release, .monotonic) orelse null;
     ++ use, "start", 19);
-    try testing.expectError(error.UnsupportedBody, s.begin(get ++
+    const failed = get ++
         \\    var cell: ?*Node = &local;
         \\    return @cmpxchgStrong(?*Node, &cell, null, p, .release, .monotonic) orelse null;
-    ++ use, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(get ++
+    ++ use;
+    const replaced = get ++
         \\    var cell: ?*Node = p;
         \\    _ = @cmpxchgStrong(?*Node, &cell, p, &local, .release, .monotonic);
         \\    return cell;
-    ++ use, "start"));
+    ++ use;
+    inline for (.{ failed, replaced }) |source| {
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try tests.compareFresh(gpa, source, "start", image);
+    }
 }
 
 test "cmpxchg compares addresses and writes back the replacement pointer" {
@@ -831,13 +835,16 @@ test "escaping call results recheck the current slice producer" {
         \\fn provide(arg: [*]u8) error{Failed}![]u8 {
     ;
     try tests.checkSource(&s, caller ++ "_ = arg; return storage[0..]; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "return arg[0..4]; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "return arg[1..4]; }", "start"));
+    inline for (.{ "return arg[0..4]; }", "return arg[1..4]; }" }) |body| {
+        const image = try s.compile(caller ++ body, "start");
+        defer gpa.free(image);
+        try tests.compareFresh(gpa, caller ++ body, "start", image);
+    }
     try tests.checkSource(&s, caller ++ "_ = arg; return storage[0..3]; }", "start", 42);
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
-test "escaping call results need a nonfixed mapping through every syscall wrapper" {
+test "pointer results follow syscall number and flag edits through wrappers" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -865,10 +872,12 @@ test "escaping call results need a nonfixed mapping through every syscall wrappe
     // Compile only. Do not issue the altered system calls.
     const image = try s.compile(source ++ "9, hint, 34); }", "start");
     defer gpa.free(image);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, 50); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, 0x100022); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "12, hint, 34); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, hint); }", "start"));
+    inline for (.{ "9, hint, 50", "9, hint, 0x100022", "12, hint, 34", "9, hint, hint" }) |args| {
+        const edited = source ++ args ++ "); }";
+        const actual = try s.compile(edited, "start");
+        defer gpa.free(actual);
+        try tests.compareFresh(gpa, edited, "start", actual);
+    }
     const recovered = try s.compile(source ++ "9, hint, 0x22); }", "start");
     defer gpa.free(recovered);
     try testing.expectEqual(4, s.committed.?.reused);
@@ -889,14 +898,14 @@ test "atomic aligned optional globals retain their pointer type" {
     try tests.checkSource(&s, source ++ "\nconst boundary = 16;", "start", 48);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst boundary = 32;", "start"));
     try tests.checkSource(&s, source ++ "\nconst boundary = 8;", "start", 48);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkSource(&s,
         \\var slot: ?[*]u8 = null;
         \\export fn start() usize {
         \\    var bytes: [4]u8 = undefined;
         \\    _ = @cmpxchgStrong(@TypeOf(slot), &slot, null, &bytes, .monotonic, .monotonic);
         \\    return 0;
         \\}
-    , "start"));
+    , "start", 0);
 }
 
 test "atomic loads of optional callbacks preserve the checked pointer and null" {

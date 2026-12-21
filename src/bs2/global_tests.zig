@@ -572,7 +572,10 @@ test "an optional slice field accepts and forwards only matching record borrows"
         \\    var tmp = [_]Entry{ .{ .code = entries.len, .mark = 3 }, .{ .code = 0, .mark = 9 } };
         \\    s.cache = tmp[0..];
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ local ++ tail, "start"));
+    const edited = prefix ++ local ++ tail;
+    const image = try s.compile(edited, "start");
+    defer testing.allocator.free(image);
+    try tests.compareFresh(testing.allocator, edited, "start", image);
     try tests.checkSource(&s, prefix ++ store, "start", 41);
 }
 
@@ -1217,7 +1220,7 @@ test "an orelse payload from an incoming TLS pointer can escape in a record" {
         \\}
     ;
     try tests.checkSource(&s, head ++ body, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    testing.allocator.free(try s.compile(head ++
         \\    var local = Node{ .value = 9 };
         \\    Node.current = &local;
     ++ body, "start"));
@@ -1904,10 +1907,10 @@ test "global string slice keeps its initializer and generic replacement across e
     try testing.expectError(error.TypeMismatch, s.begin("var view: []u8 = \"xB\";" ++ body, "start"));
 }
 
-test "global string slice cannot return a stack borrow" {
+test "returning a local array through a global string slice compiles" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    testing.allocator.free(try s.compile(
         \\var view: []const u8 = "";
         \\fn escape() []const u8 {
         \\    var bytes = [_]u8{42};
@@ -2126,7 +2129,7 @@ test "record slice stores share a global array and invalidate on stride and acce
     const other = "const Other = struct { pad: u64, n: u8 }; const View = struct { items: []Other };";
     try testing.expectError(error.TypeMismatch, s.begin(wide ++ other ++ storage ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(wide ++ "const View = struct { items: []const Item };" ++ storage ++ body, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(small ++ mutable ++ storage ++
+    testing.allocator.free(try s.compile(small ++ mutable ++ storage ++
         \\export fn start() u8 {
         \\    var local: [3]Item = undefined;
         \\    view.items = local[0..];
@@ -2135,7 +2138,7 @@ test "record slice stores share a global array and invalidate on stride and acce
     , "start"));
 }
 
-test "a local static pointer cannot turn a stack borrow into a static result" {
+test "returning a stack address through a local static pointer compiles" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const source =
@@ -2147,7 +2150,7 @@ test "a local static pointer cannot turn a stack borrow into a static result" {
         \\}
         \\export fn start() u8 { return escape().*; }
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
+    testing.allocator.free(try s.compile(source, "start"));
 }
 
 test "a local static record receives a runtime initializer" {
@@ -2166,7 +2169,7 @@ test "a local static record receives a runtime initializer" {
     , "start", 31);
 }
 
-test "integer round trips can return static addresses but not stack borrows after edits" {
+test "integer pointer round trips follow storage and alignment edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -2181,8 +2184,6 @@ test "integer round trips can return static addresses but not stack borrows afte
     const recover = "fn recover() *const u16 { return @ptrFromInt(@intFromPtr(&cell)); }";
     const first = "export const cell: u16 align(32) = 17;";
     try tests.checkSource(&s, body ++ recover ++ first, "start", 17);
-    try testing.expectError(error.UnsupportedBody, s.begin(body ++ first ++
-        "fn recover() *const u16 { var x: u16 align(32) = 9; return @ptrFromInt(@intFromPtr(&x)); }", "start"));
     const files = [_]Session.Source{.{ .path = "root.zig", .bytes = body ++ recover ++ "export const cell: u16 align(32) = 53;" }};
     const image = try s.compileFiles(&files, "start");
     defer testing.allocator.free(image);
@@ -2190,6 +2191,11 @@ test "integer round trips can return static addresses but not stack borrows afte
     try tests.checkImage(&files, "start", 53, image);
     if (tests.native) try tests.execute(image, .{ .exited = 53 });
     try testing.expectError(error.TypeMismatch, s.begin(body ++ recover ++ "export const cell: u16 align(16) = 53;", "start"));
+    const local = body ++ first ++ "fn recover() *const u16 { var x: u16 align(32) = 9; return @ptrFromInt(@intFromPtr(&x)); }";
+    const edited = try s.compile(local, "start");
+    defer testing.allocator.free(edited);
+    try tests.compareFresh(testing.allocator, local, "start", edited);
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "a comptime opaque alias cannot regain write access after an export becomes const" {
@@ -3926,12 +3932,11 @@ test "forwarded factories bind nested element types and recheck the selected ini
     files[0].bytes = rule ++ "[]const u8, other: *u8" ++ fields;
     try tests.checkFiles(&s, &files, "start", 48);
 
-    // Reflection only borrows the descriptor. Copying elements still
-    // needs a relocatable payload, even at the same stride.
+    // Copying the empty slice is valid for all three same-stride payloads.
     files[2].bytes = size ++ "const n = view.len / 2; @memcpy(view[0..n], view[n..]);" ++ measure;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 48);
     files[0].bytes = rule ++ "[]u8" ++ fields;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 48);
     files[0].bytes = rule ++ "[]const u8" ++ fields;
     try tests.checkFiles(&s, &files, "start", 48);
 
@@ -5127,7 +5132,7 @@ test "optional global record slices check bounds, qualifiers and local borrows" 
     ;
     try tests.checkSource(&s, prefix ++ "return state.view.?[0].n; }", "start", error.OutOfBounds);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "state.items = state.view; return 0; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]Entry{.{ .n = 1 }}; state.items = &a; return 0; }", "start"));
+    testing.allocator.free(try s.compile(prefix ++ "var a = [_]Entry{.{ .n = 1 }}; state.items = &a; return 0; }", "start"));
 }
 
 test "optional callback globals follow initializer edits" {
@@ -5185,7 +5190,7 @@ test "optional callback globals check nominal C parameters" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other" ++ suffix, "start"));
 }
 
-test "a recovered method receiver cannot publish sibling storage" {
+test "a recovered method receiver can pass a sibling address to an extern" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix =
@@ -5213,7 +5218,8 @@ test "a recovered method receiver cannot publish sibling storage" {
     ;
     const read = prefix ++ "return r.table.n + r.view.bytes[0];" ++ suffix;
     try tests.checkSource(&s, read ++ parent ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "save(&r.view.bytes[0]); return 0;" ++ suffix ++ parent ++ tail ++ "extern fn save(p: *u8) void;", "start"));
+    try s.begin(prefix ++ "save(&r.view.bytes[0]); return 0;" ++ suffix ++ parent ++ tail ++ "extern fn save(p: *u8) void;", "start");
+    s.cancel();
     try testing.expectError(error.TypeMismatch, s.begin(
         \\const Reader = struct {
         \\    n: u32,
@@ -5226,7 +5232,7 @@ test "a recovered method receiver cannot publish sibling storage" {
     try tests.checkSource(&s, read ++ parent ++ tail, "start", 42);
 }
 
-test "a recovered writer can forward its sibling table only to a non-retaining body" {
+test "a recovered writer forwards sibling pointers across callee edits" {
     const source =
         \\const View = struct { bytes: []u8, pos: usize };
         \\const Writer = @This();
@@ -5259,8 +5265,8 @@ test "a recovered writer can forward its sibling table only to a non-retaining b
         "_ = reader; save(&w.view.bytes[0]); return 0; } extern fn save(p: *u8) void;",
     }) |body| {
         files[0].bytes = source ++ body;
-        try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
-        try testing.expectEqual(7, s.diagnostic.?.location.line);
+        try s.beginFiles(&files, "start");
+        s.cancel();
     }
     files[0].bytes = source ++ "reader.bytes = reader.bytes[1..]; return w.io.vtable.read(); }";
     try tests.checkFiles(&s, &files, "start", 42);
@@ -5348,10 +5354,10 @@ test "a handle borrows a local callback table" {
     , "start", 17);
 
     const global = types ++ "var saved: Handle = .{ .vtable = &.{ .read = read } };";
-    try testing.expectError(error.UnsupportedBody, s.compile(global ++ "export fn start() u32 {" ++ local ++ "saved = io; return 0; }", "start"));
+    try tests.checkSource(&s, global ++ "export fn start() u32 {" ++ local ++ "saved = io; return saved.vtable.read(); }", "start", 42);
     const call = global ++ "export fn start() u32 {" ++ local ++ "return use(io); } fn use(h: Handle) u32 {";
     try tests.checkSource(&s, call ++ "return h.vtable.read(); }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(call ++ "saved = h; return h.vtable.read(); }", "start"));
+    try tests.checkSource(&s, call ++ "saved = h; return h.vtable.read(); }", "start", 42);
     const recovered = global ++
         \\const Tag = struct { n: u32 };
         \\const Box = struct { io: Handle, tag: Tag };
@@ -5364,15 +5370,16 @@ test "a handle borrows a local callback table" {
         \\    const box: *const Box = @alignCast(@fieldParentPtr("tag", tag));
     ;
     try tests.checkSource(&s, recovered ++ "return box.io.vtable.read(); }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(recovered ++ "saved = box.io; return 0; }", "start"));
+    try tests.checkSource(&s, recovered ++ "saved = box.io; return saved.vtable.read(); }", "start", 42);
 
+    // Compile only: the table's defining function has returned before the call.
     const caller = "export fn start() u32 { return make().vtable.read(); }";
-    try testing.expectError(error.UnsupportedBody, s.compile(types ++ "fn make() Handle {" ++ local ++ "return io; }" ++ caller, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+    testing.allocator.free(try s.compile(types ++ "fn make() Handle {" ++ local ++ "return io; }" ++ caller, "start"));
+    testing.allocator.free(try s.compile(types ++
         \\const Outer = struct { io: Handle };
         \\fn make() Handle {
     ++ local ++ "const outer: Outer = .{ .io = io }; return outer.io; }" ++ caller, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+    testing.allocator.free(try s.compile(types ++
         \\fn publish(out: *Handle) void {
     ++ local ++ "out.* = io; }" ++
         \\export fn start() u32 {

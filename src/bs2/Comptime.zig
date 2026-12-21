@@ -781,7 +781,7 @@ pub fn closedPrefix(s: *const Sema) bool {
         .trap, .enter, .repeat, .ret => {},
     };
     for (s.values.items, 0..) |v, i| switch (v.kind) {
-        .parameter => if ((s.retention.hidden_result orelse return false) != i) return false,
+        .parameter => if ((s.return_ptr orelse return false) != i) return false,
         .loop_param => |p| if (p.back == 0) return false,
         else => {},
     };
@@ -835,12 +835,13 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const arena = ctx.takeArena(&local);
     defer ctx.returnArena(arena, &local);
     const a = arena.allocator();
-    // An indirect return slot is output storage, not an input to the prefix.
-    if (s.retention.hidden_result) |slot| {
+    // An indirect return parameter needs private output storage. A direct
+    // record result already has an allocation in the prefix.
+    if (s.return_ptr) |slot| if (values[slot].kind == .parameter) {
         const layout = (s.body_result orelse return error.RuntimeArgument).indirectLayout() orelse return error.RuntimeArgument;
         values = try a.dupe(ir.Value, values);
         values[slot].kind = .{ .alloc = .{ .size = layout.size, .alignment = layout.alignment } };
-    }
+    };
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
     // Only the appended return yields the requested word. An earlier
@@ -1046,11 +1047,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     // branch-paid entries too, even for @setEvalBranchQuota(maxInt(u32)).
     const budget: ir.Budget = .{ .blocks = 65536, .branch_blocks = 32768, .branches = &ctx.budget.branches };
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, budget, &graph.mem);
-    var fold: ir.Machine.Fold = .{ .arena = a, .loans = .{
-        .strings = &graph.strings,
-        .guarded = &graph.guarded,
-        .stores_descriptor = &graph.stores_descriptor,
-    } };
+    var fold: ir.Machine.Fold = .{ .arena = a };
     machine.fold = &fold;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
@@ -1452,8 +1449,6 @@ const Graph = struct {
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     record_argument: bool = false,
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
-    guarded: bool = false,
-    stores_descriptor: bool = false,
     // @extern function addresses have a symbol but no Zig declaration.
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
     factory_constants: Sema.FactoryConstants = .empty,
@@ -1791,9 +1786,6 @@ const Graph = struct {
             }
             return err;
         };
-        g.guarded = g.guarded or sema.retention.check_expanded != null;
-        g.stores_descriptor = g.stores_descriptor or sema.retention.stores_descriptor;
-        if (g.guarded and g.stores_descriptor) return error.UnsupportedBody;
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| try g.reached.appendSlice(a, target);
         // @TypeOf and table slots demand bodies without executing a call.

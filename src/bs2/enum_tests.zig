@@ -914,7 +914,7 @@ test "reflected sibling enum fields select qualified type labels by declaration"
     , "start", 42);
 }
 
-test "a slice forwarded through a record borrows the output buffer, not a copied enum array" {
+test "a forwarded slice switches between the output buffer and an enum array parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -936,7 +936,11 @@ test "a slice forwarded through a record borrows the output buffer, not a copied
         \\}
     ;
     try tests.checkSource(&s, prefix ++ "return buffer[0..];" ++ suffix, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "return src[0..];" ++ suffix, "start"));
+    // Zig accepts the parameter slice, but its backing storage may expire on return.
+    const edited = prefix ++ "return src[0..];" ++ suffix;
+    const image = try s.compile(edited, "start");
+    defer gpa.free(image);
+    try tests.compareFresh(gpa, edited, "start", image);
     try tests.checkSource(&s, prefix ++ "return buffer[0..];" ++ suffix, "start", 42);
 }
 
@@ -5156,7 +5160,7 @@ test "a forwarded union materializes its nested record with the imported field's
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
-test "a copied slice with an unevaluated default retains its actual storage lifetime" {
+test "a copied slice keeps its explicit header instead of the default" {
     var s = Session.init(gpa);
     defer s.deinit();
     const types =
@@ -5180,7 +5184,7 @@ test "a copied slice with an unevaluated default retains its actual storage life
         \\}
         \\export fn start() u8 { return leak()[0]; }
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "sibling union storage follows imported fields of an inline record payload" {

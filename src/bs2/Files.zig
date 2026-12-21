@@ -53,7 +53,7 @@ zon_observed: usize,
 missing: ?Need,
 codes: error_flow.Codes,
 coded_files: usize,
-factory_pointees: std.AutoHashMapUnmanaged(struct { *const Inst.Data, ?*const File, Inst.Ref }, *const Inst.Data),
+factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
 discovery: ?struct {
     arena: Allocator,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, Program.ErrorSet) = .empty,
@@ -68,10 +68,21 @@ discovery: ?struct {
     }) = .empty,
 } = null,
 
+const FactoryKey = struct { *const Inst.Data, ?*const File, Inst.Ref };
+
+// Builtin refs are global; instruction refs are file-local.
+fn factoryKey(factory: *const Inst.Data, arg: MemberType) FactoryKey {
+    return .{ factory, if (arg.ref.toIndex() != null) arg.file else null, arg.ref };
+}
+
+pub fn identifiesFactoryPointee(files: *const Files, identity: *const Inst.Data, factory: *const Inst.Data, arg: MemberType) bool {
+    return files.factory_pointees.get(factoryKey(factory, arg)) == identity;
+}
+
 /// Intern an incomplete identity in the snapshot, never in either file's
-/// reusable arena. Builtin refs are global; instruction refs are file-local.
+/// reusable arena.
 pub fn factoryPointee(files: *Files, arena: Allocator, factory: *const Inst.Data, arg: MemberType) !Program.Element {
-    const key = .{ factory, if (arg.ref.toIndex() != null) arg.file else null, arg.ref };
+    const key = factoryKey(factory, arg);
     if (files.factory_pointees.get(key)) |id| return .{ .incomplete = id };
     const id = try arena.create(Inst.Data);
     id.* = factory.*;
@@ -287,7 +298,6 @@ pub const Decl = struct {
         try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
-            .shared_table => try name.writer.writeByte('S'),
             .target_cpu => try name.writer.writeByte('P'),
             .source_location => |loc| try name.writer.print("@{d}:{d}:{d}:{s}{d}:{s}{d}:{s}", .{
                 loc.line, loc.column, loc.module.len, loc.module, loc.file.len, loc.file, loc.fn_name.len, loc.fn_name,

@@ -405,7 +405,7 @@ test "a nested method returns an iterator pointing back to its declaring record"
     , "start", 42);
 }
 
-test "an erased tuple lends a context pointer, bytes and an enum pointer only for the call" {
+test "an erased tuple passes the same enum address through a global and a field" {
     const head =
         \\const Item = struct { n: u8, ptr: ?*anyopaque = null, word: usize = 0 };
         \\const Flag = enum(u8) { no, yes };
@@ -444,8 +444,7 @@ test "an erased tuple lends a context pointer, bytes and an enum pointer only fo
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, head ++ tail, "start", 43);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(b);" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "a.word = @intFromPtr(b);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "saved = @intFromPtr(b); a.word = @intFromPtr(b); if (a.word != saved) unreachable;" ++ tail, "start", 43);
 }
 
 test "an erased callback captures slice and enum parameter types across equal layout edits" {
@@ -531,7 +530,7 @@ test "an erased callback captures slice and enum parameter types across equal la
         \\}
     ;
     try tests.checkSource(&s, handle ++ body, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(handle ++ "saved = @intFromPtr(item.buf.ptr);" ++ body, "start"));
+    try tests.checkSource(&s, handle ++ "saved = @intFromPtr(item.buf.ptr);" ++ body, "start", 42);
     const batch =
         \\const Batch = struct {
         \\    rows: [][2]u8,
@@ -606,7 +605,7 @@ test "an erased tuple lends both a record pointer and a copied context to an inl
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ "saved = @intFromPtr(item);" ++ tail;
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "a projected constant capture preserves the local layout through a reflected argument tuple" {
@@ -2057,7 +2056,7 @@ test "discarded sibling record returns keep effects at runtime and comptime acro
     try tests.checkSource(&s, prefix ++ " 8" ++ suffix, "start", 22);
 }
 
-test "discarding a sibling result neither reads poison nor permits a dangling slice" {
+test "discarding a sibling result reads neither poison nor the returned slice" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -2068,7 +2067,7 @@ test "discarding a sibling result neither reads poison nor permits a dangling sl
     ;
     const suffix = " } }; _ = S.get(); return 9; }";
     try tests.checkSource(&s, prefix ++ "return undefined;" ++ suffix, "start", 9);
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{1}; a[0] = 3; return .{ .bytes = &a };" ++ suffix, "start"));
+    s.gpa.free(try s.compile(prefix ++ "var a = [_]u8{1}; a[0] = 3; return .{ .bytes = &a };" ++ suffix, "start"));
     try tests.checkSource(&s, prefix ++ "return .{ .bytes = \"abc\" };" ++ suffix, "start", 9);
     try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return undefined; } fn read() u8 { return get().bytes[0]; } }; return comptime S.read(); }", "start"));
 }

@@ -776,21 +776,9 @@ pub const Value = struct {
         tls_address: u32,
         /// A volatile access executes exactly once in program order, even
         /// when its result is unused. It does not imply atomic ordering.
-        load: struct {
-            ptr: Ref,
-            offset: u32,
-            is_volatile: bool = false,
-            /// A numeric field does not imply a borrow from its owner. Explicit
-            /// addresses stored as integers can still flow through this load.
-            numeric_field: bool = false,
-            /// A checked projection of a local union. Raw accesses overlap all arms.
-            variant: ?u8 = null,
-            /// This word goes straight into a snapshot of the same union.
-            union_word: bool = false,
-        },
-        // Only a typed pointer store can certify a field independently of
-        // other addresses stored in the same allocation.
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false, allocator_handle: bool = false, error_identity: bool = false },
+        load: struct { ptr: Ref, offset: u32, is_volatile: bool = false },
+        /// Literal freezing needs proof that a stored pointer outlives the frame.
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
@@ -815,20 +803,10 @@ pub const Value = struct {
             /// Explicit assignment to a borrowed scalar, not its initial allocation.
             local: ?Width = null,
         },
-        /// Interpreter-only storage transfer. Check escaping slice addresses without reading padding.
-        comptime_move: struct { src: Ref, dst: Ref, bytes: u32, byte_pointers: []const u32 = &.{} },
+        /// Interpreter-only storage transfer, preserving undefined bytes.
+        comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
-        copy_bytes: struct {
-            src: Ref,
-            dst: Ref,
-            bytes: u32,
-            /// Failure writes an error name into the hidden pointer result.
-            error_identity: bool = false,
-            /// Only a whole union copy preserves the input's active field.
-            union_copy: bool = false,
-            /// A checked array payload capture reads just this field.
-            variant: ?u8 = null,
-        },
+        copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
         comptime_snapshot: struct { src: Ref, len: Ref, seal: ?struct { ty: u32, alignment: u32 } = null },
         /// Copy one unaligned vector into a private allocation and return its address.
@@ -875,7 +853,7 @@ pub const Value = struct {
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         /// Logical bits for padded unsigned arithmetic and signed quotients; zero uses storage width.
-        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0, pointer_check: enum { none, offset, distance, parent } = .none, field_key: u8 = 0, variant: ?u8 = null },
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0, pointer_check: enum { none, offset, distance } = .none },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         /// A multiword operation combines all lost bits in one word. Trap if any are set.
@@ -1387,12 +1365,9 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
                         try f.widthOf(chain, index, i, r.bytes) != .qword) return error.WidthMismatch;
                 },
-                inline .comptime_move, .copy_bytes => |r, tag| {
+                inline .comptime_move, .copy_bytes => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
-                    if (tag == .comptime_move) for (r.byte_pointers) |offset| {
-                        if (r.bytes -| offset < 8) return error.OutOfBounds;
-                    };
                 },
                 .comptime_snapshot => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
@@ -1735,8 +1710,7 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, machine: ?*const Machine, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
-        const fold = if (machine) |m| m.fold else null;
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, fold: ?*Machine.Fold, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
         const folded = fold != null;
         if (f.naked != null) return error.UnsupportedExecution;
         var index = frame.block;
@@ -1835,15 +1809,8 @@ pub const Function = struct {
                         try mem.poison(scratch[r.dst], scratch[r.bytes]);
                         break :blk scratch[r.dst];
                     },
-                    inline .comptime_move, .copy_bytes => |r, tag| blk: {
+                    inline .comptime_move, .copy_bytes => |r| blk: {
                         try mem.move(scratch[r.dst], scratch[r.src], r.bytes);
-                        if (tag == .comptime_move) for (r.byte_pointers) |offset| {
-                            const ptr = mem.load(scratch[r.dst] + offset, 8) catch |err| switch (err) {
-                                error.Uninitialized => null,
-                                else => return err,
-                            };
-                            try Machine.checkBytePointer(machine, scratch[r.dst] + offset, ptr);
-                        };
                         break :blk scratch[r.dst];
                     },
                     .comptime_snapshot => |r| blk: {
@@ -1925,7 +1892,6 @@ pub const Function = struct {
                     .store => |s| blk: {
                         errdefer frame.failed_store = @intCast(i);
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
-                        if (s.check_byte_pointer) try Machine.checkBytePointer(machine, address, scratch[s.value]);
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
                     },
@@ -2192,12 +2158,6 @@ pub const Machine = struct {
     /// They never become a program-visible @errorReturnTrace pointer.
     pub const Fold = struct {
         arena: Allocator,
-        // Lowering can discover the loan before or after a pointer write.
-        loans: ?struct {
-            strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
-            guarded: *const bool,
-            stores_descriptor: *bool,
-        } = null,
         caller: ?*const Value = null,
         returns: std.ArrayList(struct {
             site: *const Value,
@@ -2208,34 +2168,6 @@ pub const Machine = struct {
             operand: *const Value,
         }) = .empty,
     };
-
-    fn checkBytePointer(machine: ?*const Machine, dst: u64, ptr: ?u64) !void {
-        const m = machine orelse return error.UnsupportedExecution;
-        const fold = m.fold orelse return error.UnsupportedExecution;
-        const loans = fold.loans orelse return error.UnsupportedExecution;
-        if (ptr) |address| if (loans.strings.contains(address) or m.outlives(address, dst)) return;
-        loans.stores_descriptor.* = true;
-        if (loans.guarded.*) return error.UnsupportedBody;
-    }
-
-    // Only an active caller's allocation outlives a callee's local descriptor.
-    // Allocation order alone cannot distinguish a returned sibling's storage.
-    fn outlives(m: *const Machine, src: u64, dst: u64) bool {
-        var slots = m.scratch;
-        var found = false;
-        for (m.frames[0..m.depth]) |*frame| {
-            const outer = found;
-            for (frame.body.values, 0..) |*v, i| {
-                if (v.kind != .alloc) continue;
-                const base = slots[i];
-                if (base == 0) continue;
-                if (dst -% base < v.kind.alloc.size) return outer;
-                if (src -% base < v.kind.alloc.size) found = true;
-            }
-            slots = slots[frame.body.values.len..];
-        }
-        return false;
-    }
 
     fold: ?*Fold = null,
     /// Even zero-cell replays can propagate errors until a program requests
@@ -2329,7 +2261,7 @@ pub const Machine = struct {
                 const caller = &m.frames[m.depth - 2];
                 break :blk &caller.body.values[caller.next.? - 1];
             };
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m, trace, pending)) |result| {
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;

@@ -8,7 +8,7 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-test "an evaluated caller keeps its relocations but rebuilds its proof after edits" {
+test "an evaluated caller keeps its relocations across callee pointer stores" {
     const caller =
         \\const Sink = struct { saved: []const u8 };
         \\export fn start() u8 {
@@ -30,8 +30,10 @@ test "an evaluated caller keeps its relocations but rebuilds its proof after edi
     try testing.expect(unit.evaluated);
     try testing.expectEqual(1, unit.relocations.len);
     try testing.expectEqual(0, unit.dependencies.len);
-    try testing.expect(unit.frame == null);
-    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ read ++ "sink.saved = bytes; return bytes[1]; }" ++ first, "start"));
+    try tests.checkSource(&s, caller ++ read ++ "sink.saved = bytes; return sink.saved[0]; }" ++ first, "start", 7);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, safe ++ first, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
     try tests.checkSource(&s, safe ++ first, "start", 42);
     try testing.expectEqual(3, s.committed.?.reused);
     try tests.checkSource(&s, safe ++ "fn value() u8 { return 13; }", "start", 13);
@@ -207,7 +209,7 @@ test "copying a conditional field skips void and preserves the selected nested r
     try tests.checkSource(&s, "const disabled = false;" ++ body, "start", 42);
 }
 
-test "conditional record copies can read a local borrow but cannot publish it" {
+test "conditional record copies preserve scalar fields alongside local pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     inline for (.{
@@ -225,13 +227,13 @@ test "conditional record copies can read a local borrow but cannot publish it" {
         try tests.checkSource(&s, head ++ "export fn start() u8 {" ++ local ++ "return snapshot(&p); }" ++
             "fn snapshot(p: anytype) u8 { return consume(p.*); }" ++
             "fn consume(copy: anytype) u8 { return copy.x + copy.child.bytes" ++ case[3] ++ "; }", "start", 42);
-        try testing.expectError(error.UnsupportedBody, s.compile(head ++
+        try tests.checkSource(&s, head ++
             "export fn start() u8 { var out: Parent = undefined; publish(&out); return out.x; }" ++
-            "fn publish(out: *Parent) void {" ++ local ++ "out.* = (&p).*; }", "start"));
+            "fn publish(out: *Parent) void {" ++ local ++ "out.* = (&p).*; }", "start", 16);
     }
 }
 
-test "frame proof checks a borrowed record stored through a double pointer" {
+test "a double pointer accepts an edited lookup returning a local record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -257,10 +259,10 @@ test "frame proof checks a borrowed record stored through a double pointer" {
     };
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = body ++ "_ = saved; return @ptrCast(key); }";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    testing.allocator.free(try s.compileFiles(&files, "start"));
 }
 
-test "frame proof distinguishes a fallible pointer result from its stack argument" {
+test "a fallible lookup can return its stack argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -281,10 +283,10 @@ test "frame proof distinguishes a fallible pointer result from its stack argumen
         \\    if (key.n == 0) return error.Missing;
     ;
     try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(body ++ "return key; }", "start"));
+    testing.allocator.free(try s.compile(body ++ "return key; }", "start"));
 }
 
-test "frame proof checks a method result stored in a nested record after edits" {
+test "a nested method result compiles identically after pointer source edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -312,16 +314,12 @@ test "frame proof checks a method result stored in a nested record after edits" 
     ;
     try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
     inline for (.{ "return key; }", "published = @intFromPtr(key); return &saved; }" }) |edit| {
-        try testing.expectError(error.UnsupportedBody, s.begin(body ++ edit, "start"));
-        var fresh = Session.init(testing.allocator);
-        defer fresh.deinit();
-        try testing.expectError(error.UnsupportedBody, fresh.begin(body ++ edit, "start"));
-        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkCompileOnly(&s, body ++ edit, "start");
     }
     try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
 }
 
-test "frame proof rechecks a dereferenced record copy after slice source edits" {
+test "a dereferenced record copy compiles identically after slice source edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -343,11 +341,7 @@ test "frame proof rechecks a dereferenced record copy after slice source edits" 
     ;
     try tests.checkSource(&s, body ++ "return \"*\"; }", "start", 42);
     inline for (.{ "return bytes; }", "return if (bytes[0] == 17) bytes else \"*\"; }" }) |edit| {
-        try testing.expectError(error.UnsupportedBody, s.begin(body ++ edit, "start"));
-        var fresh = Session.init(testing.allocator);
-        defer fresh.deinit();
-        try testing.expectError(error.UnsupportedBody, fresh.begin(body ++ edit, "start"));
-        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkCompileOnly(&s, body ++ edit, "start");
     }
     try tests.checkSource(&s, body ++ "return \"!\"; }", "start", 33);
 }
@@ -369,7 +363,7 @@ test "borrow a writable slice descriptor without copying its bytes" {
     try tests.checkSource(&s, body, "start", 42);
 }
 
-test "borrow a writable record slice descriptor without publishing local storage" {
+test "reassign a writable record slice descriptor to a subslice or local storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -388,7 +382,7 @@ test "borrow a writable record slice descriptor without publishing local storage
         \\fn trim(items: *[]Item) void {
     ;
     try tests.checkSource(&s, body ++ "items.* = items.*[1..]; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(body ++ "var local = [_]Item{.{ .id = 9 }}; items.* = &local; }", "start"));
+    try tests.checkCompileOnly(&s, body ++ "var local = [_]Item{.{ .id = 9 }}; items.* = &local; }", "start");
 }
 
 test "borrow a field projected through a caller's tagged union" {

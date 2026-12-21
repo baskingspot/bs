@@ -236,7 +236,7 @@ pub fn build(b: *std.Build) void {
     integer_ir.addImport("types", types);
     integer_ir.addImport("ir", ir);
     bs2.addImport("integer_ir", integer_ir);
-    inline for (.{ "assignment_join", "atomic_rules", "call_borrow", "float_coercion" }) |name| {
+    inline for (.{ "assignment_join", "atomic_rules", "call_outputs", "float_coercion" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("ir", ir);
         bs2.addImport(name, module);

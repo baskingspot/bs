@@ -120,7 +120,7 @@ test "conditional record array pointer selects a prefix or an assigned local" {
         \\}
         \\export fn start() u32 { return pick(true, 1) - pick(false, 9); }
     , "start", 26);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " *const [2]Item " ++ body ++
+    testing.allocator.free(try s.compile(source ++ " *const [2]Item " ++ body ++
         \\    return selected;
         \\}
         \\export fn start() u32 { return sum(pick(false, 9)); }
@@ -990,7 +990,7 @@ test "nested conditional union initializer captures pointers or returns an error
     , "start", 42);
 }
 
-test "conditional union captures check integer addresses at every call" {
+test "conditional union captures round trip integer addresses from locals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const pick =
@@ -1011,11 +1011,11 @@ test "conditional union captures check integer addresses at every call" {
         \\    if ((pick(3, 64) catch return 1) != 64) return 2;
     ;
     try tests.checkSource(&s, pick ++ "return pick(4, 64) catch 3; }", "start", 65);
-    try testing.expectError(error.UnsupportedBody, s.begin(pick ++ "var n: u32 = 5; return pick(4, @intFromPtr(&n)) catch 3; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(pick ++ "var item = Entry{ .n = 5 }; return pick(3, @intFromPtr(&item)) catch 3; }", "start"));
+    try tests.checkSource(&s, pick ++ "var n: u32 = 5; return (pick(4, @intFromPtr(&n)) catch 3) - @intFromPtr(&n); }", "start", 1);
+    try tests.checkSource(&s, pick ++ "var item = Entry{ .n = 5 }; return (pick(3, @intFromPtr(&item)) catch 3) - @intFromPtr(&item); }", "start", 0);
 }
 
-test "conditional union captures stay local across callee edits" {
+test "conditional union captures pass local pointers across callee edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const root =
@@ -1039,9 +1039,11 @@ test "conditional union captures stay local across callee edits" {
     try tests.checkFiles(&s, &files, "start", 42);
     try testing.expectEqual(1, s.committed.?.reused);
     files[1].bytes = head ++ "saved = p; return p[0]; }";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 41);
+    try testing.expectEqual(1, s.committed.?.reused);
     files[1].bytes = head ++ "return @intFromPtr(p); }";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    testing.allocator.free(try s.compileFiles(&files, "start"));
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "conditional assignment to a tagged field mixes a bare tag and a payload" {
@@ -1551,7 +1553,7 @@ test "optional imported record pointer keeps the selected local address" {
         \\}
         \\export fn start() u8 { return @intFromBool(pick(false) == null); }
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    testing.allocator.free(try s.compileFiles(&files, "start"));
     files[0].bytes =
         \\const api = @import("api.zig");
         \\fn pick(flag: bool) bool {
@@ -1640,7 +1642,7 @@ test "a labeled arm assigns the array before yielding its address" {
     , "start", 42);
 }
 
-test "null preserves an array pointer's bound, constness and storage origin" {
+test "null preserves an array pointer's bound and constness" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -1677,7 +1679,7 @@ test "null preserves an array pointer's bound, constness and storage origin" {
         \\}
         \\export fn start() u8 { const buf = [2]u8{ 1, 2 }; return write(true, &buf); }
     , "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    testing.allocator.free(try s.compile(
         \\fn escape(take: bool, fallback: *[2]u8) *[2]u8 {
         \\    var buf = [2]u8{ 1, 2 };
         \\    const maybe = if (take) &buf else null;
@@ -2700,7 +2702,7 @@ test "nested optional pointer and slice breaks preserve the local borrow across 
     ;
     try tests.checkSource(&s, types ++ "fn pick(params: []const Param) u8 { var sum: u8 = 0;" ++ loop ++
         "sum += text[text.len - 1]; } return sum; }" ++ call ++ "; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "fn pick(params: []const Param) []const u8 {" ++ loop ++
+    testing.allocator.free(try s.compile(types ++ "fn pick(params: []const Param) []const u8 {" ++ loop ++
         "return text; } unreachable; }" ++ call ++ "[0]; }", "start"));
 }
 

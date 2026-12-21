@@ -144,14 +144,14 @@ test "record switch capture preserves input slice provenance" {
         \\    return a.bytes[0] + b.bytes[0];
         \\}
     , "run", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+    try tests.checkCompileOnly(&s, source ++
         \\fn escape() View {
         \\    var buf = [_]u8{42};
         \\    const v = select(.{ .choice = .{ .view = .{ .bytes = &buf } } });
         \\    return v;
         \\}
         \\export fn run() u8 { return escape().bytes[0]; }
-    , "run"));
+    , "run");
 }
 
 test "inline try in a wide optional switch distinguishes failure from null" {
@@ -1389,7 +1389,7 @@ test "switch initializes a record without losing a local borrow" {
         \\export fn start() u8 { return select(0)[0]; }
     ;
     try tests.checkSource(&s, head ++ "return if (row.bytes[0] == 0) \"*\" else \"!\";" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return row.bytes;" ++ tail, "start"));
+    try tests.checkCompileOnly(&s, head ++ "return row.bytes;" ++ tail, "start");
 }
 
 test "tagged union literal resolves a qualified enum in an anonymous payload" {
@@ -3052,7 +3052,7 @@ test "a returned union borrows the bytes, not their local descriptor" {
     ;
     try tests.checkSource(&s, head ++ "const src = Input{ .text = \"abc\" };" ++ tail, "run", 98);
     const local = "var buf = [_]u8{1, 2}; buf[1] = 98; const src = Input{ .text = &buf };";
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "run"));
+    try tests.checkCompileOnly(&s, head ++ local ++ tail, "run");
 }
 
 test "forwarding a partial union array keeps the payload's borrow" {
@@ -3080,7 +3080,7 @@ test "forwarding a partial union array keeps the payload's borrow" {
     ;
     try tests.checkSource(&s, head ++ "const text = \"abc\";" ++ tail, "run", 98);
     const local = "var buf = [_]u8{1, 2}; buf[1] = 98; const text = &buf;";
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "run"));
+    try tests.checkCompileOnly(&s, head ++ local ++ tail, "run");
 }
 
 test "a destructured pointer can initialize a record field" {
@@ -3551,7 +3551,7 @@ test "a ring buffer switch checks only the selected range and preserves its borr
     const signature = "fn free(buf: []u8, start: usize, len: usize) ?[]u8 {";
     try tests.checkSource(&s, signature ++ body, "run", 42);
     try testing.expectError(error.TypeMismatch, s.begin("fn free(buf: []const u8, start: usize, len: usize) ?[]u8 {" ++ body, "run"));
-    try testing.expectError(error.UnsupportedBody, s.begin(signature ++
+    try tests.checkSource(&s, signature ++
         \\    var tmp: [6]u8 = undefined;
         \\    const space = switch (len) { 0 => tmp[0..start], else => buf[start..] };
         \\    return space;
@@ -3561,7 +3561,7 @@ test "a ring buffer switch checks only the selected range and preserves its borr
         \\    _ = free(&bytes, 1, 0);
         \\    return 0;
         \\}
-    , "run"));
+    , "run", 0);
 }
 
 test "pointer switch compares whole addresses without loading the pointee" {
@@ -3898,7 +3898,7 @@ test "runtime switch joins tuple stores only on arms reaching the destructure" {
     , "start", 73);
 }
 
-test "a null switch arm does not erase the other arm's local pointer provenance" {
+test "a switch can select null or a pointer to a local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
@@ -3918,7 +3918,7 @@ test "a null switch arm does not erase the other arm's local pointer provenance"
         \\export fn start() u32 { var x: u32 = 42; return choose(1, &x).?.*; }
     ;
     try tests.checkSource(&s, head ++ "external" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&local" ++ tail, "start"));
+    try tests.checkCompileOnly(&s, head ++ "&local" ++ tail, "start");
 }
 
 test "tagged return resolves named record variants in the declaring file" {
@@ -4185,7 +4185,7 @@ test "a by-value union field snapshots its record payload before alias writes" {
     try tests.checkFiles(&s, &files, "start", 64);
 }
 
-test "expanded union captures borrow the descriptor and retain its local slice lifetime" {
+test "expanded union captures forward the bytes behind a local descriptor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const source =
@@ -4215,12 +4215,12 @@ test "expanded union captures borrow the descriptor and retain its local slice l
         \\    switch (op) { .a => |p| return p.data[0], .b => |*p| return p.data[1] }
         \\}
     , "start", 121);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+    try tests.checkSource(&s, source ++
         \\fn read(op: Op) u8 { return escape(op)[1]; }
         \\fn escape(op: Op) []const u8 {
         \\    switch (op) { .a => |*p| return p.data, .b => |p| return p.data }
         \\}
-    , "start"));
+    , "start", 121);
 }
 
 test "type switch initializes the returned record only in the selected arm" {
@@ -5573,7 +5573,7 @@ test "redispatch carries a borrowed optional slice in its cursor" {
         \\}
         \\export fn start() usize { return pick("ab!z", 0) + pick("abc", 1); }
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkSource(&s,
         \\fn leak(text: []const u8, state: u8) []const u8 {
         \\    var a = [_]u8{1};
         \\    var tail = text;
@@ -5584,7 +5584,7 @@ test "redispatch carries a borrowed optional slice in its cursor" {
         \\    return tail;
         \\}
         \\export fn start() usize { return leak("a", 0).len; }
-    , "start"));
+    , "start", 1);
 }
 
 test "discarded redispatch executes its final block before resuming the loop" {
@@ -6094,7 +6094,7 @@ test "a labeled switch passes the replacement record address to a mutating call"
         \\    return leak(&a).n;
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ escape, "start"));
+    try tests.checkCompileOnly(&s, head ++ escape, "start");
 }
 
 test "a single constant break leaves every switch loop write live" {
@@ -6486,7 +6486,7 @@ test "nested switch continues carry the selected backing storage with an optiona
     ;
     const end = "); }";
     try tests.checkSource(&s, source ++ "false" ++ end, "start", 42);
-    try tests.checkSource(&s, source ++ "true" ++ end, "start", error.ReachedUnreachable);
+    try tests.checkCompileOnly(&s, source ++ "true" ++ end, "start");
 }
 
 test "switch loop starts with a mutable sibling enum" {
@@ -7321,13 +7321,13 @@ test "returned union distinguishes an empty arm from a null pointer payload" {
         \\    return read(pick(true, &node)) + read(pick(false, null)) * 2 + read(pick(false, &node));
         \\}
     , "start", 38);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+    try tests.checkCompileOnly(&s, source ++
         \\fn bad() U {
         \\    var tmp = Node{ .n = 9 };
         \\    return .{ .item = &tmp };
         \\}
         \\export fn start() u8 { return read(bad()); }
-    , "start"));
+    , "start");
 }
 
 test "returned union switches capture runtime payloads for optional records" {

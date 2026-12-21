@@ -68,7 +68,7 @@ test "returning a tagged record after filling its byte array" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
-test "memcpy transfers pointer slots but cannot export a local pointer" {
+test "memcpy transfers pointers to caller and callee locals" {
     var s = Session.init(gpa);
     defer s.deinit();
     const run =
@@ -85,13 +85,13 @@ test "memcpy transfers pointer slots but cannot export a local pointer" {
     try tests.checkSource(&s, run ++
         \\fn copy(dst: []*u8, src: []const *u8) void { @memcpy(dst, src); }
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(run ++
+    try tests.checkCompileOnly(&s, run ++
         \\fn copy(dst: []*u8, _: []const *u8) void {
         \\    var z: u8 = 1;
         \\    var local = [_]*u8{ &z, &z };
         \\    @memcpy(dst, &local);
         \\}
-    , "start"));
+    , "start");
 }
 
 test "factory slice parameters preserve alignment and const through a copy" {
@@ -194,7 +194,7 @@ test "record copies preserve packed fields alongside borrowed bytes" {
         \\    return dst[0].name[1] + dst[0].flags.code;
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn escape(dst: []Item) void {" ++ local ++
+    gpa.free(try s.compile(source ++ "fn escape(dst: []Item) void {" ++ local ++
         \\    copy(dst, &src);
         \\}
         \\export fn start() u8 {
@@ -226,7 +226,7 @@ test "copying typed records preserves a nested writable byte slice" {
     , "start", 42);
 }
 
-test "record scratch copies can return incoming views but not stack views" {
+test "record scratch copies preserve lengths of incoming and local views" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -245,13 +245,13 @@ test "record scratch copies can return incoming views but not stack views" {
         \\}
     ;
     try tests.checkSource(&s, head ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\    var bytes = [_]u8{1, 2};
         \\    tmp[n] = .{ .text = &bytes };
-    ++ tail, "start"));
+    ++ tail, "start", 22);
 }
 
-test "record copies preserve nested slice descriptors without publishing local tables" {
+test "record copies preserve nested slice descriptors from local tables" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -283,11 +283,11 @@ test "record copies preserve nested slice descriptors without publishing local t
         \\    return dst[0].names.len;
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ escape ++ "copy(dst, &src);" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ escape ++ "@memcpy(dst[0..1], &src);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ escape ++ "copy(dst, &src);" ++ tail, "start", 1);
+    try tests.checkSource(&s, head ++ escape ++ "@memcpy(dst[0..1], &src);" ++ tail, "start", 1);
 }
 
-test "record copies preserve optional byte views and cannot publish a caller's stack" {
+test "record copies preserve optional byte views across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
     const record = "const R = struct { name: ?[]const u8, id: u8 };";
@@ -316,13 +316,12 @@ test "record copies preserve optional byte views and cannot publish a caller's s
         \\    return dst[0].name.?[1];
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(record ++ copy ++ escape, "main"));
+    gpa.free(try s.compile(record ++ copy ++ escape, "main"));
     const with_short = "const R = struct { name: ?[]const u8, id: u8, short: ?u8 = null };";
     try tests.checkSource(&s, with_short ++ copy ++ entry, "main", 107);
-    try testing.expectError(error.UnsupportedBody, s.begin(with_short ++ copy ++ escape, "main"));
 }
 
-test "a local descriptor table can split caller storage but cannot publish a local record view" {
+test "a descriptor table can switch from caller storage to a loop local" {
     var s = Session.init(gpa);
     defer s.deinit();
     const split =
@@ -358,10 +357,10 @@ test "a local descriptor table can split caller storage but cannot publish a loc
         \\    slot.* = &tmp;
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(repeat ++ local ++ result, "start"));
+    try tests.checkCompileOnly(&s, repeat ++ local ++ result, "start");
 }
 
-test "factory slice append copies plain records and checks borrowed payloads" {
+test "factory slice append copies plain records and mutable or const slice payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
     const api =
@@ -398,7 +397,7 @@ test "factory slice append copies plain records and checks borrowed payloads" {
     };
     try tests.checkFiles(&s, &files, "start", 44);
     files[0].bytes = root ++ "const Rule = union(enum) { offset: i64, expression: []u8 };";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 44);
 
     const head =
         \\const api = @import("api.zig");
@@ -432,7 +431,7 @@ test "factory slice append copies plain records and checks borrowed payloads" {
         \\    return dst[1].text[0];
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "external byte storage relocates a record with an opaque optional error payload" {
@@ -606,7 +605,7 @@ test "copies between borrowed tables publish the source slices" {
         \\    return dst[1][1];
         \\}
     , "main", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(copy ++
+    gpa.free(try s.compile(copy ++
         \\fn relay(out: [][]const u8) void {
         \\    var buf = [_]u8{ 1, 42 };
         \\    const rows = [_][]const u8{ "", &buf };
@@ -620,7 +619,7 @@ test "copies between borrowed tables publish the source slices" {
     , "main"));
 }
 
-test "copies from a descriptor field publish borrows without a scratch table identity" {
+test "copies from a descriptor field accept local slice tables" {
     var s = Session.init(gpa);
     defer s.deinit();
     const buffer =
@@ -640,7 +639,7 @@ test "copies from a descriptor field publish borrows without a scratch table ide
         \\    return dst[1][1];
         \\}
     , "main", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(buffer ++
+    gpa.free(try s.compile(buffer ++
         \\fn relay(out: [][]const u8) void {
         \\    var bytes = [_]u8{42};
         \\    var rows = [_][]const u8{&bytes};
@@ -655,7 +654,7 @@ test "copies from a descriptor field publish borrows without a scratch table ide
     , "main"));
 }
 
-test "generic copies share descriptor provenance only with the source of scratch" {
+test "generic copies combine descriptors from scratch and another table" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -682,10 +681,10 @@ test "generic copies share descriptor provenance only with the source of scratch
         \\    var other = [_][]const u8{ &bytes, "x" };
         \\    copy([]const u8, rows[0..2], &other);
     ;
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ foreign ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ foreign ++ suffix, "main", 123);
 }
 
-test "scratch cannot publish foreign descriptors even through another view" {
+test "a write through a scratch alias can precede or follow the copy out" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -699,8 +698,8 @@ test "scratch cannot publish foreign descriptors even through another view" {
     const suffix = "} export fn main() usize { var rows = [_][]const u8{\"x\"}; publish(&rows); return rows[0].len; }";
     const mix = "@memcpy(view, &foreign);";
     const publish = "@memcpy(dst, &tmp);";
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ mix ++ publish ++ suffix, "main"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ publish ++ mix ++ suffix, "main"));
+    try tests.checkCompileOnly(&s, prefix ++ mix ++ publish ++ suffix, "main");
+    try tests.checkSource(&s, prefix ++ publish ++ mix ++ suffix, "main", 1);
 }
 
 test "two views share writes while an optional snapshot keeps the old byte" {

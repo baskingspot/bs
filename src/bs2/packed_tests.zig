@@ -289,7 +289,7 @@ test "a packed receiver forwards an incoming field address through generic calls
         \\    return state.bits.count;
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\var saved: *u32 = undefined;
         \\fn save(_: ?*anyopaque, ptr: *u32) void { saved = ptr; }
         \\const retaining: Table = .{ .visit = save };
@@ -299,9 +299,9 @@ test "a packed receiver forwards an incoming field address through generic calls
         \\export fn start() u32 {
         \\    var local = Bits{ .count = 41 };
         \\    relay(&local) catch return 1;
-        \\    return local.count;
+        \\    return saved.*;
         \\}
-    , "start"));
+    , "start", 41);
 }
 
 test "generic aligned pointer to a packed record field" {
@@ -595,7 +595,7 @@ test "a packed record lends its single element array to a byte slice" {
     , "start", 42);
 }
 
-test "a packed byte view initializes only the byte stored and cannot escape" {
+test "a packed byte view initializes only the byte stored" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
@@ -615,7 +615,7 @@ test "a packed byte view initializes only the byte stored and cannot escape" {
     const prefix = head ++ "export fn start() u8 {" ++ body;
     try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return x.lo; }", "start"));
     try tests.checkSource(&s, prefix ++ "return x.hi; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn escape() []u8 {" ++ body ++ "return b; } export fn start() u8 { return escape()[1]; }", "start"));
+    testing.allocator.free(try s.compile(head ++ "fn escape() []u8 {" ++ body ++ "return b; } export fn start() u8 { return escape()[1]; }", "start"));
 }
 
 test "generic call mutates a packed field by name only through a writable pointer" {
@@ -1071,7 +1071,11 @@ test "a borrowed packed element can recover an aligned pointer by clearing its t
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s, head ++ " 2" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 3" ++ tail, "start"));
+    // Shifting by three no longer reconstructs a valid address.
+    const edited = head ++ " 3" ++ tail;
+    const image = try s.compile(edited, "start");
+    defer testing.allocator.free(image);
+    try tests.compareFresh(testing.allocator, edited, "start", image);
 }
 
 test "nested packed fields use their factory's captured widths" {
@@ -2597,7 +2601,7 @@ test "generic packed field borrows specialize by offset and mutate the caller" {
     , "start", 0x59);
 }
 
-test "a packed backing pointer aliases the local and cannot outlive it" {
+test "a packed backing pointer aliases the local and can be returned" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const body =
@@ -2611,7 +2615,7 @@ test "a packed backing pointer aliases the local and cannot outlive it" {
         \\    return raw.*;
         \\}
     , "start", 0x3d);
-    try testing.expectError(error.UnsupportedBody, s.begin("fn leak() *u8 {" ++ body ++
+    testing.allocator.free(try s.compile("fn leak() *u8 {" ++ body ++
         \\    return raw;
         \\}
         \\export fn start() u8 { return leak().*; }

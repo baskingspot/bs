@@ -143,7 +143,7 @@ test "volatile record transfers visit both words of each wide integer" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
-test "generic volatile slices retain qualifiers and caller lifetime" {
+test "generic volatile slices retain qualifiers across calls" {
     var s = Session.init(gpa);
     defer s.deinit();
     const view = "fn view(comptime T: type, s: []volatile T) []const volatile T { s.ptr[1] = 42; return s; } ";
@@ -164,7 +164,11 @@ test "generic volatile slices retain qualifiers and caller lifetime" {
     try testing.expectError(error.UnsupportedBody, s.begin(view ++ start ++ "const p = @volatileCast(v); p[1] = 3; return v[1]; }", "start"));
     try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.TypeMismatch, s.begin(view ++ "fn plain(s: []const u8) u8 { return s[1]; } " ++ start ++ "return plain(v); }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(view ++ "fn leak() []const volatile u8 { var a = [2]u8{ 1, 2 }; return view(u8, &a); } export fn start() u8 { return leak()[1]; }", "start"));
+    // The returned volatile view no longer has live backing storage.
+    const leak = view ++ "fn leak() []const volatile u8 { var a = [2]u8{ 1, 2 }; return view(u8, &a); } export fn start() u8 { return leak()[1]; }";
+    const image = try s.compile(leak, "start");
+    defer gpa.free(image);
+    try tests.compareFresh(gpa, leak, "start", image);
     try tests.checkSource(&s,
         \\fn fill(comptime T: type, s: []volatile T) void {
         \\    @memset(s[1..], 20);
@@ -211,7 +215,7 @@ test "an undefined recursive pointer field can be assigned before use" {
     try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = &node;" ++ tail ++ "export fn start() u8 { return comptime run(); }", "start"));
 }
 
-test "recursive pointer fields snapshot a reassigned optional and retain its borrow" {
+test "recursive pointer fields snapshot a reassigned optional" {
     var s = Session.init(gpa);
     defer s.deinit();
     const types =
@@ -229,11 +233,14 @@ test "recursive pointer fields snapshot a reassigned optional and retain its bor
         \\    head = null;
     ;
     try tests.checkSource(&s, types ++ "export fn start() u8 {" ++ body ++ "return n.id + n.next.?.id; }", "start", 63);
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "fn escape() ?*Node {" ++ body ++
+    const escape = types ++ "fn escape() ?*Node {" ++ body ++
         \\    return n.next;
         \\}
         \\export fn start() u8 { return if (escape() == null) 0 else 1; }
-    , "start"));
+    ;
+    const image = try s.compile(escape, "start");
+    defer gpa.free(image);
+    try tests.compareFresh(gpa, escape, "start", image);
     inline for (.{ "?*Other", "?*const Node" }) |ty| {
         try testing.expectError(error.TypeMismatch, s.begin(types ++ "export fn start() u8 { var head: " ++ ty ++ " = null;" ++
             \\    var n: Node = .{ .next = undefined, .id = 51 };
@@ -672,7 +679,7 @@ test "memset of a by-value record publishes nested slices to the caller" {
     inline for (.{ "Cell", "anytype" }) |ty| {
         const prefix = head ++ ty ++ body;
         try tests.checkSource(&s, prefix ++ "fill(screen, Cell{ .n = 9 }); }", "start", 42);
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        gpa.free(try s.compile(prefix ++
             \\    var text = [_]u8{33};
             \\    fill(screen, Cell{ .ch = .{ .text = &text }, .n = 9 });
             \\}
@@ -680,7 +687,7 @@ test "memset of a by-value record publishes nested slices to the caller" {
     }
 }
 
-test "memset accepts a declaration literal but not a local loan for records with slices" {
+test "memset copies records with literal and local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -698,11 +705,11 @@ test "memset accepts a declaration literal but not a local loan for records with
     ;
     const good = head ++ "@memset(rows, .init); }";
     try tests.checkSource(&s, good, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\    var buf = [_]u8{1};
         \\    @memset(rows, .{ .n = 21, .mem = &buf });
         \\}
-    , "start"));
+    , "start", 42);
     try tests.checkSource(&s, good, "start", 42);
 }
 

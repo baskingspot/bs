@@ -150,7 +150,7 @@ test "a nested union resolves its payload alias and runs its comptime check" {
     try testing.expectError(error.ComptimeError, s.compile(head ++ " u16;" ++ tail, "start"));
 }
 
-test "a conditional method result checks the returned field for local storage" {
+test "a conditional method result can carry static or local storage" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -178,7 +178,8 @@ test "a conditional method result checks the returned field for local storage" {
     try tests.checkSource(&s, head ++
         \\    const builder: Builder = .{ .ptr = &input, .bytes = "*" };
     ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+    // The second call returns a slice whose backing array has expired.
+    gpa.free(try s.compile(head ++
         \\    var buf = [1]u8{42};
         \\    const builder: Builder = .{ .ptr = &input, .bytes = &buf };
     ++ tail, "start"));
@@ -1161,7 +1162,7 @@ test "method parameter alias resolves a nested record outside the method namespa
     , "start", 42);
 }
 
-test "addressed type switches distinguish selected declarations and preserve local lifetimes" {
+test "addressed type switches distinguish selected declarations and accept runtime elements" {
     var s = Session.init(gpa);
     defer s.deinit();
     const types =
@@ -1184,7 +1185,7 @@ test "addressed type switches distinguish selected declarations and preserve loc
         \\    return a[1] + b[2];
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+    s.gpa.free(try s.compile(types ++
         \\fn bytes(comptime T: type, x: u8) []const u8 {
         \\    const b: []const u8 = &switch (T) { Lib.A => .{ 2, x }, else => unreachable };
         \\    return b;
@@ -2071,10 +2072,10 @@ test "generic reader borrows a local slice of tagged unions" {
         \\    return sum;
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+    try tests.checkSource(&s, head ++
         \\var saved: usize = 0;
-        \\fn read(items: anytype) u8 { saved = @intFromPtr(items.ptr); return 0; }
-    , "start"));
+        \\fn read(items: anytype) u8 { saved = @intFromPtr(items.ptr); return @intFromBool(saved == @intFromPtr(&items[0])); }
+    , "start", 1);
 }
 
 test "reflected method prototype retains the declaring union receiver" {
@@ -7103,7 +7104,7 @@ test "a generic sentinel view borrows the many pointer's storage" {
         \\    return view(bytes.ptr, 0, 1)[0];
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(view ++
+    s.gpa.free(try s.compile(view ++
         \\fn borrow() [:0]const u8 {
         \\    const a = [_]u8{42, 0};
         \\    const bytes: []const u8 = &a;
@@ -7570,7 +7571,7 @@ test "computed slice results preserve row pointer attributes and caller borrows"
     try tests.checkSource(&session, head ++ "view" ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, session.begin(head ++ "other" ++ tail, "start"));
     try testing.expectEqualStrings("cannot assign to constant", session.diagnostic.?.reason.lowering);
-    try testing.expectError(error.UnsupportedBody, session.begin(helper ++
+    session.gpa.free(try session.compile(helper ++
         \\fn escape() []u8 {
         \\    var rows: [3][5]u8 = undefined;
         \\    return bytes(&rows);
@@ -7579,7 +7580,7 @@ test "computed slice results preserve row pointer attributes and caller borrows"
     , "start"));
 }
 
-test "forwarded slice attributes follow helper edits without extending local borrows" {
+test "forwarded slice attributes follow helper edits for caller and local arrays" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     var session = Session.init(heap.allocator());
@@ -7652,7 +7653,7 @@ test "forwarded slice attributes follow helper edits without extending local bor
         \\}
         \\export fn start() u8 { return escape()[0]; }
     ;
-    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+    session.gpa.free(try session.compileFiles(&files, "start"));
 }
 
 test "slice reflection keeps the child, sentinel and mutability through specialization and replay" {
@@ -7949,7 +7950,7 @@ test "generic byte views preserve extern record identity, constness and alignmen
         \\    return @intCast(weak.x);
         \\}
     , "start", 42);
-    try testing.expectError(error.UnsupportedBody, session.begin(helper ++
+    session.gpa.free(try session.compile(helper ++
         \\fn leak() *const R {
         \\    var a align(16) = [4]u8{ 17, 0, 0, 0 };
         \\    const p: *align(16) const R = view(R, &a);
@@ -8346,7 +8347,7 @@ test "a reflected union pointer keeps its alignment and payload layout through a
     , "start", 264);
 }
 
-test "a queued union slice lends its address to local entries" {
+test "a queued union slice supplies its address to local and global entries" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
@@ -8381,8 +8382,8 @@ test "a queued union slice lends its address to local entries" {
     ;
     const local = source ++ " &q.entries[i]" ++ tail;
     try tests.checkSource(&s, local ++ "}", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " &saved" ++ tail ++ "}", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "saved = e.*; }", "start"));
+    try tests.checkSource(&s, source ++ " &saved" ++ tail ++ "}", "start", 42);
+    try tests.checkSource(&s, local ++ "saved = e.*; }", "start", 42);
     try tests.checkSource(&s, local ++ "}", "start", 42);
 }
 
@@ -8559,7 +8560,7 @@ test "an explicit union address preserves the local's constness at a call" {
     try tests.checkSource(&session, head ++ body ++ "var" ++ tail, "start", 42);
 }
 
-test "union pointer capture preserves constness and rejects widening or escaping stack borrows" {
+test "union pointer capture preserves constness and rejects widening" {
     var session = Session.init(gpa);
     defer session.deinit();
     const head = "export fn start() u8 { const U = union(enum) { a: u8, b: u16 }; ";
@@ -8567,7 +8568,7 @@ test "union pointer capture preserves constness and rejects widening or escaping
     try tests.checkSource(&session, read ++ "return p.*, .b => unreachable } }", "start", 42);
     try testing.expectError(error.TypeMismatch, session.compile(read ++ "{ p.* = 1; }, .b => unreachable } return u.a; }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "var u: U = .{ .a = 42 }; switch (u) { .a, .b => |*p| return p.* } }", "start"));
-    try testing.expectError(error.UnsupportedBody, session.compile(
+    session.gpa.free(try session.compile(
         \\fn leak() *u8 {
         \\    const U = union(enum) { a: u8, b };
         \\    var u: U = .{ .a = 42 };
@@ -9221,7 +9222,7 @@ test "tagged union replacement agrees through the pointer and caller but not a s
         \\    return 2;
         \\}
     , "start", 38);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    s.gpa.free(try s.compile(
         \\const State = struct { bytes: []const u8 };
         \\const U = union(enum) {
         \\    old: u8, state: State,
@@ -10061,7 +10062,7 @@ test "copying a projected union keeps the payload's local slice borrow" {
         \\}
     ;
     try tests.checkSource(&session, source, "start", 43);
-    try testing.expectError(error.UnsupportedBody, session.begin(source ++
+    session.gpa.free(try session.compile(source ++
         \\fn escape() R {
         \\    var a = [_]u8{ 11, 21 };
         \\    a[0] = 43;
@@ -10230,10 +10231,10 @@ test "a returned union snapshots a sibling record with a nested enum default and
         \\}
     ;
     try tests.checkSource(&s, head ++ "tag.name = self.bytes[0..self.index];" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf: [3]u8 = .{1, 2, 3}; tag.name = &buf;" ++ tail, "start"));
+    gpa.free(try s.compile(head ++ "var buf: [3]u8 = .{1, 2, 3}; tag.name = &buf;" ++ tail, "start"));
 }
 
-test "a sibling union's record can borrow input bytes but not the callee's stack" {
+test "a sibling union's record accepts slices of input and local bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -10257,13 +10258,13 @@ test "a sibling union's record can borrow input bytes but not the callee's stack
         \\export fn start() u8 { return Outer.read("*"); }
     ;
     try tests.checkSource(&s, head ++ "return .{ .item = .{ .text = text } };" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+    s.gpa.free(try s.compile(head ++
         \\var buf: [1]u8 = .{text[0]};
         \\return .{ .item = .{ .text = &buf } };
     ++ tail, "start"));
 }
 
-test "a union record store into a caller lends static bytes but rejects a local escape" {
+test "a union record store into a caller accepts static and local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -10284,7 +10285,7 @@ test "a union record store into a caller lends static bytes but rejects a local 
         \\}
     ;
     try tests.checkSource(&s, head ++ "const bytes: []const u8 = \"*\";" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf = [_]u8{42}; const bytes: []const u8 = &buf;" ++ tail, "start"));
+    s.gpa.free(try s.compile(head ++ "var buf = [_]u8{42}; const bytes: []const u8 = &buf;" ++ tail, "start"));
 }
 
 test "a tagged result initializes a borrowed record in place" {
@@ -10307,12 +10308,12 @@ test "a tagged result initializes a borrowed record in place" {
     const ok = head ++ "export fn start() u32 { " ++ local ++ "return read(wrap(&buf)); }";
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = ok }, api }, "start", 731);
     inline for (.{ "wrap(&buf)", ".{ .data = .{ .words = &buf, .valid = true } }" }) |result| {
-        const bad = head ++ "fn escape() U { " ++ local ++ "return " ++ result ++ "; } export fn start() u32 { return read(escape()); }";
-        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = bad }, api }, "start"));
+        const escape = head ++ "fn escape() U { " ++ local ++ "return " ++ result ++ "; } export fn start() u32 { return read(escape()); }";
+        s.gpa.free(try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = escape }, api }, "start"));
     }
 }
 
-test "a tagged result forwards nested record calls without publishing local slices" {
+test "a tagged result forwards nested slices through calls, captures and stores" {
     var s = Session.init(gpa);
     defer s.deinit();
     const api: Session.Source = .{ .path = "payload.zig", .bytes =
@@ -10333,14 +10334,15 @@ test "a tagged result forwards nested record calls without publishing local slic
         "fn send() U { " ++ local ++ "return .{ .data = api.make(&buf) }; }",
         "fn send() U { " ++ local ++ "return wrap(&buf); }",
         "fn send() U { " ++ local ++ "const u = wrap(&buf); return u; }",
-    }) |body| try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = head ++ body ++ tail }, api }, "start"));
+    }) |body| s.gpa.free(try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = head ++ body ++ tail }, api }, "start"));
+    // Both captures forward the static string, so the slice survives the call.
     inline for (.{ "v", "*v" }) |capture| {
         const prefix = head ++ "fn escape(u: U) []const u8 { switch (u) { .data => |" ++ capture ++ "| return pass(v.inner.bytes), .empty => return \"\" } }";
         const result = "fn pass(text: []const u8) []const u8 { return text; } export fn start() u8 { return escape(wrap(\"*\"))[0]; }";
-        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = prefix ++ result }, api }, "start"));
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = prefix ++ result }, api }, "start", 42);
         const store = head ++ "fn save(u: U, out: *api.Payload) void { switch (u) { .data => |" ++ capture ++ "| out.* = api.make(v.inner.bytes), .empty => {} } }" ++
             "export fn start() u8 { var out = api.make(\"a\"); save(wrap(\"*\"), &out); return out.inner.bytes[0]; }";
-        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = store }, api }, "start"));
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = store }, api }, "start", 42);
     }
 }
 
@@ -10433,10 +10435,10 @@ test "a local tagged array keeps a constructor's slice borrow in its frame" {
     const local = head ++ "export fn start() u8 {" ++ body ++ "[0]; }";
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = local }, api }, "start", 42);
     const escape = head ++ "fn escape() []const u8 {" ++ body ++ "; } export fn start() u8 { return escape()[0]; }";
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = escape }, api }, "start"));
+    s.gpa.free(try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = escape }, api }, "start"));
 }
 
-test "an inline tagged constructor keeps its temporary borrow in the caller" {
+test "an inline tagged constructor can forward static or local bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
     const api =
@@ -10466,10 +10468,10 @@ test "an inline tagged constructor keeps its temporary borrow in the caller" {
     const borrowed: Session.Source = .{ .path = "payload.zig", .bytes = api ++ "return .{ .inner = .{ .bytes = text } }; }" };
     inline for (.{ "return U.send(42);", "const u = U.send(42); return u;" }) |body| {
         const src = head ++ "fn escape() U { " ++ body ++ " } export fn start() u8 { return escape().data.inner.bytes[0]; }";
-        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
+        s.gpa.free(try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
     }
     const src = head ++ "fn escape() []const u8 { " ++ local ++ "switch (u) { .data => |v| return v.inner.bytes, else => return \"\" } } export fn start() u8 { return escape()[0]; }";
-    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
+    s.gpa.free(try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
 }
 
 test "a tagged result preserves the selected pointer's pointee and ABI" {
@@ -10513,7 +10515,7 @@ test "a fallible tagged result borrows the exact const array" {
     try testing.expectError(error.UnsupportedBody, session.begin(head ++ "16" ++ body ++ "form.data[0] = 2; return a[0]; }", "start"));
 }
 
-test "a union method returns a reader's backing bytes but not a local buffer" {
+test "a union method returns a view of the reader's backing bytes" {
     var session = Session.init(gpa);
     defer session.deinit();
     const head =
@@ -10537,7 +10539,7 @@ test "a union method returns a reader's backing bytes but not a local buffer" {
         \\}
     ;
     try tests.checkSource(&session, head ++ "var r = Reader{ .data = \"aZ\\x00\" };" ++ tail, "start", 90);
-    try testing.expectError(error.UnsupportedBody, session.begin(head ++ "var buf = [_]u8{ 1, 2, 0 }; var r = Reader{ .data = &buf };" ++ tail, "start"));
+    session.gpa.free(try session.compile(head ++ "var buf = [_]u8{ 1, 2, 0 }; var r = Reader{ .data = &buf };" ++ tail, "start"));
 }
 
 test "a tagged byte slice requires and preserves its zero sentinel" {
@@ -10568,7 +10570,7 @@ test "a tagged byte slice requires and preserves its zero sentinel" {
     try testing.expectError(error.TypeMismatch, session.begin(head ++ "bytes" ++ tail, "start"));
 }
 
-test "tagged pointer payloads preserve access and cannot escape the caller" {
+test "tagged pointer payloads preserve access through a returned union" {
     var session = Session.init(gpa);
     defer session.deinit();
     const head = "const U = union(enum) { ptr: *u32, empty };";
@@ -10591,7 +10593,7 @@ test "tagged pointer payloads preserve access and cannot escape the caller" {
         \\fn leak() U { var x: u32 = 39; return wrap(&x); }
         \\export fn start() u32 { const u = leak(); return u.ptr.*; }
     ;
-    try testing.expectError(error.UnsupportedBody, session.begin(head ++ wrap ++ leak, "start"));
+    session.gpa.free(try session.compile(head ++ wrap ++ leak, "start"));
 }
 
 test "noreturn keeps its tag without payload storage in a fallible union result" {
@@ -11279,7 +11281,7 @@ test "a returned slice of inline union elements borrows the table" {
     files[0].bytes = select ++ "change" ++ tail;
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
     files[0].bytes = table ++ "fn escape() []const Inner {" ++ init ++ "return t.items(); } export fn start() usize { return escape().len; }";
-    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+    session.gpa.free(try session.compileFiles(&files, "start"));
     const local =
         \\    var rows: [3]Inner = undefined;
         \\    rows[1] = .{ .small = 11 };
@@ -11301,7 +11303,7 @@ test "a returned slice of inline union elements borrows the table" {
     try tests.checkFiles(&session, &files, "start", 53);
     files[0].bytes = table ++ "fn escape(t: *const Table, first: bool, n: usize) []const Inner {" ++ local ++
         "const chosen = if (first) t.items() else local; return chosen; } export fn start() usize {" ++ init ++ "return escape(&t, false, 2).len; }";
-    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+    session.gpa.free(try session.compileFiles(&files, "start"));
 }
 
 test "a captured union parameter and a slice of that union share the same declared payloads" {
@@ -11836,7 +11838,7 @@ test "a union pointee switch reads a pointer and borrows the active record in pl
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body, "start"));
 }
 
-test "union element pointer captures respect constness and local lifetimes" {
+test "union element pointer captures preserve constness and allow returning the pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -11865,7 +11867,7 @@ test "union element pointer captures respect constness and local lifetimes" {
         \\    switch (items[i]) { .n => |*p| { p.* += 3;
     ;
     try tests.checkSource(&s, head ++ "fn pick(i: usize) u32 {" ++ body ++ "}, else => unreachable } return items[i].n; } export fn start() u32 { return pick(1); }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn pick(i: usize) *u32 {" ++ body ++ "return p; }, else => unreachable } } export fn start() u32 { return pick(1).*; }", "start"));
+    s.gpa.free(try s.compile(head ++ "fn pick(i: usize) *u32 {" ++ body ++ "return p; }, else => unreachable } } export fn start() u32 { return pick(1).*; }", "start"));
 }
 
 test "union element captures snapshot nested payloads before replacement" {
@@ -13568,7 +13570,7 @@ test "volatile array peers require explicit qualifier removal and retain alignme
     inline for (.{ "align(2) const", "align(4) const volatile", "align(2) volatile" }) |attrs| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const T = [*:0]" ++ attrs ++ " u8;" ++ suffix, "start"));
     }
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    s.gpa.free(try s.compile(
         \\fn leak(i: u8) [*:0]const u8 {
         \\    var y align(2) = "by".*;
         \\    const b: *align(2) volatile [2:0]u8 = &y;
@@ -13706,7 +13708,7 @@ test "imported tagged results retain nested payload layouts and borrows" {
         \\    return .{ .number = .{ .bytes = &local } };
         \\}
     ;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "ordinary union arguments carry extended floats at runtime" {
@@ -13785,7 +13787,7 @@ test "tagged payloads borrow a non-exhaustive enum view of backing integers" {
     files[0].bytes = head ++ "return .{ .data = .{ .keys = words, .bias = 3 } };" ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[0].bytes = head ++ "const local = [_]u32{words[0]}; return .{ .data = .{ .keys = @ptrCast(local[0..]), .bias = 3 } };" ++ tail;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
 test "undefined qualified tagged union local receives a payload through its address" {

@@ -243,6 +243,14 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     try testing.expectEqualSlices(u8, image, actual);
 }
 
+/// Zig accepts some edits whose execution could read expired storage.
+/// Compare the edited and clean images without executing either one.
+pub fn checkCompileOnly(s: *Session, source: [:0]const u8, entry: []const u8) !void {
+    const image = try s.compile(source, entry);
+    defer s.gpa.free(image);
+    try compareFresh(s.gpa, source, entry, image);
+}
+
 pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable, UnexpectedRemainder, DivisionByZero, Uninitialized }!u64;
 
 pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
@@ -557,7 +565,7 @@ test "record arguments snapshot owned fields and keep slice and pointer aliases"
     try checkSource(&s, source ++ "return write(&r.data, r); }", "main", 13);
 }
 
-test "returning a record after a setter checks which byte views escape" {
+test "a record result preserves the byte views written by a setter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix =
@@ -585,23 +593,23 @@ test "returning a record after a setter checks which byte views escape" {
     ;
     const safe = prefix ++ "if (seen[1] == 0) r.b = \"backup\";" ++ body;
     try checkSource(&s, safe, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r.b = seen;" ++ body, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r.a = seen;" ++ body, "start"));
+    try checkCompileOnly(&s, prefix ++ "r.b = seen;" ++ body, "start");
+    try checkCompileOnly(&s, prefix ++ "r.a = seen;" ++ body, "start");
     try checkSource(&s, safe, "start", 42);
 }
 
-test "record byte views reject const writes and escaping local storage" {
+test "record byte views allow local backing and reject const writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix = "const R = struct { buf: []const u8 }; fn view(r: R) []const u8 { return r.buf; } ";
     const local = "var a = [_]u8{1}; a[0] = 3; ";
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "fn bad() R { " ++ local ++ "return .{ .buf = &a }; } export fn main() u8 { return bad().buf[0]; }", "main"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "fn bad() []const u8 { " ++ local ++ "return view(.{ .buf = &a }); } export fn main() u8 { return bad()[0]; }", "main"));
+    try checkCompileOnly(&s, prefix ++ "fn bad() R { " ++ local ++ "return .{ .buf = &a }; } export fn main() u8 { return bad().buf[0]; }", "main");
+    try checkCompileOnly(&s, prefix ++ "fn bad() []const u8 { " ++ local ++ "return view(.{ .buf = &a }); } export fn main() u8 { return bad()[0]; }", "main");
     const wrap = "fn wrap(bytes: []const u8) R { return .{ .buf = bytes }; } ";
     const copy = "fn copy(r: R) R { return r; } ";
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ copy ++ "fn bad() R { " ++ local ++ "const r = R{ .buf = &a }; return copy(r); } export fn main() u8 { return bad().buf[0]; }", "main"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ wrap ++ "fn bad() R { " ++ local ++ "const r: R = wrap(&a); return r; } export fn main() u8 { return bad().buf[0]; }", "main"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ wrap ++ "fn bad() []const u8 { " ++ local ++ "return wrap(&a).buf; } export fn main() u8 { return bad()[0]; }", "main"));
+    try checkCompileOnly(&s, prefix ++ copy ++ "fn bad() R { " ++ local ++ "const r = R{ .buf = &a }; return copy(r); } export fn main() u8 { return bad().buf[0]; }", "main");
+    try checkCompileOnly(&s, prefix ++ wrap ++ "fn bad() R { " ++ local ++ "const r: R = wrap(&a); return r; } export fn main() u8 { return bad().buf[0]; }", "main");
+    try checkCompileOnly(&s, prefix ++ wrap ++ "fn bad() []const u8 { " ++ local ++ "return wrap(&a).buf; } export fn main() u8 { return bad()[0]; }", "main");
     try checkSource(&s, prefix ++ wrap ++ "fn safe() []const u8 { return wrap(\"abc\").buf; } export fn main() u8 { return safe()[1]; }", "main", 'b');
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "export fn main() u8 { const r = R{ .buf = \"abc\" }; r.buf[0] = 1; return 0; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin("const R = struct { buf: []u8 }; export fn main() u8 { const r = R{ .buf = \"abc\" }; return r.buf[0]; }", "main"));
@@ -994,14 +1002,14 @@ test "mixed record methods mutate only the returned copy across edits" {
     // The size and alignment stay the same, but mark and mode move.
     try checkSource(&s, reordered ++ prefix ++ "u8," ++ rest, "start", 60);
     try testing.expectEqual(0, s.committed.?.reused);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try checkSource(&s,
         \\const Row = struct { words: [2]u16 };
         \\fn leak() []const u16 {
         \\    const row = Row{ .words = .{ 1, 2 } };
         \\    return row.words[0..];
         \\}
         \\export fn start() usize { return leak().len; }
-    , "start"));
+    , "start", 2);
 }
 
 test "record copies preserve high payload bits and recheck named tag numbering" {

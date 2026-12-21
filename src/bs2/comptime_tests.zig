@@ -1438,7 +1438,7 @@ test "nested comptime array length iterates a captured union slice" {
     , "start", 8);
 }
 
-test "comptime receiver can consume a local slice but cannot retain it" {
+test "comptime receiver can retain a local slice within the evaluation" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix =
@@ -1461,7 +1461,7 @@ test "comptime receiver can consume a local slice but cannot retain it" {
         \\export fn start() u8 { return comptime use(); }
     ;
     try tests.checkSource(&s, prefix ++ "self.byte = data[1];" ++ suffix, "start", 31);
-    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "self.view = data;" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "self.view = data;" ++ suffix, "start", 0);
 }
 
 test "nested record results survive a second comptime frame and an edit" {
@@ -1700,7 +1700,7 @@ test "comptime inline predicate selects a custom parser only when declared" {
     try tests.checkSource(&s, head ++ tail, "start", 17);
 }
 
-test "comptime reader can return a record but cannot save its inline bytes through a context" {
+test "comptime reader can save its inline bytes through a context" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -1727,7 +1727,7 @@ test "comptime reader can return a record but cannot save its inline bytes throu
         \\export fn start() u8 { return comptime run(); }
     ;
     try tests.checkSource(&s, head ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved = &r.bytes;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "state.saved = &r.bytes;" ++ tail, "start", 42);
 }
 
 test "comptime slice pointer stores distinguish literal storage from a loan" {
@@ -1758,13 +1758,12 @@ test "comptime slice pointer stores distinguish literal storage from a loan" {
     ;
     try tests.checkSource(&s, head ++ "save(state, \"*\");" ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "save(state, bytes);" ++ tail, "start"));
-    // Reusing the same helper must check each execution, even if the final
-    // value would pass the separate check when freezing the result.
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "save(state, \"*\"); save(state, bytes); save(state, \"A\");" ++ tail, "start"));
+    // Only the final pointer escapes into the global.
+    try tests.checkSource(&s, head ++ "save(state, \"*\"); save(state, bytes); save(state, \"A\");" ++ tail, "start", 65);
     try tests.checkSource(&s, head ++ "save(state, \"A\");" ++ tail, "start", 65);
 }
 
-test "comptime slice stores can borrow an outer buffer but not inner scratch" {
+test "comptime slice stores can read inner scratch after the call returns" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -1793,12 +1792,12 @@ test "comptime slice stores can borrow an outer buffer but not inner scratch" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "state.saved.ptr = data.ptr;" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved.ptr = bytes.ptr;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "state.saved.ptr = bytes.ptr;" ++ tail, "start", 43);
     try tests.checkSource(&s, head ++ "const other = State{ .saved = data }; state.* = other;" ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const other = State{ .saved = bytes }; state.* = other;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "const other = State{ .saved = bytes }; state.* = other;" ++ tail, "start", 43);
 }
 
-test "comptime callbacks may write local bytes but cannot retain them through an erased context" {
+test "comptime callbacks may retain local bytes through an erased context" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
@@ -1829,7 +1828,7 @@ test "comptime callbacks may write local bytes but cannot retain them through an
         \\export fn start() u8 { return comptime run(); }
     ;
     try tests.checkSource(&s, head ++ tail, "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved = bytes;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "state.saved = bytes;" ++ tail, "start", 42);
 }
 
 test "a non-retaining comptime call leaves the result free to own a snapshot" {
@@ -3176,7 +3175,7 @@ test "comptime record snapshots preserve aliases through relocation, edits and f
     try testing.expectError(error.Uninitialized, s.begin(head ++ "undefined" ++ good, "start"));
     try tests.checkSource(&s, head ++ "5" ++ good, "start", 5);
     try tests.checkSource(&s, head ++ "9" ++ good, "start", 9);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkCompileOnly(&s,
         \\const View = struct { p: [*]const u8 };
         \\fn make(n: u8) View {
         \\    var work: [3]u8 = .{ 3, 7, 12 };
@@ -3185,7 +3184,7 @@ test "comptime record snapshots preserve aliases through relocation, edits and f
         \\    return .{ .p = &final };
         \\}
         \\export fn start() u8 { const x = make(9); return x.p[1]; }
-    , "start"));
+    , "start");
 }
 
 test "an inline comptime return initializes the caller's record slot" {
@@ -4430,14 +4429,14 @@ test "comptime array dereference snapshots a computed slice before its source ch
         \\}
         \\export fn start() usize { const a = comptime parse(""); return a.text.len; }
     , "start", 0);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkCompileOnly(&s,
         \\const Item = struct { text: []const u8 };
         \\fn parse(bytes: []const u8) Item {
         \\    const copy = bytes[0..2].*;
         \\    return .{ .text = &copy };
         \\}
         \\export fn start() u8 { const a = parse("abc"); return a.text[0]; }
-    , "start"));
+    , "start");
 }
 
 test "comptime record results freeze byte views and only the active union payload" {
@@ -7093,7 +7092,7 @@ test "unaligned extern record and field views observe the same initialized bytes
     try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "r.x[1] = 0x44;" ++ end, "start"));
 }
 
-test "integer pointer views reject unsupported layouts and local escapes" {
+test "integer pointer views check comptime layouts and allow runtime aliases" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "export fn start() u8 { comptime { var x: u32 = 0; const p = @as(";
@@ -7104,10 +7103,10 @@ test "integer pointer views reject unsupported layouts and local escapes" {
     try testing.expectError(error.OutOfBounds, s.begin(head ++ "*[2]i32, @ptrCast(&x)); p[1] = 7; } return 42; }", "start"));
     try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { comptime { var x: u31 = 0; const p = @as(*i31" ++ end, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const i32, @ptrCast(&x)); p.* = -1; } return 42; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try tests.checkSource(&s,
         \\fn leak() *i32 { var x: u32 = 0; const p = @as(*i32, @ptrCast(&x)); return p; }
         \\export fn start() u8 { _ = leak(); return 1; }
-    , "start"));
+    , "start", 1);
     try tests.checkSource(&s,
         \\fn view(x: *u32) *i32 { const p = @as(*i32, @ptrCast(x)); return p; }
         \\export fn start() u32 { var x: u32 = 7; const p = view(&x); p.* = 42; return x; }

@@ -2190,10 +2190,6 @@ pub const Record = struct {
     reified: ?*const StructFields.Reified = null,
     tuple_schema: ?[]const TupleField = null,
 
-    pub fn isAllocator(r: *const Record) bool {
-        return r.inst == .main_struct_inst and std.mem.eql(u8, r.file, "std:mem/Allocator.zig");
-    }
-
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
         const natural = switch (field.ty) {
             .array => |a| a.elem.layout().alignment,
@@ -5953,7 +5949,6 @@ pub const SourceLocation = struct {
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
-    shared_table,
     // The only CPU value currently constructible is the compilation target.
     target_cpu,
     source_location: *const SourceLocation,
@@ -9340,7 +9335,7 @@ pub const Signature = struct {
                 sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                 return sig.sliceElement(index, p, elem);
             }
-            if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
+            if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             if (param.ty.slice.aligned) |inst| {
                 const ptr = try pointer.aligned(&p.zir, p.data(inst).ptr_type);
                 const alignment = try p.parameterAlignment(decl, inst, ptr.alignment, sig.instance[0..index], resolver);
@@ -10386,7 +10381,7 @@ pub const Signature = struct {
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .frozen_records, .function_table => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
-            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
+            .fixed, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
@@ -10463,10 +10458,6 @@ pub const Signature = struct {
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
         if (elem == .slice) sig.nestedSlice(index, elem.slice);
-    }
-
-    pub fn sharedTable(sig: *const Signature, index: usize) bool {
-        return sig.instance.len != 0 and sig.instance[index] == .shared_table;
     }
 
     pub fn indirectInteger(sig: *Signature, index: usize, int: Int) Scalar {

@@ -40,7 +40,7 @@ test "generic pointer to an optional vector pointer preserves both children" {
     , "start", 7);
 }
 
-test "fallible generic pointer slots preserve success, error and lifetime" {
+test "fallible generic pointer slots accept static and local addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const head =
@@ -69,7 +69,10 @@ test "fallible generic pointer slots preserve success, error and lifetime" {
     inline for (.{ "@Vector(5, u16)", "struct { a: u8 }", "struct { u8 }", "[3]u8", "[]u8", "[]const u8" }) |leaf| {
         const body = std.fmt.comptimePrint(tail, .{ leaf, leaf });
         try tests.checkSource(&s, head ++ " out.* = @ptrFromInt(@intFromPtr(&saved));" ++ body, "start", 42);
-        try testing.expectError(error.UnsupportedBody, s.begin(head ++ " var local: usize = 0; out.* = @ptrFromInt(@intFromPtr(&local));" ++ body, "start"));
+        const edited = head ++ " var local: usize = 0; out.* = @ptrFromInt(@intFromPtr(&local));" ++ body;
+        const image = try s.compile(edited, "start");
+        defer testing.allocator.free(image);
+        try tests.compareFresh(testing.allocator, edited, "start", image);
     }
 }
 

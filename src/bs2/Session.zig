@@ -12,7 +12,6 @@ const Data = @import("atom").Data;
 const Pointer = @import("atom").Pointer;
 const TextReloc = @import("atom").TextReloc;
 const backend = @import("backend");
-const call_borrow = @import("call_borrow");
 const compile_log = @import("compile_log");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const NamespaceErrors = @import("diagnostic").NamespaceErrors;
@@ -126,12 +125,11 @@ const Unit = struct {
     rows: []const Atom.Row,
     undefined_rip: ?usize,
     // One runtime binding per relocation, followed by query-only dependencies.
-    // For evaluated units these and the frame are valid only until finish.
+    // For evaluated units these are valid only until finish.
     dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
     aliases: std.ArrayList(Atom.Alias) = .empty,
-    retention: Sema.Retention,
-    frame: ?*const call_borrow.Frame,
+    output_facts: Sema.OutputFacts,
     evaluated: bool,
     reads_error_codes: bool,
     reads_output_mode: bool,
@@ -150,13 +148,9 @@ const Unit = struct {
         return u.dependencies[0..u.relocations.len];
     }
 
-    // A different call can trigger the whole-frame check. Prefer the call
-    // that may have published a stack address when it has a source site.
-    fn escapeSite(u: *const Unit, frame: call_borrow.Frame.Summary, fallback: Location) Location {
-        const call = frame.guarded_call orelse return fallback;
-        const binding = u.frame.?.calls[call].binding orelse return fallback;
-        const dep = &u.bindings()[binding];
-        return dep.check_expanded orelse dep.check_retention orelse fallback;
+    fn uninitialized(u: *const Unit, session: *Session, site: Location) !void {
+        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
+        return error.Uninitialized;
     }
 
     pub fn queries(u: *const Unit) []const Sema.Dependency {
@@ -186,7 +180,6 @@ const Snapshot = struct {
     test_allocator: ?test_start.Hooks = null,
     math: math_symbols.Runtime = .none,
     data_exports: bool = false,
-    deferred_retention: std.array_hash_map.String(Location) = .empty,
     reused: usize = 0,
 
     // Both arenas start with short strings or small lists. Give them room
@@ -970,8 +963,8 @@ const Snapshot = struct {
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
                 (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
-                // A leaf has no demands to replay, but can still call a
-                // callback. Its proofs must outlive the previous snapshot.
+                // A leaf has no demands to replay. Its output summary must
+                // still outlive the previous snapshot.
                 var unit = old.?.*;
                 unit.aliases = .empty; // Rebind from this revision's file checks.
                 unit.may_io = true;
@@ -980,8 +973,7 @@ const Snapshot = struct {
                 unit.line = decl.src_line + 1;
                 unit.state = .{ .done = try a.dupe(u8, unit.state.done) };
                 unit.rows = try a.dupe(Atom.Row, unit.rows);
-                unit.retention = try old.?.retention.clone(a);
-                if (unit.frame) |frame| unit.frame = try frame.clone(a);
+                unit.output_facts = try old.?.output_facts.clone(a);
                 try queue.addUnit(s, key, unit);
                 s.reused += 1;
                 continue;
@@ -1090,11 +1082,6 @@ const Snapshot = struct {
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 bindings[index].require_outputs = try proofs.dupe(Sema.Dependency.Output, binding.dependency.require_outputs);
-                if (reuse) if (binding.dependency.receiver_loan) |loan| {
-                    const saved = try a.create(call_borrow.Receiver.Loan);
-                    saved.* = .{ .factory = loan.factory, .edges = try a.dupe(call_borrow.Receiver.Edge, loan.edges) };
-                    bindings[index].receiver_loan = saved;
-                };
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(proofs);
                 var literal_offset: u32 = 0;
                 const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
@@ -1226,11 +1213,7 @@ const Snapshot = struct {
                 .imports = imports,
                 .dependencies = deps,
                 .relocations = relocations,
-                .retention = if (reuse) try old.?.retention.clone(a) else sema.retention,
-                .frame = if (reuse)
-                    if (old.?.frame) |frame| try frame.clone(a) else null
-                else
-                    try call_borrow.Frame.analyze(scratch, proofs, lowered, sema.bindings.items, sema.retention.calls_indirect.items),
+                .output_facts = if (reuse) try old.?.output_facts.clone(a) else sema.output_facts,
                 .evaluated = evaluated,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
@@ -1277,7 +1260,7 @@ const Snapshot = struct {
             const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
             try unit.aliases.append(a, .{ .name = name, .weak = true });
         }
-        try s.checkRetention(session, scratch, queue);
+        try s.checkCallOutputs(session);
         // Use this revision's reachable storage, including globals recovered
         // by replay. A user module named os/linux.zig has a different owner.
         s.startup.auxv = auxv: {
@@ -1295,398 +1278,13 @@ const Snapshot = struct {
         return null;
     }
 
-    // Resolve each forwarding step against this revision, not the callee
-    // seen when the caller was compiled. A chain longer than the unit count
-    // repeats a body; leave cycles to the conservative retention check.
-    fn consumesBytes(s: *const Snapshot, first: usize, inputs: call_borrow.Inputs, callbacks: call_borrow.Inputs) bool {
-        var sources = inputs;
-        var index = first;
-        for (0..s.units.count()) |_| {
-            const unit = &s.units.values()[index];
-            sources = unit.retention.byte_uses.forwarded(sources) orelse return false;
-            if (sources.count() == 0) return true;
-            if (unit.retention.byte_uses.indirect) return sources.subsetOf(callbacks);
-            if (unit.relocations.len != 1 or unit.relocations[0].kind != .call) return false;
-            index = s.units.getIndex(unit.relocations[0].target) orelse return false;
-        }
-        return false;
-    }
-
-    const LoanWork = std.array_hash_map.Auto(struct { unit: usize, slot: u8 }, void);
-
-    fn consumesAddress(s: *const Snapshot, scratch: Allocator, target: usize, slot: u8) !bool {
-        var work: LoanWork = .empty;
-        try work.put(scratch, .{ .unit = target, .slot = slot }, {});
-        return s.consumesLoans(scratch, &work, .addresses);
-    }
-
-    fn consumesLoans(s: *const Snapshot, scratch: Allocator, work: *LoanWork, kind: enum { addresses, exact }) !bool {
-        var i: usize = 0;
-        while (i < work.count()) : (i += 1) {
-            const current = work.keys()[i];
-            const unit = &s.units.values()[current.unit];
-            const loans = unit.retention.loans;
-            const safe = if (kind == .addresses) loans.addresses else loans.exact;
-            if (!safe.isSet(current.slot)) return false;
-            for (loans.edges) |edge| {
-                if (edge.from != current.slot) continue;
-                const r = unit.relocations[edge.binding];
-                if (r.kind != .call) return false;
-                const callee = s.units.getIndex(r.target) orelse return false;
-                try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
-            }
-        }
-        return true;
-    }
-
-    const ReceiverUse = union(enum) {
-        address: *const call_borrow.Receiver.Loan,
-        expanded: struct { factory: u32, graph: call_borrow.Retention },
-    };
-
-    fn consumesReceiver(s: *const Snapshot, scratch: Allocator, caller: *const Unit, use: ReceiverUse) !bool {
-        const index = switch (use) {
-            .address => |loan| loan.factory,
-            .expanded => |e| e.factory,
-        };
-        const factory = caller.relocations[index];
-        if (factory.kind != .call) return false;
-        const maker = s.units.getPtr(factory.target) orelse return false;
-        const table = maker.relocations[maker.retention.receiver_table orelse return false];
-        var work: std.array_hash_map.Auto(*const Unit, void) = .empty;
-        // Even a non-publishing sibling can replace the table before the
-        // next call. Start with every call in the checked expansion.
-        if (use == .expanded) for (caller.bindings(), caller.relocations) |*dep, r| {
-            if (dep.receiver_factory != index) continue;
-            if (r.kind != .call) return false;
-            try work.put(scratch, s.units.getPtr(r.target) orelse return false, {});
-        };
-        var i: usize = @intFromBool(use == .expanded);
-        while (i <= work.count()) : (i += 1) {
-            const unit = if (i == 0) caller else work.keys()[i - 1];
-            if (use == .expanded and (unit.retention.stores_descriptor or unit.retention.forwards_descriptor)) return false;
-            const edges = if (i == 0) use.address.edges else unit.retention.receiver_edges orelse return false;
-            for (edges) |edge| {
-                const target = switch (edge) {
-                    .other => |binding| {
-                        if (use == .address) continue;
-                        const r = unit.relocations[binding orelse return false];
-                        if (r.kind != .call or use.expanded.graph.retains(s.units.getIndex(r.target) orelse return false)) return false;
-                        continue;
-                    },
-                    .direct => |binding| blk: {
-                        const r = unit.relocations[binding];
-                        if (r.kind != .call) return false;
-                        break :blk r.target;
-                    },
-                    .method => |offset| s.tableMethod(table, offset) orelse return false,
-                };
-                try work.put(scratch, s.units.getPtr(target) orelse return false, {});
-            }
-        }
-        return true;
-    }
-
-    fn handleMethod(s: *const Snapshot, caller: *const Unit, factory: u32, offset: u32) ?[]const u8 {
-        const call = caller.relocations[factory];
-        if (call.kind != .call) return null;
-        const maker = s.units.getPtr(call.target) orelse return null;
-        return s.tableMethod(maker.relocations[maker.retention.handle_table orelse return null], offset);
-    }
-
-    fn tableMethod(s: *const Snapshot, table: TextReloc, offset: u32) ?[]const u8 {
-        if (table.kind != .data or table.target_offset != 0) return null;
-        const data = s.data.getPtr(table.target) orelse return null;
-        if (data.kind != .rodata) return null;
-        for (data.pointers) |p| {
-            if (p.offset == offset and p.encoding == .callback64) return p.target;
-        }
-        return null;
-    }
-
-    const HandleWork = std.array_hash_map.Auto(struct { unit: *const Unit, slot: ?u8 }, void);
-
-    // A constructor may copy the handle into its output only for this
-    // particular private destination. Resolve both method tables again on
-    // replay, even if only a callback or a receiver's helper changed.
-    fn consumesCopy(s: *const Snapshot, scratch: Allocator, work: *HandleWork, caller: *const Unit, factory: u32, user: *const Unit, binding: u32, maker: *const Unit) !bool {
-        const use = user.retention.handles.private_copy orelse return false;
-        const output = maker.retention.handles.private_copy orelse return false;
-        if (use.role != .caller or use.role.caller != binding or output.role != .constructor) return false;
-        const table = maker.relocations[output.role.constructor];
-        var local: std.array_hash_map.Auto(*const Unit, void) = .empty;
-        try local.put(scratch, user, {});
-        try local.put(scratch, maker, {});
-        var i: usize = 0;
-        while (i < local.count()) : (i += 1) {
-            const unit = local.keys()[i];
-            for (unit.retention.handles.private_copy.?.edges) |edge| {
-                const target = switch (edge) {
-                    .owner, .child => |index| blk: {
-                        const r = unit.relocations[index];
-                        if (r.kind != .call) return false;
-                        break :blk r.target;
-                    },
-                    .method => |offset| s.tableMethod(table, offset) orelse return false,
-                    .callback => |offset| s.handleMethod(caller, factory, offset) orelse return false,
-                };
-                const callee = s.units.getPtr(target) orelse return false;
-                if (edge == .callback) {
-                    if (!callee.retention.handles.context) return false;
-                    try work.put(scratch, .{ .unit = callee, .slot = null }, {});
-                    continue;
-                }
-                const body = callee.retention.handles.private_copy orelse return false;
-                if (edge == .owner) {
-                    if (body.role != .owner) return false;
-                } else if (body.role != .child) return false;
-                try local.put(scratch, callee, {});
-            }
-        }
-        return true;
-    }
-
-    // Follow the handle, not every call reachable from the unit. A cycle
-    // is safe only if every use of each participating slot is safe.
-    fn consumesHandles(s: *const Snapshot, scratch: Allocator, first: *const Unit, caller: *const Unit, proof: Sema.Dependency.Reads) !bool {
-        const inputs = proof.handles;
-        if (!inputs.subsetOf(first.retention.handles.safe)) return false;
-        if (inputs.count() == 0 or first.retention.handles.edges.len == 0) return true;
-        var work: HandleWork = .empty;
-        var slots = inputs.iterator(.{});
-        while (slots.next()) |slot| try work.put(scratch, .{ .unit = first, .slot = @intCast(slot) }, {});
-        var i: usize = 0;
-        while (i < work.count()) : (i += 1) {
-            const current = work.keys()[i];
-            for (current.unit.retention.handles.edges) |edge| {
-                if (edge.from != current.slot) continue;
-                const target = switch (edge.target) {
-                    .direct => |binding| blk: {
-                        const r = current.unit.relocations[binding];
-                        if (r.kind != .call) return false;
-                        break :blk r.target;
-                    },
-                    .callback => |offset| s.handleMethod(caller, proof.factory orelse return false, offset) orelse return false,
-                };
-                const callee = s.units.getPtr(target) orelse return false;
-                const handles = callee.retention.handles;
-                if (edge.to) |slot| {
-                    if (!handles.safe.isSet(slot)) {
-                        if (current.slot != 0 or slot != 0 or edge.target != .direct) return false;
-                        if (!try s.consumesCopy(scratch, &work, caller, proof.factory orelse return false, current.unit, edge.target.direct, callee)) return false;
-                        continue;
-                    }
-                } else if (!handles.context) return false;
-                try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
-            }
-        }
-        return true;
-    }
-
-    fn scratchWriter(s: *const Snapshot, caller: *const Unit, binding: u32) ?*const Unit {
-        const r = caller.relocations[binding];
-        if (r.kind != .call) return null;
-        const writer = s.units.getPtr(r.target) orelse return null;
-        const output = writer.retention.scratch_output orelse return null;
-        if (caller.bindings()[binding].scratch_input != output.slot) return null;
-        return writer;
-    }
-
-    fn consumesDispatch(s: *const Snapshot, scratch: Allocator, caller: *const Unit, dep: *const Sema.Dependency, target: usize, copies_only: *bool) !bool {
-        if (!dep.dispatch_loan or dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
-        const units = s.units.values();
-        const offset = units[target].retention.receiver_dispatch orelse return false;
-        copies_only.* = dep.copied_receiver;
-        var origins: LoanWork = .empty;
-        var reads: LoanWork = .empty;
-        // Walk back from the handle to every constructor, then forward
-        // from each selected method on this revision. An externally
-        // callable body can have inputs absent from the direct call graph.
-        try origins.put(scratch, .{ .unit = target, .slot = 1 }, {});
-        var i: usize = 0;
-        while (i < origins.count()) : (i += 1) {
-            const current = origins.keys()[i];
-            const name = s.units.keys()[current.unit];
-            if (i != 0) {
-                if (units[current.unit].aliases.items.len != 0 or std.mem.findScalar(u8, name, ':') == null) return false;
-                if (s.entry) |entry| if (std.mem.eql(u8, name, entry)) return false;
-                for (s.data.values()) |data| for (data.pointers) |p| {
-                    if (p.encoding == .callback64 and std.mem.eql(u8, p.target, name)) return false;
-                };
-            }
-            var found = false;
-            for (units, 0..) |*u, index| {
-                if (i == 0 and u != caller) continue;
-                for (u.bindings(), u.relocations, 0..) |*d, r, binding| {
-                    if (i == 0 and d != dep) continue;
-                    if (!r.targetsCode() or !std.mem.eql(u8, r.target, name)) continue;
-                    if (r.kind != .call) return false;
-                    found = true;
-                    if (d.factory_slot == current.slot) {
-                        const method = s.handleMethod(u, d.factory_binding orelse return false, offset) orelse return false;
-                        const callback = s.units.getIndex(method) orelse return false;
-                        if (!units[callback].retention.ignores_context) copies_only.* = false;
-                        // The context predates this frame. Check the receiver
-                        // and every by-value address, excluding the result.
-                        for (1..dep.kind.call.count) |slot| try reads.put(scratch, .{ .unit = callback, .slot = @intCast(slot) }, {});
-                        // No other use may replace the factory's table.
-                        try reads.put(scratch, current, {});
-                        continue;
-                    }
-                    for (u.retention.handles.edges) |edge| {
-                        if (edge.target != .direct or edge.target.direct != binding or edge.to != current.slot) continue;
-                        try origins.put(scratch, .{ .unit = index, .slot = edge.from.? }, {});
-                        break;
-                    } else return false;
-                }
-            }
-            if (!found) return false;
-        }
-        if (reads.count() == 0) return false;
-        return s.consumesLoans(scratch, &reads, .exact);
-    }
-
-    fn consumesTable(s: *const Snapshot, dep: *const Sema.Dependency, callee: *const Unit) bool {
-        const loan = dep.table_loan orelse return false;
-        if (dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
-        if (loan.writer != null) return callee.retention.dispatch_table == loan.slot;
-        const edge = callee.retention.gather orelse return false;
-        if (edge.from != loan.slot) return false;
-        const writer = s.scratchWriter(callee, edge.binding) orelse return false;
-        return writer.retention.read_addresses.isSet(edge.to);
-    }
-
-    fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words, local_source: ?u8) bool {
-        var edge = first;
-        var inputs = call_borrow.Origin.resolve(args, call_borrow.unknown);
-        for (0..s.units.count()) |depth| {
-            if (edge.kind != .call) return false;
-            const unit = s.units.getPtr(edge.target) orelse return false;
-            // Only the first edge has the caller's argument layout. Reading
-            // the sole local address without exposing it rules out a loan.
-            if (depth == 0) if (local_source) |slot| if (unit.retention.read_addresses.isSet(slot)) return true;
-            switch (unit.retention.origin) {
-                .unknown => return false,
-                .static => return true,
-                .call => |call| {
-                    edge = unit.relocations[call.binding];
-                    inputs = call_borrow.Origin.resolve(call.args, inputs);
-                },
-                .syscall => |words| return call_borrow.Origin.mapping(call_borrow.Origin.resolve(words, inputs)),
-            }
-        }
-        return false;
-    }
-
-    fn resultStorage(s: *const Snapshot, first: TextReloc) call_borrow.Storage.Source {
-        var edge = first;
-        for (0..s.units.count()) |_| {
-            if (edge.kind != .call) return .unknown;
-            const unit = s.units.getPtr(edge.target) orelse return .unknown;
-            switch (unit.retention.storage) {
-                .forward => |binding| edge = unit.relocations[binding],
-                .nested => |handles| {
-                    for (unit.relocations) |call| {
-                        if (call.kind != .call) return .unknown;
-                        const child = s.units.getPtr(call.target) orelse return .unknown;
-                        if (child.retention.hidden_result != 1 or child.retention.storage != .constructor or
-                            !child.retention.storage.constructor.isSet(0)) return .unknown;
-                    }
-                    return .{ .constructor = handles };
-                },
-                else => return unit.retention.storage,
-            }
-        }
-        return .unknown;
-    }
-
-    // Both the direct check and the source proof's fallback ask whether
-    // these inputs can receive a borrow. Copying them into the result is
-    // allowed: Sema keeps the result local. They are not unused sources.
-    fn excludesDestinations(s: *const Snapshot, edge: TextReloc, unused: call_borrow.Inputs, required: call_borrow.Inputs) bool {
-        if (required.subsetOf(unused)) return true;
-        return switch (s.resultStorage(edge)) {
-            .constructor => |handles| required.subsetOf(unused.unionWith(handles)),
-            else => false,
-        };
-    }
-
-    fn rejectOutput(session: *Session, callee: *const Unit) !void {
-        const site = callee.retention.privateOutput().?;
-        try session.saveDiagnostic(.at(callee.file, .{ .line = callee.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-        return error.UnsupportedBody;
-    }
-
-    // Check the current bodies, even when a caller reused its lowering.
-    // Bound the walk on recursive helpers and shared subgraphs.
-    fn arithmeticOnly(s: *const Snapshot, edge: TextReloc, remaining: *u8) bool {
-        if (remaining.* == 0 or edge.kind != .call) return false;
-        remaining.* -= 1;
-        const unit = s.units.getPtr(edge.target) orelse return false;
-        if (!unit.retention.arithmetic_only) return false;
-        for (unit.relocations) |child| if (!s.arithmeticOnly(child, remaining)) return false;
-        return true;
-    }
-
-    // A private output is a promise by every direct caller. An exported
-    // alias or an address-taken function has callers we cannot check.
-    fn checkOutputs(s: *const Snapshot, session: *Session) !void {
-        for (s.units.values()) |*u| {
-            if (u.retention.privateOutput() != null and u.aliases.items.len != 0) return rejectOutput(session, u);
-            for (u.bindings(), u.relocations) |*dep, r| {
-                if (dep.require_arithmetic) {
-                    var remaining: u8 = 64;
-                    if (!s.arithmeticOnly(r, &remaining)) return rejectOutput(session, u);
-                }
-                if (!r.targetsCode()) continue;
-                const callee = s.units.getPtr(r.target) orelse continue;
-                if (callee.retention.packed_link) |link| {
-                    if (r.kind != .call or dep.packed_receiver_shift != link.shift) return rejectOutput(session, callee);
-                }
-                if (callee.retention.aligned_output != null) {
-                    if (r.kind != .call or dep.displacement == .unknown) return rejectOutput(session, callee);
-                    if (dep.displacement == .table) {
-                        const input = dep.displacement.table;
-                        const table = s.data.getPtr(u.relocations[input.binding].target) orelse return rejectOutput(session, callee);
-                        if (table.kind != .rodata or table.pointers.len != 0 or table.bytes.len < input.bytes) return rejectOutput(session, callee);
-                    }
-                }
-                const output = callee.retention.scratch_output orelse continue;
-                if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
-            }
-        }
-        for (s.data.values()) |data| for (data.pointers) |ptr| {
-            if (ptr.encoding != .callback64) continue;
-            const callee = s.units.getPtr(ptr.target) orelse continue;
-            if (callee.retention.privateOutput() != null) return rejectOutput(session, callee);
-        };
-    }
-
-    // A narrow-result frame can lend loaded pointers to read-only leaves.
-    // Helpers that can write their arguments still need actual stack slots.
-    fn closedFrame(s: *const Snapshot, u: *const Unit) bool {
-        if (u.retention.writes != .frame) return false;
-        for (u.bindings(), u.relocations) |*dep, r| {
-            if (r.kind != .call) return false;
-            const helper = s.units.getPtr(r.target) orelse return false;
-            if (helper.retention.writes == .reader) continue;
-            if (dep.record_arguments != .stack_slots or helper.retention.writes != .forwarding) return false;
-            for (helper.relocations) |method| {
-                if (method.kind != .call) return false;
-                const leaf = s.units.getPtr(method.target) orelse return false;
-                if (leaf.retention.writes != .reader) return false;
-            }
-        }
-        return true;
-    }
-
     fn writesOutput(s: *const Snapshot, first: TextReloc, slot: u8, width: ir.Width, all_returns: bool) bool {
         var edge = first;
         var input = slot;
         for (0..s.units.count()) |_| {
             if (edge.kind != .call) return false;
             const callee = s.units.getPtr(edge.target) orelse return false;
-            for (callee.retention.outputs) |output| {
+            for (callee.output_facts.outputs) |output| {
                 if (output.slot != input) continue;
                 if (all_returns and !output.all_returns) return false;
                 switch (output.source) {
@@ -1705,776 +1303,42 @@ const Snapshot = struct {
     fn blockingWait(s: *const Snapshot, caller: *const Unit, wait: u32, decoder: u32) bool {
         const decode = s.units.getPtr(caller.relocations[decoder].target) orelse return false;
         const wrapper = s.units.getPtr(caller.relocations[wait].target) orelse return false;
-        if (decode.retention.linux_body != .decoder or wrapper.retention.linux_body != .wait4) return false;
-        const syscall = s.units.getPtr(wrapper.relocations[wrapper.retention.linux_body.wait4].target) orelse return false;
-        return syscall.retention.linux_body == .syscall4;
+        if (decode.output_facts.linux_body != .decoder or wrapper.output_facts.linux_body != .wait4) return false;
+        const syscall = s.units.getPtr(wrapper.relocations[wrapper.output_facts.linux_body.wait4].target) orelse return false;
+        return syscall.output_facts.linux_body == .syscall4;
     }
 
-    // These calls don't publish the descriptor address, even on failure
-    // or a partial send. This says nothing about output initialization,
-    // futex word updates or the lifetime of MSG_ZEROCOPY payload pages.
-    fn borrowsDescriptor(s: *const Snapshot, wrapper: *const Unit) bool {
-        const body = wrapper.retention.linux_body;
-        const binding = switch (body) {
-            .recvmsg, .sendmsg, .sendmmsg, .futex => |index| index,
-            else => return false,
-        };
-        const edge = wrapper.relocations[binding];
-        if (edge.kind != .call) return false;
-        const syscall = s.units.getPtr(edge.target) orelse return false;
-        if (body == .recvmsg or body == .sendmsg) return syscall.retention.linux_body == .syscall3;
-        return syscall.retention.linux_body == .syscall4;
-    }
-
-    const Symbols = std.array_hash_map.String(void);
-
-    // Checking an overridden callback default demands its body, but only
-    // the installed function has a relocation. Follow addresses as well as
-    // calls, including tables reached through other tables.
-    fn runtimeSymbols(s: *const Snapshot, scratch: Allocator, queue: *const Queue) !Symbols {
-        var live: Symbols = .empty;
-        // An in-body @export queues a global name for a normal declaration.
-        // Use the object writer's symbol boundary for both code and data.
-        for (s.units.keys(), s.units.values()) |name, *unit| {
-            if (unit.aliases.items.len != 0 or (std.mem.findScalar(u8, name, ':') == null and
-                (s.entry == null or !std.mem.eql(u8, name, s.entry.?)))) try live.put(scratch, name, {});
-        }
-        for (s.data.keys(), s.data.values()) |name, *cell| {
-            if (cell.public != null or cell.aliases.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
-        }
-        try s.followSymbols(scratch, &live);
-        if (s.entry) |entry| try live.put(scratch, entry, {});
-        for (queue.symbols.items) |test_symbol| try live.put(scratch, test_symbol, {});
-        if (s.test_allocator) |hooks| {
-            try live.put(scratch, hooks.setup, {});
-            if (hooks.teardown) |teardown| try live.put(scratch, teardown, {});
-        }
-        if (s.output == .object or s.output == .library) {
-            try s.followSymbols(scratch, &live);
-            return live;
-        }
-        // A private Zig table can hold many methods while its users call
-        // only one. Keep both halves of each edge until the reachable code
-        // and its reachable tables agree on which methods may be invoked.
-        var calls = call_borrow.Callbacks.init(0);
-        for (s.units.values()) |*unit| for (unit.retention.callback_casts.items) |cast| {
-            if (!cast.direct) try calls.casts.append(scratch, cast);
-        };
-        var pending: std.array_hash_map.String(call_borrow.Callbacks.Shape) = .empty;
-        var any = false;
-        var i: usize = 0;
-        while (i < live.count()) {
-            while (i < live.count()) : (i += 1) {
-                const name = live.keys()[i];
-                if (s.units.getPtr(name)) |unit| {
-                    for (unit.relocations) |r| try live.put(scratch, r.target, {});
-                    for (unit.retention.calls_indirect.items) |call| {
-                        if (!call.auto) continue;
-                        if (call.method) |method| {
-                            if (s.tableMethod(unit.relocations[method.binding], method.offset)) |target| {
-                                try live.put(scratch, target, {});
-                                continue;
-                            }
-                        }
-                        if (calls.erased(call.shape)) {
-                            any = true;
-                        } else try calls.matched.put(scratch, call.shape.?, true);
-                    }
-                } else if (s.data.getPtr(name)) |cell| {
-                    for (cell.pointers) |ptr| {
-                        if (cell.kind == .rodata and ptr.encoding == .callback64) {
-                            if (s.units.getPtr(ptr.target)) |u| if (u.retention.callback_shape) |shape| {
-                                try pending.put(scratch, ptr.target, shape);
-                                continue;
-                            };
-                        }
-                        try live.put(scratch, ptr.target, {});
-                    }
-                }
-            }
-            for (pending.keys(), pending.values()) |name, shape| {
-                if (any or calls.matched.contains(shape)) try live.put(scratch, name, {});
-            }
-        }
-        return live;
-    }
-
-    fn followSymbols(s: *const Snapshot, scratch: Allocator, live: *Symbols) !void {
-        var i: usize = 0;
-        while (i < live.count()) : (i += 1) {
-            const name = live.keys()[i];
-            if (s.units.getPtr(name)) |unit| {
-                for (unit.relocations) |r| try live.put(scratch, r.target, {});
-            } else if (s.data.getPtr(name)) |cell| {
-                for (cell.pointers) |ptr| try live.put(scratch, ptr.target, {});
-            }
-        }
-    }
-
-    fn rejectRetention(s: *const Snapshot, session: *Session, name: []const u8, site: Location) !void {
-        const u = s.units.getPtr(name).?;
-        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-        return error.UnsupportedBody;
-    }
-
-    fn rejectFrame(s: *const Snapshot, session: *Session, name: []const u8, site: Location, frame: call_borrow.Frame.Summary) !void {
-        const store = frame.retaining_store orelse return s.rejectRetention(session, name, site);
-        const u = s.units.getPtr(name).?;
-        const dep = &u.bindings()[store.binding];
-        const origin = dep.check_expanded orelse dep.check_retention orelse return s.rejectRetention(session, name, site);
-        if (!std.meta.eql(origin, site)) return s.rejectRetention(session, name, site);
-        const callee = s.units.getPtr(u.relocations[store.binding].target).?;
-        var d = Diagnostic.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody });
-        d.notes = &.{.{
-            .file = if (std.mem.eql(u8, u.file, callee.file)) null else callee.file,
-            .location = .{ .line = callee.line + store.line, .column = 1 },
-            .span = d.span,
-            .message = "this store may retain a pointer to local storage after the caller returns",
-        }};
-        try session.saveDiagnostic(d);
-        return error.UnsupportedBody;
-    }
-
-    // External relocations can name even file-qualified Zig functions. The
-    // resolver appends input atoms and extracted archive members after Zig's
-    // atoms. Their references belong to this link, never to the cached build.
-    fn checkLinkedRetention(s: *const Snapshot, session: *Session, scratch: Allocator, text: []const Atom, data: []const Data) !void {
-        if (s.deferred_retention.count() == 0) return;
-        var live: Symbols = .empty;
-        for (text) |a| for (a.calls) |r| try live.put(scratch, r.target, {});
-        for (data) |cell| for (cell.pointers) |ptr| try live.put(scratch, ptr.target, {});
-        try s.followSymbols(scratch, &live);
-        for (s.deferred_retention.keys(), s.deferred_retention.values()) |name, site| {
-            if (live.contains(name)) return s.rejectRetention(session, name, site);
-        }
-    }
-
-    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: union(enum) { resolved, methods_only: ?[]const call_borrow.Frame.Summary }) ![]const call_borrow.Frame.Summary {
-        const Frame = call_borrow.Frame;
-        const units = s.units.values();
-        const nodes = try scratch.alloc(Frame.Node, units.len);
-        var reuse = if (indirect == .methods_only) indirect.methods_only else null;
-        var erased_callers: std.ArrayList(usize) = .empty;
-        var taken: std.array_hash_map.Auto(usize, void) = .empty;
-        var aliases: std.StringHashMapUnmanaged(usize) = .empty;
-        var uncertain = false;
-        var callbacks = call_borrow.Callbacks.init(units.len);
-        for (units, 0..) |*u, i| {
-            // Only the resolved pass rewrites task calls and their guards.
-            if (u.retention.futures.len != 0 or u.retention.group.len != 0) reuse = null;
-            try callbacks.casts.appendSlice(scratch, u.retention.callback_casts.items);
-            for (u.aliases.items) |alias| try aliases.put(scratch, alias.name, i);
-        }
-        for (units) |*u| for (u.bindings(), u.relocations) |*dep, r| {
-            if (r.kind != .code_address) continue;
-            // Only Zig calls have a shape. An extern uses the C ABI and
-            // needs a cast to reach one; erased calls stay unresolved below.
-            if (dep.kind == .extern_address or dep.kind.call.c_abi) continue;
-            const target = s.units.getIndex(r.target) orelse aliases.get(r.target) orelse {
-                uncertain = true;
-                continue;
-            };
-            try taken.put(scratch, target, {});
-        };
-        for (s.data.values()) |data| for (data.pointers) |ptr| {
-            if (ptr.encoding != .callback64) continue;
-            const target = s.units.getIndex(ptr.target) orelse aliases.get(ptr.target) orelse {
-                uncertain = true;
-                continue;
-            };
-            try taken.put(scratch, target, {});
-        };
-        for (units, nodes, s.units.keys(), 0..) |*u, *node, key, i| {
-            node.* = .{
-                .body = u.frame,
-                .hidden_result = u.retention.hidden_result,
-                .unused_inputs = u.retention.unused_inputs,
-                .address_loans = u.retention.loans.addresses,
-                // Only expanded borrows consult the erased callback proof.
-                .root = indirect == .resolved or for (u.bindings()) |*dep| {
-                    if (dep.expanded_borrow != null) break true;
-                } else false,
-                .allocator_factory = if (std.mem.eql(u8, key, import_path.std_prefix ++ "heap/ArenaAllocator.zig:allocator"))
-                    .arena
-                else if (std.mem.eql(u8, key, import_path.std_prefix ++ "heap/BufferFirstAllocator.zig:allocator"))
-                    .buffer_first
-                else
-                    .none,
-                .allocator_wrapper = u.retention.allocator_wrapper,
-                .allocator_input = u.retention.allocator_input,
-                .loan_roots = u.retention.loan_roots.items,
-                .targets = &.{},
-                .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
-                    std.mem.eql(u8, u.file, import_path.std_prefix ++ "testing/FailingAllocator.zig") or
-                    std.mem.eql(u8, u.file, import_path.std_prefix ++ "mem/Allocator.zig"),
-            };
-            const frame = u.frame orelse continue;
-            const calls = try scratch.alloc([]const usize, frame.calls.len);
-            for (frame.calls, calls) |call, *targets| {
-                targets.* = &.{};
-                if (call.binding) |binding| {
-                    const reloc = u.relocations[binding];
-                    const target = s.units.getIndex(reloc.target) orelse continue;
-                    targets.* = try scratch.dupe(usize, &.{target});
-                } else if (!uncertain and !callbacks.erased(call.shape)) {
-                    const erase = indirect == .methods_only and call.allocator == null and !call.receiver_method;
-                    if (erase and reuse == null) continue;
-                    var choices: std.ArrayList(usize) = .empty;
-                    for (taken.keys()) |target| {
-                        if (!units[target].retention.auto_callback) continue;
-                        if (units[target].retention.callback_shape == null) {
-                            choices.clearRetainingCapacity();
-                            break;
-                        }
-                        if (std.meta.eql(call.shape, units[target].retention.callback_shape)) try choices.append(scratch, target);
-                    }
-                    if (!erase) {
-                        targets.* = choices.items;
-                    } else if (choices.items.len != 0) {
-                        // Even an unreachable caller contributes guard slots.
-                        if (call.known != null) {
-                            reuse = null;
-                            continue;
-                        }
-                        try erased_callers.append(scratch, i);
-                    }
-                }
-            }
-            node.targets = calls;
-        }
-        if (reuse) |resolved| if (try Frame.canReuse(scratch, nodes, erased_callers.items)) return resolved;
-        if (indirect == .resolved) for (units, nodes) |*u, *node| {
-            if (u.retention.futures.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.futures);
-            if (u.retention.group.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.group);
-        };
-        const frames = try Frame.solve(scratch, s.arena.child_allocator, nodes);
-        if (indirect == .resolved) for (frames, s.units.keys()) |*frame, name| {
-            const field = frame.privateField() orelse continue;
-            if (!s.privateSymbol(name)) continue;
-            var found = false;
-            frame.scoped = for (units, 0..) |*u, caller| {
-                for (u.relocations, 0..) |r, binding| {
-                    if (!std.mem.eql(u8, r.target, name)) continue;
-                    if (r.kind != .call or !field.contained(nodes, frames, caller, binding)) break;
-                    found = true;
-                } else continue;
-                break false;
-            } else found;
-        };
-        return frames;
-    }
-
-    fn nestedGroup(s: *const Snapshot, nodes: []const call_borrow.Frame.Node, entry: usize) bool {
-        const wrapper = nodes[entry];
-        const body = wrapper.body orelse return false;
-        if (!body.forwardsGroup() or wrapper.targets[0].len != 1) return false;
-        const task = wrapper.targets[0][0];
-        const count = s.units.values()[task].retention.nested_submissions;
-        if (count == 0) return false;
-        const nested = nodes[task].body orelse return false;
-        var found: usize = 0;
-        for (nested.calls, nodes[task].targets) |call, targets| {
-            if (call.len != 6 or nested.args[call.start + 1] != 1) continue;
-            if (targets.len != 1) return false;
-            const name = s.units.keys()[targets[0]];
-            if (!std.mem.eql(u8, name, "std:Io/Threaded.zig:groupConcurrent") and !std.mem.eql(u8, name, "std:Io/Threaded.zig:groupAsync")) return false;
-            found += 1;
-        }
-        return count == found;
-    }
-
-    fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, futures: []const call_borrow.Frame.Future) !void {
-        const body = node.body orelse return;
-        const names = s.units.keys();
-        const pool = "std:Io/Threaded.zig:";
-        const group = futures[0].method.isGroup();
-        const wait = if (group) pool ++ "groupAwait" else pool ++ "await";
-        const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
-        // Group submissions share a receiver. Each standalone future must
-        // independently match its own proven completion sites on replay.
-        const receivers = if (group) futures[0..1] else futures;
-        for (receivers) |future| {
-            var count: usize = 0;
-            for (body.calls, node.targets) |call, choices| {
-                if (call.len == 0 or body.args[call.start] != future.slot) continue;
-                if (choices.len != 1) return;
-                const dep = u.bindings()[call.binding orelse return];
-                if (dep.kind != .call) return;
-                const name = names[choices[0]];
-                if (future.select) {
-                    if (!std.mem.startsWith(u8, name, call_borrow.Frame.Future.select_prefix)) return;
-                    if (std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":awaitMany")) continue;
-                    const discard = std.mem.endsWith(u8, name, ":cancelDiscard");
-                    if (!discard and !std.mem.endsWith(u8, name, ":cancel")) return;
-                    var canceled = false;
-                    for (nodes[choices[0]].targets) |targets| {
-                        if (targets.len != 1) return;
-                        const callee = names[targets[0]];
-                        if (std.mem.eql(u8, callee, "std:debug.zig:assert")) continue;
-                        if (std.mem.startsWith(u8, callee, ":generic:16:std:Io.zig:Queue") and
-                            (std.mem.endsWith(u8, callee, ":close") or std.mem.endsWith(u8, callee, ":getOneUncancelable"))) continue;
-                        if (canceled) return;
-                        if (discard) {
-                            if (!std.mem.eql(u8, callee, cancel_task)) return;
-                        } else {
-                            if (!std.mem.eql(u8, callee, "std:Io.zig:Group:cancel")) return;
-                            const wrapper = nodes[targets[0]].targets;
-                            if (wrapper.len == 0 or wrapper[0].len != 1 or !std.mem.eql(u8, names[wrapper[0][0]], cancel_task)) return;
-                            for (wrapper[1..]) |other| if (other.len != 1 or !std.mem.eql(u8, names[other[0]], "std:debug.zig:assert")) return;
-                        }
-                        canceled = true;
-                    }
-                    if (!canceled) return;
-                    count += 1;
-                    continue;
-                }
-                const prefix = ":generic:17:std:Io.zig:Future";
-                switch (dep.kind.call.result) {
-                    .error_scalar => |result| {
-                        if (future.method != .concurrent or call.len != 2 or result.payload != .integer or dep.kind.call.result.indirectLayout() != null) return;
-                        if (!std.mem.startsWith(u8, name, prefix ++ "!")) return;
-                    },
-                    .plain_void => {
-                        const void_prefix = prefix ++ std.fmt.comptimePrint("t{d}:", .{@backingInt(frontend.Zir.Inst.Ref.void_type)});
-                        if (call.len != 2 or (!group and (future.method != .concurrent or !std.mem.startsWith(u8, name, void_prefix)))) return;
-                    },
-                    .error_void => {
-                        if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
-                    },
-                    .error_record => |result| {
-                        if (future.method != .concurrent or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
-                        if (!std.mem.startsWith(u8, name, prefix ++ "!r") or result.payload.publishesBorrow()) return;
-                    },
-                    .array, .record => {
-                        if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
-                        if (dep.kind.call.result == .record) {
-                            if (!std.mem.startsWith(u8, name, prefix ++ "D") or dep.kind.call.result.record.publishesBorrow()) return;
-                        } else if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
-                    },
-                    else => return,
-                }
-                if (group) {
-                    if (!std.mem.eql(u8, name, "std:Io.zig:Group:await") and !std.mem.eql(u8, name, "std:Io.zig:Group:cancel")) return;
-                } else if (!(std.mem.endsWith(u8, name, ":await") or std.mem.endsWith(u8, name, ":cancel"))) return;
-                const wrapper = nodes[choices[0]];
-                if (wrapper.targets.len == 0 or wrapper.targets[0].len == 0) return;
-                // Await and cancel have the same ABI. Both complete the task;
-                // any other compatible target defeats the contract.
-                for (wrapper.targets[0]) |target| {
-                    if (!std.mem.eql(u8, names[target], wait) and !std.mem.eql(u8, names[target], cancel_task)) return;
-                }
-                for (wrapper.targets[1..]) |other| if (other.len != 1 or !std.mem.eql(u8, names[other[0]], "std:debug.zig:assert")) return;
-                count += 1;
-            }
-            if (count != future.completions) return;
-        }
-        // The scheduler's private context copy expires on completion. Apply
-        // the actual task's effects to the tuple and result instead, keeping
-        // stores through the context visible to the normal frame solver.
-        const copy = try scratch.create(call_borrow.Frame);
-        copy.* = body.*;
-        const calls = try scratch.dupe(@TypeOf(body.calls[0]), body.calls);
-        const args = try scratch.dupe(ir.Ref, body.args);
-        const edges = try scratch.dupe([]const usize, node.targets);
-        const tuples = try scratch.alloc(ir.Ref, if (group) futures.len else 0);
-        var capture: ?ir.Ref = null;
-        for (futures, 0..) |submission, i| {
-            const entry = u.relocations[submission.entry];
-            if (entry.kind != .code_address or !std.mem.endsWith(u8, entry.target, ":start")) return;
-            const task = s.units.getIndex(entry.target) orelse return;
-            const producer = for (body.steps) |step| {
-                if (step.op == .call and step.dst == submission.producer) break step.src;
-            } else return;
-            const targets = node.targets[producer];
-            const submit = switch (submission.method) {
-                inline else => |method| pool ++ @tagName(method),
-            };
-            if (targets.len != 1 or !std.mem.eql(u8, names[targets[0]], submit)) return;
-            const launch = &calls[producer];
-            if (submission.method == .concurrent) {
-                // Unlike async, concurrent takes a length instead of an
-                // eager result slice. Use its private output for the task's
-                // pointer-free result, never the scheduler's userdata.
-                args[launch.start] = args[launch.start + 3];
-                args[launch.start + 1] = args[launch.start + 7];
-            } else args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
-            if (group) tuples[i] = args[launch.start];
-            if (submission.capture == args[launch.start]) {
-                if (!s.nestedGroup(nodes, task)) return;
-                capture = submission.capture;
-            }
-            launch.len = if (group) 1 else 2;
-            launch.known = null;
-            edges[producer] = try scratch.dupe(usize, &.{task});
-        }
-        if (group) {
-            // Substitution removes the group argument. Completion must not
-            // publish that storage even if the task only borrows the tuple.
-            const future = futures[0];
-            if (future.capture != capture) return;
-            const storage = if (future.select) future.slot - 1 else future.slot;
-            node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = storage }} });
-            node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end, .capture = capture };
-        }
-        copy.calls = calls;
-        copy.args = args;
-        node.body = copy;
-        node.targets = edges;
-    }
-
-    fn privateSymbol(s: *const Snapshot, name: []const u8) bool {
-        if (std.mem.findScalar(u8, name, ':') == null or s.units.getPtr(name).?.aliases.items.len != 0) return false;
-        if (s.entry) |entry| if (std.mem.eql(u8, entry, name)) return false;
-        for (s.data.values()) |data| for (data.pointers) |ptr| {
-            if (std.mem.eql(u8, ptr.target, name)) return false;
-        };
-        return true;
-    }
-
-    // Recheck all call sites, including reused ones. A private function
-    // can publish static storage even when its signature accepts stack data.
-    fn staticCallers(s: *const Snapshot, scratch: Allocator, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) !bool {
-        var work: LoanWork = .empty;
-        var target = name;
-        var required = slots;
-        var i: usize = 0;
-        while (true) : (i += 1) {
-            if (!s.privateSymbol(target)) return false;
-            var called = false;
-            for (s.units.values(), frames, 0..) |*u, summary, index| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
-                if (!std.mem.eql(u8, r.target, target)) continue;
-                if (r.kind != .call) return false;
-                called = true;
-                // A caller can close a loan and still return the address as an integer.
-                if (i == 0 and !words.subsetOf(dep.static_inputs)) return false;
-                if (required.subsetOf(dep.static_inputs) or (i == 0 and summary.closesCall(u.frame, binding))) continue;
-                // Through private wrappers follow only unchanged parameters,
-                // requiring static storage at every source.
-                const frame = u.frame orelse return false;
-                var missing = required.differenceWith(dep.static_inputs).iterator(.{});
-                while (missing.next()) |slot| {
-                    const param = frame.forwardedParameter(binding, slot) orelse return false;
-                    try work.put(scratch, .{ .unit = index, .slot = param }, {});
-                }
-            };
-            if (!called) return false;
-            if (i == work.count()) return true;
-            const caller = work.keys()[i];
-            target = s.units.keys()[caller.unit];
-            required = .empty;
-            required.set(caller.slot);
-        }
-    }
-
-    fn joinedThread(s: *const Snapshot, u: *const Unit, frame: call_borrow.Frame.Summary, frames: []const call_borrow.Frame.Summary) bool {
-        const proof = u.retention.joined orelse return false;
-        if (frame.unknown or frame.guarded_escape or frame.escape_destination != proof.packet) return false;
-        if (proof.storage) |storage| {
-            if (frame.sole_escape != storage) return false;
-        } else if (frame.loan_escapes) return false;
+    fn joinedThread(s: *const Snapshot, u: *const Unit) bool {
+        const proof = u.output_facts.joined.?;
         const clone = u.relocations[proof.clone];
         const join = u.relocations[proof.join];
         const entry = u.relocations[proof.entry];
         if (clone.kind != .call or !std.mem.eql(u8, clone.target, "std:os/linux.zig:clone") or
             join.kind != .call or !std.mem.eql(u8, join.target, "std:Thread.zig:join") or entry.kind != .code_address) return false;
-        if (proof.alternate_join) |binding| {
-            const alternate = u.relocations[binding];
-            if (alternate.kind != .call or !std.mem.eql(u8, alternate.target, join.target)) return false;
-        }
-        const target = s.units.getIndex(entry.target) orelse return false;
-        if (!frames[target].consumesPacket()) return false;
-        if (proof.output == null) return true;
-        const wrapper = &s.units.values()[target];
-        const body = wrapper.retention.linux_body;
+        const wrapper = s.units.getPtr(entry.target) orelse return false;
+        const body = wrapper.output_facts.linux_body;
         if (body != .packet_call) return false;
-        const callback = wrapper.bindings()[body.packet_call];
-        // A fallible callback's output is only guaranteed on success. The
-        // join returns no status, so it cannot discharge that requirement.
-        return callback.kind == .call and callback.kind.call.result == .plain_void and
-            s.writesOutput(wrapper.relocations[body.packet_call], 0, .dword, false);
+        // Join reports no callback status. An error return must write too.
+        return s.writesOutput(wrapper.relocations[body.packet_call], 0, .dword, true);
     }
 
-    // Recheck the resolved graph, including reused callers. A body edit
-    // can turn a consumer into a setter without changing its signature.
-    fn checkRetention(s: *Snapshot, session: *Session, scratch: Allocator, queue: *const Queue) !void {
-        const units = s.units.values();
-        // Even without a known descriptor store, a used opaque input can
-        // expose an untracked destination. Require the current direct body.
-        var guarded = false;
-        var expanded_calls = false;
-        var outputs = false;
-        var live: ?Symbols = null;
-        var frames: ?[]const call_borrow.Frame.Summary = null;
-        var receivers: std.AutoHashMapUnmanaged(*const Sema.Dependency, bool) = .empty;
-        for (units, s.units.keys(), 0..) |*u, name, index| {
-            if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
-                try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
-                return error.Uninitialized;
-            };
-            if (u.retention.privateOutput() != null) outputs = true;
-            if (u.retention.check_frame orelse u.retention.check_loans) |site| {
-                if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-                const frame = frames.?[index];
-                if (u.retention.check_packet and !frame.consumesPacket()) return s.rejectRetention(session, name, site);
-                const lent = u.retention.lent_inputs;
-                const joined = s.joinedThread(u, frame, frames.?);
-                if (!joined) if (u.retention.joined) |proof| if (proof.output) |read| {
-                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + read.line, .column = read.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
-                    return error.Uninitialized;
-                };
-                const words: call_borrow.Inputs = if (u.retention.check_input_words) frame.publishedInputWords() else .empty;
-                const closed = if (u.retention.check_input_words)
-                    frame.containsLoans()
-                else if (u.retention.check_frame != null)
-                    frame.containsLoans() or joined
-                else
-                    !frame.unknown and !frame.loan_escapes;
-                // Sema tracks returned borrows, including indirect returns.
-                const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts, u.retention.leading_slices).intersectWith(lent);
-                if (!closed or published.count() != 0 or words.count() != 0) {
-                    if (!closed or !try s.staticCallers(scratch, name, published, words, frames.?)) {
-                        if (live == null) live = try s.runtimeSymbols(scratch, queue);
-                        if (live.?.contains(name)) return s.rejectRetention(session, name, site);
-                    }
-                    // A linked object can introduce callers outside the Zig graph.
-                    _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
+    // Even a reused caller must see this revision's writes before it can
+    // read a previously undefined output. User pointer lifetimes are not
+    // part of that contract.
+    fn checkCallOutputs(s: *const Snapshot, session: *Session) !void {
+        for (s.units.values()) |*u| {
+            if (u.output_facts.require_wait) |proof| {
+                if (!s.blockingWait(u, proof.wait, proof.decoder)) return u.uninitialized(session, proof.site);
+            }
+            if (u.output_facts.joined) |proof| {
+                if (!s.joinedThread(u)) return u.uninitialized(session, proof.output);
+            }
+            for (u.bindings(), u.relocations) |*dep, edge| {
+                for (dep.require_outputs) |proof| {
+                    if (!s.writesOutput(edge, proof.slot, proof.width, proof.all_returns)) return u.uninitialized(session, proof.site);
                 }
             }
-            if (u.retention.check_indirect != null or u.retention.check_expanded != null) guarded = true;
-            // A gather can feed a local read without a subsequent table loan.
-            if (u.retention.gather) |edge| if (u.bindings()[edge.binding].check_retention) |site| {
-                if (s.scratchWriter(u, edge.binding) == null) return s.rejectRetention(session, name, site);
-            };
-            for (u.bindings(), u.relocations) |*dep, r| {
-                if (dep.expanded_borrow != null) expanded_calls = true;
-                if (dep.check_expanded != null) guarded = true;
-                if (dep.require_managed) |site| if (s.resultStorage(r) != .managed) return s.rejectRetention(session, name, site);
-                for (dep.require_outputs) |proof| if (!s.writesOutput(r, proof.slot, proof.width, proof.all_returns)) {
-                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
-                    return error.Uninitialized;
-                };
-                if (dep.require_external) |proof| if (!s.externalResult(r, proof.args, dep.local_source)) {
-                    if (proof.allow_frame and frames == null) frames = try s.frameProofs(scratch, .resolved);
-                    if (!proof.allow_frame or !frames.?[index].closed()) return s.rejectRetention(session, name, proof.site);
-                };
-                if (dep.require_slot) |site| {
-                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
-                    if (callee == null or !callee.?.retention.returns_slot) {
-                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-                        return error.UnsupportedBody;
-                    }
-                }
-                if (dep.require_storage) |site| {
-                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
-                    if (callee == null or !callee.?.retention.returns_storage) {
-                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-                        return error.UnsupportedBody;
-                    }
-                }
-                if (dep.require_reads) |proof| reads: {
-                    const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
-                    if (target == null or !proof.slots.subsetOf(units[target.?].retention.read_addresses) or
-                        (proof.writer != null and !try s.consumesAddress(scratch, target.?, proof.writer.?)) or
-                        !try s.consumesHandles(scratch, &units[target.?], u, proof))
-                    {
-                        // A callee can copy a handle into private state instead
-                        // of forwarding its parameter. Follow those copies and
-                        // the result through the caller's entire frame.
-                        if (target != null and proof.handles.count() != 0 and proof.slots.count() == 0 and proof.writer == null) {
-                            if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-                            if (frames.?[index].closed()) break :reads;
-                        }
-                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
-                        return error.UnsupportedBody;
-                    }
-                }
-                const site = dep.check_retention orelse continue;
-                guarded = true;
-                // An incoming parent predates this frame. Closing the caller's
-                // stack cannot discharge the callee's obligation to its owner.
-                if (dep.recovered_inputs.count() != 0) {
-                    if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-                    const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
-                    const published = if (target) |j| frames.?[j].published(units[j].retention.hidden_result) else call_borrow.Inputs.full;
-                    if (published.intersectWith(dep.recovered_inputs).count() != 0) {
-                        if (live == null) live = try s.runtimeSymbols(scratch, queue);
-                        if (live.?.contains(name)) return s.rejectRetention(session, name, site);
-                        _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
-                        continue;
-                    }
-                }
-                // A private frame can discard a leaked address. A Linux
-                // descriptor loan still requires the exact syscall helper.
-                if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| switch (callee.retention.linux_body) {
-                    .recvmsg, .sendmsg, .sendmmsg, .futex => if (!s.borrowsDescriptor(callee)) return s.rejectRetention(session, name, site),
-                    else => {},
-                };
-                // Even a closed frame needs its scratch writer on every revision.
-                if (dep.table_loan) |loan| if (loan.writer) |binding| {
-                    if (s.scratchWriter(u, binding) == null) return s.rejectRetention(session, name, site);
-                };
-                if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
-                if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
-                    const callee = &units[target];
-                    var copies_only: bool = undefined;
-                    if (try s.consumesDispatch(scratch, u, dep, target, &copies_only)) {
-                        try receivers.put(scratch, dep, copies_only);
-                        continue;
-                    }
-                    if (s.consumesTable(dep, callee)) continue;
-                    if ((!dep.require_view or callee.retention.returns_view) and
-                        (!dep.require_control or callee.retention.unused_inputs.isSet(1) or (callee.retention.linux_body == .recvmsg and s.borrowsDescriptor(callee))) and
-                        s.excludesDestinations(r, callee.retention.unused_inputs, dep.require_unused)) continue;
-                };
-                const check_frame = !dep.require_view and !dep.require_control;
-                var failure = site;
-                if (check_frame) {
-                    if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-                    if (frames.?[index].consumes(u.retention.check_expanded != null)) continue;
-                    failure = u.escapeSite(frames.?[index], site);
-                }
-                if (live == null) live = try s.runtimeSymbols(scratch, queue);
-                if (live.?.contains(name)) {
-                    if (check_frame) return s.rejectFrame(session, name, failure, frames.?[index]);
-                    return s.rejectRetention(session, name, site);
-                }
-                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, failure);
-            }
         }
-        if (outputs) try s.checkOutputs(session);
-        if (!guarded and !expanded_calls) return;
-
-        // Taking an address only makes a target possible. Only actual
-        // calls connect the caller to compatible address-taken bodies.
-        var callbacks = call_borrow.Callbacks.init(units.len);
-        for (units) |*u| {
-            // A cast can feed a reused caller through a different unit.
-            try callbacks.casts.appendSlice(scratch, u.retention.callback_casts.items);
-            for (u.retention.calls_indirect.items) |call| if (call.shape) |key| try callbacks.matched.put(scratch, key, false);
-        }
-        var graph = try call_borrow.Retention.init(scratch, callbacks.end());
-        // Integer addresses still need the byte-use proof for all targets.
-        var callback_bytes: call_borrow.Inputs = .full;
-        for (units, 0..) |*u, i| {
-            if (u.retention.stores_descriptor and !s.borrowsDescriptor(u)) graph.publish(i);
-            if (u.retention.forwards_descriptor) graph.forward(i);
-            for (u.retention.calls_indirect.items) |call| try graph.call(scratch, i, callbacks.node(call.shape));
-            for (u.bindings(), u.relocations) |*dep, r| {
-                if (!r.targetsCode()) continue;
-                if (r.kind != .call) {
-                    const target = s.units.getIndex(r.target);
-                    if (target) |j| callback_bytes.setIntersection(units[j].retention.byte_uses.consumed());
-                    try callbacks.add(&graph, scratch, if (target) |j| units[j].retention.callback_shape else null, target);
-                    continue;
-                }
-                // An unresolved body can retain its inputs even when no
-                // lowered body in the snapshot stores a descriptor.
-                const callee = s.units.getIndex(r.target) orelse {
-                    graph.publish(i);
-                    continue;
-                };
-                // Only this checked edge sees a private copy and an unused
-                // context. Other callers still reach the indirect node.
-                if (dep.dispatch_loan and (receivers.get(dep) orelse false)) continue;
-                // A helper linking only this frame's records cannot publish
-                // them. Recheck its writes even when the caller was reused.
-                if (dep.record_arguments != .other and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
-                try graph.call(scratch, i, callee);
-            }
-        }
-        for (s.data.values()) |data| for (data.pointers) |ptr| {
-            if (ptr.encoding != .callback64) continue;
-            const target = s.units.getIndex(ptr.target);
-            if (target) |j| callback_bytes.setIntersection(units[j].retention.byte_uses.consumed());
-            try callbacks.add(&graph, scratch, if (target) |j| units[j].retention.callback_shape else null, target);
-        };
-        try callbacks.connect(&graph, scratch);
-        graph.propagate();
-        if (graph.retains(callbacks.all)) callback_bytes = .empty;
-
-        for (units, 0..) |*u, i| {
-            const candidate: Location = blk: {
-                if (u.retention.check_expanded) |site| if (graph.retainsLocal(i)) break :blk site;
-                if (u.retention.check_indirect) |site| if (callbacks.retains(graph, u.retention.calls_indirect.items)) break :blk site;
-                const closed = s.closedFrame(u);
-                var checked_factory: ?u32 = null;
-                for (u.bindings(), u.relocations) |*dep, r| {
-                    const origin = dep.check_expanded orelse dep.check_retention orelse continue;
-                    const target = s.units.getIndex(r.target) orelse break :blk origin;
-                    const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
-                    if (dep.check_expanded) |site| {
-                        if (r.kind != .call) break :blk site;
-                        if (!private and graph.retains(target)) {
-                            const factory = dep.receiver_factory orelse break :blk site;
-                            if (factory != checked_factory and !try s.consumesReceiver(scratch, u, .{ .expanded = .{ .factory = factory, .graph = graph } })) break :blk site;
-                            checked_factory = factory;
-                        }
-                    }
-                    const site = dep.check_retention orelse continue;
-                    if (receivers.contains(dep)) continue;
-                    // The dispatcher can keep its own frame private while a
-                    // callback publishes the caller's scratch table.
-                    if (r.kind == .call and s.consumesTable(dep, &units[target])) {
-                        if (dep.table_loan.?.writer == null or !graph.retains(target)) continue;
-                    }
-                    if (dep.receiver_loan) |loan| if (try s.consumesReceiver(scratch, u, .{ .address = loan })) continue;
-                    // An opaque write need not be a typed descriptor store.
-                    // Check even graphs without publishers on every replay.
-                    const proof = dep.sources;
-                    const unused = units[target].retention.unused_inputs;
-                    if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
-                        if (s.excludesDestinations(r, unused, slots)) continue;
-                    };
-                    if (dep.loan) |slot| if (r.kind == .call and try s.consumesAddress(scratch, target, slot)) continue;
-                    if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
-                    if (!proof.records.subsetOf(units[target].retention.record_inputs)) break :blk site;
-                    if (proof.bytes.count() != 0) {
-                        if (s.consumesBytes(target, proof.bytes, callback_bytes)) continue;
-                    } else if (proof.records.count() != 0) continue;
-                    break :blk site;
-                }
-                continue;
-            };
-            const name = s.units.keys()[i];
-            if (frames == null) frames = try s.frameProofs(scratch, .resolved);
-            const frame = frames.?[i];
-            if (frame.consumes(u.retention.check_expanded != null)) continue;
-            if (frame.scoped and u.retention.check_expanded == null) {
-                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, candidate);
-                continue;
-            }
-            const site = u.escapeSite(frame, candidate);
-            if (live == null) live = try s.runtimeSymbols(scratch, queue);
-            if (live.?.contains(name)) return s.rejectFrame(session, name, site, frames.?[i]);
-            _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
-        }
-        // An erased destination requires a closed proof. Seeing no typed
-        // stores among address-taken functions does not prove a callback
-        // cannot retain a local descriptor through opaque storage.
-        if (!expanded_calls) return;
-        for (callbacks.all..callbacks.end()) |slot| graph.publish(slot);
-        graph.propagate();
-        var erased: ?[]const call_borrow.Frame.Summary = null;
-        for (units, 0..) |*u, i| for (u.bindings(), u.relocations) |*dep, r| {
-            const expanded = dep.expanded_borrow orelse continue;
-            const site = expanded.site;
-            if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
-                if (!graph.retains(target)) continue;
-                // Recheck every compatible target of a typed receiver or a
-                // verified allocator method. Assume arbitrary callbacks save
-                // every reachable argument.
-                if (erased == null) erased = try s.frameProofs(scratch, .{ .methods_only = frames });
-                const frame = erased.?[i];
-                const loans_closed = !frame.unknown and !frame.loan_escapes;
-                if (expanded.scope == .receiver and loans_closed) continue;
-                const closed = if (expanded.scope == .records) loans_closed else frame.containsLoans();
-                if (closed and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_starts, u.retention.leading_slices).intersectWith(u.retention.lent_inputs).count() == 0) continue;
-            };
-            if (live == null) live = try s.runtimeSymbols(scratch, queue);
-            const name = s.units.keys()[i];
-            if (live.?.contains(name)) return s.rejectRetention(session, name, site);
-            _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
-        };
     }
 };
 
@@ -2951,7 +1815,6 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         for (attempt.units.values()) |*u| if (u.evaluated) {
             u.reads = &.{};
             u.dependencies = &.{};
-            u.frame = null;
         };
         _ = attempt.pending.reset(.free_all);
     }
@@ -3004,7 +1867,6 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
         var resolved = try objects.resolveWithData(s.gpa, atoms, attempt.data.values(), inputs, archives, entry);
         defer resolved.deinit();
-        try attempt.checkLinkedRetention(s, scratch.allocator(), resolved.atoms[atoms.len..], resolved.data[attempt.data.count()..]);
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, resolved.data, entry, attempt.startup);
     } else try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), attempt.entry.?, attempt.startup);
     if (s.state == .building) {
@@ -3028,28 +1890,23 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
     return s.finish();
 }
 
-test "a reused leaf owns its indirect call and receiver edges" {
+test "a reused leaf owns its output summary" {
     const testing = std.testing;
     const source =
-        \\fn leaf(_: *u8, cb: *const fn (u8) u8, x: u8) u8 { return cb(x); }
-        \\fn id(x: u8) u8 { return x; }
-        \\export fn start() u8 { var b: u8 = 0; return leaf(&b, id,
+        \\fn leaf(x: *u8) void { x.* = 7; }
+        \\export fn start() u8 { var b: u8 = undefined; leaf(&b); return b +
     ;
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    testing.allocator.free(try s.compile(source ++ "7); }", "start"));
-    try s.begin(source ++ "9); }", "start");
+    testing.allocator.free(try s.compile(source ++ " 7; }", "start"));
+    try s.begin(source ++ " 9; }", "start");
     const old = s.committed.?.units.get("root.zig:leaf").?;
     const leaf = s.state.building.units.get("root.zig:leaf").?;
     try testing.expect(leaf.state == .done);
     // Check ownership while both arenas are live, before finish frees the old one.
-    const edges = leaf.retention.receiver_edges.?;
-    try testing.expectEqualDeep(&[_]call_borrow.Receiver.Edge{.{ .other = null }}, edges);
-    try testing.expect(edges.ptr != old.retention.receiver_edges.?.ptr);
-    inline for (.{ "steps", "args", "calls" }) |field| {
-        const slice = @field(leaf.frame.?, field);
-        try testing.expect(slice.len != 0 and slice.ptr != @field(old.frame.?, field).ptr);
-    }
+    try testing.expectEqual(1, leaf.output_facts.outputs.len);
+    try testing.expectEqualDeep(old.output_facts.outputs, leaf.output_facts.outputs);
+    try testing.expect(leaf.output_facts.outputs.ptr != old.output_facts.outputs.ptr);
 }
 
 test "synchronous supply preserves the runner channel and needs no worker jobs" {
@@ -3087,7 +1944,7 @@ test "synchronous supply preserves the runner channel and needs no worker jobs" 
     }
 }
 
-test "nested constructors recheck each handle destination after a leaf edit" {
+test "nested constructors observe a leaf edit through a copied handle" {
     const testing = std.testing;
     const head =
         \\const Handle = struct { ptr: *anyopaque, tag: usize };
@@ -3109,13 +1966,9 @@ test "nested constructors recheck each handle destination after a leaf edit" {
     const write = "const p: *u8 = @ptrCast(h.ptr); p.* = 2; ";
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    var required: call_borrow.Inputs = .empty;
-    required.set(0);
     inline for (.{ "", write, "" }) |edit| {
         try session_tests.checkSource(&s, head ++ edit ++ tail, "start", if (edit.len == 0) 43 else 45);
-        const snap = s.committed.?;
-        const run = snap.units.get("root.zig:run").?;
-        try testing.expectEqual(edit.len == 0, snap.excludesDestinations(run.relocations[0], .empty, required));
+        if (edit.len != 0) try testing.expectEqual(4, s.committed.?.reused);
     }
 }
 
