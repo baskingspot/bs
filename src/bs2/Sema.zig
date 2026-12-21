@@ -85412,8 +85412,11 @@ const PendingExpansion = struct {
         const named = &pending.named;
         const inputs = pending.frame.words();
         const payload: ?*const Program.generic.Signature = if (pending.payload) |*g| g else null;
+        // A closed runtime prefix can still contain effects. Give the type
+        // constructor a private graph unless finishFold can replay the prefix.
         if (pending.kind == .type_value and !pending.inline_result and inputs.len == 0 and s.evaluation.depth == 0 and
-            pending.decl.enclosing == null and named.canIsolateType(pending.instance) and !Comptime.closedPrefix(s))
+            pending.decl.enclosing == null and named.canIsolateType(pending.instance) and
+            (s.blocks.items.len != 0 or !immutablePrefix(s.values.items)))
         {
             const saved = named.inline_locals;
             defer named.inline_locals = saved;
@@ -91123,10 +91126,15 @@ fn checkFoldValues(child: *const Sema, parent: *const Sema, body_start: usize, t
     };
 }
 
+fn immutablePrefix(values: []const ir.Value) bool {
+    for (values) |v| if (v.kind != .constant and v.kind != .data) return false;
+    return true;
+}
+
 fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
     if (child.type_result and parent.blocks.items.len == 0 and child.blocks.items.len != 0) {
         // Replay only immutable arguments, never the caller's effects.
-        for (child.values.items[0..parent.values.items.len]) |v| if (v.kind != .constant and v.kind != .data) return error.RuntimeArgument;
+        if (!immutablePrefix(child.values.items[0..parent.values.items.len])) return error.RuntimeArgument;
         try child.evaluation.finishType(child, try child.coerce(.{ .literal = 0 }, byte));
         child.blocks.clearRetainingCapacity();
         child.arguments.shrinkRetainingCapacity(parent.arguments.items.len);

@@ -18472,6 +18472,26 @@ test "local record type arguments retain integer slice sentinels" {
     try tests.checkSource(&s, head ++ "[]" ++ tail, "start", error.OutOfBounds);
 }
 
+test "a type factory loop sees its input without replaying a preceding runtime call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Sized(comptime xs: []const u8) type {
+        \\    var count: usize = 0;
+        \\    for (xs) |_| count += 1;
+        \\    return [count]u16;
+        \\}
+        \\fn tick(p: *u8) void { p.* += 1; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 37;
+        \\    tick(&n);
+        \\    const T = Sized(
+    ;
+    const tail = "); return n + @sizeOf(T); }";
+    try tests.checkSource(&s, head ++ "\"ab\"" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "\"xyz\"" ++ tail, "start", 44);
+}
+
 test "a type factory concatenates slices with loop-dependent bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
