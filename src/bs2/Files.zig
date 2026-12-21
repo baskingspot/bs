@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+const atom_cache = @import("atom_cache");
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const error_flow = @import("error_flow");
@@ -82,12 +83,14 @@ pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observatio
 
 pub const Observations = struct {
     root: bool = false,
-    /// Immutable discovery slices shared with memos. Names borrow std ZIR.
+    /// Immutable discovery slices shared with memos. Names borrow std ZIR or saved transcripts.
     membership: ?[]const Membership = null,
     error_codes: bool = false,
 
-    const Membership = struct { name: []const u8, present: bool };
-    pub const limit = 8;
+    const Membership = atom_cache.Membership;
+    // The Debug startup and reporting paths together ask about more than
+    // eight root declarations. Bound the merge scratch, not the number of calls.
+    pub const limit = 16;
 
     // A memo must record even reads already made by its first caller.
     pub fn take(o: *Observations) Observations {
@@ -196,36 +199,39 @@ pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
 /// Relocations retain names, so assigning offsets observes no integer in
 /// the body. Append lazy imports in order so earlier codes never move.
 pub fn relocationCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
-    const codes = &files.codes;
     for (files.by_path.values()[files.coded_files..files.observed]) |file| {
-        const p = &file.program;
-        // Partial ZIR is safe to follow from declarations, not to scan.
-        if (p.zir.hasCompileErrors()) return error.UnsupportedExpression;
-        for (p.zir.instructions.items(.tag), 0..) |tag, index| {
-            const i: Inst.Index = @fromBackingInt(@as(u32, @intCast(index)));
-            switch (tag) {
-                .error_value, .ret_err_value => try codes.add(arena, p.data(i).str_tok.get(p.zir)),
-                .error_set_decl => for ((try Program.ErrorSet.literal(p, i)).members) |name| try codes.add(arena, name),
-                inline .field_ptr_load, .field_ptr_named_load => |kind| {
-                    // anyerror.X and @field(anyerror, "X") can introduce
-                    // a name without a corresponding error set declaration.
-                    const Field = if (kind == .field_ptr_load) Inst.Field else Inst.FieldNamed;
-                    const field = p.zir.extraData(Field, p.data(i).pl_node.payload_index).data;
-                    const lhs = field.lhs.toIndex() orelse continue;
-                    if (p.tag(lhs) != .ref or p.data(lhs).un_tok.operand != .anyerror_type) continue;
-                    if (kind == .field_ptr_load) {
-                        try codes.add(arena, p.zir.nullTerminatedString(field.field_name_start));
-                    } else {
-                        const named = p.namedField(i) catch continue;
-                        if (p.tag(named.name) == .str) try codes.add(arena, p.data(named.name).str.get(p.zir));
-                    }
-                },
-                else => {},
-            }
-        }
+        try addErrorCodes(&files.codes, arena, file);
     }
     files.coded_files = files.observed;
-    return codes;
+    return &files.codes;
+}
+
+pub fn addErrorCodes(codes: *error_flow.Codes, arena: Allocator, file: *const File) !void {
+    const p = &file.program;
+    // Partial ZIR is safe to follow from declarations, not to scan.
+    if (p.zir.hasCompileErrors()) return error.UnsupportedExpression;
+    for (p.zir.instructions.items(.tag), 0..) |tag, index| {
+        const i: Inst.Index = @fromBackingInt(@as(u32, @intCast(index)));
+        switch (tag) {
+            .error_value, .ret_err_value => try codes.add(arena, p.data(i).str_tok.get(p.zir)),
+            .error_set_decl => for ((try Program.ErrorSet.literal(p, i)).members) |name| try codes.add(arena, name),
+            inline .field_ptr_load, .field_ptr_named_load => |kind| {
+                // anyerror.X and @field(anyerror, "X") can introduce
+                // a name without a corresponding error set declaration.
+                const Field = if (kind == .field_ptr_load) Inst.Field else Inst.FieldNamed;
+                const field = p.zir.extraData(Field, p.data(i).pl_node.payload_index).data;
+                const lhs = field.lhs.toIndex() orelse continue;
+                if (p.tag(lhs) != .ref or p.data(lhs).un_tok.operand != .anyerror_type) continue;
+                if (kind == .field_ptr_load) {
+                    try codes.add(arena, p.zir.nullTerminatedString(field.field_name_start));
+                } else {
+                    const named = p.namedField(i) catch continue;
+                    if (p.tag(named.name) == .str) try codes.add(arena, p.data(named.name).str.get(p.zir));
+                }
+            },
+            else => {},
+        }
+    }
 }
 
 pub const Need = struct {

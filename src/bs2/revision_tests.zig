@@ -85,6 +85,8 @@ test "library closure skips lazy parsing only while the ordered reads still matc
         .{ root ++ "3; }", first, "pub const n: u8 = 12;", 22, 5 },
         .{ root ++ "4; }", second, third, 18, 4 },
         .{ root ++ "5; }", second, third, 19, 2 },
+        .{ root ++ "5; } const unused = 42;", second, third, 19, 2 },
+        .{ root ++ "5; } pub fn panic(_: []const u8, _: ?*anyopaque, _: ?usize) noreturn { @trap(); }", second, third, 19, 4 },
     }) |step| {
         const inputs = [_]Session.Source{
             .{ .path = "root.zig", .bytes = step[0] },
@@ -117,7 +119,7 @@ test "library closure reconstructs failed imports and never relinks a partial sn
     defer s.deinit();
     for ([_]enum { cancel, missing, syntax, retry }{ .cancel, .missing, .syntax, .retry }) |action| {
         var path: ?[]const u8 = try s.request("root.zig", "start");
-        s.restoreDeclarations(saved);
+        s.restorePersistentDeclarations(saved);
         for (inputs[0..3], 0..) |file, i| {
             try testing.expectEqualStrings(file.path, path.?);
             try testing.expectEqual(i < 2, s.wantsPrefixSyntax());
@@ -149,6 +151,9 @@ test "library closure reconstructs failed imports and never relinks a partial sn
                 const image = try s.finish();
                 defer s.gpa.free(image);
                 try tests.checkImage(&inputs, "start", 42, image);
+                try testing.expectEqualSlices(u8, saved, try s.saveDeclarations(testing.failing_allocator, saved.len));
+                const shorter = try s.saveDeclarations(pool.allocator(), saved.len - 1);
+                try testing.expect(shorter.len < saved.len);
                 break;
             },
         }
@@ -159,6 +164,48 @@ test "library closure reconstructs failed imports and never relinks a partial sn
     var changed = inputs;
     changed[3].bytes = "pub const n: u8 = 8;";
     try tests.checkFiles(&s, &changed, "start", 9);
+}
+
+test "library closure preserves root membership through declaration replay" {
+    const root = "export fn start() u8 { return @import(\"std\").flag() + @import(\"std\").read(); }";
+    // The starter library observes nine distinct names across many bodies.
+    // The last observation still has to invalidate an otherwise matching hit.
+    const lib =
+        \\const app = @import("root");
+        \\pub fn flag() u8 {
+        \\    if (@hasDecl(app, "a") or @hasDecl(app, "b") or @hasDecl(app, "c")) return 2;
+        \\    if (@hasDecl(app, "d") or @hasDecl(app, "e")) return 3;
+        \\    if (@hasDecl(app, "f") or @hasDecl(app, "g")) return 4;
+        \\    return if (@hasDecl(app, "flag")) 8 else 1;
+        \\}
+        \\pub fn read() u8 { return @import("leaf.zig").read(); }
+    ;
+    const leaf = "pub fn read() u8 { return if (@hasDecl(@import(\"root\"), \"other\")) 20 else 3; }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, bool }{
+        .{ root, leaf, 4, false },
+        .{ root ++ "const unused = 7;", leaf, 4, true },
+        // Rebuild the group using the individual transcript for flag().
+        .{ root ++ "const flag = true;", "\n" ++ leaf, 4, false },
+        .{ root ++ "const flag = false;", "\n" ++ leaf, 4, true },
+        .{ root ++ "pub const flag = true;", "\n" ++ leaf, 11, false },
+        .{ root ++ "pub const flag = false;", "\n" ++ leaf, 11, true },
+        .{ root ++ "pub const flag = false; pub const other = 0;", "\n" ++ leaf, 28, false },
+        .{ root ++ "pub const other = 0;", "\n" ++ leaf, 21, false },
+    }, 0..) |step, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = step[1] },
+        }, step[2]);
+        try testing.expectEqual(step[3], s.committed.?.cached != null);
+        if (i == 2) try testing.expect(s.committed.?.reused != 0);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
 }
 
 test "library closure checks root values even after a bare namespace binding" {
@@ -353,6 +400,108 @@ test "library closure rechecks which argument owns a shared literal" {
     }
 }
 
+test "library closure keeps both probes and checks new and lost literal aliases" {
+    const call = "export fn start() u8 { return @import(\"std\").render(";
+    const lib =
+        \\pub fn render(comptime fmt: []const u8, n: u8) u8 {
+        \\    return read(fmt) + n + @import("middle.zig").n;
+        \\}
+        \\fn read(s: []const u8) u8 {
+        \\    const other: []const u8 = "x";
+        \\    return s[0] + @import("leaf.zig").n + @as(u8, if (s.ptr == other.ptr) 10 else 0);
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ call ++ "\"a\", 1); }", 103, 4 },
+        .{ call ++ "\"a\", 2); }", 104, 2 },
+        .{ call ++ "\"b\", 2); }", 105, 3 },
+        .{ call ++ "\"a\", 3); }", 105, 2 },
+        .{ call ++ "\"x\", 1); }", 136, 4 },
+        .{ call ++ "\"c\", 1); }", 105, 4 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        var inputs = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:middle.zig", .bytes = "pub const n: u8 = 2;" },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 3;" },
+        };
+        try checkDiskImage(&s, saved, &inputs, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.files.parsed);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+        if (step[2] == 3) {
+            // After a partial hit the retained session has no syntax for leaf.
+            // The same prefix must still demand it and rebind the shared literal.
+            try testing.expect(s.committed.?.cached != null);
+            inputs[3].bytes = "pub const n: u8 = 7;";
+            try tests.checkFiles(&s, &inputs, "start", 109);
+            inputs[0].bytes = call ++ "\"x\", 2); }";
+            try tests.checkFiles(&s, &inputs, "start", 141);
+        }
+    }
+}
+
+test "library closure rejects a string specialization moving into or out of the saved tail" {
+    const lib =
+        \\pub fn letter(comptime s: []const u8) u8 { return s[0]; }
+        \\pub fn other() u8 { return letter("b") + @import("leaf.zig").n; }
+    ;
+    const call = "export fn start() u8 { const lib = @import(\"std\"); return lib.other() + lib.letter(";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, bool }{
+        .{ call ++ "\"a\"); }", 196, false },
+        .{ call ++ "\"c\"); }", 198, true },
+        .{ call ++ "\"b\"); }", 197, false },
+        .{ call ++ "\"a\"); }", 196, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 1;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure rebinds private imports and checks the remaining sources" {
+    const lib =
+        \\pub fn render(comptime s: []const u8) u8 { return s[0] + other(); }
+        \\fn other() u8 { return @import("leaf.zig").n; }
+    ;
+    const call = "export fn start() u8 { return @import(\"";
+    const end = "\").mark(); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, []const u8, [:0]const u8, [:0]const u8, u8, bool }{
+        .{ call ++ "a.zig" ++ end, "a.zig", "a", "1", 98, false },
+        .{ call ++ "b.zig" ++ end, "b.zig", "b", "1", 99, true },
+        .{ call ++ "c.zig" ++ end, "c.zig", "c", "2", 101, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const mark = try pool.allocator().printSentinel("pub fn mark() u8 {{ return @import(\"std\").render(\"{s}\"); }}", .{step[2]}, 0);
+        const leaf = try pool.allocator().printSentinel("pub const n: u8 = {s};", .{step[3]}, 0);
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = step[1], .bytes = mark },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = leaf },
+        }, step[4]);
+        try testing.expectEqual(step[5], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
 test "library closure yields a short manifest to independent leaves" {
     const inputs = [_]Session.Source{
         .{ .path = "root.zig", .bytes = "fn local() u8 { return 3; } export fn start() u8 { return local() + @import(\"std\").read(); }" },
@@ -366,9 +515,9 @@ test "library closure yields a short manifest to independent leaves" {
     try checkDiskImage(&seed, &.{}, &inputs, 10);
     const a = pool.allocator();
     const saved = try seed.saveDeclarations(a, 4096);
-    const end = 4 + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
-    try testing.expect(end > 4 and end < saved.len);
-    for ([_]usize{ 0, 1, 3, 4, end - 1, end, saved.len }) |limit| {
+    const end = 8 + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
+    try testing.expect(end > 8 and end < saved.len);
+    for ([_]usize{ 0, 1, 3, 4, 7, 8, end - 1, end, saved.len }) |limit| {
         const limited = try seed.saveDeclarations(a, limit);
         try testing.expect(limited.len <= limit);
         var s = Session.init(testing.allocator);

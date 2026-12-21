@@ -247,6 +247,42 @@ test "Init startup owns the interfaces through main and unwinds on success and e
         \\    if (init.minimal.args.vector[0][0] != '.') unreachable;
         \\    event("M");
     ;
+    // A new process can skip failed attempts, but a changed heap must make
+    // its own next request before any of the old wrapper's later imports.
+    {
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        var saved: []const u8 = &.{};
+        for (0..3) |pass| {
+            var disk = Session.init(gpa);
+            defer disk.deinit();
+            _ = try disk.requestMain("app.zig");
+            disk.restoreDeclarations(saved);
+            const before = disk.state.discovering.snapshot.seed.startup.len;
+            if (pass != 0) try testing.expect(before > 0);
+            var next = try disk.supplyAndGenerate(if (pass == 0) root ++ "!void" ++ body ++ "}" else root ++ "!void" ++ body ++ "return error.Bad; }");
+            while (next) |path| {
+                if (std.mem.eql(u8, path, "std:heap.zig") and pass != 0) {
+                    const left = disk.state.discovering.snapshot.seed.startup.len;
+                    try testing.expect(left > 0 and left < before);
+                    if (pass == 2) {
+                        const missing = try disk.supplyAndGenerate("pub const SafeAllocator = @import(\"other.zig\");");
+                        try testing.expectEqualStrings("std:other.zig", missing.?);
+                        try disk.failRead(missing.?, error.FileNotFound);
+                        try testing.expectEqualStrings("std:heap.zig", disk.diagnostic.?.notes[0].file.?);
+                        break;
+                    }
+                }
+                next = try disk.supplyAndGenerate(modules.get(path) orelse return error.UnexpectedInput);
+            } else {
+                try testing.expect(pass != 2);
+                const image = try disk.finish();
+                defer gpa.free(image);
+                if (tests.native) try tests.executeOutput(image, .{ .exited = @intCast(pass) }, if (pass == 1) "MBadEIAG" else "MEIAG");
+                saved = try disk.saveDeclarations(pool.allocator(), 65536);
+            }
+        }
+    }
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());

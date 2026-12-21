@@ -40,6 +40,7 @@ const LibraryReplay = @import("LibraryReplay.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
+const StartupRequests = @import("StartupRequests.zig");
 const test_start = @import("test_start.zig");
 const session_tests = @import("tests.zig");
 const TypeFailure = @import("TypeFailure.zig");
@@ -199,6 +200,7 @@ const Snapshot = struct {
     restored: declaration_cache.Index = .empty,
     seed: LibraryClosure.Seed = .{},
     boundary: ?LibraryClosure.Boundary = null,
+    tail: ?LibraryClosure.Boundary = null,
     cached: ?LibraryClosure.Hit = null,
     prefix: ?LibraryReplay.Prefix = null,
     files: Files = .empty,
@@ -207,6 +209,7 @@ const Snapshot = struct {
     output: enum { object, library, explicit, implicit },
     entry: ?[]const u8,
     startup: elf.Startup = .plain,
+    startup_requests: []const u8 = &.{},
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
     test_allocator: ?test_start.Hooks = null,
@@ -256,6 +259,9 @@ const Snapshot = struct {
         applications_first: bool = false,
         cursor: usize = 0,
         frontier: usize = 0,
+        strings: bool = false,
+        split: usize = 0,
+        shared: bool = false,
         probe: ?LibraryClosure.Probe = null,
         buffered: Files.Inputs = .empty,
         called_application: bool = false,
@@ -265,6 +271,7 @@ const Snapshot = struct {
         ready_root: ?usize = null,
         retry: ?usize = null,
         initializers: Sema.Initializers = .{},
+        startup: StartupRequests = .{},
         functions: std.ArrayList(usize) = .empty,
         tests: std.ArrayList(runner.Test) = .empty,
         symbols: std.ArrayList([]const u8) = .empty,
@@ -563,6 +570,13 @@ const Snapshot = struct {
             if (decl.decl.linkage == .@"extern") return;
             if (q.recording) |*r| r.demand(decl, quota);
             if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null and !q.guardedCallback(decl)) q.called_application = true;
+            // Check before deduplication: a reverse demand means the tail
+            // observed a symbol that can change on the other side of the cut.
+            if (q.split != 0 and !q.shared) {
+                if (q.work.getIndex(decl.symbol)) |i| {
+                    if (i < q.split and specialized(q.work.values()[i].function.decl)) q.shared = true;
+                }
+            }
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
@@ -604,6 +618,12 @@ const Snapshot = struct {
                     const codes = try s.files.relocationCodes(a);
                     rel.* = .data(error_flow.Codes.symbol, r.offset, codes.encode(r.value) catch return false, 0);
                 }
+                // The decoded list dies with this unit's scratch. The names
+                // borrow the saved bytes, which live through serialization.
+                if (s.boundary != null) if (trace.membership) |reads| {
+                    const owned = q.scratch.dupe(atom_cache.Membership, reads) catch return false;
+                    s.files.mergeObservations(.{ .membership = owned });
+                };
                 for (trace.visits) |v| try q.reach(s, s.files.by_path.getIndex(v.file).?, @fromBackingInt(v.container), v.name);
                 for (trace.demands, targets) |d, target| try q.demand(target, d.quota);
                 for (trace.references, relocations, 0..) |r, *rel, i| {
@@ -751,6 +771,12 @@ const Snapshot = struct {
             slot.value_ptr.* = try init_data.encodeTable(a, symbol, pointers);
         }
 
+        fn specialized(d: Files.Decl) bool {
+            if (import_path.stdRelative(d.file.path) == null) return false;
+            for (d.instance) |arg| if (arg == .string) return true;
+            return false;
+        }
+
         fn closed(q: *const Queue, s: *const Snapshot) bool {
             return !q.called_application and q.data_aliases.count() == 0 and !s.data_exports and
                 s.files.embeds.count() == 0 and s.files.zon.count() == 0;
@@ -759,7 +785,7 @@ const Snapshot = struct {
         // The library can observe more than the list of callees. In particular
         // the first address for an equal string and the integer assigned to an
         // error both depend on what the application discovered before this cut.
-        fn boundary(q: *Queue, s: *const Snapshot, scratch: Allocator) ?LibraryClosure.Boundary {
+        fn boundary(q: *Queue, s: *const Snapshot, scratch: Allocator, tail: bool) ?LibraryClosure.Boundary {
             if (!q.closed(s) or s.files.overlap != null or q.assembly.count() != 0 or q.weak_exports.count() != 0) return null;
             var h: std.Build.Cache.HashHelper = .{};
             h.addBytes(s.entry.?);
@@ -771,26 +797,29 @@ const Snapshot = struct {
             h.add(q.needs_error_table);
             h.add(@as(u3, @bitCast(q.panic_use)));
             const root = &s.files.by_path.values()[0].program;
-            h.add(root.decls.count());
-            for (root.decls.keys(), root.decls.values()) |name, decl| {
-                if (decl.is_pub and std.mem.eql(u8, name, "panic")) return null;
-                h.addBytes(name);
-                h.add(decl.is_pub);
-            }
+            // A hit bypasses demandPanic, unlike entry selection above.
+            if (root.decls.get("panic")) |decl| if (decl.is_pub) return null;
             h.add(s.files.observed);
-            for (s.files.by_path.values()[0..s.files.observed]) |file| {
-                h.addBytes(file.path);
-                if (library(file.path) != null) h.addBytes(file.program.tree.source);
+            for (s.files.by_path.values()[0..s.files.observed], 0..) |file, index| {
+                // A private import may be replaced in place. The tail has
+                // no application callbacks and still checks error numbering,
+                // library sources and the exact sequence of file slots.
+                h.addBytes(if (tail and index != 0 and library(file.path) == null) "" else file.path);
+                if (library(file.path) != null) {
+                    h.addBytes(file.program.tree.source);
+                } else {
+                    // Error numbers follow first occurrence in discovery order.
+                    // Library bytes already fix their names. Hash each application's
+                    // ordered names in place without touching the live table.
+                    var codes: error_flow.Codes = .empty;
+                    Files.addErrorCodes(&codes, scratch, file) catch return null;
+                    h.addListOfBytes(codes.names.keys());
+                }
             }
-            // Scanning names for an optional proof must not change whether an
-            // otherwise unused error set exhausts the compilation's budget.
-            var scan = s.files;
-            scan.coded_files = 0;
-            scan.codes = .empty;
-            const codes = scan.relocationCodes(scratch) catch return null;
-            h.addListOfBytes(codes.names.keys());
-            h.addListOfBytes(s.units.keys());
-            for (s.units.values()) |*unit| {
+            h.add(s.units.count());
+            for (s.units.keys(), s.units.values()) |name, *unit| {
+                const private = std.mem.findScalar(u8, name, ':') != null;
+                h.addBytes(if (tail and private) "" else name);
                 if (unit.output_facts.require_wait != null or unit.output_facts.joined != null) return null;
                 for (unit.dependencies) |*dep| if (dep.require_outputs.len != 0) return null;
             }
@@ -798,11 +827,13 @@ const Snapshot = struct {
             for (q.work.values()) |*work| {
                 const f = &work.function;
                 if (import_path.stdRelative(f.decl.file.path) == null) continue;
+                if (tail and specialized(f.decl)) continue;
                 h.addBytes(&(LibraryInput.key(&s.files, f.decl, scratch) orelse return null));
                 // The key above covers one-method local scopes. Keep at most
                 // one direct application callback; other demands veto replay.
                 if (q.guarded_callback == null) for (f.decl.instance) |arg| {
                     if (arg == .function and import_path.stdRelative(arg.function.file) == null) {
+                        if (tail) return null;
                         q.guarded_callback = arg.function;
                         break;
                     }
@@ -822,6 +853,7 @@ const Snapshot = struct {
             var literals = q.literals.iterator();
             while (literals.next()) |literal| {
                 const loc = literal.value_ptr;
+                if (tail) loc.earlier = loc.used;
                 loc.used = false;
                 const cell = &cells[s.data.getIndex(loc.symbol).?];
                 if (cell.pointers.len != 0) continue; // Keep the whole descriptor table.
@@ -852,11 +884,26 @@ const Snapshot = struct {
                     q.applications_first = false;
                     q.frontier = q.cursor;
                     q.cursor = 0;
+                    q.strings = true;
+                }
+                // Keep the original fast probe. On a miss, exhaust just
+                // string instances before considering the remaining group.
+                if (q.strings) {
+                    while (q.cursor < q.work.count()) {
+                        const i = q.cursor;
+                        q.cursor += 1;
+                        if (specialized(q.work.values()[i].function.decl)) return i;
+                    }
+                    q.strings = false;
+                    q.split = q.cursor;
+                    q.cursor = 0;
                 }
                 while (q.cursor < q.work.count()) {
                     const i = q.cursor;
                     q.cursor += 1;
-                    if (i >= q.frontier or import_path.stdRelative(q.work.values()[i].function.decl.file.path) != null) return i;
+                    if (i >= q.split) return i;
+                    const d = q.work.values()[i].function.decl;
+                    if ((i >= q.frontier or import_path.stdRelative(d.file.path) != null) and !specialized(d)) return i;
                 }
                 return null;
             }
@@ -1175,6 +1222,14 @@ const Snapshot = struct {
             }
             const retry = queue.retry != null;
             const app = queue.applications_first;
+            const strings = queue.strings;
+            // Close the preceding library unit, including any checks and
+            // initializers it queued. A retry still owns its partial reads.
+            if (!retry) if (s.boundary) |*cut| {
+                s.files.mergeObservations(cut.reads);
+                cut.reads = s.files.observations;
+                if (cut.reads.root) s.boundary = null;
+            };
             const i = queue.next() orelse {
                 if (queue.demandPanic(s, session, scratch) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
@@ -1207,12 +1262,17 @@ const Snapshot = struct {
                 }
                 continue;
             };
-            if (s.files.observations.root) s.boundary = null;
-            if (app and !queue.applications_first and s.prefix != null and emission == .synchronous) {
-                s.boundary = queue.boundary(s, scratch);
-                if (s.boundary) |cut| {
-                    const candidate = LibraryClosure.Hit.open(a, scratch, s.seed.record, cut.id, &s.files, &queue.literals) catch null;
-                    if (candidate) |hit| {
+            const tail = strings and !queue.strings and s.boundary != null and queue.guarded_callback == null;
+            if (((app and !queue.applications_first) or tail) and s.prefix != null and emission == .synchronous) {
+                const boundary_slot = if (tail) &s.tail else &s.boundary;
+                boundary_slot.* = queue.boundary(s, scratch, tail);
+                if (boundary_slot.*) |cut| {
+                    const candidate = LibraryClosure.Hit.open(a, scratch, s.seed, cut.id, &s.files, &queue.literals, tail) catch null;
+                    if (candidate) |hit| accept: {
+                        if (tail) {
+                            for (hit.group.image.atoms) |atom| if (s.units.contains(atom.name)) break :accept;
+                            for (hit.group.image.data) |cell| if (s.data.contains(cell.name)) break :accept;
+                        }
                         queue.retry = i;
                         queue.probe = .{ .hit = hit };
                         s.files.observations = .{};
@@ -1234,7 +1294,8 @@ const Snapshot = struct {
             const source = caller.source();
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
-            const library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
+            // Rebuild the complete namespace visits for the second probe.
+            const library_id = if (queue.strings) null else if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
@@ -1280,6 +1341,14 @@ const Snapshot = struct {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 queue.initializers.arena = queue.scratch;
                 evaluation.retry = &queue.initializers;
+                const startup = i == 0 and s.prefix != null and s.output == .implicit and
+                    std.mem.eql(u8, file.path, import_path.process_start) and std.mem.eql(u8, key, s.entry.?);
+                if (startup) if (queue.startup.next(&s.files, &s.seed.startup)) |path| {
+                    s.files.missing = .{ .path = path, .kind = .source };
+                    try queue.startup.record(a, &s.files);
+                    queue.retry = i;
+                    return s.files.missing.?;
+                };
                 lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
                     .test_root => |root| sema.analyzeTest(decl, root.name),
@@ -1287,6 +1356,7 @@ const Snapshot = struct {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
                         // resumes this one without repeating earlier units.
+                        if (startup) try queue.startup.record(a, &s.files);
                         queue.initializers.ready = queue.initializers.entries.count();
                         queue.retry = i;
                         return s.files.missing.?;
@@ -1391,7 +1461,12 @@ const Snapshot = struct {
                     },
                     else => null,
                 };
-                const symbol = named orelse try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
+                // The instance name contains the format. Give its literals
+                // stable slots; pool validation still checks bytes and owner.
+                const symbol = named orelse if (queue.strings)
+                    try a.print(":str-band:{d}:{d}", .{ s.units.count(), index })
+                else
+                    try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
                 relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.function_address) .code_address else switch (binding.dependency.kind) {
@@ -1532,7 +1607,11 @@ const Snapshot = struct {
             try queue.addUnit(s, key, unit);
         }
         if (s.files.observations.root or !queue.closed(s)) s.boundary = null;
-        if (s.boundary) |*cut| cut.record(a, &queue.literals, &s.data) catch {
+        if (queue.shared) s.tail = null;
+        if (s.tail) |*cut| cut.record(a, &queue.literals, &s.data, false) catch {
+            s.tail = null;
+        };
+        if (s.boundary) |*cut| cut.record(a, &queue.literals, &s.data, true) catch {
             s.boundary = null;
         };
         if (queue.needs_error_table) {
@@ -1561,6 +1640,9 @@ const Snapshot = struct {
         // Only aliases owned by a cached atom survive a group hit.
         if (s.boundary) |cut| for (s.units.values()[0..cut.units]) |*unit| {
             if (unit.aliases.items.len != 0) s.boundary = null;
+        };
+        if (s.tail) |cut| for (s.units.values()[0..cut.units]) |*unit| {
+            if (unit.aliases.items.len != 0) s.tail = null;
         };
         try s.checkCallOutputs(session);
         // Use this revision's reachable storage, including globals recovered
@@ -1780,22 +1862,38 @@ pub fn restoreDeclarations(s: *Session, bytes: []const u8) void {
     snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), snapshot.seed.declarations) catch return;
 }
 
+/// Keep bytes immutable through session deinit. On a group hit the snapshot
+/// borrows the record and saveDeclarations can return the original bytes.
+pub fn restorePersistentDeclarations(s: *Session, bytes: []const u8) void {
+    if (s.committed != null) return;
+    s.restoreDeclarations(bytes);
+    s.state.discovering.snapshot.seed.persistent = bytes;
+}
+
 /// Evaluated units can outlive their temporary dependencies only with a
 /// complete transcript. Prefer the smaller, independent proof for leaves.
 pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]const u8 {
-    if (limit < 4) return &.{};
+    const header = LibraryClosure.Seed.header_size;
+    if (limit < header) return &.{};
     const snapshot = &s.committed.?;
+    if (snapshot.cached != null) if (snapshot.seed.persistent) |bytes| {
+        if (bytes.len <= limit) return bytes;
+    };
     var out: Io.Writer.Allocating = .init(arena);
-    try out.writer.writeInt(u32, 0, .little);
+    try out.writer.writeAll(&@as([header]u8, @splat(0)));
     if (snapshot.cached) |*hit| {
-        if (hit.record.len <= limit - 4) try out.writer.writeAll(hit.record);
+        if (hit.record.len <= limit - header) try out.writer.writeAll(hit.record);
     } else if (snapshot.boundary) |cut| {
         const atoms = try arena.alloc(Atom, snapshot.units.count() - cut.units);
         for (atoms, snapshot.units.keys()[cut.units..], snapshot.units.values()[cut.units..]) |*atom, name, *u| atom.* = u.atom(name);
         const image: atom_cache.Image = .{ .atoms = atoms, .data = snapshot.data.values()[cut.data..] };
-        LibraryClosure.Seed.write(&out, limit, cut, &snapshot.files, snapshot.math, snapshot.startup.auxv, image) catch out.shrinkRetainingCapacity(4);
+        LibraryClosure.Seed.write(&out, limit, cut, snapshot.tail, &snapshot.files, snapshot.math, snapshot.startup.auxv, image) catch out.shrinkRetainingCapacity(header);
     }
-    std.mem.writeInt(u32, out.written()[0..4], @intCast(out.written().len - 4), .little);
+    std.mem.writeInt(u32, out.written()[0..4], @intCast(out.written().len - header), .little);
+    if (snapshot.startup_requests.len <= limit - out.written().len) {
+        std.mem.writeInt(u32, out.written()[4..8], @intCast(snapshot.startup_requests.len), .little);
+        try out.writer.writeAll(snapshot.startup_requests);
+    }
     if (snapshot.cached != null and snapshot.seed.declarations.len <= limit - out.written().len) {
         // A later edit may change the group but still reuse individual bodies.
         try out.writer.writeAll(snapshot.seed.declarations);
@@ -1990,6 +2088,8 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
 fn resumeBuffered(s: *Session) !void {
     const q = &s.state.discovering.queue.?;
     const expected = q.probe.?.next();
+    // Never launch a second probe while replaying a failed source check.
+    s.state.discovering.snapshot.seed.record = &.{};
     q.buffered = q.probe.?.buffered;
     q.probe = null;
     const path = try s.resumeDiscovery(.synchronous, true) orelse return error.InvalidRecord;
@@ -2060,9 +2160,13 @@ fn complete(s: *Session) !?[]const u8 {
     files.retry = null;
     files.discovery = null;
     d.snapshot.restored = .empty;
+    d.snapshot.startup_requests = queue.startup.saved.items;
     const seed = &d.snapshot.seed;
-    seed.record = &.{};
-    seed.declarations = if (d.snapshot.cached != null) try d.snapshot.arena.allocator().dupe(u8, seed.declarations) else &.{};
+    if (d.snapshot.cached == null) {
+        seed.* = .{};
+    } else if (seed.persistent == null) {
+        seed.* = .{ .declarations = try d.snapshot.arena.allocator().dupe(u8, seed.declarations) };
+    }
     queue.deinit();
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();

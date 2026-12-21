@@ -17,9 +17,14 @@ pub const Literal = struct {
     bytes: []const u8,
     prefix: ?struct { symbol: []const u8, offset: u32 },
 };
+pub const Membership = struct { name: []const u8, present: bool };
 pub const Group = struct {
+    membership: ?[]const Membership,
     inputs: []const Input,
     literals: []const Literal,
+    // Both probes share one image. The second skips the string instances
+    // and validates only the pool observations made by the remaining code.
+    tail: ?struct { inputs: usize, atoms: usize, data: usize, literals: []const Literal } = null,
     runtime: u8,
     auxv: ?[]const u8,
     image: Image,

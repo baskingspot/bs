@@ -364,7 +364,11 @@ const Revision = struct {
         };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
-        if (r.input_hash != null) session.restoreDeclarations(r.declarations);
+        if (r.input_hash != null) {
+            // Direct commands keep the manifest in the process arena. A
+            // listener frees its revision arena after sending the reply.
+            if (opts.listen == null) session.restorePersistentDeclarations(r.declarations) else session.restoreDeclarations(r.declarations);
+        }
         if (opts.listen != null and opts.listen.?.docs != null and r.zig_lib_dir == null)
             r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
         // Startup diagnostics can refer to std even for a self-contained root.
@@ -374,20 +378,24 @@ const Revision = struct {
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
         var slots: Session.SyntaxCache.Slots = .{};
+        // Supply borrows raw bytes only for the call. Keep storage for the
+        // next read, but don't pin a large embed through the whole revision.
+        var scratch = std.heap.ArenaAllocator.init(session.gpa);
+        defer scratch.deinit();
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.library(name) != null) {
                 r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
             }
             const input = try r.path(name);
             if (listen or r.input_hash != null) try r.watch(input);
-            const bytes = host.readSource(session.gpa, input) catch |err| {
+            const bytes = host.readSource(scratch.allocator(), input) catch |err| {
                 if (err != error.OutOfMemory) try session.failRead(name, err);
                 return err;
             };
-            defer session.gpa.free(bytes);
+            defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             if (r.input_hash) |*hash| {
                 hash.addBytes(input);
-                hash.addBytes(bytes);
+                if (command.checkOnly()) hash.addBytes(bytes) else hashSource(hash, bytes);
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
             if (r.syntax) |store| if (session.wantsPrefixSyntax()) {
@@ -522,6 +530,16 @@ const Revision = struct {
         return wip.toOwnedBundle(log);
     }
 };
+
+// The manifest is scoped to this compiler binary. On hosts with hardware
+// AES, fold each file to 128 bits before feeding the ordered cache hash.
+// The fixed key is public: this is a fingerprint, not authentication.
+fn hashSource(hash: *std.Build.Cache.HashHelper, bytes: []const u8) void {
+    if (!std.crypto.core.aes.has_hardware_support) return hash.addBytes(bytes);
+    var digest: std.Build.Cache.BinDigest = undefined;
+    std.crypto.auth.aegis.Aegis128LMac_128.create(&digest, bytes, &@splat(0));
+    hash.addBytes(&digest);
+}
 
 const Host = struct {
     process: std.process.Init,
@@ -663,7 +681,7 @@ const Host = struct {
             const bytes = try cwd.readFile(io, input[1..], scratch.items);
             if (bytes.len != stat.size) return null;
             hash.addBytes(input[1..]);
-            hash.addBytes(bytes);
+            hashSource(&hash, bytes);
             if (first and !std.mem.eql(u8, &hash.peekBin(), &entry.first)) return null;
             first = false;
         }

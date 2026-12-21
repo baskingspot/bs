@@ -7099,7 +7099,7 @@ test "root membership checks visibility and keeps other root reads broad" {
     files.mergeObservations(positive);
     const both = files.observations;
     try testing.expect(both.validRoot(&files));
-    for ("abcdef") |c| {
+    for (std.ascii.lowercase[0 .. Files.Observations.limit - 2]) |c| {
         const name = try a.dupe(u8, &.{c});
         files.mergeObservations(.{ .membership = &.{.{ .name = name, .present = false }} });
     }
