@@ -44847,7 +44847,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     // A new allocation can arrive as a many pointer or a bounded byte
     // slice. Neither may introduce a borrow from this frame.
     var column = false;
-    const runtime_many = s.evaluation.depth == 0 and source == .slice_ptr and (target.passing == .many or target.passing == .mutable_many);
+    const plain_many = target.passing == .many or target.passing == .mutable_many;
+    const runtime_many = s.evaluation.depth == 0 and source == .slice_ptr and plain_many;
     if (runtime_many) {
         if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
     }
@@ -44884,7 +44885,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             },
             .sequence => |seq| blk: {
                 if (single) break :blk seq.array_ptr and !seq.local_storage and seq.elem.same(.byte);
-                break :blk mode.isSlice() and seq.elem.same(.byte) and
+                break :blk (mode.isSlice() or (plain_many and !seq.local_storage)) and seq.elem.same(.byte) and
                     (elem.record.byteView(.relocate) or (!seq.local_storage and elem.record.byteView(.many)));
             },
             else => false,

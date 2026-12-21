@@ -5107,6 +5107,25 @@ test "a many byte pointer borrows incoming record elements without changing thei
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const items: [*]const Item = @ptrCast(@alignCast(p)); return items[1].count; }", "start"));
 }
 
+test "an incoming byte slice casts to a many pointer to records with tagged union slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { a: u8, b: u16 };
+        \\const Item = struct { n: usize, nodes: []const Node };
+        \\fn view(n: usize, bytes: []align(8) u8) []Item {
+        \\    const items: [*]Item = @ptrCast(bytes);
+        \\    return items[0..n];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [48]u8 align(8) = undefined;
+        \\    const items = view(2, &data);
+        \\    items[1].n = 40;
+        \\    return @intCast(items[1].n + items.len);
+        \\}
+    , "start", 42);
+}
+
 test "a many byte pointer can address records with mutable slices and scalar rows" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
