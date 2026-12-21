@@ -11,6 +11,23 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic pointer to an optional vector pointer preserves both children" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inspect(T: type) u8 {
+        \\    if (T != *const ?*@Vector(7, u16)) return 3;
+        \\    if (T == *const ?*const @Vector(7, u16)) return 4;
+        \\    const outer = @typeInfo(T).pointer;
+        \\    const inner = @typeInfo(@typeInfo(outer.child).optional.child).pointer;
+        \\    if (!outer.attrs.@"const" or inner.attrs.@"const") return 1;
+        \\    if (inner.child != @Vector(7, u16)) return 2;
+        \\    return @typeInfo(inner.child).vector.len;
+        \\}
+        \\export fn start() u8 { return inspect(*const ?*@Vector(7, u16)); }
+    , "start", 7);
+}
+
 test "vector peers use the explicit cast type without evaluating the other arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

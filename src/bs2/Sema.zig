@@ -75383,7 +75383,12 @@ fn sameReflectedPointer(s: *Sema, a: pointer.Reflection, b: pointer.Reflection) 
     var outer = a;
     outer.child = b.child;
     if (!std.meta.eql(outer, b)) return false;
-    const lhs = s.nominalIdentity(try s.schemaChild(a.child.optional_schema)) orelse return false;
+    const child = try s.schemaChild(a.child.optional_schema);
+    if (child == .reflected_pointer) {
+        const other = try s.schemaChild(b.child.optional_schema);
+        return other == .reflected_pointer and std.meta.eql(child.reflected_pointer, other.reflected_pointer);
+    }
+    const lhs = s.nominalIdentity(child) orelse return false;
     const rhs = s.nominalIdentity(try s.schemaChild(b.child.optional_schema)) orelse return false;
     return std.meta.eql(lhs, rhs);
 }
@@ -78628,7 +78633,7 @@ fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?
             const ptr = p.data(idx).ptr_type;
             const elem = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
             if (ptr.size != .c and !names.isThis(&p.zir, elem) and p.tag(elem.toIndex() orelse return null) != .optional_type and
-                !(ptr.size == .one and (LayoutQuery.prototypeInst(p, elem) != null or namespace.structIndex(&p.zir, elem) != null)))
+                !(ptr.size == .one and (p.tag(elem.toIndex().?) == .vector_type or LayoutQuery.prototypeInst(p, elem) != null or namespace.structIndex(&p.zir, elem) != null)))
             {
                 if (ptr.size != .one or ptr.flags.has_align or ptr.flags.is_allowzero or ptr.flags.is_volatile) return null;
                 const slot = Program.generic.captureSlot(p.zir, elem.toIndex().?) orelse return null;
