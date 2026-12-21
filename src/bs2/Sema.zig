@@ -1855,7 +1855,7 @@ const Local = union(enum) {
     optional_union_array: struct { first: UnionSlot, len: ir.Ref, stride: u32 },
     optional_records: struct { ptr: ir.Ref, len: ir.Ref, stride: u32, payload: *const Program.Record, local: bool, writer: Inst.Ref = .none },
     union_slice: []const UnionValue,
-    tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool, address_only: bool = false, writable: bool = false, input_snapshot: bool = false },
+    tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool, address_only: bool = false, writable: bool = false, input_snapshot: bool = false, by_ref: bool = false },
     union_value: UnionValue,
     enum_literal: []const u8,
     error_set: error_sets.Set,
@@ -31686,13 +31686,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, i, name) orelse return error.UnsupportedUnionType;
                     return slot.field(s, name, i.toRef());
                 }
-                if (obj == .tagged_field and obj.tagged_field.writable) {
+                if (obj == .tagged_field and (obj.tagged_field.writable or obj.tagged_field.by_ref)) {
                     const src = obj.tagged_field;
                     const index = try s.activeVariant(obj, p.zir.nullTerminatedString(field.field_name_start));
                     const payload = try s.variantType(src.ty, index);
-                    if (payload != .scalar) return error.TypeMismatch;
+                    if (payload != .scalar and payload != .record) return error.TypeMismatch;
                     // The projected field does not prove the parent storage can escape.
-                    return recordBorrow(.{ .scalar = payload.scalar }, try s.fieldPtr(src.ptr, src.offset + src.ty.payloadOffset()), true, true);
+                    return recordBorrow(payload.addressElement().?, try s.fieldPtr(src.ptr, src.offset + src.ty.payloadOffset()), src.writable, true);
                 }
                 if (obj != .record) {
                     try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
@@ -78055,6 +78055,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             // have layout only and cannot be copied as runtime values.
             if (p.tag(load) == .deref) if (s.locals.get(ptr)) |local| {
                 if (local == .record and local.record.borrow != .none) return s.recordValueShape(local.record.ty);
+                if (local == .tagged_field and local.tagged_field.by_ref) if (local.tagged_field.ty.factory) |factory| {
+                    const file = s.files.by_path.get(local.tagged_field.ty.file).?;
+                    const scope = try s.arena.create(Program.Enclosing);
+                    scope.* = try s.factoryScope(file, factory.*);
+                    return .{ .factory = scope };
+                };
             };
         };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
@@ -98208,6 +98214,14 @@ fn variantBorrows(obj: Local, index: usize, payload: Program.Record.FieldType) b
 fn variantAddress(s: *Sema, obj: Local, index: usize) !Local {
     const field = obj.tagged_field;
     const payload = try s.variantType(field.ty, index);
+    if (payload == .tagged) return .{ .tagged_field = .{
+        .ptr = field.ptr,
+        .offset = field.offset + field.ty.payloadOffset(),
+        .ty = payload.tagged,
+        .writable = field.writable,
+        .by_ref = true,
+        .borrows_local = true,
+    } };
     if (payload == .tag) {
         const tag = payload.tag;
         return .{ .enum_slot = .{

@@ -8,6 +8,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline pointer capture preserves ordinary union specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Choice(comptime n: comptime_int) type {
+        \\    return union {
+        \\        data: Data, other: struct { x: u32 },
+        \\        const Data = struct { bytes: [n]u8 };
+        \\    };
+        \\}
+        \\const Item = union(enum) { a: Choice(2), b: Choice(4) };
+        \\const Box = struct { prefix: u64, item: Item };
+        \\fn write(box: *Box) u8 {
+        \\    switch (box.item) {
+        \\        inline else => |*p| {
+        \\            const d = &p.data;
+        \\            const P = @TypeOf(p.*);
+        \\            d.bytes[1] = 38;
+        \\            return @sizeOf(P.Data);
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box = .{ .prefix = 0, .item = .{ .b = .{ .data = .{ .bytes = .{ 0, 0, 0, 0 } } } } };
+        \\    const size = write(&box);
+        \\    return size + box.item.b.data.bytes[1];
+        \\}
+    , "start", 42);
+}
+
 test "nested switch breaks join union values from inline pointer captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
