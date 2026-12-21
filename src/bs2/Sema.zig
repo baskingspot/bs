@@ -33998,7 +33998,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (try s.fieldTarget(ptr, false)) |field| {
                     if (field.ty == .optional_storage and field.direct_index != null and field.ty.optional_storage.array == null) {
                         const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
-                        return .{ .optional_record = try s.optionalRecordValue(try member.optionalPayload(s), cast.operand, null) };
+                        return .{ .optional_record = try s.optionalRecordValue(try member.optionalPayload(s, .alias), cast.operand, null) };
                     }
                     if (field.ty == .slice and !field.ty.slice.optional)
                         return .{ .sequence = try s.sequenceAs(cast.operand, sliceFieldType(field.ty), depth + 1) };
@@ -38541,7 +38541,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         member.ty = if (obj.record.writable(field.lhs))
                             try info.optionalRecord(s)
                         else
-                            .{ .optional_record = try info.optionalPayload(s) };
+                            .{ .optional_record = try info.optionalPayload(s, .alias) };
                     } else if (try info.optionalFactoryRecord(s, ty)) |record| {
                         member.ty = .{ .optional_record = record };
                     }
@@ -51211,7 +51211,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.initUnionField(dst, u, .optional, init_field, stores, depth);
                 continue;
             }
-            field.ty = .{ .optional_record = try info.optionalPayload(s) };
+            field.ty = .{ .optional_record = try info.optionalPayload(s, .snapshot) };
         }
         const previous_record = s.contextual_record;
         defer s.contextual_record = previous_record;
@@ -59742,7 +59742,7 @@ const PointerLayout = struct {
         }
 
         fn optionalRecord(f: Field, s: *Sema) !Program.Record.FieldType {
-            const child = try f.optionalPayload(s);
+            const child = try f.optionalPayload(s, .alias);
             // Stores through an alias cannot charge a borrow to the owner.
             if (child.publishesBorrow()) return error.UnsupportedSignature;
             return .{ .optional_record = child };
@@ -59807,11 +59807,17 @@ const PointerLayout = struct {
             return record;
         }
 
-        fn optionalPayload(f: Field, s: *Sema) !*const Program.Record {
+        // Fresh initialization rejects local borrows in storeOptionalRecordValue.
+        // A by-value read copies the pointer words and keeps the owner's lifetime.
+        // Neither operation grants access to an aliased optional slot.
+        fn optionalPayload(f: Field, s: *Sema, access: enum { alias, snapshot }) !*const Program.Record {
             const record = try f.optionalLayout(s);
             if (!record.publishesBorrow()) return record;
+            const pointers = access == .snapshot and !record.hasBorrow(.slice);
             for (record.fields) |field| switch (field.ty) {
                 .scalar, .packed_record => {},
+                .context => if (!pointers) return error.UnsupportedSignature,
+                .record_pointer => |ptr| if (!pointers or ptr.writable or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return error.UnsupportedSignature,
                 .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
@@ -65570,7 +65576,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return s.storeScalar(dst, field.ty.optional_storage.presence.?, .{ .integer = byte }, .one, 0);
             }
             const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
-            const ty = try member.optionalPayload(s);
+            const ty = try member.optionalPayload(s, .alias);
             try s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty, store.rhs, null);
             if (ty.publishesBorrow()) s.retention.stores_descriptor = true;
             return;
@@ -99393,7 +99399,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (f.value == .packed_record) return s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
         if (f.field.optional_child != null) {
             if (ptr.optional or ptr.alignment != null) return error.TypeMismatch;
-            const child = try f.field.optionalPayload(s);
+            const child = try f.field.optionalPayload(s, .alias);
             var value = try s.loadOptionalRecord(try s.fieldPtr(ptr.ptr, f.offset), child);
             value.optional_record.borrows_local = ptr.local and child.publishesBorrow();
             return value;
@@ -100328,7 +100334,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             }
             if (try info.optionalArray(&s.files.by_path.get(record.ty.file).?.program)) |array|
                 break :blk s.loadOptionalArray(try s.fieldPtr(record.ptr, f.offset), array, !record.borrows_local and s.values.items[record.ptr].kind == .parameter);
-            const child = try info.optionalPayload(s);
+            const child = try info.optionalPayload(s, .snapshot);
             var value = try s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child);
             // A snapshot copies descriptors, not the storage they reference.
             const incoming = record.borrow == .none and (s.values.items[record.ptr].kind == .parameter or (record.frozen_row and record.writer == null));

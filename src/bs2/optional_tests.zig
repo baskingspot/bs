@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "options snapshot a caller handle in an optional record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const Table = struct { n: u8 };
+        \\const Handle = struct { ptr: *anyopaque, table: *const Table };
+        \\const Options = struct { handle: ?Handle = null };
+        \\fn read(opts: Options) u8 {
+        \\    const h = opts.handle orelse return 5;
+        \\    const p: *u8 = @ptrCast(h.ptr);
+        \\    return p.* + h.table.n;
+        \\}
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn use(h: Handle) u8 { return read(.{ .handle = h }) + read(.{ .handle = null }); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 30;
+        \\    return use(.{ .ptr = &n, .table = &.{ .n = 7 } });
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn escape() Options {
+        \\    var n: u8 = 30;
+        \\    const h = Handle{ .ptr = &n, .table = &.{ .n = 7 } };
+        \\    return .{ .handle = h };
+        \\}
+        \\export fn start() u8 { return read(escape()); }
+    , "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(types ++
+        \\fn replace(opts: *Options, h: Handle) void { opts.handle = h; }
+        \\export fn start() u8 {
+        \\    var opts = Options{};
+        \\    var n: u8 = 30;
+        \\    replace(&opts, .{ .ptr = &n, .table = &.{ .n = 7 } });
+        \\    return read(opts);
+        \\}
+    , "start"));
+}
+
 test "nested conditional destructures union snapshots and optional peers" {
     var s = Session.init(gpa);
     defer s.deinit();
