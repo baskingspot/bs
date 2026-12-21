@@ -14249,7 +14249,8 @@ test "inline pointer captures update distinct reified tuple fields" {
         \\    var p: Pair(u8) = undefined;
         \\    fill(&p);
         \\    const r = Result(u8){ .pair = p };
-        \\    return p[0].x + r.pair[p.len - 1].x;
+        \\    const copy = Result(u8){ .pair = r.pair };
+        \\    return p[0].x + copy.pair[p.len - 1].x;
         \\}
     , "start", 41);
 }

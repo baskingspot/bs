@@ -51192,9 +51192,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                         try ForField.init(s, init_field, try s.fieldPtr(ptr, offset + field.offset), child, depth + 1);
                         continue;
                     }
-                    const nested = try s.tupleFields(p, child, i, stores);
-                    if (try s.initRecord(ptr, offset + field.offset, child, nested, stores, depth + 1)) borrows_local = true;
-                    continue;
+                    if (p.tag(i) == .validate_ptr_array_init or p.tag(i) == .array_init or p.tag(i) == .array_init_ref or p.tag(i) == .array_init_anon) {
+                        const nested = try s.tupleFields(p, child, i, stores);
+                        if (try s.initRecord(ptr, offset + field.offset, child, nested, stores, depth + 1)) borrows_local = true;
+                        continue;
+                    }
                 }
                 if (init_field.operand.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result) {
                     if (try s.initRecord(ptr, offset + field.offset, child, &.{}, stores, depth + 1)) borrows_local = true;
