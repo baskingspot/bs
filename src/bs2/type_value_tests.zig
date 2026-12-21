@@ -11,6 +11,33 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer parameter preserves an imported factory's array and enum arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\const count = 3;
+        \\const Row = rows.Row([count]u8, .two);
+        \\fn run(r: *Row) u8 { return Row.score(r.a, r.b); }
+        \\export fn start() u8 {
+        \\    var r = Row.init(12, 14);
+        \\    return run(&r);
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\pub const Kind = enum { one, two };
+        \\pub fn Row(comptime T: type, comptime kind: ?Kind) type {
+        \\    return struct {
+        \\        a: u8, b: u8,
+        \\        pub fn init(a: u8, b: u8) @This() { return .{ .a = a, .b = b }; }
+        \\        pub fn score(a: u8, b: u8) u8 { return 2 * a + b + @sizeOf(T) + @intFromEnum(kind.?); }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "record fields and nested options share factory capture names across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

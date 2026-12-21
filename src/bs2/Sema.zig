@@ -59639,7 +59639,13 @@ const PointerLayout = struct {
                 .result = if (child.enumeration) .{ .enumeration = &enumeration } else .{ .record = &record },
             } },
         };
-        _ = try specializedLayout(s, bound.file, enclosing, decl.src_node, body, call, output, &reached) orelse {
+        _ = specializedLayout(s, bound.file, enclosing, decl.src_node, body, call, output, &reached) catch |err| {
+            // A pointer can name a file factory whose arguments need full comptime evaluation.
+            if (err != error.UnsupportedSignature or mode != .sibling or enclosing != null) return err;
+            const result = try s.factoryRecordAt(bound.file, bound.index orelse return err, &reached) orelse return err;
+            try s.visit(reached.items);
+            return .{ .record = result };
+        } orelse {
             if (enclosing != null or mode == .member) return null;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const forwarded_record = try s.forwardedFactoryRecord(bound.file, call, &reached) orelse return null;
