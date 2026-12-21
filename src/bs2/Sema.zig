@@ -101708,7 +101708,7 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
             break :blk try s.aggregateLoadType(local) orelse return error.TypeMismatch;
         },
         .array_init => try s.boundType(try p.typeOperand((try p.arrayInit(i)).ty)),
-        .splat => try s.boundType(p.storeOperands(i).lhs),
+        .as_node, .splat => try s.boundType(p.storeOperands(i).lhs),
         // Check length now, then check field types in the tuple's own
         // arm so element expressions and their bounds checks stay there.
         .array_init_anon => return .{ .tuple_len = (try aggregate.arrayInit(&p.zir, i)).operands.len },

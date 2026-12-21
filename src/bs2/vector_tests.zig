@@ -11,6 +11,20 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector peers use the explicit cast type without evaluating the other arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(4, u32);
+        \\fn pick(n: u32) u32 {
+        \\    const v: V = .{ 1, 2, 12, 4 };
+        \\    const result = if (n == 0) v else @as(V, @splat(60 / n));
+        \\    return result[2];
+        \\}
+        \\export fn start() u32 { return pick(0) + pick(2); }
+    , "start", 42);
+}
+
 test "a named vector coerces to a by-value array argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
