@@ -7,6 +7,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled block joins else-if breaks with a computed tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(t: f64, r: f64) i32 {
+        \\    const n: i32 = verts: {
+        \\        const major = r * 2;
+        \\        if (t >= major * 4) {
+        \\            break :verts 1;
+        \\        } else if (t >= major) {
+        \\            break :verts 4;
+        \\        }
+        \\        const m: i32 = @intFromFloat(@ceil(major / t));
+        \\        if (@rem(m, 2) != 0) break :verts m + 1;
+        \\        break :verts m;
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() i32 { return count(8, 1) + count(2, 1) + count(1, 18.5); }
+    , "start", 43);
+}
+
 test "addressed float locals keep one slot across nested first stores" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

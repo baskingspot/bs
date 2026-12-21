@@ -965,14 +965,15 @@ pub fn guardedExit(tree: Ast, node: Node) bool {
 pub fn needsBreakJoin(tree: Ast, statements: []const Node) bool {
     var seen_break = false;
     for (statements) |stmt| {
-        if (tree.nodeTag(stmt) != .if_simple) continue;
-        const arm = tree.ifSimple(stmt).ast.then_expr;
+        const branch = tree.fullIf(stmt) orelse continue;
+        if (branch.ast.else_expr.unwrap()) |fallback| if (tree.fullIf(fallback) == null) continue;
+        const arm = branch.ast.then_expr;
         // A labeled arm owns its own exits and can still fall through.
         if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
         var buf: [2]Node = undefined;
         const inner = tree.blockStatements(&buf, arm) orelse &.{arm};
         if (inner.len == 1 and tree.nodeTag(inner[0]) == .@"break") {
-            if (seen_break) return true;
+            if (seen_break or branch.ast.else_expr != .none) return true;
             seen_break = true;
             continue;
         }
