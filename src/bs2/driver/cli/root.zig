@@ -249,6 +249,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var options: std.ArrayList([]const u8) = .empty;
     var filters: std.ArrayList([]const u8) = .empty;
     var c_sources: std.ArrayList(cc.Source) = .empty;
+    var no_sanitize_c = false;
     var c_flags: []const []const u8 = &.{};
     var objects: std.ArrayList([]const u8) = .empty;
     var archives: std.ArrayList(Archive) = .empty;
@@ -283,7 +284,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         // Maker can spell out the Debug defaults for each module.
         if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
         if (executable and std.mem.eql(u8, arg, "-fno-PIE")) continue;
-        if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
+        if (!translate and std.mem.eql(u8, arg, "-fno-sanitize-c")) {
+            no_sanitize_c = true;
+        } else if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
             pending.single_threaded = true;
         } else if (!translate and std.mem.eql(u8, arg, "-fno-single-threaded")) {
             pending.single_threaded = false;
@@ -442,6 +445,10 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (deps.count() != 0) return error.MissingModule;
     const dependencies = try graph.validate(arena);
     if (docs and (!listen or file.len == 0)) return error.UnsupportedOption;
+    if (no_sanitize_c and c_sources.items.len != 0) {
+        invalid_arg.* = "-fno-sanitize-c";
+        return error.UnsupportedOption;
+    }
     // Module.addObject and linkLibrary add an include directory even for a Zig-only link.
     if (c_sources.items.len == 0) for (c_options.items) |option| {
         if (option == .include and listen and (objects.items.len != 0 or archives.items.len != 0)) continue;
@@ -449,6 +456,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         return error.UnsupportedOption;
     };
     const cache_dir = maker.fetchRemove(.@"--cache-dir");
+    if (maker.fetchRemove(.@"--build-root")) |dir| {
+        if (!listen and !std.mem.eql(u8, dir, ".")) {
+            invalid_arg.* = "--build-root";
+            return error.UnsupportedOption;
+        }
+    }
     if (!listen and (maker.count() != 0 or (cache_dir != null and (!executable or is_test)))) return error.UnsupportedOption;
     if (listen and emit == .path) return error.ListenWithExplicitOutput;
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
@@ -853,6 +866,24 @@ test "test listener builds without running and keeps filters for check-only upda
     try testing.expectEqualStrings("cache", check.listen.?.cache_dir);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "alpha", "beta" }), check.filters);
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "test", "app.zig", "--listen=-", "-femit-bin=foo" }));
+}
+
+test "standalone replay accepts Maker's current build root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parse(a, &.{ "build-exe", "-Mroot=app.zig", "--build-root", ".", "-femit-bin=out" });
+    try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "app.zig", "--build-root", "other" }));
+}
+
+test "disabling C sanitization has no effect on Zig-only modules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parse(a, &.{ "build-exe", "--dep", "util", "-Mroot=app.zig", "-fno-sanitize-c", "-Mutil=util.zig", "--listen=-" });
+    try testing.expect(cmd.build_exe.graph.modules.contains("util"));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fno-sanitize-c", "stub.c", "app.zig" }));
 }
 
 test "Maker can explicitly select threaded and unstripped modules" {

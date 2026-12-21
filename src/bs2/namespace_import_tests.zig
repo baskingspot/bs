@@ -69,6 +69,25 @@ test "a forwarded factory result points to the caller's optional record" {
     }, "start", 42);
 }
 
+test "a local record points through a captured alias of an imported type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    var c = lib.Counter{ .n = 37 };
+        \\    const Item = lib.Counter;
+        \\    const View = struct { ptr: *Item };
+        \\    var v = View{ .ptr = &c };
+        \\    v.ptr.n += 5;
+        \\    return c.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Counter = struct { n: u8 };" },
+    }, "start", 42);
+}
+
 test "a global initialized from an imported member reads the defining file's literal" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -152,6 +171,88 @@ test "direct factory fields retain the scope of a sibling element type" {
         \\}
         },
     }, "start", 42);
+}
+
+test "comptime layout with borrowed factory options resolves a sibling type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Pair = struct {
+        \\    a: lib.Make(.{}),
+        \\    tag: u8,
+        \\};
+        \\fn offset() u8 { return @offsetOf(Pair, "tag"); }
+        \\export fn start() u8 { return comptime offset(); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Config = struct { size: u8 = 7 };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct {
+        \\        const Entry = struct { value: [config.size]u8 };
+        \\        const List = Wrap(Entry);
+        \\        items: List = .{},
+        \\    };
+        \\}
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct { len: usize = 0, pub fn size() usize { return @sizeOf(T); } };
+        \\}
+        },
+    }, "start", 8);
+}
+
+test "a checked factory body borrows its nested record argument during comptime layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("fold.zig");
+        \\const Pair = struct { a: lib.Make(.{}), tag: u8 };
+        \\fn offset() u8 { return @offsetOf(Pair, "tag"); }
+        \\export fn start() u8 { return comptime offset(); }
+        },
+        .{ .path = "fold.zig", .bytes =
+        \\const Config = struct { size: u8 = 7 };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct {
+        \\        const Entry = struct { value: [config.size]u8 };
+        \\        const List = Wrap(Entry, 3);
+        \\        items: List,
+        \\    };
+        \\}
+        \\fn Wrap(comptime T: type, comptime n: usize) type {
+        \\    if (n == 0) @compileError("zero");
+        \\    return struct { len: [n]usize, pub fn size() usize { return @sizeOf(T); } };
+        \\}
+        },
+    }, "start", 24);
+}
+
+test "a field declaration literal uses its option factory during initialization and freezing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("opts.zig");
+        \\const Pair = struct {
+        \\    a: lib.Make(.{ .size = 13 }),
+        \\    tag: u8,
+        \\    const instance: Pair = .{ .a = .init, .tag = 42 };
+        \\};
+        \\export fn start() u8 { const p = Pair.instance; return p.a.value + p.tag; }
+        },
+        .{ .path = "opts.zig", .bytes =
+        \\const Config = struct { size: u8 = 7 };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub const init: Self = .{};
+        \\        value: u8 = config.size,
+        \\    };
+        \\}
+        },
+    }, "start", 55);
 }
 
 test "a file alias follows edits to a qualified string slice" {

@@ -16025,6 +16025,25 @@ test "a captured catch binding calls its fallback only on failure" {
     , "start", 42);
 }
 
+test "a captured catch assignment stores only the success payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn get(n: u16) error{Bad}!u16 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn stop(_: anyerror) noreturn { unreachable; }
+        \\fn read(n: u16) u16 {
+        \\    var x: u16 = 9;
+        \\    x = get(n) catch |err| { stop(err); };
+        \\    return x;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u16 { return read(298); }", "start", 298);
+    try tests.checkSource(&s, prefix ++ "export fn start() u16 { return read(0); }", "start", error.ReachedUnreachable);
+}
+
 test "a captured catch block ending in a noreturn call preserves the switch payload" {
     var s = Session.init(gpa);
     defer s.deinit();

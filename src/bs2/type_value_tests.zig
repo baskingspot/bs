@@ -1107,6 +1107,65 @@ test "undefined enum and tagged union defaults leave explicit fields intact" {
     , "start", 42);
 }
 
+test "anonymous union member record passes to anytype without a named path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    target: union(enum) {
+        \\        none, jump: u8,
+        \\        const Tag = @This();
+        \\        const Item = struct { n: Tag };
+        \\        pub fn get(tag: Tag) Item {
+        \\            return .{ .n = tag };
+        \\        }
+        \\    },
+        \\};
+        \\fn read(x: anytype) u8 { return x.n.jump; }
+        \\export fn start() u8 {
+        \\    const st: State = .{ .target = .{ .jump = 42 } };
+        \\    return read(st.target.get());
+        \\}
+    , "start", 42);
+}
+
+test "anonymous union method returns a sibling record through a self alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    target: union(enum) {
+        \\        none, jump: u8,
+        \\        const Tag = @This();
+        \\        pub fn fmt(tag: Tag, src: []const u8) Tag.Formatter {
+        \\            return .{ .tag = tag, .src = src };
+        \\        }
+        \\        const Formatter = struct { tag: Tag, src: []const u8 };
+        \\    },
+        \\};
+        \\export fn start() u8 {
+        \\    const st: State = .{ .target = .{ .jump = 40 } };
+        \\    const out = st.target.fmt("ab");
+        \\    return out.tag.jump + @as(u8, @intCast(out.src.len));
+        \\}
+    , "start", 42);
+}
+
+test "anonymous union field carries an inline enum with explicit tag values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct {
+        \\    n: u8,
+        \\    target: union(enum) { none, jump: enum(u8) { low = 3, high = 40 } },
+        \\};
+        \\export fn start() u8 {
+        \\    const st: State = .{ .n = 2, .target = .{ .jump = .high } };
+        \\    return st.n + @backingInt(st.target.jump);
+        \\}
+    , "start", 42);
+}
+
 test "anonymous union field carries a qualified enum payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1232,6 +1291,23 @@ test "index a local table of type and integer fields" {
         \\    return @sizeOf(rows[0].T) + rows[1].n;
         \\}
     , "start", 6);
+}
+
+test "nested record names itself in an imported factory argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Tree = struct {
+        \\    const Node = struct { children: lib.List(Node), value: u64 };
+        \\};
+        \\export fn start() u8 { return @sizeOf(Tree.Node); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type { return struct { items: []T }; }
+        },
+    }, "start", 24);
 }
 
 test "a nested field calls an imported factory through a sibling alias" {

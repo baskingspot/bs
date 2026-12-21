@@ -6,6 +6,22 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record slice literal mixes inline and file-level records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = struct { name: []const u8, value: []const u8 };
+        \\const Options = struct { headers: []const Header };
+        \\const fixed: Header = .{ .name = "cache", .value = "!" };
+        \\fn read(o: Options) u8 {
+        \\    return o.headers[0].value[0] + o.headers[1].value[0] + @as(u8, @intCast(o.headers[1].name.len));
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .headers = &.{ .{ .name = "other", .value = "\x04" }, fixed } });
+        \\}
+    , "start", 42);
+}
+
 test "a conditional threadlocal record evaluates only the selected constructor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1307,6 +1323,27 @@ test "constant record constructors preserve inline float arrays" {
         \\const v = vec(2.0);
         \\export fn start() u8 { return @intFromBool(v.data[2] == 2.0); }
     , "start", 1);
+}
+
+test "factory globals copy a named initializer into independent writable cells" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\var a: lib.Box(u16) = .init;
+        \\var b: lib.Box(u16) = .init;
+        \\export fn start() u16 { a.value += 4; return a.value + b.value; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub const init: @This() = .{ .value = 19 };
+        \\    };
+        \\}
+        },
+    }, "start", 42);
 }
 
 test "inferred globals use the factory constructor and rebind its argument across edits" {

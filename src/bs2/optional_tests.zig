@@ -9,6 +9,17 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an indirect call returns a present or absent optional usize" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Match = *const fn ([]const u8) ?usize;
+        \\fn count(s: []const u8) ?usize { return if (s.len == 0) null else s.len; }
+        \\fn run(f: Match, s: []const u8) usize { return f(s) orelse 39; }
+        \\export fn start() u8 { return @intCast(run(count, "abc") + run(count, "")); }
+    , "start", 42);
+}
+
 test "an anytype argument keeps both the presence and high word of an optional integer" {
     var s: Session = .init(gpa);
     defer s.deinit();

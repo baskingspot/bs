@@ -765,6 +765,13 @@ pub fn namedCallbackField(p: *const Program, f: aggregate.Field) !bool {
     return decl.kind == .@"const" and decl.type_body == null and body.len == 2 and p.isPrototype(try p.result(body));
 }
 
+fn fileCallbackField(p: *const Program, body: []const Inst.Index) !?Record.FieldType {
+    if (body.len < 3 or !p.isPrototype(body[0].toRef())) return null;
+    const ptr = try pointer.decode(&p.zir, try p.result(body)) orelse return error.UnsupportedSignature;
+    if (ptr.passing != .read_only or ptr.elem != body[0].toRef()) return null;
+    return .{ .callback = .{ .file_alias = body } };
+}
+
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) anyerror!Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (parent) |scope| if (f.default_body != null and f.type_body.len == 3 and f.ty == f.type_body[1].toRef()) {
@@ -899,6 +906,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     if (try resolver.siblingStructAt(container, slot)) |child|
                         return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .local_child = child } };
                     const capture = namespace.captures(&p.zir, container)[slot].unwrap();
+                    if (capture == .instruction and p.tag(capture.instruction) == .field_ptr_load and p == &resolver.sema.file.program) {
+                        const path = try resolver.sema.importPath(capture.instruction.toRef()) orelse return error.UnsupportedSignature;
+                        break :blk try path.clone(p.local_records.arena);
+                    }
                     if (capture == .nested) if (parent) |e| if (e.parent) |outer| {
                         if (namespace.capturedSelf(&p.zir, p.zir.typeDecls(outer), e.owner, capture.nested))
                             return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .local_child = e.owner } };
@@ -1080,6 +1091,9 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         if (f.default_body == null) {
             if (try p.alignedSelfDecl(member)) |ty| return ty;
             if (try p.optionalCallbackDecl(p.zir.getDeclaration(member))) |ptr| return .{ .callback = .{ .optional = ptr } };
+            if (@TypeOf(resolver) != @TypeOf(null) and prefix.len == 0 and p == &resolver.sema.file.program) {
+                if (try resolver.localMemberRecord(container, member)) |r| return .{ .record = r };
+            }
         }
     };
     if (prefix.len != 0) {
@@ -1117,10 +1131,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (try p.vectorField(try p.result(body))) |ty| return ty;
     if (f.default_body == null) {
         const ref = try p.result(body);
-        if (body.len >= 3 and p.isPrototype(body[0].toRef())) {
-            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
-            if (ptr.passing == .read_only and ptr.elem == body[0].toRef()) return .{ .callback = .{ .file_alias = body } };
-        }
+        if (try p.fileCallbackField(body)) |ty| return ty;
         if (body.len == 2 and ref == body[0].toRef()) if (try p.optionalField(ref)) |ty| return ty;
         if (try p.sliceField(body, ref)) |slice| return slice;
     }
@@ -1513,6 +1524,13 @@ pub fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, base
                 p.decls.get(name) orelse return error.UnsupportedSignature
             else
                 p.zir.getDeclaration(try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature);
+            if (namespace.container(&p.zir, decl)) |child| if (p.data(child).extended.opcode == .union_decl) {
+                try p.checkDecl(decl);
+                const tagged = try p.unionField(name, child);
+                field.ty = .{ .tagged = tagged };
+                layout.* = tagged.layout;
+                continue;
+            };
             if (owner == .main_struct_inst) if (namespace.container(&p.zir, decl)) |child| if (p.data(child).extended.opcode == .enum_decl) {
                 try p.checkDecl(decl);
                 field.ty = try p.enumField(name, child);
@@ -4050,9 +4068,13 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         {
             if ((try names.setPrefix(&p.zir, annotation, declared)).len != 1) return error.UnsupportedDeclaration;
             if (p.tag(last) == .field_ptr_load) break :blk declared;
-            if (operand != .undef and p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
+            const singleton = body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal;
+            if (!singleton and operand != .undef and p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
             const record = try resolver.globalFactory(last, owner, operand);
-            var cell = try p.recordGlobal(record, body, null, owner, false, resolver);
+            var cell = if (singleton) named: {
+                const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+                break :named try resolver.recordSingleton(record, p.zir.nullTerminatedString(field.field_name_start));
+            } else try p.recordGlobal(record, body, null, owner, false, resolver);
             cell.alignment = try p.declAlignment(decl);
             return cell;
         }
@@ -7335,6 +7357,14 @@ pub const Factory = struct {
                         };
                     }
                     if (try resolver.fileRecord(field.ty, .value)) |r| return .{ .record = r };
+                    if (field.default_body == null) if (p.decls.get(name)) |alias| {
+                        if (alias.kind == .@"const" and alias.linkage == .normal and alias.type_body == null) if (alias.value_body) |init_body| {
+                            if (try p.fileCallbackField(init_body)) |ty| {
+                                try p.checkDecl(alias);
+                                return ty;
+                            }
+                        };
+                    };
                     return resolver.namedField(arena, field);
                 };
                 if (f.selected) return resolver.selectedAlias(f, p.zir.getDeclaration(idx));
@@ -10574,6 +10604,13 @@ pub const Signature = struct {
             return;
         };
         if (spec.result == .ref) {
+            if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain) {
+                const scope = if (resolver.enclosing) |e| e.container() else null;
+                if (try p.scopedCallbackAlias(spec.result.ref, scope)) |cb| {
+                    sig.result = .{ .callback = cb };
+                    return;
+                }
+            }
             if (spec.wrapper == .plain and spec.result.ref == .anyerror_type) {
                 sig.result = .{ .bare_error = null };
                 return;
@@ -12692,6 +12729,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
     if (try p.decodeOptionalPointer(ref, resolver, null, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
+    if (try p.optionalPayload(ref)) |payload| return .{ .scalar = .{ .optional = payload } };
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
@@ -12738,10 +12776,15 @@ pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Inde
 }
 
 pub fn callbackAlias(p: *const Program, ref: Inst.Ref) !?*const Signature {
+    return p.scopedCallbackAlias(ref, null);
+}
+
+fn scopedCallbackAlias(p: *const Program, ref: Inst.Ref, scope: ?names.Container) !?*const Signature {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .decl_val) return null;
     const decl = p.decls.get(try p.declName(ref)) orelse return null;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    if (scope) |ns| if (try p.signatureMember(ns, ref) != null) return null;
     const sig = try p.callbackType(i, decl.value_body) orelse return null;
     try p.checkDecl(decl);
     return sig;
@@ -13204,7 +13247,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             continue;
         };
         if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse blk: {
-            if (context == null and param_body.len == 2) break :blk try p.callbackAlias(ref);
+            if (param_body.len == 2) {
+                const scope: ?names.Container = if (context) |ctx| .{ .owner = ctx.factory.owner, .scope = ctx.factory.scope } else null;
+                break :blk try p.scopedCallbackAlias(ref, scope);
+            }
             if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
             break :blk try resolver.namedCallback(param_body, ref);
         }) |callback| {

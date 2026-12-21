@@ -1264,6 +1264,53 @@ test "local arrays follow imported record aliases across stride edits" {
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "ZON file constants rebind string slices and tagged tuple rows across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Options = struct {
+        \\    rows: []const struct { []const u8, Value },
+        \\    labels: []const []const u8,
+        \\    const Value = union(enum) { skip, use: []const u8 };
+        \\};
+        \\const table: Options = @import("data.zon");
+        \\export fn main() u8 {
+        \\    var count: usize = table.labels[1].len;
+        \\    for (table.rows) |row| {
+        \\        count += row[0].len;
+        \\        switch (row[1]) {
+        \\            .skip => {},
+        \\            .use => |text| count += text[1],
+        \\        }
+        \\    }
+        \\    return @intCast(count);
+        \\}
+    };
+    const data: Session.Source = .{ .path = "data.zon", .bytes =
+        \\.{ .rows = .{ .{ "ab", .skip }, .{ "def", .{ .use = "x!" } } }, .labels = .{ "", "test" } }
+    };
+    const edit: Session.Source = .{ .path = "data.zon", .bytes =
+        \\.{ .labels = .{ "abc", "xy" }, .rows = .{ .{ "a", .{ .use = "xA" } }, .{ "b", .skip } } }
+    };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 42);
+    try helpers.checkFiles(&s, &.{ root, edit }, "main", 69);
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 42);
+}
+
+test "ZON tuple slice checks every row even when only its length is read" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Data = struct { rows: []const struct { u16, u8 } };
+        \\const data: Data = @import("data.zon");
+        \\export fn main() usize { return data.rows.len; }
+    };
+    const bad: Session.Source = .{ .path = "data.zon", .bytes = ".{ .rows = .{ .{ 512, 2 }, .{ 1, 256 } } }" };
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, bad }, "main"));
+    const good: Session.Source = .{ .path = "data.zon", .bytes = ".{ .rows = .{ .{ 512, 2 }, .{ 1, 255 } } }" };
+    try helpers.checkFiles(&s, &.{ root, good }, "main", 2);
+}
+
 test "ZON enum literals keep their names through generic calls and edits" {
     var s = Session.init(gpa);
     defer s.deinit();

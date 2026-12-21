@@ -24,6 +24,67 @@ test "a switch label names a type in the enclosing namespace" {
     , "start", 42);
 }
 
+test "a generic function returns a file callback alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = *const fn (u8) u8;
+        \\fn add(x: u8) u8 { return x + 5; }
+        \\fn sub(x: u8) u8 { return x - 5; }
+        \\fn make(comptime plus: bool) Op { return if (plus) add else sub; }
+        \\export fn start() u8 { const f = make(true); return f(37); }
+    , "start", 42);
+}
+
+test "a factory method takes a file callback alias beside a captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = *const fn (u8) u8;
+        \\fn Entry(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn apply(n: T, op: Op) T { return op(n); }
+        \\    };
+        \\}
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\export fn start() u8 { return Entry(u8).apply(21, twice); }
+    , "start", 42);
+}
+
+test "a factory record calls a field typed by a file callback alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = *const fn (u8) u8;
+        \\fn Entry(comptime T: type) type {
+        \\    return struct { value: T, op: Op };
+        \\}
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\export fn start() u8 {
+        \\    const e = Entry(u8){ .value = 21, .op = twice };
+        \\    return e.op(e.value);
+        \\}
+    , "start", 42);
+}
+
+test "a local record field names a sibling factory result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime T: type) type {
+        \\    return struct { n: T };
+        \\}
+        \\export fn start() u8 {
+        \\    const Outer = struct {
+        \\        const Inner = Cell(u16);
+        \\        item: Inner,
+        \\    };
+        \\    const v = Outer{ .item = .{ .n = 298 } };
+        \\    return @truncate(v.item.n);
+        \\}
+    , "start", 42);
+}
+
 test "a by-value array copies the records but shares their pointees" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -157,6 +157,29 @@ test "destructured tagged field switch keeps the enum peer across captures" {
     , "start", 42);
 }
 
+test "returned switch arms propagate try on void calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(fail: bool) error{Bad}!void {
+        \\    if (fail) return error.Bad;
+        \\}
+        \\fn choose(n: u8) error{Bad}!void {
+        \\    return switch (n) {
+        \\        0 => try run(false),
+        \\        1 => try run(true),
+        \\        else => run(false),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    choose(0) catch return 1;
+        \\    choose(2) catch return 2;
+        \\    choose(1) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "a switch over a union snapshot initializes the return slot from a capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

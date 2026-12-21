@@ -330,7 +330,8 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
     const writer: GlobalWriter = .{ .files = files, .decl = cell.decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
-    if (record.factory != null) {
+    // A named singleton already supplies the record initializer in its declaring file.
+    if (record.factory != null and global.initializer == null) {
         const i = global.operand.toIndex() orelse return error.UnsupportedDeclaration;
         const call = try names.setCall(&p.zir, i);
         const name = call.field orelse blk: {
