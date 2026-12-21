@@ -512,6 +512,31 @@ test "external storage can be reused for a record with a slice then a link" {
     , "start", 42);
 }
 
+test "a single pointer to pool storage does not copy the record's writable links" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Link = struct { value: u8 };
+        \\const Node = struct { link: *Link, value: u8 };
+        \\fn Pool(comptime T: type) type {
+        \\    return struct {
+        \\        const Ptr = *align(8) T;
+        \\        fn put(storage: *align(8) [16]u8, link: *Link) void {
+        \\            const item: Ptr = @ptrCast(storage);
+        \\            item.* = .{ .link = link, .value = 7 };
+        \\            item.link.value += item.value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var storage: [16]u8 align(8) = undefined;
+        \\    var link = Link{ .value = 35 };
+        \\    Pool(Node).put(&storage, &link);
+        \\    return link.value;
+        \\}
+    , "start", 42);
+}
+
 test "a for capture forwards a record pointer without dropping const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

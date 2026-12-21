@@ -44873,15 +44873,17 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             } else true;
         const same_record = single and source == .slice_ptr and source.slice_ptr.elem == .record and
             source.slice_ptr.elem.record.sameType(elem.record);
+        // A single pointer reinterprets the caller's allocation. It does not
+        // relocate a record or copy any of its pointer fields.
         const allowed = same_record or header or switch (source) {
             .record => |r| single and r.borrow != .none and !r.local_projection and !r.borrows_local,
             .slice_ptr => |ptr| ptr.elem.same(.byte) and !ptr.local_storage and switch (target.passing) {
-                .read_only, .writable => elem.record.kind == .@"extern" or elem.record.byteView(.relocate),
+                .read_only, .writable => true,
                 .many, .mutable_many => elem.record.byteView(.relocate) or elem.record.byteView(.many),
                 else => false,
             },
             .sequence => |seq| blk: {
-                if (single) break :blk seq.array_ptr and !seq.local_storage and seq.elem.same(.byte) and elem.record.byteView(.relocate);
+                if (single) break :blk seq.array_ptr and !seq.local_storage and seq.elem.same(.byte);
                 break :blk mode.isSlice() and seq.elem.same(.byte) and
                     (elem.record.byteView(.relocate) or (!seq.local_storage and elem.record.byteView(.many)));
             },
