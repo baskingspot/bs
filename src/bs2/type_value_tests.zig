@@ -10787,6 +10787,32 @@ test "unionInit resolves a comptime tag name independently of its backing intege
     , "start", 42);
 }
 
+test "unionInit selects a record by calling a method on an inline enum capture" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Kind = enum { left, right };
+        \\const E = enum(u8) { a = 19, b = 3, _,
+        \\    fn side(x: E) Kind { return switch (x) { .a => .right, .b => .left, else => unreachable }; }
+        \\};
+        \\const U = union(Kind) { left: struct { n: u8 }, right: struct { n: u16 } };
+        \\fn pick(x: E) u16 {
+        \\    var u: U = undefined;
+        \\    switch (x) {
+        \\        inline .a, .b => |tag| {
+        \\            u = @unionInit(U, @tagName(tag.side()), .{ .n = @backingInt(tag) });
+        \\        },
+        \\        else => return 0,
+        \\    }
+        \\    return switch (u) { .left => |p| p.n, .right => |p| p.n + 20 };
+        \\}
+        \\export fn answer() u8 {
+        \\    if (pick(.a) != 39 or pick(.b) != 3 or pick(@enumFromInt(8)) != 0) return 1;
+        \\    return 42;
+        \\}
+    , "answer", 42);
+}
+
 test "typed union payloads require the declared type and preserve field order" {
     var session = Session.init(gpa);
     defer session.deinit();

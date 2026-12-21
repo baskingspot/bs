@@ -91844,12 +91844,22 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
         const body = p.zir.bodySlice(block.end, block.data.body_len);
         // Resolve pure tag names and indexed field names in this frame so
         // storageView can prove their bytes are static.
+        const result = try p.result(body);
+        const previous = s.comptime_argument;
+        defer s.comptime_argument = previous;
         for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
             .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .elem_ptr_load, .enum_literal, .tag_name, .dbg_stmt => {},
+            // Only the result is evaluated below. A separate call could
+            // have effects that walking the tag operand would skip.
+            .field_call => {
+                const tag = result.toIndex() orelse return error.UnsupportedExpression;
+                if (p.tag(tag) != .tag_name or p.data(tag).un_node.operand != step.toRef()) return error.UnsupportedExpression;
+                s.comptime_argument = true;
+            },
             .extended => if (Program.generic.captureSlot(p.zir, step) == null) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
-        return s.stringView(try p.result(body), depth + 1);
+        return s.stringView(result, depth + 1);
     }
     if (p.tag(i) == .decl_val) {
         var binding = try s.bindData(.decl(try p.declName(arg)), s.next_order) orelse return error.TypeMismatch;
