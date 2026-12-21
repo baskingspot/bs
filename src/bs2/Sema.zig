@@ -86383,9 +86383,9 @@ const CallArguments = struct {
     // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
-    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded }) !bool {
+    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded, expanded_method }) !bool {
         if (a.local.table or a.local.writable_table or a.local_scalar) return false;
-        const reads = mode == .expanded and sig.result == .error_void;
+        const reads = mode != .direct and sig.result == .error_void;
         if (s.in_loop and !reads) return false;
         if (reads and (!a.local.data or !a.local_bytes.subsetOf(a.read_only_bytes))) return false;
         var accounted = a.records.items.len + @as(usize, @intFromBool(sig.result.indirectLayout() != null));
@@ -86416,11 +86416,13 @@ const CallArguments = struct {
             if (!storage) return false;
         }
         if (accounted != a.layout.count) return false;
-        for (a.records.items) |arg| {
+        for (a.records.items, 0..) |arg, index| {
             if (arg.ty == null or arg.temporary_slot != null) return false;
             if (arg.local and (reads or mode == .direct or arg.value_slot != null)) return false;
             if (arg.value_slot != null) continue;
-            const slot = arg.address_slot orelse return false;
+            // An implicit receiver has no explicit address slot. For !void
+            // there is no hidden result before it in the frame.
+            const slot = arg.address_slot orelse if (reads and mode == .expanded_method and index == 0) 0 else return false;
             if (!arg.local_address or !arg.owned) return false;
             const base = arg.base orelse return false;
             const owner = s.locals.getPtr(base).?.record;
@@ -88368,7 +88370,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (args.tuple != null and frame.loadsPacket(s, sig.result)) {
                 s.retention.check_packet = true;
                 s.retention.lent_inputs = .full;
-            } else if (sig.result == .error_void and result_borrow.recovered_inputs.count() == 0 and try frame.lendsInlineStorage(s, sig, .expanded)) {
+            } else if (sig.result == .error_void and result_borrow.recovered_inputs.count() == 0 and
+                try frame.lendsInlineStorage(s, sig, if (pending.has_receiver) .expanded_method else .expanded))
+            {
                 // No payload can carry a borrow. Recheck the loaded bytes and
                 // every incoming address across the loop's back edge on replay.
                 s.retention.lent_inputs = .full;

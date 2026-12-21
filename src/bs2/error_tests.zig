@@ -13127,9 +13127,8 @@ test "an expanded copy may read a temporary slice table but cannot publish its d
 }
 
 test "a fallible loop call can read a loaded slice but cannot publish it" {
-    const head =
+    const caller =
         \\const Handle = struct { ptr: ?*anyopaque };
-        \\const State = struct { n: u8 };
         \\const Row = struct { bytes: []const u8 };
         \\var saved: []const u8 = undefined;
         \\export fn start() u8 { return process(.{ .ptr = null }) catch 1; }
@@ -13138,18 +13137,33 @@ test "a fallible loop call can read a loaded slice but cannot publish it" {
         \\    var buf = [_]u8{ 21, 4 };
         \\    const row = Row{ .bytes = &buf };
         \\    var i: usize = 0;
-        \\    while (i < 2) : (i += 1) try add(h, &state, row.bytes);
-        \\    return state.n;
-        \\}
-        \\inline fn add(h: Handle, state: *State, bytes: []const u8) !void {
+        \\    while (i < 2) : (i += 1) try
+    ;
+    const body =
         \\    if (h.ptr != null) return error.Bad;
         \\    state.n += bytes[0];
     ;
-    var s = Session.init(gpa);
-    defer s.deinit();
-    try tests.checkSource(&s, head ++ "}", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = bytes; }", "start"));
-    try tests.checkSource(&s, head ++ "}", "start", 42);
+    inline for (.{ false, true }) |method| {
+        const head = caller ++ " " ++ (if (method)
+            \\state.add(h, row.bytes);
+            \\    return state.n;
+            \\}
+            \\const State = struct { n: u8,
+            \\    inline fn add(state: *State, h: Handle, bytes: []const u8) !void {
+        else
+            \\add(h, &state, row.bytes);
+            \\    return state.n;
+            \\}
+            \\const State = struct { n: u8 };
+            \\inline fn add(h: Handle, state: *State, bytes: []const u8) !void {
+        ) ++ body;
+        const end = if (method) "} };" else "}";
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, head ++ end, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = bytes;" ++ end, "start"));
+        try tests.checkSource(&s, head ++ end, "start", 42);
+    }
 }
 
 test "a fallible copy can return its allocation but not the local source on replay" {
