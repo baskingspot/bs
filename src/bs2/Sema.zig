@@ -67123,7 +67123,17 @@ const PointerLayout = struct {
                 arg.* = try resolver.inlineLocal(pos, .{ .optional_record_type = child_record });
                 continue;
             };
-            const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
+            const ty = BoundFactory.elementType(argument, s, file, scope, i, reached) catch |err| {
+                if (err != error.ExpectedNamespace) return err;
+                // A reified record has no namespace. Evaluate its initializer
+                // in the defining file, without bypassing lexical members.
+                const path_arg = try SetWalk.path(p, argument[0 .. argument.len - 1], ref, &fields);
+                if (path_arg.explicit_container or (path_arg.start == .decl and !p.decls.contains(path_arg.start.decl))) return err;
+                const def = try s.typeDefinition(file, path_arg, reached);
+                const record = try def.reifiedRecord(s) orelse return err;
+                arg.* = .{ .record_type = .{ .record = record, .symbol = def.initializer(s).?.symbol } };
+                continue;
+            };
             if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
                 if (ty.file.program.zir.getStructDecl(inst).captures.len != 0) return error.UnsupportedCapture;
                 if (destination != null or output == .local) {

@@ -11,6 +11,27 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory field accepts a block reified record argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = blk: {
+        \\    const T = u32;
+        \\    break :blk @Struct(.auto, null, &.{"value"}, &.{T}, &@splat(.{}));
+        \\};
+        \\const Table = struct { entries: lib.Pair(u32, Row) };
+        \\export fn start() u8 { return @sizeOf(Table) + 34; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct { key: K, value: V };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "optional reflection keeps the identity of a tagged union child" {
     var s = Session.init(gpa);
     defer s.deinit();
