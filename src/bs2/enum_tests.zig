@@ -2184,6 +2184,29 @@ test "array literals preserve sparse enum tags and declaration identity" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "each function pays for a shared computed enum tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn value() comptime_int { return 21; }
+        \\const E = enum(u8) { a = value(), b };
+        \\export fn start() u16 { return @backingInt(E.a) + again(); }
+        \\fn count(n: u16) u16 {
+        \\    var i: u16 = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\    return i;
+        \\}
+        \\fn again() u16 {
+        \\    const a = @backingInt(E.a);
+        \\    const b = comptime count(
+    ;
+    const suffix = "); return a + b; }";
+    // The tag and count each cost a call, leaving 998 loop iterations.
+    try tests.checkSource(&s, prefix ++ "998" ++ suffix, "start", 1040);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "999" ++ suffix, "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+}
+
 test "computed enum tags reach namespace checks again after edits" {
     var s = Session.init(gpa);
     defer s.deinit();

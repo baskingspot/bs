@@ -16,6 +16,7 @@ const Zoir = @import("frontend").Zoir;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 const names = @import("names");
+const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
 
@@ -57,6 +58,11 @@ factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
 discovery: ?struct {
     arena: Allocator,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, Program.ErrorSet) = .empty,
+    enum_bodies: std.AutoHashMapUnmanaged(struct { *const File, Inst.Index, usize }, struct {
+        value: union(enum) { backing: Int, tag: Int.Literal },
+        branches: u32,
+        reached: []const Namespace,
+    }) = .empty,
     bindings: std.StringHashMapUnmanaged(struct {
         result: union(enum) { scalar: ScalarDecl, alias: ?Namespace },
         reached: []const Namespace,
@@ -722,7 +728,7 @@ pub const Namespace = struct {
         return copy;
     }
 
-    fn saveVisits(arena: Allocator, visits: []const Namespace) ![]const Namespace {
+    pub fn saveVisits(arena: Allocator, visits: []const Namespace) ![]const Namespace {
         const copy = try arena.alloc(Namespace, visits.len);
         for (copy, visits) |*out, ns| out.* = try ns.clone(arena);
         return copy;

@@ -26927,7 +26927,49 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
         break :blk decl;
     };
     owner.enclosing = if (key.scope()) |scope| scope.* else .{ .owner = key.index, .prefix = owner.symbol, .source = null, .factory = null };
-    return s.evaluate(owner, body[body.len - 1], p.zir.getEnumDecl(key.index).src_node);
+    const root = body[body.len - 1];
+    const decl = p.zir.getEnumDecl(key.index);
+    const ctx = s.evaluation;
+    // A named file enum has the same scalar bodies in every signature and
+    // layout. Keep the nominal enum local and replay the wrapper's reads.
+    if (s.files.discovery == null or key.capture != null or decl.captures.len != 0 or
+        enum_name == null or namespace.container(&p.zir, owner.decl) != key.index or
+        ctx.budget.branches.quota != Comptime.default_quota or !Initializers.eligible(s))
+        return s.evaluate(owner, root, decl.src_node);
+    const cache = &s.files.discovery.?;
+    const id = .{ file, root, ctx.depth };
+    if (cache.enum_bodies.get(id)) |hit| {
+        // Let the interpreter report the exact site on exhaustion.
+        if (ctx.budget.branches.left < hit.branches or ctx.budget.graph.remaining == 0)
+            return s.evaluate(owner, root, decl.src_node);
+        try ctx.budget.chargeLowering();
+        ctx.budget.branches.left -= hit.branches;
+        try s.visit(hit.reached);
+        return .{ .bits = 0, .global = null, .returned = false, .result = switch (hit.value) {
+            .backing => |int| .{ .type_value = .{ .layout_int = int } },
+            .tag => |n| .{ .literal = .{ .small = n } },
+        } };
+    }
+    const before = ctx.budget;
+    const start = s.evaluations.items.len;
+    const val = try s.evaluate(owner, root, decl.src_node);
+    var graph = before.graph;
+    if (graph.remaining == 0) return val;
+    graph.remaining -= 1;
+    if (!std.meta.eql(graph, ctx.budget.graph) or before.branches.quota != ctx.budget.branches.quota or
+        !Initializers.eligible(s) or ctx.frame_errors.count() != 0 or ctx.next_scope != 1 or s.evaluations.items.len != start + 1) return val;
+    const reached = s.evaluations.items[start].reached;
+    for (reached) |ns| if (ns.test_scope != null) return val;
+    try cache.enum_bodies.put(cache.arena, id, .{
+        .value = switch (val.result) {
+            .type_value => |ty| .{ .backing = if (ty == .layout_int) ty.layout_int else ty.integer() catch return val },
+            .literal => |n| if (n == .small) .{ .tag = n.small } else return val,
+            else => return val,
+        },
+        .branches = before.branches.left - ctx.budget.branches.left,
+        .reached = try Files.Namespace.saveVisits(cache.arena, reached),
+    });
+    return val;
 }
 
 fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Number {
