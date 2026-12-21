@@ -23330,7 +23330,7 @@ pub const NamedParams = struct {
                 break :blk query.wideElement(element_type.layout_int);
             if (element_type == .pointer) break :blk .{ .slice = try .fromInfo(element_type.pointer) };
             const scalar = try element_type.scalar();
-            if (scalar != .integer or scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
+            if (scalar != .float and (scalar != .integer or scalar.integer.bits() != @backingInt(scalar.storage()))) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         };
         if (splat) |operand| {

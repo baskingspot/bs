@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method parameter holds a dependent float array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime n: comptime_int, comptime T: type) type {
+        \\    return struct { data: [n]T };
+        \\}
+        \\fn Table(comptime T: type) type {
+        \\    const Entry = Row(3, T);
+        \\    return struct {
+        \\        fn read(row: Entry) T { return row.data[2]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = Table(f32).read(.{ .data = .{ 1, 2, 21.5 } });
+        \\    return @intFromFloat(x * 2 - 1);
+        \\}
+    , "start", 42);
+}
+
 test "factory method returns another specialization of its factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
