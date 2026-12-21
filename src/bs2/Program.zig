@@ -1745,6 +1745,20 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (ptr.passing != .writable or !names.isThis(&p.zir, ptr.elem) or f.default_body != null) return null;
             const len = try p.fieldDimension(value, array.lhs, resolver) orelse return null;
             break :blk .{ .array = .{ .elem = .{ .record_address = record }, .len = len } };
+        } else if (f.type_body.len >= 3 and p.tag(f.type_body[f.type_body.len - 3]) == .array_type_sentinel and p.tag(f.type_body[f.type_body.len - 2]) == .ptr_type) blk: {
+            if (f.fixed or f.default_body != null) return null;
+            const ptr = (pointer.decode(&p.zir, f.ty) catch return null) orelse return null;
+            if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != f.type_body[f.type_body.len - 3].toRef()) return null;
+            const array = try p.arrayType(ptr.elem);
+            const len = try p.fieldDimension(value, array.len, resolver) orelse return null;
+            const end = p.literalSentinel(f.type_body[0 .. f.type_body.len - 3], array.elem_type, array.sentinel) catch return null;
+            break :blk .{ .record_pointer = .{
+                .target = null,
+                .array_len = len,
+                .array_scalar = .{ .integer = try intType(array.elem_type) },
+                .array_sentinel = end,
+                .writable = ptr.passing == .writable,
+            } };
         } else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
             if (array.mode != .value) {
                 if (f.fixed or f.default_body != null) return null;
@@ -2347,6 +2361,7 @@ pub const Record = struct {
             local_child: ?Inst.Index = null,
             array_len: ?u32 = null,
             array_scalar: ?Scalar = null,
+            array_sentinel: ?u64 = null,
         },
         context: bool, // writable *anyopaque
         optional_context: bool, // nullable pointer, copied without unwrapping
@@ -2504,6 +2519,7 @@ pub const Record = struct {
                 if (a.record_pointer.optional_child != b.record_pointer.optional_child) return false;
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;
                 if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
+                if (a.record_pointer.array_sentinel != b.record_pointer.array_sentinel) return false;
                 if (!std.meta.eql(a.record_pointer.array_scalar, b.record_pointer.array_scalar)) return false;
                 if (!std.meta.eql(a.record_pointer.captured_union, b.record_pointer.captured_union)) return false;
                 if (a.record_pointer.captured) |r| return r.same(b.record_pointer.captured orelse return false);

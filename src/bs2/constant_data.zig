@@ -1443,7 +1443,8 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .str) return error.UnsupportedExpression;
             const bytes = p.data(i).str.get(p.zir);
-            if (bytes.len != field.ty.record_pointer.array_len.?) return error.TypeMismatch;
+            const ptr = field.ty.record_pointer;
+            if (bytes.len != ptr.array_len.? or (ptr.array_sentinel orelse 0) != 0) return error.TypeMismatch;
             try strings.?.append(scratch, .{ .offset = field.offset, .target = .{ .bytes = bytes } });
         } else {
             const writer = global orelse return error.UnsupportedSignature;

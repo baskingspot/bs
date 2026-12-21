@@ -3167,6 +3167,39 @@ test "array of records preserves optional anyerror defaults and values" {
     , "start", 42);
 }
 
+test "local rows preserve sentinel pointers and optional errors during iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Row = struct { text: []const u8, a: *const [1:0]u8, b: *const [2:0]u8, expected: ?anyerror };
+        \\    const entries = [_]Row{
+        \\        Row{ .text = "ok", .a = "a", .b = "bc", .expected = null },
+        \\        Row{ .text = "x", .a = "d", .b = "ef", .expected = error.Bad },
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    for (entries) |row| {
+        \\        if (row.a[1] != 0 or row.b[2] != 0) return 3;
+        \\        if (row.expected) |err| {
+        \\            if (err != error.Bad or row.a[0] != 'd') return 1;
+        \\            sum += 40;
+        \\        } else {
+        \\            if (row.b[1] != 'c') return 2;
+        \\            sum += @intCast(row.text.len);
+        \\        }
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn start() u8 {
+        \\    const Row = struct { a: *const [1:1]u8 };
+        \\    const row = Row{ .a = "a" };
+        \\    return row.a[0];
+        \\}
+    , "start"));
+}
+
 test "anyerror payload fields preserve runtime identities and reject null" {
     var s = Session.init(gpa);
     defer s.deinit();

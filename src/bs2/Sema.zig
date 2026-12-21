@@ -49547,6 +49547,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const array = try s.arrayPointerValue(operand, .{
                 .elem = try s.pointee(record, field, .value),
                 .passing = if (field.writable) .mutable_array else .const_array,
+                .sentinel_bits = field.array_sentinel,
             }, len, depth + 1);
             local = array.sequence.local_storage;
             break :blk array.sequence.ptr;
@@ -99349,6 +99350,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                     .len = try s.coerce(.{ .literal = len }, usize_type),
                     .array = false,
                     .array_ptr = true,
+                    .sentinel = field.array_sentinel,
                     .writer = if (field.writable) owner else .none,
                     .local_storage = record.borrows_local,
                 };
