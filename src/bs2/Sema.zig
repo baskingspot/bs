@@ -90110,6 +90110,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (s.folded_return != null and s.return_aggregate != null and s.evaluation.depth != 0 and p.tag(i) == .call) if (spec) |g| {
         if (g.wrapper == .plain and g.result == .array and g.result.array.mode == .value and (Program.intType(g.result.array.elem) catch null) != null) {
             s.next_order = order;
+            // Only the frozen integers survive, not the producer's graph.
+            const saved = try s.evaluation.budget.beginTemporaryExpression();
+            defer if (saved) |graph| {
+                s.evaluation.budget.graph = graph;
+            };
             const result = try s.comptimeResult(i);
             return result;
         }

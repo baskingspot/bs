@@ -69,9 +69,9 @@ pub const Budget = struct {
         if (outcome == .success) b.restore(saved.branches);
     }
 
-    /// Label expressions release their temporary graph, but unlike declarations
+    /// Folded expressions release their temporary graph, but unlike declarations
     /// they spend branches from the enclosing block, including on failure.
-    pub fn beginLabelExpression(b: *Budget) !?Graph {
+    pub fn beginTemporaryExpression(b: *Budget) !?Graph {
         if (b.graph.initializer) return null;
         try b.chargeLowering();
         const saved = b.graph;
@@ -195,15 +195,15 @@ test "named records release sibling graphs without replenishing nested initializ
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
 }
 
-test "label graphs charge the parent and cannot replenish nested work" {
+test "temporary graphs charge the parent and cannot replenish nested work" {
     var b: Budget = .{};
     b.graph.remaining = 1;
-    const outer = (try b.beginLabelExpression()).?;
+    const outer = (try b.beginTemporaryExpression()).?;
     for (0..1024) |_| try b.chargeLowering();
-    try std.testing.expect(try b.beginLabelExpression() == null);
+    try std.testing.expect(try b.beginTemporaryExpression() == null);
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
     b.graph = outer;
-    try std.testing.expectError(error.BudgetExceeded, b.beginLabelExpression());
+    try std.testing.expectError(error.BudgetExceeded, b.beginTemporaryExpression());
 }
 
 test "nested restores cannot refund lowerings or grant the same increase twice" {

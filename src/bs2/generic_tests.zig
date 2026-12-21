@@ -8,6 +8,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "folded record arrays release the graph that computed their indexes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Field = struct { id: usize, T: type };
+        \\const fields: []const Field = &.{
+        \\    .{ .id = 3, .T = u32 }, .{ .id = 1, .T = u8 }, .{ .id = 2, .T = u16 },
+        \\};
+        \\fn matches(a: usize, b: usize) bool { return a == b; }
+        \\fn lookup(comptime fs: []const Field, comptime id: usize) usize {
+        \\    for (fs, 0..) |f, i| if (matches(f.id, id)) return i;
+        \\    @compileError("not found");
+        \\}
+        \\fn select(comptime fs: []const Field, comptime ids: []const usize) [ids.len]usize {
+        \\    var indexes: [ids.len]usize = undefined;
+        \\    for (ids, 0..) |id, i| indexes[i] = lookup(fs, id);
+        \\    return indexes;
+        \\}
+        \\fn pick(comptime fs: []const Field, comptime ids: []const usize) [ids.len]Field {
+        \\    var result: [ids.len]Field = undefined;
+        \\    const indexes = select(fs, ids);
+        \\    for (indexes, 0..) |idx, i| result[i] = fs[idx];
+        \\    return result;
+        \\}
+        \\fn run() u8 {
+        \\    @setEvalBranchQuota(2200);
+        \\    inline for (0..27) |_| {
+        \\        const a = pick(fields, &.{ 2, 1, 2, 3, 2, 1, 2, 3, 2, 1 });
+        \\        if (a[0].id != 2 or a[3].id != 3) return 0;
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "callback prototype binds an earlier enum type by identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
