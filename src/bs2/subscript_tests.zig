@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a const union slice parameter borrows a mutable slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: u8, b: u16 };
+        \\const List = struct { items: []Item };
+        \\fn read(items: []const Item) u8 { return items[0].a + @as(u8, @intCast(items.len)); }
+        \\export fn start() u8 {
+        \\    var data = [_]Item{ .{ .a = 40 }, .{ .b = 9 } };
+        \\    const list = List{ .items = &data };
+        \\    return read(list.items);
+        \\}
+    , "start", 42);
+}
+
 test "compaction copies a record with a tagged slice field" {
     var s = Session.init(gpa);
     defer s.deinit();

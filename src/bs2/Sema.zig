@@ -88740,9 +88740,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             u.value = if (saved) |slot|
                 .{ .union_slot = slot }
-            else if (sig.passing[index] == .slice)
-                try s.unionSlice(u.fields, arg, null, depth + 1)
-            else if (sig.passing[index] == .read_only or sig.passing[index] == .writable)
+            else if (sig.passing[index] == .slice) slice: {
+                // Recursive union literals have no backing storage. Existing
+                // slices borrow their descriptor like other sequence arguments.
+                if (arg.toIndex()) |addr| if (p.tag(addr) == .ref) {
+                    if (referenceBase(p, arg).toIndex()) |base| if (p.tag(base) == .array_init)
+                        break :slice try s.unionSlice(u.fields, arg, null, depth + 1);
+                };
+                const elem = try s.unionSliceElement(u.fields);
+                break :slice .{ .sequence = try s.sequenceAs(arg, .{ .elem = elem, .passing = .slice, .alignment = sig.alignments[index] }, depth + 1) };
+            } else if (sig.passing[index] == .read_only or sig.passing[index] == .writable)
                 try s.unionPointerArgument(arg, u.fields, sig.alignments[index], sig.passing[index] == .writable, depth + 1)
             else if (u.optional)
                 u.local(try s.unionInput(i, arg, u, depth + 1))
