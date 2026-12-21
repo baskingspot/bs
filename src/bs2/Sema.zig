@@ -2443,8 +2443,16 @@ pub const Dependency = struct {
     require_outputs: []const Output = &.{},
     kind: Kind,
 
+    // Keep the signature with its snapshot-owned parameter data. Binding
+    // lists can then grow without moving a full prototype for every entry.
+    fn call(symbols: Allocator, signature: Program.Signature) !Kind {
+        const saved = try symbols.create(Program.Signature);
+        saved.* = signature;
+        return .{ .call = saved };
+    }
+
     pub const Kind = union(enum) {
-        call: Program.Signature,
+        call: *const Program.Signature,
         extern_address: struct { name: []const u8, weak: bool = false },
         math: []const u8,
         data: Program.Array,
@@ -8657,7 +8665,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     if (!std.mem.eql(u8, source, decl.source())) break;
                     dep.inferred_source = decl.source();
                 }
-                dep.kind = .{ .call = current.signature };
+                dep.kind = try Dependency.call(s.symbols, current.signature);
                 break :blk Binding{ .dependency = dep, .decl = decl, .reached = reached.items };
             },
             .data, .string, .global => blk: {
@@ -36929,7 +36937,7 @@ fn callbackType(s: *Sema, ref: Inst.Ref, ptr: pointer.Type) anyerror!?*const Pro
 fn queryCallbackSignature(s: *Sema, binding: Binding) !*Program.Signature {
     _ = try s.functionQuery(binding);
     const sig = try s.arena.create(Program.Signature);
-    sig.* = binding.dependency.kind.call;
+    sig.* = binding.dependency.kind.call.*;
     return sig;
 }
 
@@ -37398,9 +37406,7 @@ fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, re
 
 fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
     const binding = try s.callbackBinding(value, .infer);
-    const sig = try s.arena.create(Program.Signature);
-    sig.* = binding.dependency.kind.call;
-    return .{ .signature = sig, .ptr = try s.dataAddress(binding) };
+    return .{ .signature = binding.dependency.kind.call, .ptr = try s.dataAddress(binding) };
 }
 
 // A constant address still names its declaration. A load or a runtime
@@ -37664,7 +37670,7 @@ fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: 
             .assigned_from = null,
             .function_address = true,
             .instance_quota = 0,
-            .kind = .{ .call = info.signature },
+            .kind = try Dependency.call(s.symbols, info.signature),
         },
     };
 }
@@ -57688,7 +57694,7 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8, al
     const binding = &s.bindings.items[index];
     const c = s.values.items[binding.call_ref.?].kind.call;
     const args = s.arguments.items[c.start..][0..c.len];
-    const sig = &binding.dependency.kind.call;
+    const sig = binding.dependency.kind.call;
     var all_returns = false;
     if (binding.try_split) |split| {
         const arms = s.blocks.items[split].exit.branch;
@@ -76588,8 +76594,8 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (right != .function) return error.TypeMismatch;
         const lhs = try s.functionQuery(try s.callbackBinding(left.function, .infer));
         const rhs = try s.functionQuery(try s.callbackBinding(right.function, .infer));
-        const a = &s.queries.items[lhs].dependency.kind.call;
-        const b = &s.queries.items[rhs].dependency.kind.call;
+        const a = s.queries.items[lhs].dependency.kind.call;
+        const b = s.queries.items[rhs].dependency.kind.call;
         if (!try a.acceptsCallback(b) and !try b.acceptsCallback(a)) return error.TypeMismatch;
         // Repeated projections can allocate distinct scopes for one method.
         // Compare the resolved symbols, independent of the coercion view.
@@ -90154,7 +90160,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .assigned_from = null,
             .function_address = false,
             .instance_quota = if (spec != null) s.evaluation.budget.branches.quota else 0,
-            .kind = .{ .call = sig },
+            .kind = try Dependency.call(s.symbols, sig),
         },
         .decl = decl,
         .reached = reached.items,
@@ -93057,7 +93063,7 @@ fn coerceExtern(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, i: I
     if (source.linkage != .@"extern" or try s.caller.lookup(name) != .file) return null;
     const binding = try s.bindFunctionAddress(.decl(name), .lexical, .address);
     const sig = try s.arena.create(Program.Signature);
-    sig.* = binding.dependency.kind.call;
+    sig.* = binding.dependency.kind.call.*;
     // Only the result view changes. Compare the entire prototype after
     // replacing a nullable C address with its single-pointer equivalent.
     if (sig.result == .slice and sig.result.slice.passing.isC()) {
