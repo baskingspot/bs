@@ -25688,6 +25688,14 @@ pub const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
+    fn scalarSliceElement(ty: NamedType) ?Program.Element {
+        return switch (ty) {
+            .integer => |int| if (int.bits() <= 64) .{ .scalar = .{ .integer = int } } else null,
+            .parameter_scalar => |scalar| if (scalar == .float or scalar == .boolean) .{ .scalar = scalar } else null,
+            else => null,
+        };
+    }
+
     pub fn mutableSliceElement(params: *NamedParams, ref: Inst.Ref) !Program.Element {
         const s = params.sema;
         const p = &params.file.program;
@@ -25701,8 +25709,7 @@ pub const NamedParams = struct {
         if (def.union_name == null) {
             const ty = try s.resolvedType(params.file, path, params.call, def, reached);
             if (ty == .packed_type) return params.packedStorage(ty.packed_type);
-            if (ty != .integer or ty.integer.bits() > 64) return error.UnsupportedSignature;
-            return .{ .scalar = .{ .integer = ty.integer } };
+            return scalarSliceElement(ty) orelse error.UnsupportedSignature;
         }
         const owner = def.extended().?;
         if (def.file.program.zir.getUnionDecl(owner).kind != .auto) return error.UnsupportedSignature;
@@ -25741,7 +25748,7 @@ pub const NamedParams = struct {
             };
         };
         const ty = try params.signatureType(ref);
-        if (ty == .integer and ty.integer.bits() <= 64) return .{ .scalar = .{ .integer = ty.integer } };
+        if (scalarSliceElement(ty)) |elem| return elem;
         if (ty == .packed_type) return params.packedStorage(ty.packed_type);
         if (ty == .enum_type) {
             _ = try ty.enum_type.runtimeTag();

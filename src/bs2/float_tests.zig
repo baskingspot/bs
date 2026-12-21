@@ -11,6 +11,25 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable and const slice parameters preserve imported float aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Float = @import("types.zig").Float;
+        \\fn write(data: []Float) void { data[1] = 42.75; }
+        \\fn read(data: []const Float) u8 { return @intFromFloat(data[1]); }
+        \\export fn start() u8 {
+        \\    var data = [_]f64{ 3, 9 };
+        \\    write(&data);
+        \\    return read(&data);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "types.zig", .bytes = "pub const Float = f64;" },
+    }, "start", 42);
+}
+
 test "slice fields resolve imported scalar aliases for empty and borrowed data" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
