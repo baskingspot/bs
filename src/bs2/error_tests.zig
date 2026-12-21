@@ -5177,6 +5177,27 @@ test "fallback values and a successful retry consume the failed call's trace" {
     ), "start", 42);
 }
 
+test "a record catch falls back to a second call and returns the first error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u8 };
+        \\fn first(x: u8) error{First}!Item {
+        \\    if (x != 1) return error.First;
+        \\    return .{ .x = 11 };
+        \\}
+        \\fn second(x: u8) error{Second}!Item {
+        \\    if (x != 2) return error.Second;
+        \\    return .{ .x = 24 };
+        \\}
+        \\fn read(x: u8) error{First}!u8 {
+        \\    const item = first(x) catch |err| (second(x) catch return err);
+        \\    return item.x;
+        \\}
+        \\export fn start() u8 { return (read(1) catch 0) + (read(2) catch 0) + (read(3) catch 7); }
+    , "start", 42);
+}
+
 test "nested catch maps the last failure without reading a record" {
     var s = Session.init(gpa);
     defer s.deinit();

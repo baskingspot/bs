@@ -67481,12 +67481,19 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                 const cast = breakCast(p, success) orelse return error.UnsupportedBody;
                 if (cast.operand != unwrap.payload or p.tag(cast.dest_type.toIndex() orelse return error.UnsupportedBody) != .elem_type) return error.UnsupportedBody;
             }
-            const handler = p.tree.nodeData(node).node_and_node[1];
+            const handler = ungroup(p.tree, p.tree.nodeData(node).node_and_node[1]);
             const recovery = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (p.tag(recovery) != .block or p.data(recovery).pl_node.src_node.toAbsolute(s.baseline) != handler) return error.UnsupportedBody;
+            const payload: ValueBranch.Payload = .{ .ref = unwrap.payload, .call = call };
+            if (p.tree.nodeTag(handler) == .@"catch" and edge == .runtime) {
+                s.invertBranch(edge.runtime);
+                const branch_info: ValueBranch = .{ .edge = edge, .payload = payload };
+                const value = try s.joinArms(block, edge.runtime, .{ .ref = success, .success = &branch_info }, .{ .ref = recovery.toRef() }, depth, null, null);
+                try s.bindConst(ref, value);
+                return false;
+            }
             var buf: [2]Ast.Node.Index = undefined;
             const stmts = p.tree.blockStatements(&buf, handler) orelse return error.UnsupportedBody;
-            const payload: ValueBranch.Payload = .{ .ref = unwrap.payload, .call = call };
             try s.bindConst(ref, try s.catchRecovery(edge, payload, recovery, stmts, result, depth));
             return false;
         }
