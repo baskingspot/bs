@@ -38909,7 +38909,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         }
         const tag = s.file.program.tag(rhs.toIndex() orelse return error.UnsupportedBody);
         // Payloads, selected constants and indexed elements can alias existing storage.
-        if (s.locals.contains(rhs) or tag == .block or tag == .block_comptime or tag == .decl_val or tag == .switch_block_err_union or
+        if (s.locals.contains(rhs) or tag == .block or tag == .block_comptime or tag == .decl_val or tag == .switch_block or tag == .switch_block_err_union or
             tag == .elem_ptr_load or tag == .optional_payload_safe or tag == .optional_payload_unsafe)
         {
             try s.bindMutableAggregate(dest, try s.recordCopy(value.record));
@@ -99318,8 +99318,10 @@ const TypeLabels = struct {
 
     pub fn typeIdentity(labels: *TypeLabels, ref: Inst.Ref) anyerror!NamedParams.TypeKey {
         return labels.named.typeIdentity(ref) catch |err| {
-            if (err != error.ExpectedNamespace) return err;
             const s = labels.named.sema;
+            const p = &s.file.program;
+            const i = ref.toIndex() orelse return err;
+            if (err != error.ExpectedNamespace and (err != error.ExpectedName or (p.tag(i) != .call and Program.generic.captureSlot(p.zir, i) == null))) return err;
             const ty = s.generatedType(try s.infer(ref, 0, null)) orelse return err;
             // Repeated calls can allocate distinct factories for the same captures.
             for (labels.generated.items) |other| {

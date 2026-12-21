@@ -563,8 +563,16 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                 seen.set(@backingInt(label));
                 if (label != key) continue;
             } else {
+                const first = zir.instructions.get(@backingInt(steps[0]));
                 if (steps.len == 1) {
                     if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
+                } else if (steps.len == 2 and first.tag == .extended and first.data.extended.opcode == .closure_get) {
+                    if (steps[0].toRef() != label) return error.UnsupportedExpression;
+                } else if (first.tag == .decl_val and steps.len >= 3) {
+                    const call = steps[steps.len - 2];
+                    const inst = zir.instructions.get(@backingInt(call));
+                    if (call.toRef() != label or inst.tag != .call or zir.extraData(Inst.Call, inst.data.pl_node.payload_index).data.callee != steps[0].toRef()) return error.UnsupportedExpression;
+                    for (steps[1 .. steps.len - 2]) |step| if (zir.instructions.items(.tag)[@backingInt(step)] != .dbg_stmt) return error.UnsupportedExpression;
                 } else {
                     const root: Inst.Tag = if (steps.len == 2) .decl_val else .decl_ref;
                     if (zir.instructions.items(.tag)[@backingInt(steps[0])] != root) return error.UnsupportedExpression;

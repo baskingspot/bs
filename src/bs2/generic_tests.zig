@@ -104,6 +104,34 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "factory switch compares a record type with a captured alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn Other(comptime T: type) type { return struct { value: T }; }
+        \\fn Calc(comptime T: type) type {
+        \\    const Item = Box(T);
+        \\    return struct {
+        \\        fn run(a: anytype) Item {
+        \\            var r = switch (@TypeOf(a)) {
+        \\                Other(T) => Item{ .value = 9 },
+        \\                Item => a,
+        \\                else => @compileError("unexpected"),
+        \\            };
+        \\            r.value += 1;
+        \\            return r;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Box(u8){ .value = 41 };
+        \\    const b = Calc(u8).run(a);
+        \\    return b.value + (a.value - 41);
+        \\}
+    , "start", 42);
+}
+
 test "generic method mixes captured factory parameters with anytype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
