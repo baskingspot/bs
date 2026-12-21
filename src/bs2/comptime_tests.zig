@@ -11,6 +11,40 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported comptime constructor preserves nested union discriminants" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Table = struct { pub const rows = .{
+        \\    .x = lib.make(.{ .nested = .{ .kind = .low } }),
+        \\    .y = lib.make(.{ .nested = .{ .kind = .high } }),
+        \\}; };
+        \\export fn start() u8 { return lib.read(Table, "y") - lib.read(Table, "x"); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Choice = union(enum) {
+        \\    none: void, nested: Inner, T: type,
+        \\    pub const Kind = enum(u8) { low = 3, high = 45 };
+        \\    pub const Inner = union(enum) { none: void, kind: Kind };
+        \\};
+        \\pub const Row = struct { choice: Choice };
+        \\pub fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\pub fn read(comptime T: type, comptime name: []const u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    switch (comptime row.choice) {
+        \\        .nested => |inner| switch (inner) {
+        \\            .kind => |k| return @backingInt(k),
+        \\            else => return 1,
+        \\        },
+        \\        else => return 0,
+        \\    }
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "comptime switch captures a union from a record parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

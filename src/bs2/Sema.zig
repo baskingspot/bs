@@ -21890,10 +21890,19 @@ fn parameterUnion(s: *Sema, param: Inst.Index, arg: Program.Argument.UnionArg, e
         if (resolved != .value or resolved.value != .union_type) return error.TypeMismatch;
         break :blk resolved.value.union_type;
     };
+    return s.bindUnionArg(param, ty, arg);
+}
+
+fn bindUnionArg(s: *Sema, param: Inst.Index, ty: *const UnionType, arg: Program.Argument.UnionArg) anyerror!Local {
     const active = ty.fields.getIndex(arg.member) orelse return error.MissingMember;
     const payload = try s.arena.create(Local);
     payload.* = switch (arg.payload) {
         .empty => .void_value,
+        .nested => |child| blk: {
+            const inst = namespace.ownerIndex(&ty.file.program.zir, ty.fields.values()[active]) orelse return error.TypeMismatch;
+            if (ty.file.program.data(inst).extended.opcode != .union_decl) return error.TypeMismatch;
+            break :blk try s.bindUnionArg(param, try s.namedUnion(ty.file, inst), child.*);
+        },
         .enum_arg => |member| blk: {
             const e = try ty.valueEnum(s, ty.fields.values()[active]) orelse return error.TypeMismatch;
             break :blk try s.enumValue(param, e, .{ .enum_literal = member });
@@ -28600,6 +28609,16 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .{ .enum_value = .{ .ty = e, .ref = try s.enumFieldValue(e, operand, depth + 1) } };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
+    // The payload declaration belongs to the union's file, while the
+    // contextual literal and its field operands belong to the caller.
+    if (owner.file != s.file) if (namespace.ownerIndex(zir, ty)) |inst| {
+        if (owner.file.program.data(inst).extended.opcode == .union_decl) {
+            const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
+            if (!isUnionFieldType(p, items[0], literal.ty)) return error.TypeMismatch;
+            payload.* = try s.unionInit(try s.namedUnion(owner.file, inst), literal.fields, stores, depth + 1);
+            return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+        }
+    };
     if (owner.file.program.alignedSelf(ty)) |field| {
         const ptr = try s.infer(operand, depth + 1, null);
         const dest = field.record_pointer;
@@ -50604,7 +50623,9 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
                 // A comptime-only union has no ABI layout. Use the containing
                 // record's interpreter slot for a known scalar arm.
                 if (!tagged.declaredBy(u.ty.file.path, u.ty.owner)) return error.TypeMismatch;
-                switch (u.payload.*) {
+                var leaf = u.payload;
+                while (leaf.* == .union_value) leaf = leaf.union_value.payload;
+                switch (leaf.*) {
                     .void_value, .integer, .boolean, .float, .enum_value => {},
                     else => return error.UnsupportedUnionType,
                 }
@@ -82163,13 +82184,23 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
     return s.comptimeUnionValue(call, input.union_value, start);
 }
 
-fn comptimeUnionValue(s: *Sema, call: Inst.Index, u: UnionValue, start: usize) !Program.Argument {
-    if (u.runtime_parameter) return error.RuntimeArgument;
-    var result: Program.Argument.UnionArg = .{ .member = u.ty.fields.keys()[u.active], .payload = .empty };
+fn comptimeUnionValue(s: *Sema, call: Inst.Index, value: UnionValue, start: usize) !Program.Argument {
+    var u = value;
+    var root: Program.Argument.UnionArg = undefined;
+    var result = &root;
+    while (true) {
+        if (u.runtime_parameter) return error.RuntimeArgument;
+        result.* = .{ .member = u.ty.fields.keys()[u.active], .payload = .empty };
+        if (u.payload.* != .union_value) break;
+        const child = try s.arena.create(Program.Argument.UnionArg);
+        result.payload = .{ .nested = child };
+        result = child;
+        u = u.payload.union_value;
+    }
     if (u.payload.* == .sequence) {
         if (!u.payload.sequence.elem.same(.byte)) return error.UnsupportedSignature;
         result.payload = .{ .string = try s.storageView(u.payload.sequence) };
-        return .{ .union_arg = result };
+        return .{ .union_arg = root };
     }
     if (u.payload.* == .type_value) {
         result.payload = .{ .type_value = u.payload.type_value };
@@ -82184,7 +82215,7 @@ fn comptimeUnionValue(s: *Sema, call: Inst.Index, u: UnionValue, start: usize) !
         result.payload = .{ .scalar = .{ .ty = ty, .value = .{ .bits = word.kind.constant } } };
     }
     try s.discardComptimeArgument(start);
-    return .{ .union_arg = result };
+    return .{ .union_arg = root };
 }
 
 // Named tags follow their member across edits. Only unnamed tags have
@@ -96943,7 +96974,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.loadLanes(try s.fieldPtr(field.ptr, pos), try payload.vector.storageLane(), payload.vector.len, false);
     }
     if (payload == .tagged) {
-        if (field.frozen != null) return error.UnsupportedBody;
+        if (field.frozen != null) return .{ .tagged_field = .{ .ptr = field.ptr, .offset = pos, .ty = payload.tagged, .frozen = field.frozen, .borrows_local = field.borrows_local } };
         return s.snapshotVariant(field.ptr, pos, payload.tagged, field.borrows_local);
     }
     if (payload == .record_pointer and payload.record_pointer.optional) {

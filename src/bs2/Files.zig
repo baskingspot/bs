@@ -330,9 +330,15 @@ pub const Decl = struct {
                 try name.writer.print("!r{d}:{s}", .{ r.symbol.len, r.symbol });
                 try writeErrors(&name.writer, r.elem.errors);
             },
-            .union_arg => |u| {
-                try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
+            .union_arg => |outer| {
+                var u = outer;
+                while (true) {
+                    try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
+                    if (u.payload != .nested) break;
+                    u = u.payload.nested.*;
+                }
                 switch (u.payload) {
+                    .nested => unreachable,
                     .empty => try name.writer.writeByte('z'),
                     .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
                     .scalar => |v| try writeValue(&name.writer, v),

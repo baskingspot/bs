@@ -469,7 +469,7 @@ pub const RecordOutput = struct {
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining, rows_base);
                 continue;
             }
-            if (ty == .tagged) {
+            while (ty == .tagged) {
                 const tagged = ty.tagged;
                 const tag = if (tagged.tag_offset) |pos| blk: {
                     const index = try mem.load(address + base + pos, 1);
@@ -478,9 +478,9 @@ pub const RecordOutput = struct {
                     break :blk index;
                 } else 0;
                 ty = try tagged.payload(tag);
-                if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
+            if (ty == .void_value) continue;
             if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
