@@ -57355,9 +57355,12 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         break :blk ptr.view(bin.lhs, src.len);
     } else dest.sequence;
     if (copies_views) {
-        // A local element can point into this frame. For incoming elements,
-        // let the caller's retention check account for the copied views.
-        if (src.local_storage) return error.UnsupportedBody;
+        // A scratch record may hold incoming views. Check the actual copies
+        // and stores across the frame, including aliases and loop back edges.
+        if (src.local_storage) {
+            if (elem != .record) return error.UnsupportedBody;
+            try s.requireFrameCheck();
+        }
         if (!seq.local_storage) s.retention.stores_descriptor = true;
     }
     if (seq.elem == .slice) {
@@ -94366,7 +94369,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         }
         if (local == .nominal_type) {
             const ty = local.nominal_type;
-            if (ty.pointer_mutable == null) switch (ty.file.program.data(ty.index).extended.opcode) {
+            if (ty.pointer_mutable == null and ty.file.program.tag(ty.index) == .extended) switch (ty.file.program.data(ty.index).extended.opcode) {
                 .enum_decl => break :blk .{ .enum_type = try child.fileEnum(ty.file, ty.index, null) },
                 .union_decl => break :blk .{ .union_type = try child.namedUnion(ty.file, ty.index) },
                 .struct_decl => break :blk .{ .struct_type = .{ .declared = .{ .file = ty.file, .inst = ty.index } } },

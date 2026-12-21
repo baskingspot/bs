@@ -209,6 +209,31 @@ test "copying typed records preserves a nested writable byte slice" {
     , "start", 42);
 }
 
+test "record scratch copies can return incoming views but not stack views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { text: []const u8 };
+        \\fn shift(rows: []Row, n: usize) void {
+        \\    var tmp: [4]Row = undefined;
+        \\    @memcpy(tmp[1..][0..n], rows[0..n]);
+    ;
+    const tail =
+        \\    @memcpy(rows[1..][0..n], tmp[1..][0..n]);
+        \\}
+        \\export fn start() usize {
+        \\    var rows = [_]Row{ .{ .text = "hi" }, .{ .text = "four" }, .{ .text = "a" } };
+        \\    shift(&rows, 2);
+        \\    return rows[2].text.len * 10 + rows[1].text.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\    var bytes = [_]u8{1, 2};
+        \\    tmp[n] = .{ .text = &bytes };
+    ++ tail, "start"));
+}
+
 test "record copies preserve nested slice descriptors without publishing local tables" {
     var s = Session.init(gpa);
     defer s.deinit();
