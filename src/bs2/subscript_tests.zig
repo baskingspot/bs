@@ -10,6 +10,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "qualified union slice fields check identity and const when borrowing a parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const n = @import(\"node.zig\"); const View = struct { items: ";
+    const tail =
+        \\ };
+        \\fn run(items: []const n.Node) u8 {
+        \\    const v = View{ .items = items };
+        \\    return v.items[1].b;
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]n.Node{ .{ .a = 3 }, .{ .b = 42 } };
+        \\    const items: []n.Node = &data;
+        \\    return run(items);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "[]const n.Node" ++ tail },
+        .{ .path = "node.zig", .bytes =
+        \\pub const Node = union(enum) { a: u16, b: u8 };
+        \\pub const Other = union(enum) { a: u16, b: u8 };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "[]n.Node" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "[]const n.Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a const union slice parameter borrows a mutable slice field" {
     var s = Session.init(gpa);
     defer s.deinit();

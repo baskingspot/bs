@@ -43349,9 +43349,9 @@ pub fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Recor
                 break :blk try s.enumSliceElement(file, scope, member, owner);
             }
             if (member.file.program.data(owner).extended.opcode == .union_decl) {
-                if (use != .init or !slice.writable or member.file.program.zir.getUnionDecl(owner).kind != .auto) return .layout_only;
+                if (use != .init) return .layout_only;
                 try s.visit(reached.items);
-                break :blk try s.ordinaryUnionElement(try s.namedUnion(member.file, owner));
+                break :blk try s.unionSliceElement(try s.namedUnion(member.file, owner));
             }
         }
         break :blk try s.recordSliceElement(member, &reached);
