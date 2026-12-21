@@ -8,6 +8,16 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "borrow a comptime call's array result as a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime n: u8) [2]u8 { return .{ 7, n }; }
+        \\fn second(items: []const u8) u8 { return items[1]; }
+        \\export fn start() u8 { return second(&comptime make(42)); }
+    , "start", 42);
+}
+
 test "inferred error union returns a direct record factory payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

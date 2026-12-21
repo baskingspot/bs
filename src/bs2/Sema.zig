@@ -91811,7 +91811,13 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         try s.localAt(arg, depth) orelse blk: {
             if (p.tag(i) != .ref) return error.TypeMismatch;
             const base = referenceBase(p, arg);
-            if (p.tag(base.toIndex() orelse return error.TypeMismatch) != .struct_init_empty_result) return error.TypeMismatch;
+            const tag = p.tag(base.toIndex() orelse return error.TypeMismatch);
+            if (tag == .block_comptime) {
+                const array = try s.infer(base, depth + 1, null);
+                if (!array.arrayValue()) return error.TypeMismatch;
+                return arrayAddress(array.sequence);
+            }
+            if (tag != .struct_init_empty_result) return error.TypeMismatch;
             break :blk try s.infer(base, depth + 1, null);
         };
     if (target.passing.isSlice()) {
