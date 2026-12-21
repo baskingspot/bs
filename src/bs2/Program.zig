@@ -6323,6 +6323,10 @@ pub const Argument = union(enum) {
     }
 
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
+        return cloneArgs(arena, args, owner, false);
+    }
+
+    pub fn cloneArgs(arena: Allocator, args: []const Argument, owner: ?*const Program, snapshot_factory: bool) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
@@ -6361,7 +6365,13 @@ pub const Argument = union(enum) {
             if (arg.* == .function) {
                 // Local scopes and coerced slots belong to the original
                 // analysis. Rebind them rather than replaying stale types.
-                if (arg.function.local != null or arg.function.view != null) return error.UnsupportedSignature;
+                if (arg.function.view != null) return error.UnsupportedSignature;
+                const local = if (arg.function.local) |scope| blk: {
+                    if (!snapshot_factory or scope.source != null or scope.factory != null) return error.UnsupportedSignature;
+                    const saved = try arena.create(Enclosing);
+                    saved.* = .{ .source = null, .factory = null, .owner = scope.owner, .prefix = try arena.dupe(u8, scope.prefix) };
+                    break :blk saved;
+                } else null;
                 if (arg.function.factory_args) |bindings| for (bindings) |binding| {
                     if (binding == .inline_enum) return error.UnsupportedSignature;
                 };
@@ -6370,7 +6380,7 @@ pub const Argument = union(enum) {
                     .file = try arena.dupe(u8, arg.function.file),
                     .name = try arena.dupe(u8, arg.function.name),
                     .factory_args = if (arg.function.factory_args) |bindings| try arena.dupe(Argument, bindings) else null,
-                    .local = null,
+                    .local = local,
                 };
                 arg.function = key;
             }

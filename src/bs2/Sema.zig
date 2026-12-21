@@ -22058,7 +22058,7 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
     try s.checkFactoryCaptures(file, factory);
     // The binder uses scratch storage. Only the current snapshot owns the specialization.
     var f = factory;
-    f.args = try Program.Argument.clone(s.symbols, f.args);
+    f.args = try Program.Argument.cloneArgs(s.symbols, f.args, null, true);
     return s.factoryScope(file, f);
 }
 

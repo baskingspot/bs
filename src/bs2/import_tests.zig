@@ -9,6 +9,17 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "factory callbacks distinguish anonymous namespaces with the same method name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\fn Box(comptime f: fn (u8) u8) type { return struct { pub const call = f; }; }
+        \\const A: type = Box(struct { fn handler(n: u8) u8 { return n + 4; } }.handler);
+        \\const B: type = Box(struct { fn handler(n: u8) u8 { return n - 2; } }.handler);
+        \\export fn start() u8 { return A.call(29) + B.call(11); }
+    , "start", 42);
+}
+
 test "a type selector distinguishes a function alias from a namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

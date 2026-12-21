@@ -1121,6 +1121,21 @@ pub fn factoryType(files: *Files, scratch: Allocator, caller: *const File, expr:
 pub fn factoryCallback(files: *Files, scratch: Allocator, caller: *const File, expr: []const Inst.Index, reached: *std.ArrayList(Namespace)) !*const Program.Argument.Callback {
     const p = &caller.program;
     const ref = try p.result(expr);
+    if (namespace.projection(&p.zir, ref)) |field| {
+        if (expr.len != 4 or expr[0] != field.owner or expr[1].toRef() != field.ptr or expr[2].toRef() != ref) return error.UnsupportedExpression;
+        if (namespace.captures(&p.zir, field.owner).len != 0) return error.UnsupportedCapture;
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(field.owner), field.name) orelse return error.UnknownFunction;
+        const method = p.zir.getDeclaration(member);
+        try p.checkDecl(method);
+        if (method.linkage != .normal or !p.isFunctionDecl(method)) return error.UnsupportedSignature;
+        const prefix = try scratch.print(":anonymous:{d}:{s}:{d}", .{ caller.path.len, caller.path, @backingInt(field.owner) });
+        try reached.append(scratch, .init(files.by_path.getIndex(caller.path).?, field.owner, prefix));
+        const scope = try scratch.create(Program.Enclosing);
+        scope.* = .{ .owner = field.owner, .prefix = prefix, .source = null, .factory = null };
+        const key = try scratch.create(Program.Argument.Callback);
+        key.* = .{ .file = caller.path, .name = field.name, .factory_args = null, .local = scope };
+        return key;
+    }
     try checkAlias(p, expr[0 .. expr.len - 1], ref);
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, ref, null, &fields);
