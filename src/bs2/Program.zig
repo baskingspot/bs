@@ -1970,6 +1970,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             else => blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return null;
                 if (context == null) break :blk try resolver.fieldAlignment(body, container.fields_baseline_src_node);
+                if ((try p.scalarBody(body)).toIndex()) |i| if (p.tag(i) == .align_of)
+                    break :blk try resolver.factoryAlignment(context.?, i);
                 if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
                 break :blk try pointer.byteAlignment(try resolver.namedDimension(body[0].toRef()));
             },

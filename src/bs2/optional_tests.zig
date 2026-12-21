@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer capture of an optional record field through a receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Child(comptime T: type) type { return struct { n: T }; }
+        \\const Parent = struct {
+        \\    pad: usize,
+        \\    child: ?Child(u8) = null,
+        \\    fn bump(self: *Parent) u8 {
+        \\        if (self.child) |*c| { c.n += 2; return c.n; }
+        \\        return 0;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var p = Parent{ .pad = 5 };
+        \\    return p.bump();
+        \\}
+    , "start", 0);
+}
+
 test "an optional record pointer field borrows the unwrapped payload or null" {
     var s = Session.init(gpa);
     defer s.deinit();

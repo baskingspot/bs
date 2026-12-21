@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forward a captured optional error from a fallible tagged union function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Event = union(enum) { ready, data: usize };
+        \\const Queue = struct {
+        \\    closed: ?anyerror,
+        \\    fn pop(self: *Queue) !Event {
+        \\        if (self.closed) |err| return err;
+        \\        return .ready;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var q = Queue{ .closed = null };
+        \\    const event = q.pop() catch return 1;
+        \\    if (event != .ready) return 2;
+        \\    q.closed = error.Closed;
+        \\    _ = q.pop() catch return 42;
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "forward an optional anyerror pointer to a generic writer" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -26,6 +49,26 @@ test "forward an optional anyerror pointer to a generic writer" {
         \\    return if (last == null) 37 else 2;
         \\}
     , "start", 37);
+}
+
+test "borrow a factory field with a reflected error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\fn work(ok: bool) !void { if (!ok) return error.Failed; }
+        \\const E = @typeInfo(@typeInfo(@TypeOf(Self.work)).@"fn".return_type.?).error_union.error_set;
+        \\fn Slot(comptime T: type) type { return struct { result: T, n: u8 }; }
+        \\const S = struct { task: ?Slot(E!void) = null, code: u8 };
+        \\fn check(s: *S) u8 {
+        \\    if (s.task) |*slot| return slot.n;
+        \\    return s.code;
+        \\}
+        \\export fn start() u8 {
+        \\    var s = S{ .code = 42 };
+        \\    return check(&s);
+        \\}
+    , "start", 42);
 }
 
 test "a null factory field takes its layout from a reflected error union" {

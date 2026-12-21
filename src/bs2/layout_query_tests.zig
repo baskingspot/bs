@@ -5,6 +5,42 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory rows take their width from a record layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Child = struct { n: u32 };
+        \\const Context = struct { item: Child, byte: u8 };
+        \\fn Buffer(comptime n: usize) type {
+        \\    return extern struct { rows: [n][@sizeOf(Context)]u8 align(@alignOf(Context)) };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: Buffer(3) = undefined;
+        \\    _ = &buf;
+        \\    return @sizeOf(@TypeOf(buf));
+        \\}
+    , "start", 24);
+}
+
+test "factory rows take their width from a nested ordinary union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = union(enum) {
+        \\    action: u8,
+        \\    pub const Storage = union { byte: u8, word: usize };
+        \\};
+        \\fn Buffer(comptime n: usize) type {
+        \\    return extern struct { rows: [n][@sizeOf(Op.Storage)]u8 align(@alignOf(Op.Storage)) };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: Buffer(3) = undefined;
+        \\    _ = &buf;
+        \\    return @sizeOf(@TypeOf(buf));
+        \\}
+    , "start", 48);
+}
+
 test "layout queries follow a local factory alias across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

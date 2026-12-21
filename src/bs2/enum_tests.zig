@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned record contains a union with a conditional enum payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const Term = union(enum) { exited: u8, signal: api.Signal };
+        \\const Result = struct { term: Term, code: u8 };
+        \\fn run() !Result { return .{ .term = .{ .exited = 42 }, .code = 5 }; }
+        \\export fn start() u8 {
+        \\    const r = run() catch return 1;
+        \\    return r.term.exited;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Signal = if (true) enum(u32) { stop, go } else enum(u8) { stop, go };" },
+    }, "start", 42);
+}
+
 test "factory switch selects an enum for computed field access" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "return a tagged union from an indexed array field after advancing the index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Event = union(enum) { ready, data: usize, text: []const u8 };
+        \\fn Queue(comptime T: type) type { return struct {
+        \\    buf: [2]T = undefined,
+        \\    index: usize = 1,
+        \\    fn pop(self: *@This()) T {
+        \\        const event = self.buf[self.index];
+        \\        if (self.index != 0) self.index = 0;
+        \\        return event;
+        \\    }
+        \\}; }
+        \\export fn start() u8 {
+        \\    var q: Queue(Event) = undefined;
+        \\    q.index = 1;
+        \\    q.buf[1] = .{ .data = 42 };
+        \\    const event = q.pop();
+        \\    return @intCast(event.data + q.index);
+        \\}
+    , "start", 42);
+}
+
 test "qualified union slice fields check identity and const when borrowing a parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
