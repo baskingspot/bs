@@ -415,14 +415,13 @@ const Revision = struct {
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
             const prefix = r.syntax != null and session.wantsPrefixSyntax();
-            const slot = if (prefix) slots.take(name, bytes.len) else null;
+            const candidates = r.syntax != null and session.wantsCandidates();
+            const slot = if (prefix or candidates) slots.take(name, bytes.len) else null;
             // Captured methods can suspend well after the application window.
-            // They use raw inputs, so don't require a prefix syntax cache hit.
-            if (r.previous_inputs.len != 0 and r.syntax != null and r.zig_lib_dir != null and
-                (!prefix or !prefetched_prefix) and session.wantsCandidates())
-            {
+            // Allow one more bounded prediction before the library tail.
+            if (candidates and r.previous_inputs.len != 0 and r.zig_lib_dir != null and (!prefix or !prefetched_prefix)) {
                 batch = .{};
-                r.syntax.?.prefetch(r, input, if (prefix) slots else null, &batch) catch {
+                r.syntax.?.prefetch(r, input, slots, if (prefix) batch.items.len else 8, &batch) catch {
                     batch.len = 0;
                 };
                 if (prefix) prefetched_prefix = true else r.previous_inputs = &.{};
@@ -921,7 +920,7 @@ const SyntaxStore = struct {
 
     // The old watch list predicts paths only. Read a bounded window of
     // regular files without reserving real syntax slots.
-    fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: ?Session.SyntaxCache.Slots, batch: *Session.Candidates) !void {
+    fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: Session.SyntaxCache.Slots, window: usize, batch: *Session.Candidates) !void {
         var paths = std.mem.splitScalar(u8, r.previous_inputs, 0);
         while (paths.next()) |p| {
             if (std.mem.eql(u8, p[1..], current)) break;
@@ -929,7 +928,6 @@ const SyntaxStore = struct {
         const prefix = try Dir.path.join(r.arena, &.{ r.zig_lib_dir.?, "std/" });
         var slots = used;
         var budget: usize = 1 << 20;
-        const window: usize = if (used == null) 4 else batch.items.len;
         for (0..window) |_| {
             const input = (paths.next() orelse break)[1..];
             const name = try candidateName(r, prefix, input) orelse continue;
@@ -943,8 +941,7 @@ const SyntaxStore = struct {
             buf[n] = 0;
             const item = &batch.items[batch.len];
             item.path = name;
-            const predicted = if (slots) |*s| s.take(name, n) else null;
-            if (predicted) |slot| {
+            if (slots.take(name, n)) |slot| {
                 const path = try r.arena.print("{s}/bs2/syntax/{d}", .{ store.dir, slot.index });
                 const parsed = (store.read(path, source, slot.limit) catch null) orelse continue;
                 const syntax = try r.arena.create(Session.Syntax);

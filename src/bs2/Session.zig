@@ -1512,7 +1512,7 @@ const Snapshot = struct {
             const source = caller.source();
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
-            const library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
+            var library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             const app_id = if (queue.graph != null and quota == 0 and (plain or s.output == .explicit)) queue.graph.?.key(caller) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
@@ -1574,10 +1574,8 @@ const Snapshot = struct {
                     queue.retry = i;
                     return s.files.missing.?;
                 };
-                // Startup records its own requests. Library transcripts are
-                // keyed before analysis, so never grow their inputs in place.
-                if (!startup and (queue.applications_first or (queue.specializing and s.boundary == null)) and
-                    s.prefix != null and library_id == null and
+                // Startup and named application bodies replay their own requests.
+                if (s.prefix != null and !startup and (queue.specializing or (queue.applications_first and library_id == null)) and
                     queue.buffered.count() == 0 and s.files.overlap == null) if (session.candidates) |batch|
                 {
                     s.files.candidates = .{ .batch = batch, .gpa = session.gpa, .arena = a };
@@ -1603,6 +1601,10 @@ const Snapshot = struct {
                         try s.remainingFunctions(session, queue, i + 1, temporary);
                     return err;
                 };
+                // An accepted prediction grows the prefix without a retry.
+                // Certify the same inputs as an ordinary suspended analysis.
+                if (library_id != null and s.prefix.?.count != s.files.observed)
+                    library_id = s.prefix.?.key(scratch, &s.files, caller, quota);
                 queue.initializers = .{};
                 evaluation.retry = null;
                 if (queue.namespace_errors.first()) |err| {
@@ -2248,7 +2250,7 @@ pub fn wantsCandidates(s: *const Session) bool {
     const q = if (d.queue) |*queue| queue else return false;
     const i = q.retry orelse return false;
     if (s.wantsBytes()) return false;
-    if (!q.applications_first) return q.specializing and d.snapshot.boundary == null;
+    if (!q.applications_first) return q.specializing;
     return i != 0 or d.snapshot.output != .implicit or
         !std.mem.eql(u8, q.work.values()[i].function.decl.file.path, import_path.process_start);
 }

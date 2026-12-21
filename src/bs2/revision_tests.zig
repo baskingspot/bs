@@ -215,6 +215,54 @@ test "application imports resume only for unavailable library inputs" {
     try tests.checkImage(&inputs, "start", 42, image);
 }
 
+test "a changed specialization consumes predicted files without certifying the shorter prefix" {
+    const root = "export fn start() u8 { const lib = @import(\"std\"); return lib.value(\"";
+    const lib =
+        \\pub fn value(comptime str: []const u8) u8 {
+        \\    return str[0] + @import("a.zig").n + @import("b.zig").n + other();
+        \\}
+        \\fn other() u8 { return @import("leaf.zig").n; }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var inputs = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "A\"); }" },
+        .{ .path = "std:std.zig", .bytes = lib },
+        .{ .path = "std:a.zig", .bytes = "pub const n: u8 = 1;" },
+        .{ .path = "std:b.zig", .bytes = "pub const n: u8 = 2;" },
+        .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 4;" },
+    };
+    const seed = try diskRevision(pool.allocator(), &.{}, &inputs, 72, 0);
+    inputs[0].bytes = root ++ "B\"); }";
+    inputs[3].bytes = "pub const n: u8 = 3;";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "start");
+    s.restoreDeclarations(seed);
+    for (inputs[0..2], inputs[1..3]) |input, next| {
+        try testing.expectEqualStrings(next.path, (try s.supplyAndGenerate(input.bytes)).?);
+    }
+    try testing.expect(s.wantsCandidates());
+    var batch: Session.Candidates = .{ .len = 1 };
+    batch.items[0] = .{ .path = inputs[3].path, .input = .{ .bytes = inputs[3].bytes } };
+    s.candidates = &batch;
+    try testing.expectEqualStrings(inputs[4].path, (try s.supplyAndGenerate(inputs[2].bytes)).?);
+    try testing.expectEqual(1, batch.consumed);
+    try testing.expectEqual(null, try s.supplyAndGenerate(inputs[4].bytes));
+    const image = try s.finish();
+    defer s.gpa.free(image);
+    try tests.checkImage(&inputs, "start", 74, image);
+    const saved = try s.saveDeclarations(pool.allocator(), 16384);
+    var serial = Session.init(testing.allocator);
+    defer serial.deinit();
+    try checkDiskImage(&serial, seed, &inputs, 74);
+    try testing.expectEqualSlices(u8, try serial.saveDeclarations(pool.allocator(), 16384), saved);
+    inputs[3].bytes = "pub const n: u8 = 11;";
+    var next = Session.init(testing.allocator);
+    defer next.deinit();
+    try checkDiskImage(&next, saved, &inputs, 82);
+}
+
 test "library closure keeps its own literal positions across private function edits" {
     const lib =
         \\pub fn compute(comptime text: []const u8, index: usize) u8 { return value(text, index) + leaf(); }
