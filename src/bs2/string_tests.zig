@@ -7,6 +7,32 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "address of concatenated byte splats coerces to a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const text = &(@as([2]u8, @splat('A')) ++ @as([3]u8, @splat('z')));
+        \\fn read(bytes: []const u8) usize { return bytes.len + bytes[1] + bytes[2] + bytes[4]; }
+        \\export fn start() usize { return read(text); }
+    , "start", 5 + 'A' + 'z' * 2);
+}
+
+test "file constants preserve typed splats and flattened row concatenation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const fill: *const [4]u8 = &@splat('Q');
+        \\const text = rows: {
+        \\    const part = "abc";
+        \\    const buf: [2][part.len]u8 = @splat(part.*);
+        \\    const flat: []const u8 = @ptrCast(&buf);
+        \\    break :rows flat ++ "!";
+        \\};
+        \\fn read(a: []const u8, b: []const u8) usize { return a.len + a[3] + b.len + b[3] + b[5] + b[6]; }
+        \\export fn start() usize { return read(fill, text); }
+    , "start", 4 + 'Q' + 7 + 'a' + 'c' + '!');
+}
+
 test "sibling string passed as a generic slice argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -35202,8 +35202,8 @@ fn sequenceBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
     const body = p.blockBody(root);
     const result = (p.result(body) catch return null).toIndex() orelse return null;
     switch (p.tag(result)) {
-        .array_init_anon => for (body) |step| switch (p.tag(step)) {
-            .int, .str, .error_value, .array_type, .ptr_type, .validate_ref_ty, .elem_type, .splat_op_result_ty, .as_node, .splat, .coerce_ptr_elem_ty, .ref, .validate_const, .deref, .ptr_cast, .array_cat, .slice_end, .array_init_anon, .@"break" => {},
+        .array_init_anon, .array_cat => for (body) |step| switch (p.tag(step)) {
+            .int, .str, .error_value, .array_type, .ptr_type, .validate_ref_ty, .elem_type, .splat_op_result_ty, .as_node, .splat, .coerce_ptr_elem_ty, .ref, .validate_const, .deref, .ptr_cast, .array_cat, .slice_end, .array_init_anon, .field_ptr_load, .@"break" => {},
             else => return null,
         },
         .load => {
@@ -35226,7 +35226,7 @@ fn sequenceBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
     child.comptime_argument = true;
     child.resumeOutput(s);
     if (try child.wrapStatements(nodes[0 .. nodes.len - 1], body[0 .. body.len - 1], depth + 1)) return error.UnsupportedBody;
-    if (p.tag(result) == .array_init_anon) {
+    if (p.tag(result) == .array_init_anon or p.tag(result) == .array_cat) {
         const value = try child.infer(result.toRef(), depth + 1, null);
         for (child.values.items[s.values.items.len..]) |v| switch (v.kind) {
             .constant, .data, .binary => {},
@@ -35269,6 +35269,24 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const root = ref.toIndex() orelse return null;
     const slice = arrayViewBody(p, body, root);
     if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.sequenceBlock(found.file, root, depth);
+    if (found == .file and p.tag(root) == .ref) {
+        const base = referenceBase(p, ref).toIndex() orelse return null;
+        const concat = p.tag(base) == .array_cat and decl.type_body == null;
+        if (!concat and p.tag(base) != .splat) return null;
+        for (body) |step| switch (p.tag(step)) {
+            .int, .array_type, .splat_op_result_ty, .as_node, .splat, .array_cat, .ref, .break_inline => {},
+            .validate_ref_ty, .elem_type, .coerce_ptr_elem_ty => if (concat) return null,
+            else => return null,
+        };
+        if (decl.type_body) |ty| for (ty) |step| switch (p.tag(step)) {
+            .int, .array_type, .ptr_type, .break_inline => {},
+            else => return null,
+        };
+        try p.checkDecl(decl);
+        try s.reads.append(s.arena, .declSource(p, found.file));
+        if (concat) return arrayAddress((try s.comptimeConcat(body[0 .. body.len - 2], base.toRef())).sequence);
+        return arrayAddress(try s.immutableSplat(ref, depth) orelse return null);
+    }
     const tuple = p.tag(root) == .array_init_anon and decl.type_body == null;
     if (found == .sibling and !slice and !tuple) return null;
     if (slice and decl.type_body != null) return null;
@@ -57687,7 +57705,7 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     // Keep known pointer concatenations in static storage for subsequent
     // comptime arguments. Fixed-size runtime operands still need a copy.
     const sequences = left == .sequence and right == .sequence and (sentinel orelse 0) == 0;
-    if (by_ptr and sequences and len <= Comptime.max_values and elem.same(.{ .scalar = .{ .integer = byte } })) fold: {
+    if (by_ptr and sequences and len <= max_static_bytes and elem.same(.{ .scalar = .{ .integer = byte } })) fold: {
         var bytes: [2][]const u8 = undefined;
         for (parts, &bytes) |part, *out| {
             out.* = s.knownBytes(part.sequence) catch |err| switch (err) {
@@ -92514,7 +92532,7 @@ fn immutableArrayCast(s: *Sema, cast: Inst.As, temporary: *?Inst.Ref) !?Local {
     const a = try q.arraySpec(ty);
     if (a.elem != .row or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte)) return null;
     const layout = try a.elem.layout().array(a.len);
-    if (layout.size == 0 or layout.size > Comptime.max_values * @sizeOf(u64)) return null;
+    if (layout.size == 0 or layout.size > max_static_bytes) return null;
     const row = try s.immutableByteRow(i, temporary) orelse return null;
     if (row.len != a.elem.row.len()) return error.TypeMismatch;
     const bytes = try s.arena.alloc(u8, layout.size);
@@ -92553,6 +92571,8 @@ fn immutableByteRow(s: *Sema, i: Inst.Index, temporary: *?Inst.Ref) !?[]const u8
     };
 }
 
+const max_static_bytes = Comptime.max_values * @sizeOf(u64);
+
 // A reference to a constant splat can use immutable storage, just like an
 // array literal. Never promote a named local or evaluate a runtime lane twice.
 fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
@@ -92570,7 +92590,11 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
         .splat => blk: {
             const elem = p.storeOperands(i).lhs.toIndex() orelse return null;
             if (p.tag(elem) != .elem_type) return null;
-            const ptr = try pointer.decode(&p.zir, p.data(elem).un_node.operand) orelse return null;
+            var dest = p.data(elem).un_node.operand;
+            if (dest.toIndex()) |owner| if (p.tag(owner) == .declaration) {
+                dest = try p.result(p.zir.getDeclaration(owner).type_body orelse return null);
+            };
+            const ptr = try pointer.decode(&p.zir, dest) orelse return null;
             if (ptr.passing != .read_only) return null;
             break :blk .{ i, ptr.elem };
         },
@@ -92591,7 +92615,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
     if (a.len == 0) return null;
     const stride = a.elem.layout().size;
     const layout = try a.elem.layout().array(try Program.Array.storageCount(a.len, a.sentinel));
-    if (stride == 0 or layout.size > Comptime.max_values) return null;
+    if (stride == 0 or layout.size > max_static_bytes) return null;
     var scalar: [8]u8 = undefined;
     const pattern = if (row) |bytes| blk: {
         if (a.elem != .row or a.sentinel != null or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte) or stride != bytes.len) return null;
