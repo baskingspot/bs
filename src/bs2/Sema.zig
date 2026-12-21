@@ -45574,7 +45574,7 @@ fn fileFactoryRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
     };
     const scope = try s.boundFactoryScope(bound);
     const p = &bound.file.program;
-    if (namespace.structIndex(&p.zir, scope.owner.toRef()) == null or p.zir.getStructDecl(scope.owner).layout != .auto) return null;
+    if (namespace.structIndex(&p.zir, scope.owner.toRef()) == null or p.zir.getStructDecl(scope.owner).layout == .@"packed") return null;
     try s.visit(reached.items);
     return s.factoryLayout(scope);
 }

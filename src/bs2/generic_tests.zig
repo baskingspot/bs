@@ -104,6 +104,21 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "factory field holds rows of captured floats" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Grid(comptime T: type) type {
+        \\    return extern struct { data: [2][3]T };
+        \\}
+        \\const Matrix = Grid(f32);
+        \\export fn start() u8 {
+        \\    const m = Matrix{ .data = .{ .{ 1, 2, 3.5 }, .{ 4, 38.5, 6 } } };
+        \\    return @intFromFloat(m.data[0][2] + m.data[1][1]);
+        \\}
+    , "start", 42);
+}
+
 test "factory returns a captured length float array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
