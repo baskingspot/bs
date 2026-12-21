@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed error payload captures a nullable type in a factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Result(comptime T: type, comptime U: ?type) type {
+        \\    if (U) |V| { if (V != u16) @compileError("bad payload"); }
+        \\    return struct { x: T, y: if (U) |V| ?V else void, index: ?usize = null, name: ?[:0]const u8 = null };
+        \\}
+        \\fn parse(comptime T: type, x: T) !Result(T, null) { return .{ .x = x, .y = {} }; }
+        \\fn verb(comptime T: type, comptime V: type, x: T) !Result(T, V) { return .{ .x = x, .y = 19 }; }
+        \\export fn start() u8 {
+        \\    const a = parse(u8, 13) catch unreachable;
+        \\    const b = verb(u8, u16, 5) catch unreachable;
+        \\    return a.x + b.x + @as(u8, @intCast(b.y.?));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 37);
+}
+
 test "factory method parameter holds a dependent float array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

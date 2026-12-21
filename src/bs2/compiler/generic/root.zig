@@ -276,6 +276,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     if (captureSlot(zir, body[0]) != null) break :blk .{ .ref = body[0].toRef() };
                     if (tags[@backingInt(body[0])] == .optional_type) {
                         const child = zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand;
+                        if (inst.tag == .param_comptime and child == .type_type) {
+                            optional = true;
+                            break :blk .{ .ref = child };
+                        }
                         if (child.toIndex()) |idx| if (std.mem.findScalar(Inst.Index, params[0..i], idx)) |slot| {
                             optional = true;
                             break :blk .{ .parameter = slot };

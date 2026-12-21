@@ -1900,7 +1900,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
         if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
-            (ty == .slice and ty.slice.optional) or ty == .optional_storage))
+            (ty == .slice and ty.slice.optional) or (ty == .sentinel_slice and ty.sentinel_slice.optional) or ty == .optional or ty == .optional_storage))
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
@@ -6974,6 +6974,12 @@ pub const Factory = struct {
 
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) anyerror!Record.FieldType {
         const body = field.type_body;
+        if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            const child = p.data(i).un_node.operand;
+            if (try p.literalSentinelSlice(body[0 .. body.len - 1], child)) |ptr| {
+                if (ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0) return .{ .sentinel_slice = .{ .optional = true, .end = .zero_byte } };
+            }
+        };
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
         const optional_ptr = body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef();
@@ -7663,6 +7669,12 @@ pub const Factory = struct {
         return .{ .param = param, .arg = f.args[index] };
     }
 };
+
+pub fn optionalTypeParameter(p: *const Program, param: Inst.Index) !bool {
+    if (p.tag(param) != .param_comptime) return false;
+    const ty = (try p.parameterType(param)).toIndex() orelse return false;
+    return p.tag(ty) == .optional_type and p.data(ty).un_node.operand == .type_type;
+}
 
 pub fn parameterType(p: *const Program, param: Inst.Index) !Inst.Ref {
     const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
@@ -9240,7 +9252,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .singleton) {
-            if (param.optional and param.ty == .callback and arg.singleton == .null) return;
+            if (param.optional and (param.ty == .callback or param.isTypeArgument()) and arg.singleton == .null) return;
             if (param.ty != .any_type and sig.singleton(param.ty) != arg.singleton) return error.UnsupportedSignature;
             return;
         }

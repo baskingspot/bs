@@ -9100,6 +9100,11 @@ fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
     return s.presentValue(local);
 }
 
+fn typeParameterLocal(s: *Sema, param: Inst.Index, local: Local) !Local {
+    if (!try s.file.program.optionalTypeParameter(param)) return local;
+    return s.presentValue(local);
+}
+
 fn presentValue(s: *Sema, local: Local) !Local {
     const payload = try s.arena.create(Local);
     payload.* = local;
@@ -9166,7 +9171,10 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
                 try s.comptimeBytes(str.view()),
             .value_arg => |v| try s.scalarBinding(v),
         };
-        try s.locals.put(s.arena, params[index].toRef(), local);
+        try s.locals.put(s.arena, params[index].toRef(), switch (arg) {
+            .type_arg, .record_type, .inline_enum, .inline_union, .inline_struct, .factory_type => try s.typeParameterLocal(params[index], local),
+            else => local,
+        });
     }
 }
 
@@ -23220,6 +23228,45 @@ pub const NamedParams = struct {
         return null;
     }
 
+    // A captured ?type has no runtime representation. Resolve only the selected
+    // arm of `if (T) |Child| ?Child else void` from the factory's argument.
+    fn optionalCaptureField(params: *NamedParams, f: *const Program.Factory, block: Inst.Index) !?Program.Record.FieldType {
+        const p = &params.file.program;
+        if (p.tag(block) != .block) return null;
+        const cond = try p.conditional(block);
+        const test_inst = cond.condition.toIndex() orelse return null;
+        if (p.tag(test_inst) != .is_non_null) return null;
+        const operand = p.data(test_inst).un_node.operand;
+        const slot = Program.generic.captureSlot(p.zir, operand.toIndex() orelse return null) orelse return null;
+        const binding = try f.captureBinding(p, slot);
+        if (!try p.optionalTypeParameter(binding.param)) return null;
+        const present = binding.arg != .singleton;
+        const arm = if (present) cond.yes else cond.no;
+        if (try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedSignature;
+        const expr = if (p.tag(arm[0]) == .optional_payload_unsafe) arm[1..] else arm;
+        var ref = try p.scalarResult(expr, try p.result(expr));
+        if (ref.toIndex()) |cast| if (p.tag(cast) == .as_node) {
+            const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+            if (as.dest_type != .type_type) return error.TypeMismatch;
+            ref = as.operand;
+        };
+        if (ref == .void_type) return .void_value;
+        const opt = ref.toIndex() orelse return error.UnsupportedSignature;
+        if (!present or p.tag(opt) != .optional_type) return error.UnsupportedSignature;
+        const payload = p.data(opt).un_node.operand.toIndex() orelse return error.UnsupportedSignature;
+        if (p.tag(payload) != .optional_payload_unsafe or p.data(payload).un_node.operand != operand) return error.UnsupportedSignature;
+        return switch (binding.arg) {
+            .type_arg => |t| .{ .optional = try Program.Payload.fromScalar(try t.scalar()) },
+            .record_type => |r| .{ .optional_record = r.record },
+            .inline_union => |u| blk: {
+                const elem = try params.unionElement(u.file, u.index);
+                const layout = elem.union_storage.storage.layout;
+                break :blk .{ .optional_storage = .{ .layout = try layout.withPresence(true), .presence = layout.size } };
+            },
+            else => error.UnsupportedSignature,
+        };
+    }
+
     pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field, self: *const Program.Record) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
         if (try pointer.decode(&p.zir, field.ty)) |ptr| {
@@ -23256,7 +23303,9 @@ pub const NamedParams = struct {
         } else null;
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
-        const ty = try params.sema.selectedTypeOperand(params.file, try p.scalarBody(field.type_body), &walk, 0, query.scalar.?.baseline);
+        const field_ref = try p.scalarBody(field.type_body);
+        if (field.default_body == null) if (field_ref.toIndex()) |block| if (try params.optionalCaptureField(f, block)) |ty| return ty;
+        const ty = try params.sema.selectedTypeOperand(params.file, field_ref, &walk, 0, query.scalar.?.baseline);
         const selected_inst = ty.toIndex();
         if (selected_inst == null or p.tag(selected_inst.?) == .field_ptr_load) {
             if (splat != null) return error.TypeMismatch;
@@ -86322,6 +86371,15 @@ const ArgumentBinding = struct {
         const index = op.index;
         const arg = op.ref;
         const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
+        if (param.optional and param.isTypeArgument()) {
+            if (op.value) |v| {
+                if (v.* == .null_value) return .{ .singleton = .null };
+            } else {
+                const ref = try Program.generic.castTarget(p.zir, arg);
+                if (ref == .null_value) return .{ .singleton = .null };
+                if (try s.findLocal(ref)) |v| if (v == .null_value) return .{ .singleton = .null };
+            }
+        }
         if (!param.optional) if (try named.enumOf(param.ty, instance)) |e| {
             if (e.tag.isWordPair()) {
                 const input = if (op.value) |v| v.* else try s.enumArgument(i, arg, depth + 1, e);
@@ -90206,6 +90264,7 @@ fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
+        .singleton => |kind| if (kind != .null) return error.UnsupportedSignature,
         // File and instruction identify a declaration only if it closes over no locals.
         .inline_struct => |fields| {
             if (fields != .declared) return error.UnsupportedSignature;
@@ -90262,7 +90321,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             // selected comptime arm runs in the caller's runtime frame.
             if (local == .comptime_array or local == .comptime_element) child.comptime_argument = named.sema.comptime_argument;
             if (local == .record_list or (local == .anonymous and local.anonymous.scope != null)) child.borrows_comptime_record = true;
-            try child.locals.put(child.arena, param.toRef(), local);
+            try child.locals.put(child.arena, param.toRef(), try child.typeParameterLocal(param, local));
             continue;
         }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_tuple and decl.instance[index].inline_tuple == null) {
