@@ -379,8 +379,8 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         .keyword_break => {
             const name = label orelse return error.UnsupportedBody;
             const colon: Ast.TokenIndex = @intCast(token + 1);
-            if (tree.tokenTag(colon) != .colon) return error.UnsupportedBody;
-            if (!std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) nested_break = true;
+            if (tree.tokenTag(colon) != .colon or
+                !std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) nested_break = true;
         },
         .keyword_try => if (label != null) return error.UnsupportedBody,
         .keyword_continue => continues += 1,
@@ -552,9 +552,13 @@ test "file comptime declarations retain source statements and ZIR effects in ord
 }
 
 test "a nested break must stay inside the comptime wrapper" {
-    inline for (.{ "inner", "outside" }) |target| {
+    inline for (.{ "inner", "outside", "loop" }) |target| {
+        const expr = comptime if (std.mem.eql(u8, target, "loop"))
+            "for (0..5) |i| { if (i == 1) break i + 1; } else unreachable"
+        else
+            "inner: { if (true) break :" ++ target ++ " 7; break :inner 9; }";
         const source = "fn f() u8 { return outside: { const n = comptime wrapper: {" ++
-            "const x = inner: { if (true) break :" ++ target ++ " 7; break :inner 9; };" ++
+            "const x = " ++ expr ++ ";" ++
             "break :wrapper x; }; break :outside n; }; }";
         var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
         defer tree.deinit(testing.allocator);
@@ -567,7 +571,7 @@ test "a nested break must stay inside the comptime wrapper" {
         const block = std.mem.findScalar(Inst.Tag, zir.instructions.items(.tag), .block_comptime).?;
         var buf: [2]Ast.Node.Index = undefined;
         const plan = valueBlock(tree, zir, node, @fromBackingInt(@intCast(block)), &buf);
-        if (std.mem.eql(u8, target, "inner")) {
+        if (!std.mem.eql(u8, target, "outside")) {
             try testing.expectEqual(1, (try plan).statements.len);
         } else try testing.expectError(error.UnsupportedBody, plan);
     }
