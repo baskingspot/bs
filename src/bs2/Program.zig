@@ -3935,9 +3935,8 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         {
             if ((try names.setPrefix(&p.zir, annotation, declared)).len != 1) return error.UnsupportedDeclaration;
             if (p.tag(last) == .field_ptr_load) break :blk declared;
-            // Only an inferred constructor takes its receiver from the annotation.
-            if (p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
-            const record = try resolver.globalFactory(last, owner);
+            if (operand != .undef and p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
+            const record = try resolver.globalFactory(last, owner, operand);
             var cell = try p.recordGlobal(record, body, null, owner, false, resolver);
             cell.alignment = try p.declAlignment(decl);
             return cell;
@@ -3970,7 +3969,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                     if (call.flags.args_len != 1) return error.UnsupportedSignature;
                     const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
                     if ((try names.setPrefix(&p.zir, body, factory_call.toRef())).len != 4) return error.UnsupportedDeclaration;
-                    break :factory try resolver.globalFactory(factory_call, owner);
+                    break :factory try resolver.globalFactory(factory_call, owner, operand);
                 } else named: {
                     // T.method(args): the writer checks the result against T.
                     if (owner != null or call.flags.packed_modifier != 0) return error.UnsupportedDeclaration;

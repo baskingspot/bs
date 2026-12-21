@@ -2571,6 +2571,20 @@ test "nested functions check the whole address space before runtime and comptime
     }
 }
 
+test "a sibling method assigns an undefined factory global with a pointer field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(T: type) type { return struct { ptr: ?*u32, value: T }; }
+        \\const Store = struct {
+        \\    var box: Box(void) = undefined;
+        \\    fn save(p: *u32) void { box = .{ .ptr = p, .value = {} }; }
+        \\    fn read() u32 { return box.ptr.?.*; }
+        \\};
+        \\export fn start() u32 { var n: u32 = 42; Store.save(&n); return Store.read(); }
+    , "start", 42);
+}
+
 test "a sibling method initializes a static array of records in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

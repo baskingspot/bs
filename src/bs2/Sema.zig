@@ -12025,10 +12025,12 @@ const LayoutQuery = struct {
         return record;
     }
 
-    pub fn globalFactory(q: LayoutQuery, i: Inst.Index, owner: ?Inst.Index) !*const Program.Record {
+    pub fn globalFactory(q: LayoutQuery, i: Inst.Index, owner: ?Inst.Index, operand: Inst.Ref) !*const Program.Record {
         const scope: ?names.Container = if (owner) |o| .{ .owner = o, .scope = .checked } else null;
         const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, scope, i, &q.scalar.?.walk.reached);
         if (record.layout.size == 0) return error.UnsupportedSignature;
+        // Undefined storage needs a layout but no field initializer encoding.
+        if (operand == .undef) return record;
         for (record.fields) |field| if (field.ty != .scalar and field.ty != .slice and field.ty != .record) return error.UnsupportedSignature;
         return record;
     }
@@ -62147,7 +62149,7 @@ const PointerLayout = struct {
         } else if (body.len != 1) return error.UnsupportedSignature;
         if (ref.toIndex() != null) return error.UnsupportedSignature;
         try checkExternField(p, ref);
-        _ = try p.typeValue(ref).scalar();
+        if (ref != .void_type) _ = try p.typeValue(ref).scalar();
         return .{ .ref = ref };
     }
 
