@@ -239,6 +239,9 @@ test "record copies preserve optional byte views and cannot publish a caller's s
         \\}
     ;
     try testing.expectError(error.UnsupportedBody, s.begin(record ++ copy ++ escape, "main"));
+    const with_short = "const R = struct { name: ?[]const u8, id: u8, short: ?u8 = null };";
+    try tests.checkSource(&s, with_short ++ copy ++ entry, "main", 107);
+    try testing.expectError(error.UnsupportedBody, s.begin(with_short ++ copy ++ escape, "main"));
 }
 
 test "a local descriptor table can split caller storage but cannot publish a local record view" {

@@ -2626,7 +2626,9 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
-            .void_value, .optional => if (use != .many) return false,
+            .void_value => if (use != .many) return false,
+            // An optional scalar moves with the record and carries no loan.
+            .optional => if (use != .many and use != .relocate) return false,
             .array => |a| switch (use) {
                 .read_only => return false,
                 .relocate, .cast => if (!a.elem.same(.byte)) return false,

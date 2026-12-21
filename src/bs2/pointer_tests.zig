@@ -20101,7 +20101,8 @@ test "a remapped byte range recovers records with nested writable slices" {
         \\const Item = struct { buffer: List(Item), id: usize };
     ;
     const handle = "const Item = struct { handle: A, id: usize };";
-    inline for (.{ bytes, recursive, handle }) |fields| {
+    const names = "const Item = struct { long: ?[]const u8, id: u8, short: ?u8 };";
+    inline for (.{ bytes, recursive, handle, names }) |fields| {
         var files = [_]Session.Source{
             .{ .path = "root.zig", .bytes = prefix ++ fields ++ body },
             .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
