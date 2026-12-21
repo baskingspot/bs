@@ -64732,7 +64732,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const dst = try s.fieldPtr(field.ptr, field.offset);
             return s.poison(dst, try s.coerce(.{ .literal = if (field.pointer_only) 8 else 16 }, usize_type));
         }
-        if (optionalSentinelBytes(field.ty) and s.locals.get(field.base).? == .incomplete_pointer) {
+        if (optionalSentinelBytes(field.ty)) {
             const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, store.rhs, 0);
             return s.storePair(field.ptr, field.offset, seq.ptr, seq.len);
         }

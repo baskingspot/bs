@@ -8,6 +8,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local factory record accepts a sentinel slice in a nullable field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type { return struct { n: T, bytes: ?[:0]const u8 = null }; }
+        \\export fn start() u8 {
+        \\    var b = Box(u8){ .n = 33 };
+        \\    b.bytes = "abcd";
+        \\    return b.n + @as(u8, @intCast(b.bytes.?.len));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 37);
+}
+
 test "a comptime union receiver keeps its selected tag and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
