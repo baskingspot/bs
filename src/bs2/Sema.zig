@@ -33148,7 +33148,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (value == .optional_present) return value.optional_present.*;
             if (value == .default_ptr) {
                 const ty = value.default_ptr.ty;
-                if (ty == .nested_struct or ty == .array_pointer or (ty == .tuple_record and value.default_ptr.fixed.? == .record) or
+                if (ty == .nested_struct or ty == .array or ty == .array_pointer or (ty == .tuple_record and value.default_ptr.fixed.? == .record) or
                     (ty == .pointer and ty.pointer.size == .slice) or ty.extendedFloat() or (ty == .ref and Program.generic.comptimeOnly(p.zir, ty.ref)))
                     return .{ .comptime_default_payload = value.default_ptr };
                 return .{ .incomplete_pointer = .{ .identity = null, .ptr = try s.defaultAddress(value.default_ptr), .writable = false } };
@@ -33747,9 +33747,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
                 if (ptr.flags.addrspace_cast and source != .optional_single) return error.UnsupportedExpression;
                 if (source == .comptime_default_payload) {
-                    const dest = try pointer.decode(&p.zir, ptr.dest) orelse return error.TypeMismatch;
-                    if (dest.passing != .read_only) return error.TypeMismatch;
-                    return s.defaultPointer(source.comptime_default_payload, try s.typeBinding(dest.elem));
+                    const dest = try types.singlePointer(ptr.dest, depth) orelse return error.TypeMismatch;
+                    if (dest.writable or dest.is_volatile or dest.allow_zero or (dest.alignment orelse .@"1") != .@"1") return error.TypeMismatch;
+                    return s.defaultPointer(source.comptime_default_payload, try s.typeBinding(dest.child));
                 }
                 if ((source == .sentinel_ptr or source == .default_ptr) and ptr.dest.toIndex() != null and p.tag(ptr.dest.toIndex().?) == .optional_type) {
                     const target = try types.pointerOrOptionalType(ptr.dest, depth) orelse return error.TypeMismatch;
@@ -33849,7 +33849,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (source == .incomplete_pointer) {
                     if (try types.singlePointer(ptr.dest, depth)) |one| if (source.incomplete_pointer.base == null) {
-                        if (one.child.toIndex() == null or p.tag(one.child.toIndex().?) == .array_type)
+                        const local = s.locals.get(try p.typeOperand(one.child));
+                        if (one.child.toIndex() == null or p.tag(one.child.toIndex().?) == .array_type or (local != null and local.? == .type_value))
                             return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                     };
                     if (!ptr.flags.align_cast or ptr.flags.const_cast) return error.UnsupportedExpression;
@@ -95970,7 +95971,11 @@ fn defaultPointer(s: *Sema, field: TupleField, child: Local) !Local {
         payload.* = if (shape == .tuple) .{ .tuple = .{ .fields = fields, .values = values } } else .{ .anonymous = .{ .ty = shape.anonymous, .values = values } };
     } else {
         if (child != .type_value or !std.meta.eql(child.type_value, field.ty)) return error.TypeMismatch;
-        payload.* = try s.tupleDefault(field);
+        // An undefined array has a default pointer but no initialized bytes.
+        if (field.ty == .array and field.fixed == null) {
+            const a = field.ty.array.ty;
+            payload.* = .{ .sequence = try s.arrayStorage(.{ .scalar = a.elem }, a.len, null) };
+        } else payload.* = try s.tupleDefault(field);
     }
     return .{ .constant_pointer = payload };
 }
@@ -97412,6 +97417,8 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                 return .{ .default_ptr = .{ .ty = .tupleRecord(record), .fixed = .{ .record = words } } };
             }
             if (ty != .type_value) return error.UnsupportedSignature;
+            if (ty.type_value == .array and ty.type_value.array.sentinel == null and try obj.record_attrs.owner.file.program.undefinedDefault(body))
+                return .{ .default_ptr = .{ .ty = ty.type_value } };
             if (ty.type_value == .pointer and ty.type_value.pointer.size == .slice) {
                 const owner = &obj.record_attrs.owner.file.program;
                 const literal = (try owner.scalarBody(body)).toIndex() orelse return error.TypeMismatch;

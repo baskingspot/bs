@@ -2582,6 +2582,29 @@ test "reflected dispatch on a forwarded tuple with a slice" {
     , "start", 42);
 }
 
+test "reflected undefined array and scalar defaults through aligned field pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { buf: [4]u8 = undefined, n: u8 = 3, required: u8 };
+        \\fn read(comptime T: type, x: u8) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (info.field_attrs[2].default_value_ptr != null) return 1;
+        \\    if (info.field_attrs[0].default_value_ptr) |ptr| {
+        \\        const A = info.field_types[0];
+        \\        var buf = @as(*align(1) const A, @ptrCast(ptr)).*;
+        \\        buf[2] = x;
+        \\        if (info.field_attrs[1].default_value_ptr) |scalar| {
+        \\            const N = info.field_types[1];
+        \\            return buf[2] + @as(*align(1) const N, @ptrCast(scalar)).*;
+        \\        }
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return read(R, 39); }
+    , "start", 42);
+}
+
 test "reflected nested record default follows field names rather than initializer order" {
     var s = Session.init(gpa);
     defer s.deinit();
