@@ -9,6 +9,14 @@ const runner = @import("zig_test_runner");
 pub const fuzz = runner.fuzz;
 pub const std_options = runner.std_options;
 
+// Recycle backing blocks between tests. Zig's runner still creates and
+// checks a separate SafeAllocator for each test, including stack traces.
+pub const os = struct {
+    pub const heap = struct {
+        pub const page_allocator = std.heap.smp_allocator;
+    };
+};
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const argv = init.args.vector;
     if (argv.len < 2) return runner.main(init);
