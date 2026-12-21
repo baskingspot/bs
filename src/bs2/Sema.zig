@@ -38550,7 +38550,8 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     }
                     if (opt.factory_call) |call| {
                         if (obj.record.field_alignment != null or member.alignment != null) return error.UnsupportedSignature;
-                        member.ty = .{ .optional_record = try PointerLayout.Field.optionalFactoryRecord(s, ty, call, opt.presence.?) };
+                        const ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file).?, ty.inst, ty.name);
+                        member.ty = .{ .optional_record = try PointerLayout.Field.optionalFactoryRecord(s, ns, call, opt.presence.?) };
                         return try s.memberAddress(obj.record, member, field.lhs);
                     }
                     const info = try PointerLayout.recordMember(s, ty, index);
@@ -59635,10 +59636,10 @@ const PointerLayout = struct {
             return .{ .optional_record = child };
         }
 
-        fn optionalFactoryRecord(s: *Sema, parent: *const Program.Record, call: Inst.Index, presence: u32) !*const Program.Record {
-            const file = s.files.by_path.get(parent.file).?;
+        fn optionalFactoryRecord(s: *Sema, parent: Files.Namespace, call: Inst.Index, presence: u32) !*const Program.Record {
+            const file = s.files.by_path.values()[parent.file];
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            const scope: ?names.Container = if (parent.inst == .main_struct_inst) null else .{ .owner = parent.inst, .scope = .file };
+            const scope: ?names.Container = if (parent.container == .main_struct_inst) null else .{ .owner = parent.container, .scope = .file };
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, scope, call, &reached);
             if (record.layout.size != presence) return error.UnsupportedSignature;
             try s.visit(reached.items);
@@ -64225,8 +64226,9 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             field.* = f;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .optional_error_field = field };
         }
-        if (!intermediate and (f.value == .packed_record or link)) {
-            if (link and ptr.optional) return error.TypeMismatch;
+        const factory_slot = f.value == .optional_storage and f.value.optional_storage.factory_call != null;
+        if (!intermediate and (f.value == .packed_record or link or factory_slot)) {
+            if ((link or factory_slot) and ptr.optional) return error.TypeMismatch;
             if (f.field.raw.fixed or f.field.underaligned) return error.UnsupportedBody;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .pointer_owner = f.owner };
         }
@@ -65239,14 +65241,20 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             return;
         }
-        if (field.ty == .optional_storage and store.rhs != .null_value and field.direct_index != null) {
+        if (field.ty == .optional_storage and store.rhs != .null_value) {
             if (field.ty.optional_storage.factory_call) |call| {
-                if (field.record.?.fields[field.direct_index.?].alignment != null) return error.UnsupportedSignature;
-                const ty = try PointerLayout.Field.optionalFactoryRecord(s, field.record.?, call, field.ty.optional_storage.presence.?);
+                const owner = field.pointer_owner orelse blk: {
+                    const record = field.record orelse return error.UnsupportedBody;
+                    const index = field.direct_index orelse return error.UnsupportedBody;
+                    if (record.fields[index].alignment != null) return error.UnsupportedSignature;
+                    break :blk Files.Namespace.init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
+                };
+                const ty = try PointerLayout.Field.optionalFactoryRecord(s, owner, call, field.ty.optional_storage.presence.?);
                 const value = try s.optionalRecordValue(ty, store.rhs, null);
                 if (value.borrows_local) return error.UnsupportedBody;
                 return s.storeOptionalRecord(try s.fieldPtr(field.ptr, field.offset), value, try s.optionalCompare(.neq, .{ .optional_record = value }));
             }
+            if (field.direct_index == null) return error.UnsupportedBody;
             if (field.ty.optional_storage.array) |array| {
                 const dst = try s.fieldPtr(field.ptr, field.offset);
                 const elem: Program.Element = .{ .scalar = array.elem };

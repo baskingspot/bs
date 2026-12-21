@@ -14854,6 +14854,7 @@ test "optional factory fields test presence through plain and specialized receiv
         \\fn Slot(T: type) type { return struct { handle: ?*anyopaque, result: T }; }
         \\const Plain = struct {
         \\    slot: ?Slot(void) = null,
+        \\    fn set(self: *Plain) !void { self.slot = try create(); }
         \\    fn check(self: *Plain) usize { return if (self.slot == null) 3 else 9; }
         \\};
         \\fn create() !Slot(void) { return .{ .handle = null, .result = {} }; }
@@ -14873,12 +14874,13 @@ test "optional factory fields test presence through plain and specialized receiv
         \\    var a: Plain = .{};
         \\    var b: Outer(usize) = .{ .x = 7 };
         \\    const first = a.check() + b.check();
+        \\    a.set() catch return 80;
         \\    b.set() catch return 90;
         \\    const second = b.check();
         \\    b.slot = null;
-        \\    return first + second + b.check();
+        \\    return first + second + b.check() + a.check();
         \\}
-    , "start", 29);
+    , "start", 38);
 }
 
 test "futures support edits to completion and task bodies on replay" {
