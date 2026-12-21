@@ -8,6 +8,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory field matches a constructor through a sibling alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shapes = struct {
+        \\    pub fn Row(comptime n: usize) type {
+        \\        return struct { cell: Cell(n) };
+        \\    }
+        \\    pub fn Cell(comptime size: usize) type {
+        \\        return struct {
+        \\            const Self = @This();
+        \\            data: [size]u8,
+        \\            pub fn make(x: u8) Self { return .{ .data = @splat(x) }; }
+        \\        };
+        \\    }
+        \\    pub fn read(row: anytype) u8 { return row.cell.data[2]; }
+        \\};
+        \\const width: usize = 3;
+        \\const Table = struct {
+        \\    const Entry = Shapes.Row(width);
+        \\    const Cell = Shapes.Cell;
+        \\    fn get() u8 { return Shapes.read(Entry{ .cell = Cell(width).make(37) }); }
+        \\};
+        \\export fn start() u8 { return Table.get(); }
+    ;
+    try tests.checkSource(&s, source, "start", 37);
+}
+
 test "namespace alias constructs a qualified factory result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

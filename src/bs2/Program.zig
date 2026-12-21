@@ -2819,13 +2819,13 @@ pub const Record = struct {
             // The prefix identifies the enclosing specialization. Its runtime
             // parameters do not participate in the captured record type.
             if (x.origin.local.signature_slot == null) {
-                var captured_type = false;
+                var captured = false;
                 for (x.args) |arg| switch (arg) {
                     .fixed => {},
-                    .record_type, .type_arg, .inline_enum, .factory_type => captured_type = true,
+                    .record_type, .type_arg, .inline_enum, .factory_type, .value_arg => captured = true,
                     else => return false,
                 };
-                if (!captured_type) return false;
+                if (!captured) return false;
             }
             return true;
         }
