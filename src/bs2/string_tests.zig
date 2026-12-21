@@ -7,6 +7,18 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inferred root constant keeps a folded array pointer in a tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const label = make();
+        \\fn read(args: anytype) u8 { return args[0][2]; }
+        \\export fn start() u8 { return read(.{label}); }
+    ;
+    try tests.checkSource(&s, source ++ "fn make() *const [4]u8 { return \"AxyB\"; }", "start", 'y');
+    try tests.checkSource(&s, source ++ "fn make() *const [4]u8 { return \"AxzB\"; }", "start", 'z');
+}
+
 test "address of concatenated byte splats coerces to a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

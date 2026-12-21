@@ -15053,6 +15053,7 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
 const Projection = union(enum) {
     scalar: ScalarValue,
     aggregate: Comptime.Aggregate,
+    pointer: struct { ty: @FieldType(Program.Result, "single"), global: *const Binding },
     record: *const Comptime.RecordOutput,
     optional_int: Comptime.OptionalInt,
     records: []const Local,
@@ -15539,6 +15540,9 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     return .{ .tag = .{ .ty = ty, .number = decode(try ty.runtimeTag(), evaluated.bits) } };
                 }
                 if (evaluated.result == .aggregate and evaluated.result.aggregate.site != null) return .{ .aggregate = evaluated.result.aggregate };
+                if (init_value.ty == null and evaluated.result == .word and evaluated.result.word == .single) {
+                    if (evaluated.global) |global| return .{ .pointer = .{ .ty = evaluated.result.word.single, .global = global } };
+                }
                 // A qualified call can reveal its record type only during evaluation.
                 // Keep the frozen result until a value read needs an address.
                 if (init_value.ty == null and evaluated.result == .record and !evaluated.result.record.contains_types)
@@ -18829,6 +18833,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     };
     const value = switch (projected) {
         .scalar => |value| value,
+        .pointer => |ptr| {
+            try s.visit(walk.reached.items);
+            return s.singleResult(i.toRef(), .{ .ty = .{ .single = ptr.ty }, .value = try s.materializeGlobal(ptr.global) });
+        },
         .aggregate => |shape| {
             try s.visit(walk.reached.items);
             return s.frozenAggregate(shape);
