@@ -11,6 +11,27 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "slice fields resolve imported scalar aliases for empty and borrowed data" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Float = @import("types.zig").Float;
+        \\const Options = struct { data: []const Float };
+        \\fn read(opts: Options) u8 {
+        \\    if (opts.data.len == 0) return 2;
+        \\    return @intFromFloat(opts.data[1]);
+        \\}
+        \\export fn start() u8 {
+        \\    const data = [_]f64{ 3, 40 };
+        \\    return read(.{ .data = &.{} }) + read(.{ .data = &data });
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "types.zig", .bytes = "pub const Float = f64;" },
+    }, "start", 42);
+}
+
 test "inline destructuring coerces float rows before generic peer resolution" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

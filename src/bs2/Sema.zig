@@ -58954,7 +58954,7 @@ const PointerLayout = struct {
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
             if (view.elem.toIndex() == null) return null;
             const elem = try arraySliceElement(s, ns, view.elem) orelse try namedElement(s, ns, view.elem, .slice) orelse return null;
-            if (elem != .row and elem != .record and elem != .enumeration and elem != .union_storage) return null;
+            if (elem != .scalar and elem != .row and elem != .record and elem != .enumeration and elem != .union_storage) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
         }
 
@@ -58995,9 +58995,9 @@ const PointerLayout = struct {
             const member, const scope = try s.fieldElementType(file, ns.container, path, &reached);
             const p = &member.file.program;
             if (member.ref.toIndex() == null) {
-                const int = Program.intType(member.ref) catch return null;
+                const scalar = Program.Scalar.fromElementRef(member.ref) catch return null;
                 try s.visit(reached.items);
-                return .{ .scalar = .{ .integer = int } };
+                return .{ .scalar = scalar };
             }
             const index = namespace.containerIndex(&p.zir, member.ref) orelse return null;
             try s.visit(reached.items);
@@ -62518,6 +62518,15 @@ fn loadArrayField(s: *Sema, array: Program.FixedArray, base: ir.Ref, offset: u32
     } };
 }
 
+fn loadSliceDescriptor(s: *Sema, slice: Program.Result.Slice, base: ir.Ref, offset: u32, local: bool, owner: Inst.Ref) !Local {
+    if (underaligned(slice.elem, slice.alignment)) return error.TypeMismatch;
+    const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
+    const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset + 8 } } });
+    var seq: Sequence = .sliceValue(slice, owner, addr, len);
+    seq.local_storage = local;
+    return .{ .sequence = seq };
+}
+
 fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, offset: u32, local: bool, owner: Inst.Ref) !?Local {
     const file = s.files.by_path.values()[ns.file];
     const p = &file.program;
@@ -62540,17 +62549,19 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     if (ptr.elem.toIndex() == null) return null;
     if (!many) if (try PointerLayout.Field.arraySliceElement(s, ns, ptr.elem)) |elem| {
         if (elem != .row) return null;
-        if (underaligned(elem, alignment)) return error.TypeMismatch;
-        const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
-        const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset + 8 } } });
-        var seq: Sequence = .sliceValue(.{ .elem = elem, .passing = ptr.passing, .alignment = alignment }, owner, addr, len);
-        seq.local_storage = local;
-        return .{ .sequence = seq };
+        const value = try s.loadSliceDescriptor(.{ .elem = elem, .passing = ptr.passing, .alignment = alignment }, base, offset, local, owner);
+        return value;
     };
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, ptr.elem, null, &fields);
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const member, const scope = try s.fieldElementType(file, ns.container, path, &reached);
+    if (!many and member.ref.toIndex() == null) {
+        const scalar = Program.Scalar.fromElementRef(member.ref) catch return null;
+        try s.visit(reached.items);
+        const value = try s.loadSliceDescriptor(.{ .elem = .{ .scalar = scalar }, .passing = ptr.passing, .alignment = alignment }, base, offset, local, owner);
+        return value;
+    }
     const child = &member.file.program;
     const index = namespace.containerIndex(&child.zir, member.ref) orelse return null;
     const opcode = child.data(index).extended.opcode;
