@@ -87843,7 +87843,18 @@ const ArgumentBinding = struct {
                 if (rows != .record_list or rows.record_list.array or !std.meta.eql(rows.record_list.owner orelse return error.TypeMismatch, ty)) return error.TypeMismatch;
                 break :blk try named.inlineLocal(index, rows);
             }
+            const previous = s.comptime_argument;
+            defer s.comptime_argument = previous;
+            s.comptime_argument = true;
             const value = try s.infer(arg, depth + 1, null);
+            if (value == .sequence and value.sequence.elem == .record) {
+                const slice = param.ty.slice;
+                if (param.optional or slice.writable or slice.is_volatile or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
+                const record = try named.fileRecord(slice.elem, .value) orelse return error.TypeMismatch;
+                const seq = try s.coerceSequence(arg, value.sequence, .{ .elem = .{ .record = record }, .passing = .slice });
+                _ = try seq.fixedLen(s);
+                break :blk try ctx.staticSequence(index, seq);
+            }
             if (value != .record_array_address) return error.TypeMismatch;
             if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
             break :blk .{ .record_slice = value.record_array_address };

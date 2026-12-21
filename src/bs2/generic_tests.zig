@@ -8,6 +8,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime record slice freezes nested fields of a typed array literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { x: f64, y: f64 };
+        \\const Row = struct { p: P, tag: enum { a, b } };
+        \\fn sum(comptime rows: []const Row) u8 {
+        \\    return if (rows[0].tag == .b and rows[0].p.x == 3) 42 else 0;
+        \\}
+        \\export fn start() u8 { return sum(&[_]Row{.{ .p = .{ .x = 3, .y = 5 }, .tag = .b }}); }
+    , "start", 42);
+}
+
 test "reflected slice peer resolves a record containing a factory field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
