@@ -10365,6 +10365,28 @@ test "record union projections snapshot mutable storage and guard inactive reads
     try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
 }
 
+test "imported error record switches on a sparse wide union tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("wide.zig");
+        \\export fn start() u8 {
+        \\    const r = lib.read(42) catch return 1;
+        \\    if (r.u != .b) return 2;
+        \\    if (@intFromEnum(r.u) != 769) return 3;
+        \\    return switch (r.u) { .a => 1, .b => |v| v };
+        \\}
+        },
+        .{ .path = "wide.zig", .bytes =
+        \\const K = enum(u32) { a = 1, b = 769 };
+        \\const U = union(K) { a: u8, b: u8 };
+        \\pub const R = struct { u: U };
+        \\pub fn read(x: u8) error{Bad}!R { return .{ .u = .{ .b = x } }; }
+        },
+    }, "start", 42);
+}
+
 test "mutable imported union result retains its record's slice" {
     var session = Session.init(gpa);
     defer session.deinit();

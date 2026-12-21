@@ -482,10 +482,9 @@ pub const RecordOutput = struct {
             while (ty == .tagged) {
                 const tagged = ty.tagged;
                 const tag = if (tagged.tag_offset) |pos| blk: {
-                    const index = try mem.load(address + base + pos, 1);
-                    if (index >= tagged.variants.len) return error.OutOfRange;
-                    try out.words.append(arena, .scalar(base + pos, .byte, index));
-                    break :blk index;
+                    const bits = try mem.load(address + base + pos, @backingInt(tagged.tag_width) / 8);
+                    try out.words.append(arena, .scalar(base + pos, tagged.tag_width, bits));
+                    break :blk tagged.tagIndex(bits) orelse return error.OutOfRange;
                 } else 0;
                 ty = try tagged.payload(tag);
                 base += tagged.payloadOffset();

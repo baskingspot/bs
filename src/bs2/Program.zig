@@ -2272,6 +2272,8 @@ pub const Record = struct {
         // A storage-only record may carry an address without being a pointer variant.
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
+        tag_width: ir.Width = .byte,
+        tag_values: []const u64 = &.{},
         implicit_tag: ?usize = null,
         safety_only: bool = false,
         layout: Layout,
@@ -2322,8 +2324,17 @@ pub const Record = struct {
             return i;
         }
 
+        pub fn tagValue(t: *const Tagged, i: usize) u64 {
+            return if (t.tag_values.len == 0) i else t.tag_values[i];
+        }
+
+        pub fn tagIndex(t: *const Tagged, value: u64) ?usize {
+            if (t.tag_values.len != 0) return std.mem.findScalar(u64, t.tag_values, value);
+            return if (value < t.variants.len) @intCast(value) else null;
+        }
+
         pub fn payloadOffset(t: *const Tagged) u32 {
-            return @intFromBool(t.tag_offset == 0);
+            return if (t.tag_offset == 0) @backingInt(t.tag_width) / 8 else 0;
         }
 
         pub fn payload(t: *const Tagged, i: usize) !FieldType {
@@ -2500,6 +2511,7 @@ pub const Record = struct {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
                 if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
+                if (a.tagged.tag_width != b.tagged.tag_width or !std.mem.eql(u64, a.tagged.tag_values, b.tagged.tag_values)) return false;
                 if (a.tagged.implicit_tag != b.tagged.implicit_tag) return false;
                 if (a.tagged.read_only_bytes != b.tagged.read_only_bytes) return false;
                 if (a.tagged.relocatable != b.tagged.relocatable) return false;

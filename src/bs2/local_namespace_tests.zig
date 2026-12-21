@@ -766,7 +766,7 @@ test "a pointer field resolves the record in its enclosing namespace" {
     try tests.checkSource(&s, good, "start", 42);
 }
 
-test "generic slices of a nested union use the qualified enum's dense tag layout" {
+test "generic slices of a nested union follow edits to the qualified enum's tag layout" {
     var s = Session.init(gpa);
     defer s.deinit();
     const tail =
@@ -785,8 +785,8 @@ test "generic slices of a nested union use the qualified enum's dense tag layout
     ;
     const dense = "const Tags = struct { const Op = enum(u8) { a, b }; };";
     try tests.checkSource(&s, dense ++ tail, "start", 42);
-    // A sparse discriminant cannot be stored as a variant index.
-    try testing.expectError(error.UnsupportedSignature, s.begin("const Tags = struct { const Op = enum(u8) { a = 1, b = 3 }; };" ++ tail, "start"));
+    try tests.checkSource(&s, "const Tags = struct { const Op = enum(u8) { a = 1, b = 3 }; };" ++ tail, "start", 42);
+    try tests.checkSource(&s, "const Tags = struct { const Op = enum(u32) { a = 1, b = 769 }; };" ++ tail, "start", 42);
     try tests.checkSource(&s, dense ++ tail, "start", 42);
 }
 
