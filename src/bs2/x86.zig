@@ -187,6 +187,8 @@ fn compareImmediate(v: ir.Value) ?x86.Instruction {
     };
 }
 
+const gp = [_]u4{ 7, 6, 2, 1, 8, 9 };
+
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first clobber.
 // Scalar arithmetic uses RDX, RCX and XMM0/1; packed dwords also use XMM2–4.
@@ -202,6 +204,17 @@ const Frame = struct {
     variadic: ?sysv.Arguments = null,
     rax: ?ir.Ref = null,
     free: u16 = 0,
+    local: bool = false,
+    position: usize = 0,
+    temps: [2]Temp = @splat(.{}),
+
+    // R10 and R11 are outside the SysV argument set. At first use, a
+    // definition can take a register if it follows the last known read
+    // or clobber. A result is written after its own operands are read.
+    const Temp = struct {
+        owner: ?ir.Ref = null,
+        until: usize = 0,
+    };
 
     // Scalar leaf instructions use RAX, RCX and RDX as scratch.
     // Give each home a distinct caller-save register for the whole function.
@@ -223,7 +236,29 @@ const Frame = struct {
     }
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
-        if (f.slots[ref] != 0) return;
+        if (f.slots[ref] != 0) {
+            if (!f.local) return;
+            const reg = register(f.slots[ref]) orelse return;
+            const temp = &f.temps[reg - 10];
+            if (temp.owner == ref) {
+                temp.until = f.position;
+                return;
+            }
+            // A later use crossed a clobber or another definition. We
+            // haven't emitted anything yet, so spill the whole interval.
+        } else if (f.local) {
+            switch (f.values[ref].kind) {
+                .binary, .unary, .load, .widen, .widen_signed, .copy, .call, .narrow, .narrow_signed, .data => {
+                    for (&f.temps, 10..) |*temp, reg| {
+                        if (ref < temp.until) continue;
+                        temp.* = .{ .owner = ref, .until = f.position };
+                        f.slots[ref] = std.math.minInt(i32) + @as(i32, @intCast(reg));
+                        return;
+                    }
+                },
+                else => {},
+            }
+        }
         if (f.free != 0) {
             f.slots[ref] = std.math.minInt(i32) + @as(i32, @ctz(f.free));
             f.free &= f.free - 1;
@@ -266,6 +301,7 @@ const Frame = struct {
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
         f.free = available(input);
+        f.local = f.free == 0;
         var outgoing: u32 = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
@@ -274,7 +310,13 @@ const Frame = struct {
             // Only trust RAX within a block. A use in a successor will
             // reserve a slot at the dominating definition.
             f.rax = null;
+            f.temps = @splat(.{ .until = start });
             for (f.values[start..block.end], start..) |v, i| {
+                f.position = i;
+                if (f.local) switch (v.kind) {
+                    .parameter, .constant, .alloc, .binary, .unary, .bit_count, .overflow, .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .narrow, .narrow_signed, .load, .store, .data, .bounds, .call => {},
+                    else => f.temps = @splat(.{ .until = i }),
+                };
                 switch (v.kind) {
                     .constant => continue,
                     .va_start, .va_copy => {
@@ -305,7 +347,6 @@ const Frame = struct {
                             f.slots[i] = 16 + 8 * @as(i32, loc.stack);
                         } else if (f.free != 0 and loc == .gp and loc.gp != 2 and loc.gp != 3) {
                             // Parameters precede every reservation. Keep the incoming home.
-                            const gp = [_]u4{ 7, 6, 2, 1, 8, 9 };
                             const reg = gp[loc.gp];
                             f.free &= ~(@as(u16, 1) << reg);
                             f.slots[i] = std.math.minInt(i32) + @as(i32, reg);
@@ -413,7 +454,6 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
-                            if (args.abi.extended_result) |result| try f.use(result.ptr, true);
                             if (args.abi.floats.snapshots().count() == 0) {
                                 outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.abi.floats.args.count())));
                             } else {
@@ -426,6 +466,10 @@ const Frame = struct {
                             } else f.relocations += 1;
                         }
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
+                        if (tag == .call) {
+                            f.temps = @splat(.{ .until = i });
+                            if (args.abi.extended_result) |result| try f.use(result.ptr, true);
+                        }
                         f.args_intact = false;
                     },
                     inline .divmod, .mul_add, .word_math, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen, .extended_narrow => |payload, tag| {
@@ -479,6 +523,7 @@ const Frame = struct {
                 }
                 f.rax = @intCast(i);
             }
+            f.position = block.end;
             switch (block.exit) {
                 .trap => {},
                 .ret => |ref| try f.use(ref, false),
@@ -2193,6 +2238,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                         };
                         const displacement = e.frame.slots[ref];
+                        if (value.width == .dword or value.width == .qword) {
+                            if (Frame.register(displacement)) |src| {
+                                try e.move(ref, src, gp[reg]);
+                                continue;
+                            }
+                        }
                         switch (value.kind) {
                             .constant => |n| if (n <= std.math.maxInt(u32)) {
                                 const bits: u32 = if (args.abi.signed.isSet(arg)) @bitCast(@as(i32, @truncate(value.width.signedValue(n)))) else @intCast(n);
@@ -3165,6 +3216,58 @@ test "native indirect calls preserve register and stack callees and leave the di
     }
 }
 
+test "a comparison operand survives a clobber on either arm and a store after the join" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Callee = struct {
+        fn check(a: u64, b: u64) callconv(.c) u64 {
+            asm volatile ("movl $0, %%r10d; movl $0, %%r11d" ::: .{ .r10 = true, .r11 = true });
+            return a -% b;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .parameter = 2 } },
+            .{ .width = .qword, .kind = .{ .copy = 0 } },
+            .{ .width = .qword, .kind = .{ .copy = 1 } },
+            // The call consumes both copies and overwrites both registers.
+            .{ .width = .qword, .kind = .{ .copy = 0 } },
+            .{ .width = .qword, .kind = .{ .copy = 1 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 5, .rhs = 7 } } },
+            // The exact shift saves its result in R10.
+            .{ .width = .byte, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .copy = 0 } },
+            .{ .width = .qword, .kind = .{ .shift = .{ .op = .left_exact, .operand = 1, .count = 9 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 10, .rhs = 11 } } },
+            .{ .width = .qword, .kind = .{ .merge = .{ .branch = 0, .yes = 1, .no = 2 } } },
+            .{ .width = .qword, .kind = .{ .copy = 2 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 14, .offset = 0, .value = 13 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 3, .rhs = 15 } } },
+        },
+        .arguments = &.{ 5, 6 },
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .branch = .{ .lhs = 3, .rhs = 4, .op = .gt, .signed = false, .yes = 1, .no = 2 } } },
+            .{ .end = 9, .exit = .{ .jump = .{ .target = 3, .value = 8 } } },
+            .{ .end = 13, .exit = .{ .jump = .{ .target = 3, .value = 12 } } },
+            .{ .end = 17, .exit = .{ .ret = 16 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64, u64, *u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    var out: u64 = 0;
+    try std.testing.expectEqual(0x300000009, run(0x100000004, 3, &out));
+    try std.testing.expectEqual(0x200000005, out);
+    try std.testing.expectEqual(26, run(4, 9, &out));
+    try std.testing.expectEqual(22, out);
+}
+
 test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arguments" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     const testing = std.testing;
@@ -3493,7 +3596,7 @@ test "native scalar copies keep both stack objects and loaded values live across
                 .{ .width = .dword, .kind = .{ .constant = 3 } },
                 .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
                 .{ .width = width, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
-                .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 2 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 3 } } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 13 } } },
                 .{ .width = width, .kind = .{ .store = .{ .ptr = 3, .offset = 1, .value = 12 } } },
                 .{ .width = width, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 15, .rhs = 0 } } },
@@ -3503,11 +3606,11 @@ test "native scalar copies keep both stack objects and loaded values live across
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 19 } } },
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
             },
-            .arguments = &.{ 8, 2, 3, 18 },
+            .arguments = &.{ 8, 2, 3, 12, 18 },
             .blocks = &.{
                 .{ .end = 11, .exit = .{ .enter = .carry(1, 0, 1) } },
                 .{ .end = 12, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 11, .rhs = 10, .yes = 2, .no = 3 } } },
-                .{ .end = 19, .exit = .{ .repeat = .carry(1, 3, 1) } },
+                .{ .end = 19, .exit = .{ .repeat = .carry(1, 4, 1) } },
                 .{ .end = 22, .exit = .{ .ret = 21 } },
             },
             .result = .qword,
@@ -3516,7 +3619,9 @@ test "native scalar copies keep both stack objects and loaded values live across
         const code = try emit(arena.allocator(), input);
         try testing.expectEqual(1, code.rel32.len);
         // Return the low four bits of (caller RSP | left address | right address).
-        const probe = "\x48\x8d\x44\x24\x08" ++ // lea 8(%rsp), %rax
+        // The third argument must survive the call for the next store.
+        const probe = "\x45\x31\xd2\x45\x31\xdb" ++ // xor %r10d,%r10d; xor %r11d,%r11d
+            "\x48\x8d\x44\x24\x08" ++ // lea 8(%rsp), %rax
             "\x48\x09\xf8\x48\x09\xf0" ++ // or %rdi, %rax; or %rsi, %rax
             "\x83\xe0\x0f\xc3"; // and $15, %eax; ret
         const page = try std.posix.mmap(null, code.bytes.len + probe.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
