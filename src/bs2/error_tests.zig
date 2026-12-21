@@ -26,6 +26,25 @@ test "while discards a void success payload and stops polling on break" {
     , "start", 42);
 }
 
+test "inline try and assignment survive a noreturn fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop() noreturn { unreachable; }
+        \\fn check(x: u8) !void { if (x == 2) return error.Bad; }
+        \\inline fn pick(x: u8) !u8 {
+        \\    var n: u8 = 7;
+        \\    if (x != 0) {
+        \\        n += x;
+        \\        try check(x);
+        \\    } else stop();
+        \\    return n;
+        \\}
+        \\fn score(x: u8) u8 { return pick(x) catch 30; }
+        \\export fn start() u8 { return score(1) + score(2); }
+    , "start", 38);
+}
+
 test "a captured optional result forwards both named and dynamic errors through try" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -73240,10 +73240,9 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
                     try s.resumeGuardedReturn(pair[0], pair[1]);
                 } else {
                     // A noreturn fallback leaves only the first arm live.
-                    // Resuming it directly would lose a guarded inline return.
-                    if (guarded) return unsupported;
                     try s.resumeJump(yes);
                     for (s.variables.keys(), s.variables.values()) |key, *v| v.* = left.get(key).?;
+                    if (guarded) try s.resumeGuardedReturn(a[0], a[1]);
                 }
                 return false;
             };
