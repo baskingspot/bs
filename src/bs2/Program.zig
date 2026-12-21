@@ -2409,6 +2409,7 @@ pub const Record = struct {
         elem: Element,
         len: u32,
         sentinel: ?u64 = null,
+        default_table: ?*const constant_data.Table = null,
 
         pub fn count(a: FieldArray) u32 {
             if (a.elem == .row) return a.len * a.elem.row.count();
@@ -7561,7 +7562,12 @@ pub const Factory = struct {
                         if (many) return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
                         return f.sliceField(p, body[0], field.ty);
                     },
-                    .inline_union => |u| if (@TypeOf(resolver) != @TypeOf(null)) try resolver.unionElement(u.file, u.index) else return error.UnsupportedSignature,
+                    .inline_union => |u| if (@TypeOf(resolver) == @TypeOf(null))
+                        return error.UnsupportedSignature
+                    else if (many)
+                        try resolver.unionElement(u.file, u.index)
+                    else
+                        try resolver.capturedUnionSlice(u.file, u.index),
                     .inline_struct => |t| if (@TypeOf(resolver) != @TypeOf(null) and arg.packedDeclaration())
                         try resolver.capturedPackedElement(t.declared)
                     else if (t.comptimeElement()) |child|

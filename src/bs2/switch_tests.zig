@@ -434,6 +434,34 @@ test "inline switch return prongs skip first assignments on continuing paths" {
     , "start", 42);
 }
 
+test "assigning a tuple union slot to a slice preserves the tag and checks declaration identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const data: Session.Source = .{ .path = "rows.zon", .bytes =
+        \\.{ .rows = .{ .{ "a", .skip }, .{ "b", .{ .use = "x!" } } } }
+    };
+    const source =
+        \\const Data = struct {
+        \\    rows: []const struct { []const u8, Item },
+        \\    const Item = union(enum) { skip, use: []const u8 };
+        \\};
+        \\const input: Data = @import("rows.zon");
+        \\fn copy(rows: anytype, dest: []Target) void {
+        \\    for (rows, 0..) |row, i| dest[i] = row[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var dest: [2]Target = undefined;
+        \\    copy(input.rows, &dest);
+        \\    if (dest[0] == .use) return 1;
+        \\    return switch (dest[1]) { .use => |text| text[1], else => 0 };
+        \\}
+    ;
+    const good: Session.Source = .{ .path = "root.zig", .bytes = "const Target = Data.Item;\n" ++ source };
+    const bad: Session.Source = .{ .path = "root.zig", .bytes = "const Target = union(enum) { other, use: []const u8 };\n" ++ source };
+    try tests.checkFiles(&s, &.{ good, data }, "start", 33);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ bad, data }, "start"));
+}
+
 test "a switch over a union snapshot initializes the return slot from a capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

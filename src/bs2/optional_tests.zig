@@ -20,6 +20,94 @@ test "an indirect call returns a present or absent optional usize" {
     , "start", 42);
 }
 
+test "optional loop pointer distinguishes exhaustion from a record break" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn find(items: []Item, n: u8) u8 {
+        \\    const found = out: {
+        \\        for (items) |*item| {
+        \\            if (item.n == n) break :out item;
+        \\        }
+        \\        break :out null;
+        \\    };
+        \\    if (found) |item| return item.n;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]Item{ .{ .n = 3 }, .{ .n = 40 } };
+        \\    return find(&items, 40) + find(&items, 9);
+        \\}
+    , "start", 42);
+}
+
+test "optional capture selects a union break or a function return" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn read(x: ?u8) !u8 {
+        \\    const u: U = out: {
+        \\        if (x) |n| {
+        \\            if (n > 5) { break :out .{ .a = n }; } else { break :out .{ .b = n }; }
+        \\        } else { return error.Empty; }
+        \\    };
+        \\    return switch (u) { .a => |a| a, .b => |b| b + 1 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(35) catch return 0;
+        \\    const b = read(4) catch return 0;
+        \\    const c = read(null) catch 2;
+        \\    return a + b + c;
+        \\}
+    , "start", 42);
+}
+
+test "optional guard skips both a record break and a slice break" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const U = union(enum) { none, row: R, name: []const u8 };
+        \\fn read(x: ?[]const u8) u8 {
+        \\    const v: U = out: {
+        \\        const text = x orelse break :out .none;
+        \\        if (text.len == 1) {
+        \\            const r = R{ .n = text[0] };
+        \\            break :out .{ .row = r };
+        \\        }
+        \\        break :out .{ .name = text };
+        \\    };
+        \\    return switch (v) { .none => 2, .row => |r| r.n, .name => |n| @intCast(n.len) };
+        \\}
+        \\export fn start() u8 { return read(null) + read("&") + read("ab"); }
+    , "start", 42);
+}
+
+test "optional break joins a guarded fallible record in an expanded call" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn make(n: u8) !Row {
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\inline fn read(x: ?u8) !u8 {
+        \\    const row = out: {
+        \\        const n = x orelse break :out null;
+        \\        if (n == 0) return error.Invalid;
+        \\        break :out try make(n);
+        \\    };
+        \\    if (row) |r| return r.n;
+        \\    return 2;
+        \\}
+        \\fn run(x: ?u8) u8 { return read(x) catch 1; }
+        \\export fn start() u8 { return run(38) + run(null) + run(0) + run(1); }
+    , "start", 42);
+}
+
 test "an optional field accepts a record literal borrowing a caller slice" {
     var s: Session = .init(gpa);
     defer s.deinit();

@@ -11,6 +11,69 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a computed result length can precede a named array element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn width(comptime T: type) usize { return @sizeOf(T); }
+        \\fn fill(comptime T: type) [width(T)]Row { return .{ .{ .n = 13 }, .{ .n = 29 } }; }
+        \\fn Box(comptime T: type) type {
+        \\    return struct { items: [width(T)]Row = fill(T) };
+        \\}
+        \\export fn start() u8 {
+        \\    const b = Box(u16){};
+        \\    return b.items[0].n + b.items[1].n;
+        \\}
+    , "start", 42);
+}
+
+test "factory array defaults copy a checked call result into each instance" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn fill(comptime n: usize) [n]u8 { return @splat(7); }
+        \\fn Box(comptime n: usize) type {
+        \\    return struct { items: [n]u8 =
+    ;
+    try tests.checkSource(&s, head ++
+        \\fill(n) }; }
+        \\export fn start() u8 {
+        \\    var a = Box(3){};
+        \\    const b = Box(3){};
+        \\    a.items[2] = 35;
+        \\    return a.items[2] + b.items[2];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fill(n+1) }; }
+        \\export fn start() u8 { return @sizeOf(Box(42)); }
+    , "start"));
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 };
+        \\fn fill(comptime n: usize) [n]Row { return .{ .{ .n = 13 }, .{ .n = 29 } }; }
+        \\fn Box(comptime n: usize) type {
+        \\    return struct { items: [n]Row = fill(n) };
+        \\}
+        \\export fn start() u8 {
+        \\    const b = Box(2){};
+        \\    return b.items[0].n + b.items[1].n;
+        \\}
+    , "start", 42);
+}
+
+test "factory field dimension calls use the captured type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) usize { return @sizeOf(T) + 2; }
+        \\fn Box(comptime T: type) type {
+        \\    return struct { items: [width(T)]u8 };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Box(u64)) + @sizeOf(Box(u8)); }
+    , "start", 13);
+}
+
 test "a comptime record argument freezes a computed optional string" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -20,6 +83,18 @@ test "a comptime record argument freezes a computed optional string" {
         \\fn parse(comptime options: Options) u8 { return options.name.?[0]; }
         \\export fn start() u8 { return parse(.{ .name = get() }); }
     , "start", 42);
+}
+
+test "a comptime optional string field forwards both present and absent values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { name: ?[]const u8 = null, flag: bool = true };
+        \\fn get() []const u8 { return "*xyz"; }
+        \\fn use(comptime name: ?[]const u8) u8 { return if (name) |n| n[0] else 7; }
+        \\fn parse(comptime options: Options) u8 { return use(options.name); }
+        \\export fn start() u8 { return parse(.{ .name = get() }) + parse(.{}); }
+    , "start", 49);
 }
 
 test "a conditional type can select a generic function or void" {

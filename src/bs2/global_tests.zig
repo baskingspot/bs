@@ -527,6 +527,32 @@ test "a factory constructor passes a comptime array of captured unions to a gene
     , "start", 42);
 }
 
+test "a factory slice field and a generic parameter share a nested union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { const Item = union(enum) { skip, use: []const u8 }; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: usize,
+        \\        const Context = struct { slots: []T };
+        \\        fn size(n: anytype, slots: []T) usize {
+        \\            const ctx = Context{ .slots = slots };
+        \\            return ctx.slots.len + n;
+        \\        }
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var slots: [2]T = undefined;
+        \\                return .{ .value = size(@as(usize, 40), &slots) };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Data.Item) = .init();
+        \\export fn start() u8 { const x = box; return @intCast(x.value); }
+    , "start", 42);
+}
+
 test "a factory pointer default resolves the union captured by its nested record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

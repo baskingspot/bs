@@ -899,14 +899,18 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
     const mode: Array.Mode = if (inst.tag != .ptr_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only;
     const root = body[index];
     var elem_call: ?Call = null;
-    // AstGen emits the element after the length. Validate and peel off its
-    // call before looking for the last instruction of the length.
-    if (context == .result and mode == .value and array.tag == .array_type and index >= 3 and zir.instructions.items(.tag)[@backingInt(body[index - 1])] == .call) {
+    // AstGen emits the element after the length. Peel off its declaration
+    // or call before looking for the last instruction of the length.
+    if (context == .result and mode == .value and array.tag == .array_type and index != 0) {
         const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
-        if (bin.rhs == body[index - 1].toRef()) {
-            elem_call = try directCall(zir, body[index - 3 .. index], bin.rhs, params);
-            index -= 3;
-        }
+        if (bin.rhs == body[index - 1].toRef()) switch (zir.instructions.items(.tag)[@backingInt(body[index - 1])]) {
+            .decl_val => index -= 1,
+            .call => if (index >= 3) {
+                elem_call = try directCall(zir, body[index - 3 .. index], bin.rhs, params);
+                index -= 3;
+            },
+            else => {},
+        };
     }
     if (context != .fixed and index != 0 and (array.tag == .array_type or array.tag == .array_type_sentinel)) {
         const ty = if (array.tag == .array_type_sentinel) zir.extraData(Inst.ArrayTypeSentinel, array.data.pl_node.payload_index).data else blk: {
