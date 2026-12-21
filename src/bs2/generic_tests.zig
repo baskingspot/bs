@@ -12381,6 +12381,25 @@ test "factory methods pass captured records by value with their declared identit
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "captured record method supplies a record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Filter = struct { enabled: ?bool };
+        \\const Config = struct {
+        \\    enabled: bool,
+        \\    fn filter(self: Config) Filter { return .{ .enabled = self.enabled }; }
+        \\};
+        \\fn use(f: Filter) u8 { return if (f.enabled orelse false) 42 else 0; }
+        \\fn Wrap(comptime config: Config) type {
+        \\    return struct {
+        \\        fn read() u8 { return use(config.filter()); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Wrap(.{ .enabled = true }).read(); }
+    , "start", 42);
+}
+
 test "named comptime record arguments preserve file constants in factory captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

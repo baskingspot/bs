@@ -37824,8 +37824,11 @@ fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
 }
 
 fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
-    if (try s.localAt(ref, depth)) |local| return local;
     const p = &s.file.program;
+    if (try s.localAt(ref, depth)) |local| {
+        if (local == .options) return .{ .record = try s.optionRecord(referenceBase(p, ref).toIndex() orelse return error.TypeMismatch, null) };
+        return local;
+    }
     if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .typeof_builtin) {
         const ty = try s.typeQuery(i, .{});
         return ty;
@@ -80311,8 +80314,8 @@ fn guardedRecord(s: *Sema, edge: Edge, yes: ValueArm, no: ValueArm, ty: *const P
 }
 
 // Factory specializations keep field values, not the initializer's IR.
-// Recover the parameter's nominal type before rebuilding a by-value argument.
-fn optionRecord(s: *Sema, inst: Inst.Index, ty: *const Program.Record) !RecordValue {
+// Recover the parameter's nominal type for a receiver or check it against the argument type.
+fn optionRecord(s: *Sema, inst: Inst.Index, expected: ?*const Program.Record) !RecordValue {
     const p = &s.file.program;
     const slot = Program.generic.captureSlot(p.zir, inst) orelse return error.TypeMismatch;
     const scope = s.caller.enclosing orelse return error.TypeMismatch;
@@ -80324,6 +80327,8 @@ fn optionRecord(s: *Sema, inst: Inst.Index, ty: *const Program.Record) !RecordVa
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const param = try names.read(&p.zir, try p.parameterType(binding.param), null, &path);
     const def = try s.typeDefinition(s.file, param, &reached);
+    const index = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.TypeMismatch;
+    const ty = expected orelse try s.resolveValueRecord(.init(s.files.by_path.getIndex(def.file.path).?, index, null));
     if (!ty.fileOwned() or def.ref != ty.inst.toRef() or !std.mem.eql(u8, def.file.path, ty.file)) return error.TypeMismatch;
     try s.visit(reached.items);
     const fields = binding.arg.options.fields;
