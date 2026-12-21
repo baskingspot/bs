@@ -757,21 +757,22 @@ pub fn reifiedDeclaration(zir: *const Zir, body: []const Inst.Index) bool {
     const result = zir.instructions.get(@backingInt(owner));
     if (result.tag != .extended) return false;
     return switch (result.data.extended.opcode) {
-        .reify_enum, .reify_union => true,
+        .reify_enum, .reify_union, .reify_struct => true,
         else => false,
     };
 }
 
-test "only a returned enum or union constructor defines the reified declaration" {
+test "only a returned container constructor defines the reified declaration" {
     var zir = try lower(
         \\const E = @Enum(u8, .exhaustive, &.{"x"}, &.{4});
         \\const U = @Union(.auto, E, &.{"x"}, &.{u8}, &@splat(.{}));
+        \\const S = @Struct(.auto, null, &.{"n"}, &.{u32}, &@splat(.{}));
         \\const T = enum { x };
         \\const A = U;
         \\const N = @sizeOf(@Union(.auto, null, &.{"x"}, &.{u8}, &@splat(.{})));
     );
     defer zir.deinit(testing.allocator);
-    for (zir.typeDecls(.main_struct_inst), [_]bool{ true, true, false, false, false }) |decl, expected| {
+    for (zir.typeDecls(.main_struct_inst), [_]bool{ true, true, true, false, false, false }) |decl, expected| {
         try testing.expectEqual(expected, reifiedDeclaration(&zir, zir.getDeclaration(decl).value_body.?));
     }
 }

@@ -58534,11 +58534,13 @@ const PointerLayout = struct {
         return root;
     }
 
-    fn reifiesUnion(p: *const Program, block: Inst.Index) !bool {
-        const body = p.blockBody(block);
-        if (body.len == 0 or p.tag(body[body.len - 1]) != .@"break") return false;
-        const result = (try p.result(body)).toIndex() orelse return false;
-        return p.tag(result) == .extended and p.data(result).extended.opcode == .reify_union;
+    fn initializerOpcode(p: *const Program, initializer: Inst.Index) !?Inst.Extended {
+        const result = if (p.tag(initializer) == .block) blk: {
+            const body = p.blockBody(initializer);
+            if (body.len == 0 or p.tag(body[body.len - 1]) != .@"break") return null;
+            break :blk (try p.result(body)).toIndex() orelse return null;
+        } else initializer;
+        return if (p.tag(result) == .extended) p.data(result).extended.opcode else null;
     }
 
     fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
@@ -59062,7 +59064,7 @@ const PointerLayout = struct {
             // and record the reads that can change the selected arm.
             if (path.fields.len == 0 and namespace.conditionalOwners(&p.zir, alias) == null) if (try blockAlias(p, alias)) |block| {
                 if (depth >= 64) return error.ExpressionTooDeep;
-                if (try reifiesUnion(p, block)) {
+                if (try initializerOpcode(p, block) == .reify_union) {
                     // Fold in the declaring namespace, as for a function result.
                     const parent = try fileContainerName(file, scope.?.owner);
                     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
@@ -59225,8 +59227,17 @@ const PointerLayout = struct {
             }
             return try reflectedTag(s, bound, false, field) orelse return err;
         };
-        if (def.initializer != null and try reifiesUnion(&def.file.program, def.ref.toIndex().?)) {
+        if (def.initializer) |owner| {
             if (depth >= 64) return error.ExpressionTooDeep;
+            const initializer = def.ref.toIndex().?;
+            const opcode = try initializerOpcode(&def.file.program, initializer);
+            if (opcode == .reify_struct) {
+                const value = try s.computedContainer(owner, initializer) orelse return error.UnsupportedSignature;
+                const record = recordIdentity(value) orelse return error.UnsupportedSignature;
+                if (field) |f| f.value = .{ .record = record };
+                return record.layout;
+            }
+            if (opcode != .reify_union) return error.UnsupportedSignature;
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
             const tagged = try params.taggedDefinition(def, reached) orelse return error.UnsupportedSignature;
             if (field) |f| f.value = .{ .tagged = tagged };

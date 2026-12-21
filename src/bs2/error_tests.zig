@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible record resolves an imported reified field across layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Kind = @import("model.zig").Kind;
+        \\const Box = struct { fields: Kind.Fields };
+        \\fn make(ok: bool) !Box {
+        \\    if (!ok) return error.Bad;
+        \\    return .{ .fields = .{ .n = 42 } };
+        \\}
+        \\export fn main() u8 {
+        \\    const box = make(true) catch return 1;
+        \\    _ = make(false) catch |e| return if (e == error.Bad) @intCast(box.fields.n + @sizeOf(@TypeOf(box.fields.n))) else 2;
+        \\    return 3;
+        \\}
+    };
+    const block =
+        \\pub const Kind = enum {
+        \\    a, b,
+        \\    pub const Fields = blk: {
+        \\        break :blk @Struct(.auto, null, &.{"n"}, &.{u32}, &@splat(.{}));
+        \\    };
+        \\};
+    ;
+    const direct =
+        \\pub const Kind = enum {
+        \\    a, b,
+        \\    pub const Fields = @Struct(.auto, null, &.{"n"}, &.{u16}, &@splat(.{}));
+        \\};
+    ;
+    for ([_][:0]const u8{ block, direct, block }, [_]u8{ 46, 44, 46 }) |model, expected| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "model.zig", .bytes = model } }, "main", expected);
+    }
+}
+
 test "dereferencing a catch switch copies the successful array" {
     var s = Session.init(gpa);
     defer s.deinit();
