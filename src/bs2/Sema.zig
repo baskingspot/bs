@@ -3391,7 +3391,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         if (s.caller.instance.len != 0) {
             const info = p.zir.getFnInfo((try p.result(s.caller.decl.value_body.?)).toIndex().?);
             const sig: Program.Signature = try .init(s.arena, s.caller.instance.len, undefined, s.caller.instance);
-            // Rebuild fixed tuple elements here. The caller's IR references
+            // Rebuild known tuple elements here. The caller's IR references
             // have no meaning in this dimension's evaluation graph.
             for (s.caller.instance, 0..) |arg, index| switch (arg) {
                 .inline_local => if (dimensions) |params| {
@@ -3401,11 +3401,20 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 .tuple, .inline_tuple => {
                     const tuples = (dimensions orelse return error.UnsupportedSignature).dimension_tuples;
                     if (index >= tuples.len) return error.UnsupportedSignature;
-                    const fields = tuples[index] orelse return error.UnsupportedSignature;
+                    const tuple = tuples[index] orelse return error.UnsupportedSignature;
+                    const fields = tuple.fields orelse return error.UnsupportedSignature;
                     const values = try s.arena.alloc(Local, fields.len);
-                    for (fields, values) |field, *value| {
-                        if (field.fixed == null) return error.RuntimeArgument;
-                        value.* = try s.tupleDefault(field);
+                    for (fields, tuple.values, values) |field, input, *value| {
+                        if (field.fixed != null) {
+                            value.* = try s.tupleDefault(field);
+                            continue;
+                        }
+                        // A []const u8 can be known without being a type default.
+                        if (input != .sequence or field.ty != .pointer) return error.RuntimeArgument;
+                        const seq = input.sequence;
+                        if (seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or
+                            !seq.elem.same(.{ .scalar = .{ .integer = byte } })) return error.RuntimeArgument;
+                        value.* = try s.comptimeBytes(try parent.knownBytes(seq));
                     }
                     try s.locals.put(s.arena, info.param_body[index].toRef(), .{ .tuple = .{ .values = values, .fields = fields, .inferred = true } });
                 },
@@ -21823,7 +21832,7 @@ pub const NamedParams = struct {
     global_fields: bool = false,
     optional_element: ?usize = null,
     call: ?*std.ArrayList(Files.Namespace) = null,
-    dimension_tuples: []?[]const TupleField = &.{},
+    dimension_tuples: []?*const TupleValue = &.{},
     inline_namespace: ?usize = null,
     runtime_only_inline: bool = false,
     computed_vector: ?Program.Vector = null,
@@ -22170,7 +22179,7 @@ pub const NamedParams = struct {
 
     pub fn inlineTupleLength(params: *NamedParams, slot: usize) !u64 {
         if (slot >= params.dimension_tuples.len) return error.UnsupportedSignature;
-        return (params.dimension_tuples[slot] orelse return error.UnsupportedSignature).len;
+        return (params.dimension_tuples[slot] orelse return error.UnsupportedSignature).values.len;
     }
 
     pub fn inlineArrayLength(params: *NamedParams, slot: usize, is_comptime: bool) !u64 {
@@ -87461,12 +87470,12 @@ const ArgumentBinding = struct {
         if (value == .anonymous and value.anonymous.scope != null) return named.inlineLocal(index, value);
         if (value == .tuple) {
             tuples[index] = value.tuple;
-            if (value.tuple.inferred and ctx.generic.result == .array) {
+            if (value.tuple.inferred and value.tuple.fields != null and ctx.generic.result == .array) {
                 if (named.dimension_tuples.len == 0) {
-                    named.dimension_tuples = try s.arena.alloc(?[]const TupleField, tuples.len);
+                    named.dimension_tuples = try s.arena.alloc(?*const TupleValue, tuples.len);
                     @memset(named.dimension_tuples, null);
                 }
-                named.dimension_tuples[index] = value.tuple.fields;
+                named.dimension_tuples[index] = &tuples[index];
             }
             var remaining: usize = 4096;
             const needs_expansion = try s.checkTuple(value.tuple.values, param.is_comptime, &remaining, 0);

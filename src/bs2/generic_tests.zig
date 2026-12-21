@@ -4485,6 +4485,27 @@ test "type factory captures a comptime record with a string slice across edits" 
     try tests.checkSource(&s, source ++ ".{ .name = \"cx\", .width = 7 }" ++ tail, "start", 107);
 }
 
+test "a return dimension reads a comptime byte slice from a tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(args: anytype) usize { return args[0][1] + args[1]; }
+        \\inline fn label(args: anytype) *const [count(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [count(args):0]u8 = @splat('x');
+        \\        buf[0] = args[0][0];
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn make(comptime prefix: []const u8) usize {
+        \\    const text = label(.{ prefix, 3 });
+        \\    return text.len;
+        \\}
+        \\export fn start() usize { return make("a!"); }
+    , "start", 36);
+}
+
 test "type factory folds a computed label without retaining a runtime address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
