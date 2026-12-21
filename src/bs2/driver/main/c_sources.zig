@@ -25,10 +25,11 @@ pub fn linkHint(path: []const u8, err: anyerror) ?[]const u8 {
     };
 }
 
-/// Probe once per revision with C inputs. The result borrows env or arena.
-pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
+/// The selected path borrows env or arena. When the caller needs Zig's
+/// directories, a successful `zig env` also establishes the version.
+pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map, dirs_out: ?*toolchain.Env) ![]const u8 {
     if (env.get("BS_ZIG")) |path| {
-        const candidate = try probe(arena, io, path);
+        const candidate = try probe(arena, io, path, dirs_out);
         return switch (toolchain.select(candidate, &.{})) {
             .found => |zig| zig,
             .override_missing => error.ZigOverrideMissing,
@@ -40,14 +41,13 @@ pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !
     var dirs = std.mem.splitScalar(u8, env.get("PATH") orelse return error.ZigNotFound, Dir.path.delimiter);
     while (dirs.next()) |dir| {
         const path = try Dir.path.join(arena, &.{ if (dir.len == 0) "." else dir, "zig" });
-        // Avoid spawning a child for each missing PATH entry. Only the
-        // version probe can establish that a candidate is usable.
+        // Avoid spawning a child for each missing PATH entry.
         Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             error.Canceled => return err,
             else => {},
         };
-        const candidate = try probe(arena, io, path);
+        const candidate = try probe(arena, io, path, dirs_out);
         switch (toolchain.select(null, &.{candidate})) {
             .found => |zig| return zig,
             .not_found => continue,
@@ -57,8 +57,33 @@ pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !
     return error.ZigNotFound;
 }
 
-fn probe(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
+fn zigEnv(arena: Allocator, io: Io, zig: []const u8) !toolchain.Env {
+    const result = try std.process.run(arena, io, .{
+        .argv = &.{ zig, "env" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(4096),
+    });
+    if (!result.term.success()) return error.ZigEnvFailed;
+    return toolchain.parseEnv(arena, try arena.dupeSentinel(u8, result.stdout, 0));
+}
+
+fn probe(arena: Allocator, io: Io, path: []const u8, dirs_out: ?*toolchain.Env) !toolchain.Candidate {
     if (path.len == 0) return .{ .path = path, .observation = .missing };
+    if (dirs_out) |dirs| {
+        // A valid env already proves the release. On failure distinguish an
+        // unrelated PATH candidate from a matching Zig with a broken env.
+        dirs.* = zigEnv(arena, io, path) catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            const candidate = try probeVersion(arena, io, path);
+            if (toolchain.select(null, &.{candidate}) == .found) return err;
+            return candidate;
+        };
+        return .{ .path = path, .observation = .{ .version_output = dirs.version } };
+    }
+    return probeVersion(arena, io, path);
+}
+
+fn probeVersion(arena: Allocator, io: Io, path: []const u8) !toolchain.Candidate {
     const result = std.process.run(arena, io, .{
         .argv = &.{ path, "version" },
         .stdout_limit = .limited(4096),
@@ -147,6 +172,41 @@ fn watchable(io: Io, path: []const u8) ![]const u8 {
     return candidate;
 }
 
+test "build discovers the release and paths in one env probe and rejects a mismatched env" {
+    const testing = std.testing;
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var env = try testing.environ.createMap(arena);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zig",
+        .flags = .{ .permissions = .executable_file },
+        .data =
+        \\#!/bin/sh
+        \\[ "$1" = env ] || exit 1
+        \\echo '.{ .version = "0.17.1", .lib_dir = "my lib", .global_cache_dir = "my cache" }'
+        ,
+    });
+    const zig = try tmp.dir.realPathFileAlloc(io, "zig", arena);
+    try env.put("BS_ZIG", zig);
+    var dirs: toolchain.Env = undefined;
+    try testing.expectEqualStrings(zig, try discover(arena, io, &env, &dirs));
+    try testing.expectEqualStrings("my lib", dirs.lib_dir);
+    try testing.expectEqualStrings("my cache", dirs.global_cache_dir);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "zig",
+        .data =
+        \\#!/bin/sh
+        \\if [ "$1" = version ]; then echo 0.17.1; exit; fi
+        \\echo '.{ .version = "0.16.0", .lib_dir = "old", .global_cache_dir = "cache" }'
+        ,
+    });
+    try testing.expectError(error.InvalidZigEnv, discover(arena, io, &env, &dirs));
+}
+
 test "zig cc and c++ observe header edits and clean a failed batch before retry" {
     const testing = std.testing;
     const Reader = @import("elf_object").Reader;
@@ -155,7 +215,7 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
     defer pool.deinit();
     const arena = pool.allocator();
     var env = try testing.environ.createMap(arena);
-    const zig = try discover(arena, io, &env);
+    const zig = try discover(arena, io, &env, null);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
@@ -213,5 +273,5 @@ test "zig cc and c++ observe header edits and clean a failed batch before retry"
         try testing.expect(try it.next(io) == null);
     }
     try env.put("BS_ZIG", try Dir.path.join(arena, &.{ root, "missing" }));
-    try testing.expectError(error.ZigOverrideMissing, discover(arena, io, &env));
+    try testing.expectError(error.ZigOverrideMissing, discover(arena, io, &env, null));
 }

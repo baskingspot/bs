@@ -40,27 +40,17 @@ pub fn main(init: std.process.Init) !u8 {
     return status;
 }
 
-fn zigEnv(arena: Allocator, io: Io, zig: []const u8) !toolchain.Env {
-    const result = try std.process.run(arena, io, .{
-        .argv = &.{ zig, "env" },
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(4096),
-    });
-    if (!result.term.success()) return error.ZigEnvFailed;
-    return toolchain.parseEnv(arena, try arena.dupeSentinel(u8, result.stdout, 0));
-}
-
 fn build(init: std.process.Init, command: cli.Command) !u8 {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedBackend;
     const arena = init.arena.allocator();
     const io = init.io;
-    const zig = try c_sources.discover(arena, io, init.environ_map);
+    var env: toolchain.Env = undefined;
+    const zig = try c_sources.discover(arena, io, init.environ_map, if (command == .build) &env else null);
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, zig);
     if (command == .configurer) {
         try argv.appendSlice(arena, command.configurer);
     } else {
-        const env = try zigEnv(arena, io, zig);
         var args = command.build;
         const override = if (args.len != 0) std.mem.cutPrefix(u8, args[0], "--zig-lib=") else null;
         if (override != null) args = args[1..];
@@ -152,7 +142,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
 
     if (command == .translate_c) {
         const arena = init.arena.allocator();
-        const zig = try c_sources.discover(arena, io, init.environ_map);
+        const zig = try c_sources.discover(arena, io, init.environ_map, null);
         const argv = try command.translate_c.plan(arena, zig);
         // -O Debug alone doesn't select Debug for Zig's JIT-built translator.
         try init.environ_map.put("ZIG_DEBUG_CMD", "1");
@@ -319,13 +309,6 @@ const Revision = struct {
         }
         d.notes = notes;
         return d;
-    }
-
-    fn upstream(r: *Revision, process: std.process.Init) ![]const u8 {
-        if (r.compiler) |zig| return zig;
-        const zig = try c_sources.discover(r.arena, process.io, process.environ_map);
-        r.compiler = zig;
-        return zig;
     }
 
     fn watch(r: *Revision, input: []const u8) !void {
@@ -550,7 +533,9 @@ const Host = struct {
 
     fn library(h: Host, r: *Revision, flag: ?[]const u8) ![]const u8 {
         if (try toolchain.libraryOverride(flag, h.process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
-        return (try zigEnv(r.arena, h.process.io, try r.upstream(h.process))).lib_dir;
+        var env: toolchain.Env = undefined;
+        r.compiler = try c_sources.discover(r.arena, h.process.io, h.process.environ_map, &env);
+        return env.lib_dir;
     }
 
     fn readSource(h: Host, gpa: Allocator, input: []const u8) ![:0]const u8 {
@@ -570,7 +555,7 @@ const Host = struct {
         }
         while (next < b.objects.len) : (next += 1) objects[next] = try r.readInput(io, b.objects[next], listen);
         if (b.c_sources.len != 0) {
-            const zig = try r.upstream(h.process);
+            const zig = r.compiler orelse try c_sources.discover(r.arena, io, h.process.environ_map, null);
             const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
             const cache = if (b.listen) |listener| listener.cache_dir else try Dir.path.join(r.arena, &.{ b.cache_dir, "bs2" });
             var headers: std.ArrayList([]const u8) = .empty;
