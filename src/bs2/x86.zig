@@ -22,6 +22,82 @@ fn isMultiply(op: ir.Op) bool {
     return op == .mul or op == .mul_high or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
 }
 
+fn inverse(op: std.math.CompareOperator) std.math.CompareOperator {
+    return switch (op) {
+        .eq => .neq,
+        .neq => .eq,
+        .gt => .lte,
+        .gte => .lt,
+        .lt => .gte,
+        .lte => .gt,
+    };
+}
+
+// Validated branch arms have a single predecessor. A merge's parent is
+// the split, but neither edge targets the merge itself.
+fn incomingBranch(f: ir.Function, block: usize) ?ir.Branch {
+    if (block == 0) return null;
+    const exit = f.blocks[f.parent(block) catch unreachable].exit;
+    if (exit != .branch) return null;
+    var b = exit.branch;
+    if (b.no == block) b.op = inverse(b.op) else if (b.yes != block) return null;
+    return b;
+}
+
+// Endpoints in operand bit representation, ordered by the operation's
+// signedness. Strict comparisons can cross zero (-1 to 0 or vice versa).
+fn endpoints(values: []const ir.Value, ref: ir.Ref, signed: bool, guard: ?ir.Branch) [2]u64 {
+    const v = values[ref];
+    const mask = v.width.mask();
+    const full: [2]u64 = if (signed) .{ (mask >> 1) + 1, mask >> 1 } else .{ 0, mask };
+    switch (v.kind) {
+        .constant => |n| return .{ n, n },
+        .widen => |src| return .{ 0, values[src].width.mask() },
+        .widen_signed => |src| if (signed) {
+            const max = values[src].width.mask() >> 1;
+            return .{ mask ^ max, max };
+        },
+        .binary => |b| if (b.op == .bit_and and values[b.rhs].kind == .constant) {
+            const max = values[b.rhs].kind.constant;
+            if (max <= full[1]) return .{ 0, max };
+        },
+        else => {},
+    }
+    const b = guard orelse return full;
+    if (b.signed != signed or (ref != b.lhs and ref != b.rhs)) return full;
+    const other = values[if (ref == b.lhs) b.rhs else b.lhs].kind;
+    const op = if (ref == b.lhs) b.op else b.op.reverse();
+    // Even against a runtime limit, a strict inequality excludes one extreme.
+    const lo = if (other == .constant) other.constant else full[0];
+    const hi = if (other == .constant) other.constant else full[1];
+    return switch (op) {
+        .lt => .{ full[0], (hi -% 1) & mask },
+        .lte => .{ full[0], hi },
+        .gt => .{ (lo +% 1) & mask, full[1] },
+        .gte => .{ lo, full[1] },
+        .eq => .{ lo, hi },
+        .neq => full,
+    };
+}
+
+fn arithmeticFits(values: []const ir.Value, index: usize, guard: ?ir.Branch) bool {
+    const v = values[index];
+    const b = v.kind.binary;
+    const signed = switch (b.op) {
+        .add, .sub, .mul => false,
+        .add_signed, .sub_signed, .mul_signed => true,
+        else => return false,
+    };
+    const left = endpoints(values, b.lhs, signed, guard);
+    const right = endpoints(values, b.rhs, signed, guard);
+    // Each operation is linear in either input with the other fixed.
+    // Include opposite signs and check the logical bit width.
+    for (left) |x| for (right) |y| {
+        _ = b.op.evalBits(v.width, b.bits, x, y) catch return false;
+    };
+    return true;
+}
+
 fn argument(cursor: *sysv.Arguments, abi: *const ir.FloatAbi, index: usize) sysv.Location {
     if (abi.x87.isSet(index)) return cursor.stack16();
     if (abi.vectors.isSet(index)) return cursor.vector();
@@ -359,14 +435,7 @@ const Emitter = struct {
             .qword => .cmp_rax_rcx,
         });
         const invert = b.yes == next;
-        const op: std.math.CompareOperator = if (!invert) b.op else switch (b.op) {
-            .eq => .neq,
-            .neq => .eq,
-            .gt => .lte,
-            .gte => .lt,
-            .lt => .gte,
-            .lte => .gt,
-        };
+        const op = if (invert) inverse(b.op) else b.op;
         const condition: x86.Condition = switch (op) {
             .eq => .eq,
             .neq => .ne,
@@ -1245,7 +1314,7 @@ const Emitter = struct {
         } else try e.put(if (signed and width == .dword) .cvttsd2si_eax_xmm0 else .cvttsd2si_rax_xmm0);
     }
 
-    fn binary(e: *Emitter, index: usize) !void {
+    fn binary(e: *Emitter, index: usize, guard: ?ir.Branch) !void {
         const value = e.frame.values[index];
         const width = value.width;
         const b = value.kind.binary;
@@ -1329,6 +1398,7 @@ const Emitter = struct {
             // MOV preserves both borrow and signed overflow.
             if (op == .sub or op == .sub_signed or op == .sub_wrap or op == .sub_sat or op == .sub_sat_signed) try e.put(if (wide) .mov_rax_rcx else .mov_eax_ecx);
         }
+        if (arithmeticFits(e.frame.values, index, guard)) return;
         if (b.bits != 0) {
             switch (op) {
                 .add_wrap, .sub_wrap, .mul_wrap => return e.clearPadding(b.bits),
@@ -1486,6 +1556,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         } else if (start < block.end and input.values[start].kind == .loop_param) {
             patches[index] = here;
         } else if (index != 0) try e.bind(patches[index], here);
+        const guard = incomingBranch(input, index);
         for (input.values[start..block.end], start..) |v, i| {
             const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
@@ -2042,7 +2113,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .bit_count => |c| try e.bitCount(c),
                 .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
-                .binary => try e.binary(i),
+                .binary => try e.binary(i, guard),
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(if (sign == .signed) .seto_al else .setc_al),
                 .copy => |ref| try e.load(ref),
@@ -2239,6 +2310,81 @@ test "TLS patches only the LEA displacement in mixed binding order" {
     const tls = "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80\x00\x00\x00\x00";
     try testing.expectEqualSlices(usize, &.{ 7, 23, 28, 44 }, code.rel32);
     try testing.expectEqualSlices(u8, "\x55\x48\x89\xe5\x48\x8d\x05\x00\x00\x00\x00" ++ tls ++ "\xe8\x00\x00\x00\x00" ++ tls ++ "\x5d\xc3", code.bytes);
+}
+
+test "arithmetic guards match exhaustive byte replay on either branch edge" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { op: ir.Op, signed: bool, limit: u8, amount: u8 };
+    for ([_]Case{
+        .{ .op = .sub, .signed = false, .limit = 2, .amount = 2 },
+        .{ .op = .add, .signed = false, .limit = 253, .amount = 3 },
+        .{ .op = .mul, .signed = false, .limit = 16, .amount = 17 },
+        .{ .op = .add_signed, .signed = true, .limit = 0, .amount = 127 },
+        .{ .op = .sub_signed, .signed = true, .limit = 255, .amount = 127 },
+        .{ .op = .mul_signed, .signed = true, .limit = 129, .amount = 255 },
+        .{ .op = .add, .signed = true, .limit = 2, .amount = 129 },
+    }) |c| {
+        for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |yes| {
+            const f: ir.Function = .{
+                .values = &.{
+                    .{ .width = .byte, .kind = .{ .parameter = 0 } },
+                    .{ .width = .byte, .kind = .{ .constant = c.limit } },
+                    .{ .width = .byte, .kind = .{ .constant = c.amount } },
+                    .{ .width = .byte, .kind = .{ .binary = .{ .op = c.op, .lhs = 0, .rhs = 2 } } },
+                },
+                .arguments = &.{},
+                .blocks = &.{
+                    .{ .end = 3, .exit = .{ .branch = .{
+                        .op = if (reverse) .gt else .lt,
+                        .signed = c.signed,
+                        .lhs = @intFromBool(reverse),
+                        .rhs = @intFromBool(!reverse),
+                        .yes = if (yes) 2 else 1,
+                        .no = if (yes) 1 else 2,
+                    } } },
+                    .{ .end = 3, .exit = .{ .ret = 0 } },
+                    .{ .end = 4, .exit = .{ .ret = 3 } },
+                },
+                .result = .byte,
+            };
+            const replay = try f.prepareReplay();
+            var overflow = false;
+            var scratch: [4]u64 = undefined;
+            for (0..256) |x| {
+                _ = replay.execute(&.{x}, &.{}, &scratch, 2) catch |err| {
+                    if (err != error.Overflow) return err;
+                    overflow = true;
+                };
+            }
+            const code = try emit(arena.allocator(), f);
+            try testing.expectEqual(overflow, std.mem.find(u8, code.bytes, "\x0f\x0b") != null);
+        };
+    }
+}
+
+test "arithmetic guards respect extension, sign and logical product width" {
+    const testing = std.testing;
+    // -128 * 256 fits i16, but -128 * -256 does not. A masked or
+    // zero-extended byte times 128 fits u15, while 129 is too large.
+    for ([_]i16{ 256, -256, 128, 129 }) |factor| {
+        const values = [_]ir.Value{
+            .{ .width = .byte, .kind = .{ .parameter = 0 } },
+            .{ .width = .word, .kind = .{ .parameter = 1 } },
+            .{ .width = .word, .kind = .{ .constant = 255 } },
+            .{ .width = .word, .kind = .{ .constant = @as(u16, @bitCast(factor)) } },
+            .{ .width = .word, .kind = .{ .widen_signed = 0 } },
+            .{ .width = .word, .kind = .{ .widen = 0 } },
+            .{ .width = .word, .kind = .{ .binary = .{ .op = .bit_and, .lhs = 1, .rhs = 2 } } },
+            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul_signed, .lhs = 4, .rhs = 3 } } },
+            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul, .lhs = 5, .rhs = 3, .bits = 15 } } },
+            .{ .width = .word, .kind = .{ .binary = .{ .op = .mul, .lhs = 3, .rhs = 6, .bits = 15 } } },
+        };
+        try testing.expectEqual(factor != -256, arithmeticFits(&values, 7, null));
+        try testing.expectEqual(factor == 128, arithmeticFits(&values, 8, null));
+        try testing.expectEqual(factor == 128, arithmeticFits(&values, 9, null));
+    }
 }
 
 test "stack alignment padding must fit the frame displacement" {
