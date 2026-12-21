@@ -11544,6 +11544,36 @@ fn literalSentinel(p: *const Program, prefix: []const Inst.Index, elem: Inst.Ref
     return std.math.cast(u64, end) orelse error.UnsupportedSignature;
 }
 
+// Layout can use the error carrier before the function body determines its members.
+pub fn reflectedInferredSet(p: *const Program, ref: Inst.Ref, scope: ?names.Container) !bool {
+    if (p.tag(ref.toIndex() orelse return false) != .decl_val) return false;
+    const name = try p.declName(ref);
+    if (try namespace.siblingDecl(&p.zir, scope, .decl(name)) != null) return false;
+    const alias = p.decls.get(name) orelse return false;
+    if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return false;
+    const body = alias.value_body orelse return false;
+    if (body.len != 11 or p.tag(body[0]) != .typeof_builtin or try p.result(body) != body[9].toRef()) return false;
+    const ret = generic.typeInfoMember(p.zir, body[9], "error_union", "error_set") orelse return false;
+    if (ret != body[5].toRef() or p.tag(body[5]) != .optional_payload_safe or p.data(body[5]).un_node.operand != body[4].toRef()) return false;
+    if ((generic.typeInfoMember(p.zir, body[4], "fn", "return_type") orelse return false) != body[0].toRef()) return false;
+    const query = p.blockBody(body[0]);
+    const function_name = if (query.len == 2 and p.tag(query[0]) == .decl_val and try p.result(query) == query[0].toRef())
+        try p.declName(query[0].toRef())
+    else blk: {
+        if (query.len != 4 or p.tag(query[0]) != .decl_ref or p.tag(query[1]) != .dbg_stmt or p.tag(query[2]) != .field_ptr_load or try p.result(query) != query[2].toRef()) return false;
+        const member = p.zir.extraData(Inst.Field, p.data(query[2]).pl_node.payload_index).data;
+        if (member.lhs != query[0].toRef() or !try p.thisAliasDecl(p.decls.get(try p.declName(member.lhs)) orelse return false)) return false;
+        break :blk p.zir.nullTerminatedString(member.field_name_start);
+    };
+    const decl = p.decls.get(function_name) orelse return false;
+    if (!p.isFunctionDecl(decl)) return false;
+    const func = (try p.result(decl.value_body orelse return false)).toIndex() orelse return false;
+    if (!generic.isRegular(p.zir, func) or generic.hasGenericParameters(p.zir, func)) return false;
+    try p.checkDecl(alias);
+    try p.checkDecl(decl);
+    return p.zir.getFnInfo(func).inferred_error_set;
+}
+
 pub fn reflectedUnionTag(p: *const Program, body: []const Inst.Index) !?Inst.Ref {
     if (body.len != 7 or p.tag(body[5]) != .optional_payload_safe or try p.result(body) != body[5].toRef()) return null;
     if (p.data(body[5]).un_node.operand != body[4].toRef()) return null;

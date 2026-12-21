@@ -28,6 +28,24 @@ test "forward an optional anyerror pointer to a generic writer" {
     , "start", 37);
 }
 
+test "a null factory field takes its layout from a reflected error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\fn work(ok: bool) !void { if (!ok) return error.Failed; }
+        \\const E = @typeInfo(@typeInfo(@TypeOf(Self.work)).@"fn".return_type.?).error_union.error_set;
+        \\fn Slot(comptime T: type) type { return struct { result: T }; }
+        \\const S = struct { task: ?Slot(E!void) = null, code: u8 };
+        \\fn make(n: u8) !S { return .{ .code = n }; }
+        \\export fn start() u8 {
+        \\    const s = make(42) catch return 1;
+        \\    if (@offsetOf(S, "code") != 4) return 2;
+        \\    return s.code;
+        \\}
+    , "start", 42);
+}
+
 test "fallible factory result points to a captured pointer slot" {
     var s = Session.init(gpa);
     defer s.deinit();

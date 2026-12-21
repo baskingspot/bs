@@ -60057,6 +60057,13 @@ const PointerLayout = struct {
             return capturedStorage(s, arg, field, depth, reached);
         };
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+            if (field == null) {
+                const bin = p.storeOperands(i);
+                if (try p.reflectedInferredSet(bin.lhs, scope)) {
+                    const payload = try storage(s, file, scope, bin.rhs, null, depth + 1, reached);
+                    return (try Layout.errorUnion(payload, Program.ErrorSet.layout)).layout;
+                }
+            }
             const resolved = try errorStorage(s, file, scope, i, depth, reached);
             const set = resolved.set;
             const result = resolved.storage;
