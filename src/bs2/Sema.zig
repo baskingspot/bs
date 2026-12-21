@@ -43356,11 +43356,9 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             const tag = try s.stackInteger(.{ .ty = byte, .ref = a.present }, true);
             value = .{ .optional_array_slot = .{ .ty = a.ty, .payload = (try s.arrayCopy(a.payload)).sequence, .tag = tag.ptr } };
         },
-        .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice) or
-            (s.file.program.addresses.get(ref) == .whole and r.ty.scalarFields()))
-        {
-            // A borrowed *?T needs stable storage for both payload and presence.
-            // A loop can also reuse the initializer's stack slot on a back edge.
+        .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice) or r.ty.scalarFields()) {
+            // A later loop may overwrite the source slot on every iteration,
+            // even when the optional itself is declared outside the loop.
             for (r.ty.fields) |field| switch (field.ty) {
                 .scalar => {},
                 .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedBody,

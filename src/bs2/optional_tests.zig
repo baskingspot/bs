@@ -54,6 +54,27 @@ test "optional field snapshots mix a pointer with a slice array" {
     , "start", 42);
 }
 
+test "optional records outside a loop retain different iterations of the same source" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u8, y: u8 };
+        \\export fn start() u8 {
+        \\    var first: ?Point = null;
+        \\    var last: ?Point = null;
+        \\    var i: u8 = 1;
+        \\    while (i <= 3) : (i += 1) {
+        \\        const p = Point{ .x = i * 12, .y = i * 10 };
+        \\        if (first == null) first = p;
+        \\        last = p;
+        \\    }
+        \\    const a = first orelse return 1;
+        \\    const b = last orelse return 2;
+        \\    return a.x + b.y;
+        \\}
+    , "start", 42);
+}
+
 test "a local optional field pointer capture updates the nested slice owner in place" {
     var s = Session.init(gpa);
     defer s.deinit();
