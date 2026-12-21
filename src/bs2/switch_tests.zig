@@ -70,6 +70,26 @@ test "inline switch captures a mutable slice in a tagged record field" {
     , "start", 42);
 }
 
+test "a loop initializes a tagged field from a payload or a void variant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Color = union(enum) { index: u8, default };
+        \\const Style = struct { reverse: bool, fg: Color };
+        \\fn read(s: Style) u8 { return switch(s.fg) { .index => |n| n, .default => 2 }; }
+        \\fn check(x: bool) u8 {
+        \\    var n: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        const style: Style = .{ .reverse = x, .fg = if (x and i == 0) .{ .index = 19 } else .default };
+        \\        n += read(style);
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return check(true) + check(false); }
+    , "start", 25);
+}
+
 test "runtime loop switches on payloads in a tagged union literal slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

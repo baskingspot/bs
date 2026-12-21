@@ -45350,11 +45350,14 @@ const RecordFieldInit = struct {
                 literal = p.tree.nodeData(stmts[stmts.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return null;
                 arm.* = Arm.labeled(p, body[0], ungroup(p.tree, expr)) orelse return null;
             }
-            const literal_init = p.tree.fullStructInit(&buf, literal) orelse return null;
-            if (literal_init.ast.type_expr != .none) return null;
             const validation = arm.payload[arm.payload.len - 1];
-            if (p.tag(validation) != .validate_ptr_struct_init) return null;
-            const dest = aggregate.Stores.destination(&p.zir, validation);
+            const dest = if (p.tree.nodeTag(literal) == .enum_literal and p.tag(validation) == .store_node)
+                p.storeOperands(validation).lhs
+            else blk: {
+                const literal_init = p.tree.fullStructInit(&buf, literal) orelse return null;
+                if (literal_init.ast.type_expr != .none or p.tag(validation) != .validate_ptr_struct_init) return null;
+                break :blk aggregate.Stores.destination(&p.zir, validation);
+            };
             if (target) |expected| {
                 if (dest != expected) return null;
             } else if (p.tag(dest.toIndex() orelse return null) != .struct_init_field_ptr) return null;
@@ -45364,7 +45367,7 @@ const RecordFieldInit = struct {
         return field;
     }
 
-    fn emit(field: RecordFieldInit, s: *Sema, ptr: ir.Ref, ty: *const Program.Record, i: Inst.Index, depth: u32) !bool {
+    fn emit(field: RecordFieldInit, s: *Sema, ptr: ir.Ref, ty: anytype, i: Inst.Index, depth: u32) !bool {
         const edge = try s.conditionBranch(i, field.condition, depth);
         if (edge == .known) return field.initArm(s, ptr, ty, field.arms[@intFromBool(!edge.known)], depth);
         const split = edge.runtime;
@@ -45385,7 +45388,7 @@ const RecordFieldInit = struct {
         return a or b;
     }
 
-    fn initArm(field: RecordFieldInit, s: *Sema, ptr: ir.Ref, ty: *const Program.Record, arm: Arm, depth: u32) !bool {
+    fn initArm(field: RecordFieldInit, s: *Sema, ptr: ir.Ref, ty: anytype, arm: Arm, depth: u32) !bool {
         const locals = s.locals;
         s.locals = try locals.clone(s.arena);
         defer s.restoreLocals(locals);
@@ -45400,9 +45403,15 @@ const RecordFieldInit = struct {
         }
         var components: aggregate.Stores = .empty;
         try s.collectComponents(&components, arm.payload);
-        const validation = (try components.take(field.dest)).toIndex().?;
-        const fields = try components.record(&s.file.program.zir, validation, try s.arena.alloc(aggregate.InitField, ty.fields.len));
-        const borrows = try s.initRecord(ptr, 0, ty, fields, &components, depth + 1);
+        const operand = try components.take(field.dest);
+        const borrows = if (@TypeOf(ty) == *const Program.Record.Tagged)
+            try s.initVariant(ptr, 0, ty, operand, &components, depth + 1, null)
+        else blk: {
+            const validation = operand.toIndex() orelse return error.TypeMismatch;
+            if (s.file.program.tag(validation) != .validate_ptr_struct_init) return error.TypeMismatch;
+            const fields = try components.record(&s.file.program.zir, validation, try s.arena.alloc(aggregate.InitField, ty.fields.len));
+            break :blk try s.initRecord(ptr, 0, ty, fields, &components, depth + 1);
+        };
         if (components.values.count() != 0 or pending != s.early_returns.items.len) return error.UnsupportedBody;
         return borrows;
     }
@@ -51492,9 +51501,6 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = address.ptr } } });
             },
             .packed_record => |r| try s.storePackedField(ptr, offset + field.offset, r, init_field.operand, stores, depth),
-            .tagged => |tagged| {
-                if (try s.initVariant(ptr, offset + field.offset, tagged, init_field.operand, stores, depth, .{ .record = layout })) borrows_local = true;
-            },
             .context, .optional_context => |writable| {
                 if (try s.storeContext(ptr, offset + field.offset, writable, field.ty == .optional_context, init_field.operand, depth)) |address| {
                     if (address.local) borrows_local = true;
@@ -51513,7 +51519,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const addr = try tree.address(s);
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = addr } } });
             },
-            .record => |child| {
+            inline .record, .tagged => |child, kind| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
                     if (RecordFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline), null)) |conditional| {
@@ -51521,6 +51527,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                         continue;
                     }
                 };
+                if (kind == .tagged) {
+                    if (try s.initVariant(ptr, offset + field.offset, child, init_field.operand, stores, depth, .{ .record = layout })) borrows_local = true;
+                    continue;
+                }
                 if (init_field.operand == .undef) {
                     if (child.layout.size != 0) try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .record = child });
                     continue;
@@ -70837,6 +70847,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                if (RecordFieldInit.read(p, inst, node, null)) |field_init| {
+                    try components.values.putNoClobber(s.arena, field_init.dest, inst.toRef());
+                    continue;
+                }
                 if (iteration.destructureBlock(p.tree, node, statements[count..])) {
                     pos += try s.destructureBlock(statements[count], inst, parts[0][pos + 1 ..], result, 0);
                     count += 1;
