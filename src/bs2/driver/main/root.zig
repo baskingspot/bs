@@ -186,9 +186,13 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     session.failure_path = &failure_path;
     var revision: Revision = .init(init.arena.allocator(), root);
     const host: Host = .{ .process = init };
-    const manifest = manifestPath(init, &session, command) catch null;
+    var cache = caches(init, &session, command) catch null;
+    const manifest = if (cache) |c| c.manifest else null;
     const cached = if (manifest) |path| host.reuseDirect(&revision, opts, path) catch null else null;
-    if (cached == null and manifest != null) revision.input_hash = .{};
+    if (cached == null) if (cache) |*c| {
+        revision.input_hash = .{};
+        revision.syntax = &c.syntax;
+    };
     const analysis = if (cached == null) revision.analyze(host, &session, command) else {};
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
@@ -258,9 +262,10 @@ fn outputMode(command: cli.Command) std.builtin.OutputMode {
     };
 }
 
-fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache }, output: std.builtin.OutputMode) !void {
+fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, explicit, cache, syntax }, output: std.builtin.OutputMode) !void {
     var file = try Dir.cwd().createFileAtomic(io, path, .{
-        .permissions = if (output == .Exe) .executable_file else .default_file,
+        // Syntax snapshots include source text. Keep them private.
+        .permissions = if (mode == .syntax) .fromMode(0o600) else if (output == .Exe) .executable_file else .default_file,
         .replace = mode != .temporary,
         .make_path = mode != .explicit,
     });
@@ -272,6 +277,7 @@ fn publish(io: Io, path: []const u8, image: []const u8, mode: enum { temporary, 
 const Revision = struct {
     arena: Allocator,
     root: []const u8,
+    syntax: ?*SyntaxStore = null,
     graph: cli.Graph = .empty,
     compiler: ?[]const u8 = null,
     zig_lib_dir: ?[]const u8 = null,
@@ -384,6 +390,7 @@ const Revision = struct {
         };
         const listen = opts.listen != null;
         if (listen) for (opts.c_sources) |source| try r.watch(source.path);
+        var slots: Session.SyntaxCache.Slots = .{};
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.library(name) != null) {
                 r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
@@ -400,6 +407,12 @@ const Revision = struct {
                 hash.addBytes(bytes);
                 if (r.first_input == null) r.first_input = hash.peekBin();
             }
+            if (r.syntax) |store| if (session.wantsPrefixSyntax()) {
+                if (slots.take(name, bytes.len)) |slot| {
+                    requested = try store.supply(session, name, bytes, slot);
+                    continue;
+                }
+            };
             requested = if (command.checkOnly()) try session.supply(bytes) else try session.supplyAndGenerate(bytes);
         }
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
@@ -787,7 +800,41 @@ test {
     _ = stamp;
 }
 
-fn manifestPath(init: std.process.Init, session: *const Session, command: cli.Command) !?[]const u8 {
+const SyntaxStore = struct {
+    io: Io,
+    arena: Allocator,
+    dir: []const u8,
+    compiler: std.Build.Cache.BinDigest,
+    // The process arena outlives the session, including any failed updates.
+    remaining: usize = 64 << 20,
+
+    fn read(store: *SyntaxStore, path: []const u8, bytes: []const u8, limit: usize) !?Session.Syntax {
+        const cwd = Dir.cwd();
+        const stat = try cwd.statFile(store.io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.size > limit or stat.size + 1 > store.remaining) return null;
+        const buf = try store.arena.alignedAlloc(u8, .@"8", @intCast(stat.size + 1));
+        store.remaining -= buf.len;
+        const entry = try cwd.readFile(store.io, path, buf);
+        if (entry.len != stat.size) return null;
+        return Session.SyntaxCache.decode(store.compiler, bytes, @alignCast(entry), store.arena, &store.remaining);
+    }
+
+    fn supply(store: *SyntaxStore, session: *Session, name: []const u8, bytes: [:0]const u8, slot: Session.SyntaxCache.Slot) !?[]const u8 {
+        if (bytes.len >= store.remaining) return session.supplyAndGenerate(bytes);
+        var buf: [Dir.max_path_bytes]u8 = undefined;
+        const path = std.mem.print(&buf, "{s}/bs2/syntax/{d}", .{ store.dir, slot.index }) catch return session.supplyAndGenerate(bytes);
+        if (store.read(path, bytes, slot.limit) catch null) |parsed| return session.supplySyntaxAndGenerate(&parsed);
+
+        const next = try session.supplyAndGenerate(bytes);
+        const parsed = session.suppliedSyntax(name) orelse return next;
+        const data = (Session.SyntaxCache.encode(session.gpa, store.compiler, parsed, slot.limit) catch null) orelse return next;
+        defer session.gpa.free(data);
+        publish(store.io, path, data, .syntax, .Obj) catch return next;
+        return next;
+    }
+};
+
+fn caches(init: std.process.Init, session: *const Session, command: cli.Command) !?struct { manifest: []const u8, syntax: SyntaxStore } {
     if (!reusableExecutable(command)) return null;
     const arena = init.arena.allocator();
     const opts = if (command == .run) &command.run else &command.build_exe;
@@ -801,8 +848,10 @@ fn manifestPath(init: std.process.Init, session: *const Session, command: cli.Co
         .abi = session.abi,
         .linux_range = session.linux_range,
     };
-    const path = try arena.print("{s}/bs2/{s}", .{ opts.cache_dir, invocation.key() });
-    return path;
+    return .{
+        .manifest = try arena.print("{s}/bs2/{s}", .{ opts.cache_dir, invocation.key() }),
+        .syntax = .{ .arena = arena, .io = init.io, .dir = opts.cache_dir, .compiler = invocation.compiler },
+    };
 }
 
 fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
@@ -821,7 +870,8 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
         .pie = false,
     } }, &buf));
     const host: Host = .{ .process = init, .history = &history };
-    const manifest = manifestPath(init, session, command) catch null;
+    var cache = caches(init, session, command) catch null;
+    const manifest = if (cache) |c| c.manifest else null;
     var in: [256]u8 = undefined;
     while (true) {
         const n = Io.File.stdin().readStreaming(io, &.{&in}) catch |err| switch (err) {
@@ -834,6 +884,9 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
+            if (session.committed == null) if (cache) |*c| {
+                revision.syntax = &c.syntax;
+            };
             const result = try host.update(&revision, session, command, manifest);
             var storage: []u8 = &buf;
             while (true) {
@@ -869,6 +922,62 @@ test "only pure Zig executable builds and runs can reuse a manifest" {
         inline for (.{ "-fno-emit-bin", "helper.c", "helper.o", "libhelper.a" }) |extra| {
             try std.testing.expect(!reusableExecutable(try cli.parse(arena, &.{ cmd, "app.zig", extra })));
         }
+    }
+}
+
+test "fresh sessions borrow std syntax, miss on damage or edit and match clean images" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try Dir.path.join(arena, &.{ dir, "app.zig" });
+    const command = try cli.parse(arena, &.{ "build-exe", root, "--zig-lib-dir", dir });
+    var process: std.process.Init = undefined;
+    process.io = io;
+    process.environ_map = try arena.create(std.process.Environ.Map);
+    process.environ_map.* = try testing.environ.createMap(arena);
+    const host: Host = .{ .process = process };
+    try tmp.dir.createDir(io, "std", .default_dir);
+    const padding = "//" ++ @as([8192]u8, @splat('x')) ++ "\n";
+    const path = "std:std.zig";
+    var slots: Session.SyntaxCache.Slots = .{};
+    const entry = try arena.print("bs2/syntax/{d}", .{slots.take(path, padding.len).?.index});
+    const Step = enum { cold, edit_root, damage, repaired, edit_std, hit, compiler, budget };
+    for (std.enums.values(Step)) |step| {
+        const changed = @backingInt(step) >= @backingInt(Step.edit_std);
+        const lib = if (changed) padding ++ "pub const n = 27;" else padding ++ "pub const n = 26;";
+        const app: []const u8 = if (step == .cold) "pub fn main() u8 { return @import(\"std\").n; }" else "pub fn main() u8 { return @import(\"std\").n + 1; }";
+        try tmp.dir.writeFile(io, .{ .sub_path = "std/std.zig", .data = lib });
+        try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = app });
+        if (step == .damage) {
+            const data = try tmp.dir.readFileAlloc(io, entry, arena, .limited(1 << 20));
+            data[64] ^= 1;
+            try tmp.dir.writeFile(io, .{ .sub_path = entry, .data = data });
+        }
+        var store: SyntaxStore = .{ .io = io, .arena = arena, .dir = dir, .compiler = @splat(if (step == .compiler or step == .budget) 2 else 1) };
+        if (step == .budget) store.remaining = 1;
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        var revision: Revision = .init(arena, root);
+        revision.syntax = &store;
+        try revision.analyze(host, &session, command);
+        const image = try revision.emit(&session);
+        defer testing.allocator.free(image);
+        const p = &session.committed.?.files.by_path.get(path).?.program;
+        try testing.expectEqual(step == .edit_root or step == .repaired or step == .hit, p.syntax_allocator == null);
+        try testing.expectEqualStrings(lib, p.tree.source);
+
+        var clean = Session.init(testing.allocator);
+        defer clean.deinit();
+        var fresh: Revision = .init(arena, root);
+        try fresh.analyze(host, &clean, command);
+        const expected = try fresh.emit(&clean);
+        defer testing.allocator.free(expected);
+        try testing.expectEqualSlices(u8, expected, image);
     }
 }
 

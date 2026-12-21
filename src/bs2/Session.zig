@@ -45,6 +45,8 @@ const session_tests = @import("tests.zig");
 const TypeFailure = @import("TypeFailure.zig");
 const x86 = @import("x86.zig");
 
+pub const SyntaxCache = @import("SyntaxCache.zig");
+
 pub const Session = @This();
 const Scheduler = scheduler.Scheduler(*const ir.Function, []const u8);
 const Allocator = std.mem.Allocator;
@@ -1826,8 +1828,16 @@ pub fn setOverlappingRoots(s: *Session, main_dir: []const u8, std_dir: []const u
 
 /// Syntax caches must skip byte demands, even for a file named *.zig.
 pub fn wantsBytes(s: *const Session) bool {
+    if (s.state.discovering.queue) |*q| if (q.probe != null) return true;
     const need = s.state.discovering.snapshot.files.missing orelse return false;
     return need.kind == .bytes;
+}
+
+/// Only the application prefix repeats on a library group hit. Check before
+/// supplying the file, since its analysis can start the group probe.
+pub fn wantsPrefixSyntax(s: *const Session) bool {
+    if (s.state.discovering.queue) |*q| if (!q.applications_first) return false;
+    return !s.wantsBytes();
 }
 
 /// End discovery at the failed read. Only the observed prefix has source sites.
@@ -1871,6 +1881,25 @@ pub const Syntax = Program.Syntax;
 /// from that AST immutable until session deinit, including across rollback.
 pub fn supplySyntax(s: *Session, parsed: *const Syntax) !?[]const u8 {
     return s.supplyInput(.{ .syntax = parsed }, .scheduled);
+}
+
+/// Same lifetime as supplySyntax, with the driver's synchronous emission.
+pub fn supplySyntaxAndGenerate(s: *Session, parsed: *const Syntax) !?[]const u8 {
+    return s.supplyInput(.{ .syntax = parsed }, .synchronous);
+}
+
+/// Borrow a successfully supplied file until the next session operation.
+/// The final supply may already have moved the snapshot into building.
+pub fn suppliedSyntax(s: *const Session, path: []const u8) ?Syntax {
+    const files = switch (s.state) {
+        .discovering => |*d| &d.snapshot.files,
+        .building => |*b| &b.files,
+        else => return null,
+    };
+    const i = files.by_path.getIndex(path) orelse return null;
+    if (i >= files.observed) return null;
+    const p = &files.by_path.values()[i].program;
+    return .{ .tree = p.tree, .zir = p.zir };
 }
 
 const Emission = enum { scheduled, synchronous };

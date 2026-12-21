@@ -118,8 +118,10 @@ test "library closure reconstructs failed imports and never relinks a partial sn
     for ([_]enum { cancel, missing, syntax, retry }{ .cancel, .missing, .syntax, .retry }) |action| {
         var path: ?[]const u8 = try s.request("root.zig", "start");
         s.restoreDeclarations(saved);
-        for (inputs[0..3]) |file| {
+        for (inputs[0..3], 0..) |file, i| {
             try testing.expectEqualStrings(file.path, path.?);
+            try testing.expectEqual(i < 2, s.wantsPrefixSyntax());
+            try testing.expectEqual(i == 2, s.wantsBytes());
             path = try s.supplyAndGenerate(file.bytes);
         }
         try testing.expectEqualStrings(inputs[3].path, path.?);

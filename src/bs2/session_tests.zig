@@ -30,6 +30,7 @@ test {
     _ = @import("scalar_import_tests.zig");
     _ = @import("revision_tests.zig");
     _ = @import("shift_tests.zig");
+    _ = @import("SyntaxCache.zig");
     _ = @import("tests.zig");
     _ = @import("type_value_tests.zig");
     _ = @import("vector_tests.zig");
