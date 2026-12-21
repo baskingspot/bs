@@ -1036,7 +1036,8 @@ const UnionType = struct {
         for (record.fields) |part| switch (part.ty) {
             .scalar => |scalar| if (scalar == .optional_context) return error.UnsupportedSignature,
             .tag => {},
-            .record => |child| try checkCopyRecord(child),
+            .array => |a| if (a.elem != .scalar or a.elem.scalar == .optional_context) return error.UnsupportedSignature,
+            .record, .record_storage => |child| try checkCopyRecord(child),
             // storeUnion rejects record payloads that borrow local storage.
             .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
@@ -50231,9 +50232,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     try s.storeTag(ptr, offset + field.offset, ty.enum_type, init_field.operand, depth);
                     continue;
                 };
-                if (record.factory != null or record.reified != null) return error.UnsupportedBody;
+                if (record.reified != null) return error.UnsupportedBody;
                 const member_index = try record.fieldIndex(field.name);
                 const info = try PointerLayout.recordMember(s, record, member_index);
+                if (record.factory != null and (init_field.operand != .undef or info.tagged_union == null)) return error.UnsupportedBody;
                 if (init_field.operand != .undef) if (try s.constArrayField(s.files.by_path.get(record.file).?, record.inst, info.raw.ty)) |array| {
                     const value = try s.arrayPointerValue(init_field.operand, .{ .elem = .{ .scalar = array.elem }, .passing = .const_array }, array.len, depth + 1);
                     if (value.sequence.local_storage) return error.UnsupportedBody;
@@ -57644,9 +57646,23 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         if (declared.ty == .record_storage) field.ty = .{ .record = declared.ty.record_storage };
         if (field.ty == .layout_only) {
             if (record.ty.factory) |factory| {
-                // Copy the carrier whether the wrapper is embedded or read by value.
-                if (factory.nominal == null or record.ty.kind != .@"extern") return error.UnsupportedSignature;
-                return s.snapshotStorage(dest, src, (try factoryWordScalar(record.ty)).layout());
+                if (factory.nominal != null) {
+                    // Copy the carrier whether the wrapper is embedded or read by value.
+                    if (record.ty.kind != .@"extern") return error.UnsupportedSignature;
+                    return s.snapshotStorage(dest, src, (try factoryWordScalar(record.ty)).layout());
+                }
+                const member = try PointerLayout.recordMember(s, record.ty, index);
+                const slot = try s.recordUnionSlot(record, field, member, .none) orelse return error.UnsupportedSignature;
+                if (slot.ty.kind != .ordinary) return error.UnsupportedSignature;
+                // A later copy may follow a write. Check every arm
+                // without reading the possibly undefined safety tag.
+                for (slot.ty.fields.keys()) |name| {
+                    const arm = try slot.activeType(s, name);
+                    if (arm != .record or arm.record.publishesBorrow()) return error.UnsupportedSignature;
+                    try UnionType.checkCopyRecord(arm.record);
+                }
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), slot.ptr, slot.storage.layout);
+                continue;
             }
             if (field.factory_pointer_writable != null) {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());

@@ -297,6 +297,37 @@ test "nested union initialization preserves the projected record declaration and
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a tagged payload copies an undefined factory union before replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        state: union { small: struct { bytes: [T.width]u8 }, large: struct { word:
+    ;
+    const tail =
+        \\ } },
+        \\    };
+        \\}
+        \\const Key = struct { pub const width = 2; n: u8 };
+        \\const Item = union(enum) { data: Box(Key), none };
+        \\export fn start() u8 {
+        \\    var item = @unionInit(Item, "data", .{ .n = 7, .state = undefined });
+        \\    switch (item) {
+        \\        .data => |*p| {
+        \\            p.state = .{ .small = .{ .bytes = .{ 11, 35 } } };
+        \\            const ptr = &p.state.small;
+        \\            return p.n + ptr.bytes[1];
+        \\        },
+        \\        .none => return 1,
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " struct { a: u64 }" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.compile(head ++ " struct { a: *u8 }" ++ tail, "start"));
+}
+
 test "tagged union payloads preserve captured records through nested factory aliases" {
     var s = Session.init(gpa);
     defer s.deinit();
