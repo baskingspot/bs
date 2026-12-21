@@ -559,7 +559,13 @@ pub const RecordOutput = struct {
                 const identity = graph.callbacks.get(ptr) orelse ptr;
                 const global = if (ptr == 0 and nullable)
                     null
-                else if (ty == .record_pointer and !ty.record_pointer.writable and identity >= Graph.table_base)
+                else if (ty == .record_pointer and !ty.record_pointer.writable and ty.record_pointer.array_scalar != null and graph.strings.contains(ptr)) blk: {
+                    const view = ty.record_pointer;
+                    var single = Program.Result.arrayPointer(.{ .elem = view.array_scalar.?, .len = view.array_len.? }, .read_only);
+                    single.array_sentinel = view.array_sentinel;
+                    single.alignment = view.alignment;
+                    break :blk try graph.freezePointer(parent, ptr, .{ .single = single });
+                } else if (ty == .record_pointer and !ty.record_pointer.writable and identity >= Graph.table_base)
                     try graph.freezeTable(parent, identity)
                 else
                     try graph.freezeGlobal(parent, ptr);

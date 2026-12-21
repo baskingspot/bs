@@ -49,6 +49,21 @@ test "a comptime call reuses a conditional type derived from a runtime argument"
     , "start", 4);
 }
 
+test "frozen record retains a literal array pointer and its sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Chunk = struct {
+        \\    name: *const [4:0]u8,
+        \\    id: u8,
+        \\    fn init(name: *const [4:0]u8) Chunk { return .{ .name = name, .id = name[2] }; }
+        \\};
+        \\const Types = struct { const first = Chunk.init("IHDR"); };
+        \\fn read(c: Chunk) u8 { return c.name[3] + c.name[4]; }
+        \\export fn start() u8 { return Types.first.id + read(Types.first); }
+    , "start", 150);
+}
+
 test "typeOf a generic record result parameter is type" {
     var s = Session.init(gpa);
     defer s.deinit();
