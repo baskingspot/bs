@@ -4387,6 +4387,39 @@ test "factory tables follow record captures and initializer edits" {
     try testing.expectEqual(2303, s.diagnostic.?.reason.branch_quota);
 }
 
+test "inline switch captures factory constants with record type arguments but not runtime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Meta(comptime T: type, comptime n: comptime_int) type {
+        \\    return struct { pub const Item = T; pub const width = n; };
+        \\}
+        \\fn Case(comptime T: type, comptime n: comptime_int) type {
+        \\    return struct { pub const A = Meta(T, n); x: u8 };
+        \\}
+        \\const F = struct { a: u8 };
+        \\const U = union(enum) { a: Case(F, 2), b: Case(F, 5) };
+        \\fn calc(u: *U) u8 {
+        \\    switch (u.*) {
+        \\        inline else => |*p| {
+        \\            const P = @TypeOf(p.*).A;
+        \\            return p.x + comptime (
+    ;
+    const tail =
+        \\ * P.width);
+        \\        },
+        \\    }
+        \\}
+        \\export fn main() u8 {
+        \\    var a: U = .{ .a = .{ .x = 13 } };
+        \\    var b: U = .{ .b = .{ .x = 19 } };
+        \\    return 2 * calc(&a) + calc(&b);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "main", 72);
+    try testing.expectError(error.RuntimeArgument, s.compile(head ++ "p.x" ++ tail, "main"));
+}
+
 test "factory tables distinguish simultaneous scalar captures" {
     var s = Session.init(gpa);
     defer s.deinit();
