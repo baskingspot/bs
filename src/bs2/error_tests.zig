@@ -12282,6 +12282,24 @@ test "a saved inferred record and its payload peer through anytype" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
 }
 
+test "a saved generic record result keeps inferred error names through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn read(comptime T: type, n: T) !Box(T) {
+        \\    if (n == 0) return error.Z;
+        \\    if (n == 1) return error.A;
+        \\    return .{ .value = n };
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| return v.value else |e| return if (e == error.Z) 5 else 12;
+        \\}
+        \\fn probe(n: u8) u8 { const result = read(u8, n); return check(result); }
+        \\export fn start() u8 { return 2 * probe(0) + probe(1) + probe(20); }
+    , "start", 42);
+}
+
 test "a saved tagged result keeps inferred error names through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

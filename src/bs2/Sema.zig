@@ -88597,10 +88597,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var codes = if (fallible or forward_error) call_context.names else null;
     // A saved result may be captured later. The ordinary inferred ABI
     // collapses failures to one status, so collect the exits before binding it.
-    if (call_context.local_result and codes == null and spec == null and sig.result.errors() == null and
-        (sig.result == .error_tagged or sig.result == .error_scalar or (sig.result == .error_record and sig.result.error_record.wrapper == .plain)))
-    capture: {
-        if (sig.result != .error_tagged) {
+    const capture_result = if (spec) |g|
+        fallible and g.error_set == .none and g.result == .type_call
+    else
+        sig.result.errors() == null and (sig.result == .error_tagged or sig.result == .error_scalar or
+            (sig.result == .error_record and sig.result.error_record.wrapper == .plain));
+    if (call_context.local_result and codes == null and capture_result) capture: {
+        if (spec != null or sig.result != .error_tagged) {
             if (decl.decl.linkage != .normal) break :capture;
             const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
             if (!callee.zir.getFnInfo(func).inferred_error_set) break :capture;
