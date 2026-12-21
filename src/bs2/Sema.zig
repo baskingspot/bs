@@ -50390,14 +50390,25 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     const i = operand.toIndex() orelse return error.TypeMismatch;
     const source = s.recordSource(operand);
     if (p.tag(i) == .switch_block and !s.locals.contains(source)) {
+        if (!tagged.bare and (tagged.factory != null or tagged.safety_only)) return error.UnsupportedUnionType;
+        const input = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
+        // A slice can borrow from this frame on any live edge. Initialize
+        // the field in each arm and join the borrows in the enclosing record.
+        if (!tagged.bare and tagged.read_only_bytes) {
+            var dest: VariantSwitch = .{ .ptr = ptr, .offset = offset, .tagged = tagged, .stores = stores, .owner = owner };
+            if (input == .tagged_field) {
+                _ = try s.taggedExpression(i, input, depth, .{ .variant = &dest });
+            } else {
+                const key, const sw = try s.typedSwitch(i, depth, .initializer, input);
+                _ = try s.switchValue(key, sw, depth, .{ .variant = &dest });
+            }
+            return dest.borrows_local;
+        }
+        if (!tagged.bare and (tagged.has_slice or tagged.mayBorrowPointer())) return error.UnsupportedUnionType;
         const file = s.files.by_path.get(tagged.file).?;
-        const ty = if (tagged.bare) try s.bareUnion(file, tagged.inst) else blk: {
-            if (tagged.factory != null or tagged.safety_only or tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedUnionType;
-            break :blk try s.namedUnion(file, tagged.inst);
-        };
+        const ty = if (tagged.bare) try s.bareUnion(file, tagged.inst) else try s.namedUnion(file, tagged.inst);
         const slot = try s.unionSlot(ty, try s.fieldPtr(ptr, offset));
         try slot.checkTagged(tagged);
-        const input = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
         try s.unionSwitchInto(slot, i, depth, input);
         return false;
     }
@@ -101858,7 +101869,21 @@ const CaughtIntegers = struct {
     }
 };
 
+const VariantSwitch = struct {
+    ptr: ir.Ref,
+    offset: u32,
+    tagged: *const Program.Record.Tagged,
+    stores: ?*aggregate.Stores,
+    owner: ?VariantOwner,
+    borrows_local: bool = false,
+
+    fn write(dest: *VariantSwitch, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!void {
+        if (try s.initVariant(dest.ptr, dest.offset, dest.tagged, s.armOperand(ref), dest.stores, depth, dest.owner)) dest.borrows_local = true;
+    }
+};
+
 const ArmContext = union(enum) {
+    variant: *VariantSwitch,
     caught: *CaughtRecords,
     caught_integer: *CaughtIntegers,
     scalar: ?Program.Scalar,
@@ -101870,6 +101895,10 @@ const ArmContext = union(enum) {
     array: struct { lhs: Inst.Ref, ty: Int },
 
     fn value(ctx: ArmContext, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
+        if (ctx == .variant) {
+            try ctx.variant.write(s, ref, depth);
+            return .void_value;
+        }
         if (ctx == .caught) return ctx.caught.value(s, ref, depth);
         if (ctx == .caught_integer) return ctx.caught_integer.arm(s, try s.conditionalOperand(ref, depth, null, null));
         if (ctx == .record_pointer) {
@@ -102186,7 +102215,7 @@ fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct
 
 // The field layout already contains the specialized payload types. Reopening
 // the declaration in the caller would lose the factory's captures.
-fn taggedExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, context: ArmContext) !Local {
+fn taggedExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, context: ArmContext) anyerror!Local {
     if (operand.tagged_field.frozen != null) return error.UnsupportedExpression;
     const tag, const arms, const fields = try s.taggedArms(owner, operand, depth);
     const key: Operand = .typed(byte, tag);
@@ -102385,6 +102414,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         const split = try s.switchBranch(key.value, case.ranges);
         const unused = if (guarded) try s.coerce(.{ .literal = 0 }, byte) else undefined;
         if (captured) |u| try u.bind(s, sw, case.arm) else try s.bindSwitchCapture(key, sw, case.arm);
+        if (context == .variant) {
+            try context.variant.write(s, case.arm.result, depth + 1);
+            arm.* = .{ .split = split, .yes = try s.endArm(context.variant.ptr) };
+            try s.beginElse(split);
+            continue;
+        }
         if (context == .optional_pointer) {
             const ptr = (try context.value(s, case.arm.result, depth + 1)).optional_single;
             local_pointer = local_pointer or ptr.local_storage;
@@ -102564,6 +102599,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (plain_enum != null and word != null) return error.TypeMismatch;
     if (captured) |u| try u.bind(s, sw, sw.fallback) else try s.bindSwitchCapture(key, sw, sw.fallback);
     if (arms.len == 0) return context.value(s, sw.fallback.result, depth + 1);
+    if (context == .variant) {
+        try context.variant.write(s, sw.fallback.result, depth + 1);
+        var it = std.mem.reverseIterator(arms);
+        while (it.next()) |arm| _ = try s.merge(arm.split, arm.yes, try s.endArm(context.variant.ptr), .qword);
+        return .void_value;
+    }
     if (union_peer) |ty| {
         const other = try context.value(s, sw.fallback.result, depth + 1);
         if (s.early_returns.items.len != pending) return error.UnsupportedExpression;

@@ -8727,6 +8727,31 @@ test "switch returns resolve tag literals in optional union fields" {
     , "start", 42);
 }
 
+test "a switch initializes a tagged union field from a slice capture or a whole field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct {
+        \\    name: []const u8,
+        \\    kind: Kind,
+        \\    const Kind = union(enum) { none, text: []const u8, other };
+        \\};
+        \\fn tail(v: []const u8) []const u8 { return v[1..]; }
+        \\fn read(e: Entry) u8 {
+        \\    const copy = Entry{ .name = e.name, .kind = switch (e.kind) {
+        \\        .text => |v| Entry.Kind{ .text = tail(v) },
+        \\        .none, .other => e.kind,
+        \\    } };
+        \\    return switch (copy.kind) { .text => |v| v[0], .none => 1, .other => 2 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.{ .name = "!", .kind = .none }) != 1) return 3;
+        \\    if (read(.{ .name = "!", .kind = .other }) != 2) return 4;
+        \\    return read(.{ .name = "!", .kind = .{ .text = "?*" } });
+        \\}
+    , "start", 42);
+}
+
 test "a switch initializes a tagged union field from tag literals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
