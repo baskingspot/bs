@@ -928,6 +928,31 @@ test "non-generic many pointer checks captured alignment and element type" {
     try tests.checkSource(&s, source ++ "8) u8" ++ tail, "probe", 42);
 }
 
+test "anonymous array elements capture a local factory result by type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Holder(comptime n: usize) type {
+        \\    return struct { data: [n]u64, len: usize };
+        \\}
+        \\fn sum(x: usize, y: usize) usize {
+        \\    const Box = Holder(4);
+        \\    const first: Box = .{ .data = @splat(0), .len = x };
+        \\    const second: Box = .{ .data = @splat(0), .len = y };
+        \\    var total: usize = 0;
+        \\    for ([_]struct { a: Box, b: Box, flag: u1 }{
+        \\        .{ .a = first, .b = second, .flag = 0 },
+        \\        .{ .a = second, .b = first, .flag = 1 },
+        \\    }) |row| {
+        \\        total += row.a.len;
+        \\        if (row.flag == 1) total += row.b.len;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize { return sum(7, 3); }
+    , "start", 17);
+}
+
 test "factory callback prototype captures a local record beside a named result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

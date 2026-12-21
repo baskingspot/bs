@@ -1618,7 +1618,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // A method may close over a typed or projected constant without the layout
         // needing its value. The field resolver checks actual uses below.
         if (query_fields and item == .instruction) switch (p.tag(item.instruction)) {
-            .field_ptr_load, .as_node, .int => continue,
+            .field_ptr_load, .as_node, .int, .call, .field_call => continue,
             else => {},
         };
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;

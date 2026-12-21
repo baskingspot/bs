@@ -23632,6 +23632,11 @@ pub const NamedParams = struct {
         const p = &params.file.program;
         if (params.file != s.file) return error.UnsupportedSignature;
         const capture = p.zir.getStructDecl(owner).captures[p.data(ref.toIndex().?).extended.small].unwrap();
+        if (capture == .instruction and (p.tag(capture.instruction) == .call or p.tag(capture.instruction) == .field_call)) {
+            const local = s.locals.get(capture.instruction.toRef()) orelse return error.UnsupportedSignature;
+            if (local == .factory) return .{ .record = try s.factoryLayout(local.factory) };
+            return .{ .record = recordIdentity(local) orelse return error.UnsupportedSignature };
+        }
         if (capture == .instruction and p.tag(capture.instruction) == .extended) {
             if (p.data(capture.instruction).extended.opcode == .struct_decl)
                 return .{ .record = try s.bodyRecord(capture.instruction) orelse return error.UnsupportedSignature };
