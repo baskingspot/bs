@@ -2090,6 +2090,19 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "factory captures distinct reified tags alongside an enum type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = @Enum(u8, .exhaustive, &.{"first", "second"}, &.{7, 34});
+        \\const E = enum { a, b };
+        \\fn Box(comptime T: type, comptime tag: Tag) type {
+        \\    return struct { x: T, pub fn read() u8 { return @intFromEnum(tag); } };
+        \\}
+        \\export fn start() u8 { return Box(E, .first).read() + Box(E, .second).read(); }
+    , "start", 41);
+}
+
 test "comptime callback distinguishes packed pointees with the same carrier" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

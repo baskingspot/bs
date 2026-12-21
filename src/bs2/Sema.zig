@@ -90823,7 +90823,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
                 .type_arg, .record_type, .inline_enum, .function, .value_arg => {},
-                .inline_local => arg.* = try s.factoryUnionArg(named.inline_locals[n].*),
+                .inline_local => {
+                    const local = named.inline_locals[n].*;
+                    arg.* = if (local == .enum_value) try s.comptimeEnum(i, local.enum_value.ty, local) else try s.factoryUnionArg(local);
+                },
                 else => return error.UnsupportedSignature,
             };
             // A method on an uncaptured union specialization can be queued
