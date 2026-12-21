@@ -56636,6 +56636,7 @@ const InlineArray = struct {
         operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
         record: Program.Argument.RecordType,
         optional_record: *const Program.Record,
+        optional_enum: *const Enum,
         reified: *const Reified,
         slice: pointer.Reflection,
         value: Program.TypeValue,
@@ -66597,6 +66598,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .enum_type => |e| .{ .value = .{ .tuple_enum = e } },
+                        .optional_enum_type => |e| .{ .optional_enum = e },
                         .optional_record_type => |r| .{ .optional_record = r },
                         .nominal_type => |ty| .{ .value = try ty.tupleField() },
                         .factory => |scope| .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } },
@@ -81982,7 +81984,7 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                     f.* = .{ .ty = switch (entry orelse return error.Uninitialized) {
                         .value => |value| value,
                         .operand => |item| if (item.scope == null) .{ .ref = item.ref } else return error.UnsupportedSignature,
-                        .record, .optional_record, .reified, .slice => return error.UnsupportedSignature,
+                        .record, .optional_record, .optional_enum, .reified, .slice => return error.UnsupportedSignature,
                     } };
                 }
                 return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
@@ -82004,6 +82006,14 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                 try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
                 layout.* = try r.layout.withPresence(true);
                 break :blk .{ .optional_record = r };
+            },
+            .optional_enum => |e| blk: {
+                const tag = try e.runtimeTag();
+                const saved = try Program.Argument.forCall(s.symbols, &.{.{ .inline_enum = e }});
+                const path = e.key.file.path;
+                try name.writer.print("?e{d}:{s}:{d};", .{ path.len, path, @backingInt(e.key.index) });
+                layout.* = try (Program.Payload{ .integer = tag }).optionalLayout();
+                break :blk .{ .optional_tag = .{ .file = path, .name = "", .inst = e.key.index, .ty = tag, .captured = saved[0].inline_enum } };
             },
             .operand => |item| blk: {
                 if (item.scope != null or item.ref.toIndex() != null) return error.UnsupportedSignature;
@@ -96808,7 +96818,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .reified => |r| .{ .struct_type = .{ .reified = r } },
             .slice => |ptr| .{ .reflected_pointer = ptr },
             .record => |r| .{ .record_type = r },
-            .optional_record => return error.UnsupportedSignature,
+            .optional_record, .optional_enum => return error.UnsupportedSignature,
         };
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },

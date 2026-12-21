@@ -14240,6 +14240,28 @@ test "a local tuple type counts fields independently of its runtime argument" {
     , "start", 42);
 }
 
+test "comptime type arrays preserve optional enum identity in a tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Command = enum(u16) { help = 1, math = 42 };
+        \\const Other = enum(u16) { help = 1, math = 42 };
+        \\fn Items(comptime T: type) type {
+        \\    var types: [1]type = undefined;
+        \\    types[0] = ?T;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u16 {
+        \\    var items: Items(Command) = undefined;
+        \\    items[0] = null;
+        \\    if (items[0] != null) return 1;
+        \\    items[0] =
+    ;
+    const tail = ".math; return @intFromEnum(items[0] orelse return 0); }";
+    try tests.checkSource(&s, source ++ " Command" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ tail, "start"));
+}
+
 test "comptime type arrays retain each factory specialization in a tuple" {
     var s = Session.init(gpa);
     defer s.deinit();
