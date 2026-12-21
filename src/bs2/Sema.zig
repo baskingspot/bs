@@ -39741,7 +39741,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         slot.ptr = try s.elementPtr(seq, index);
         return .{ .union_slot = slot };
     }
-    if ((seq.elem == .row and use == .store and seq.elem.row.sentinel == null) or
+    if ((use == .store and (seq.elem == .record_row or (seq.elem == .row and seq.elem.row.sentinel == null))) or
         (use == .borrow and (seq.elem == .row or seq.elem == .record_row or seq.elem == .packed_row)))
         return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
     if (seq.elem == .type_value) {

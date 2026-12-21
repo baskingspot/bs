@@ -1777,6 +1777,29 @@ test "array splat defaults follow edits and leave explicit fields alone in recor
     try testing.expectError(error.OutOfRange, s.begin(set ++ "256" ++ query, "start"));
 }
 
+test "indexed record row stores check length and element identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { value: u32 };
+        \\const Other = struct { value: u32 };
+        \\export fn start() u32 {
+        \\    var grid: [2][2]Item = undefined;
+        \\    for (0..2) |i| {
+        \\        grid[i] =
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\    return grid[0][0].value + grid[1][1].value;
+        \\}
+    ;
+    const values = "{ .{ .value = 11 }, .{ .value = 31 } }";
+    try tests.checkSource(&s, head ++ "[2]Item" ++ values ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[2]Other" ++ values ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[1]Item{.{ .value = 11 }}" ++ tail, "start"));
+}
+
 test "nested record arrays copy rows at runtime and comptime across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
