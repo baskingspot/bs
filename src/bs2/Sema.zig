@@ -20854,7 +20854,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             // A bare reference has no work to interpret. Its binding already
             // accounts for the value in the instance key or the caller's reads.
             if (body.len == 1) if (try s.findLocal(result)) |local| {
-                if (literalNumber(local) != null or local == .float_literal or local == .type_value) return local;
+                if (literalNumber(local) != null or local == .float_literal or local == .type_value or local == .type_info) return local;
                 _, const ref = try s.localWord(local);
                 if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
                 return local;
@@ -48545,9 +48545,20 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     const local = s.locals.get(rhs);
     if (local) |v| {
         if (v != .record and v != .tuple) return null;
-    } else if (p.tag(op) != .array_init) return null;
+    } else if (p.tag(op) != .array_init and p.tag(op) != .field_ptr_named_load) return null;
     const target = try p.typeOperand(dest);
     if (p.tag(target.toIndex() orelse return null) != .decl_val) return null;
+    if (local == null and p.tag(op) == .field_ptr_named_load) {
+        // A comptime constructor may be the first use of this record. Check
+        // its declaration without asking for a separate runtime layout.
+        const owner = namespace.structIndex(&p.zir, try s.directContainerType(target)) orelse return null;
+        const source = try s.infer(rhs, depth + 1, null);
+        if (source != .record or source.record.borrow != .none) return error.TypeMismatch;
+        const actual = s.recordOwner(source.record.ty) orelse return error.TypeMismatch;
+        if (actual.file != s.file or actual.index != owner) return error.TypeMismatch;
+        const copy = try s.recordCopy(source.record);
+        return copy;
+    }
     const ty = try s.contextRecordType(target) orelse return null;
     if (ty.kind == .tuple) return null;
     const source = local orelse try s.infer(rhs, depth + 1, null);
@@ -99545,7 +99556,8 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     if (p.tag(i) == .switch_block and p.tag(operand) == .decl_val) {
         if (try s.nominalLocal(block.main_operand)) |local| return s.selectNominal(i, .{ .file = local.nominal_type.file, .ref = local.nominal_type.index.toRef() });
     }
-    if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val or (p.tag(operand) == .switch_block and switch_cases.hasCapture(block))) try s.bindLocal(block.main_operand);
+    if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val or p.tag(operand) == .block_comptime or
+        (p.tag(operand) == .switch_block and switch_cases.hasCapture(block))) try s.bindLocal(block.main_operand);
     if (p.tag(operand) == .field_ptr_load) {
         const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
         const lhs = field.lhs.toIndex() orelse return null;

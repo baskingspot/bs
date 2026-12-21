@@ -11,6 +11,38 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime switch keeps a locally bound type info payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) u8 {
+        \\    const info = @typeInfo(T);
+        \\    switch (comptime info) {
+        \\        .int => |i| return i.bits,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 { return width(u16); }
+    , "start", 16);
+}
+
+test "typed record binding selects an anonymous member by comptime name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { low = 3, high = 45 };
+        \\const Choice = union(enum) { kind: Kind, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\const Table = struct { const rows = .{ .x = make(.{ .kind = .low }), .y = make(.{ .kind = .high }) }; };
+        \\fn read(comptime T: type, comptime name: []const u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    return @backingInt(row.choice.kind);
+        \\}
+        \\export fn start() u8 { return read(Table, "y"); }
+    , "start", 45);
+}
+
 test "comptime record constructor keeps a union payload beside an inactive type field" {
     var s = Session.init(gpa);
     defer s.deinit();
