@@ -11,6 +11,22 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime record constructor keeps a union payload beside an inactive type field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { low = 3, high = 45 };
+        \\const Choice = union(enum) { kind: Kind, other: void, T: type };
+        \\const Row = struct { choice: Choice };
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\fn read() u8 {
+        \\    const row = make(.{ .kind = .high });
+        \\    return @backingInt(row.choice.kind);
+        \\}
+        \\export fn start() u8 { return comptime read(); }
+    , "start", 45);
+}
+
 test "comptime reflection rebuilds a pointer to the same nominal child" {
     var s = Session.init(gpa);
     defer s.deinit();

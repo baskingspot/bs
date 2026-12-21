@@ -50371,8 +50371,24 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         // snapshot precedes the store, so clearing padding cannot erase it.
         if (value == .union_value) {
             const u = value.union_value;
+            if (u.address != null) return error.UnsupportedUnionType;
+            if (p.tag(i) == .param_comptime and s.evaluation.depth != 0 and !u.runtime_parameter and tagged.factory == null and u.ty.comptime_payload) {
+                // A comptime-only union has no ABI layout. Use the containing
+                // record's interpreter slot for a known scalar arm.
+                if (!tagged.declaredBy(u.ty.file.path, u.ty.owner)) return error.TypeMismatch;
+                switch (u.payload.*) {
+                    .void_value, .integer, .boolean, .float, .enum_value => {},
+                    else => return error.UnsupportedUnionType,
+                }
+                try s.storeActiveUnion(.{
+                    .ty = u.ty,
+                    .ptr = try s.fieldPtr(ptr, offset),
+                    .storage = .{ .layout = tagged.layout, .tag_offset = tagged.tag_offset, .payload_offset = tagged.payloadOffset() },
+                }, u);
+                return false;
+            }
+            if (p.tag(i) != .param) return error.UnsupportedUnionType;
             const slot = try u.destination(s, tagged, try s.fieldPtr(ptr, offset));
-            if (p.tag(i) != .param or u.address != null) return error.UnsupportedUnionType;
             if (u.payload.* != .record) {
                 if (!u.canPublishSnapshot() or tagged.factory != null) return error.UnsupportedUnionType;
                 try s.storeUnion(slot, value);
@@ -60664,7 +60680,9 @@ const PointerLayout = struct {
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
             if (ref == .noreturn_type) continue;
-            if (ref == .void_type) {
+            // An inactive type arm needs a tag but no interpreter bytes. Keep
+            // its real type so reading or storing it still requires a codec.
+            if (ref == .void_type or (ref == .type_type and s.evaluation.depth != 0 and decl.tag == .inferred)) {
                 payload.add(.{ .size = 0, .alignment = 1 }, null);
                 continue;
             }
