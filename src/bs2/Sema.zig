@@ -51840,6 +51840,16 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
     }
     if (seq.elem == .packed_record) return (try s.packedElement(seq, owner, index)).load(s);
     if (seq.elem.rowInfo() != null) return s.arrayCopy(try s.rowElement(seq, .none, index, .none));
+    if (s.type_result and seq.elem == .scalar and seq.elem.scalar == .boolean and seq.writer == .none) {
+        const base = s.values.items[seq.ptr].kind;
+        const n = s.values.items[index].kind;
+        if (base == .data and n == .constant) {
+            const data = s.bindings.items[base.data].dependency.kind;
+            if (data == .literal_aggregate and data.literal_aggregate.slots.len == 0 and n.constant < data.literal_aggregate.bytes.len) {
+                return Local.typed(.boolean, try s.add(try s.constant(data.literal_aggregate.bytes[n.constant], byte)));
+            }
+        }
+    }
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .incomplete, .const_indirect, .packed_record, .row, .wide_row, .record_row, .packed_row, .vector_row => unreachable,
@@ -90466,7 +90476,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .data => |slot| {
                     const dep = s.bindings.items[slot].dependency;
                     if (kind != .type_value and kind != .comptime_record) return error.RuntimeArgument;
-                    if (s.bindings.items[slot].string_descriptors) continue;
+                    if (s.bindings.items[slot].string_descriptors or (dep.kind == .literal_aggregate and dep.kind.literal_aggregate.slots.len == 0)) continue;
                     if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
                 },
                 .alloc => {
@@ -92622,7 +92632,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
         if (p.tag(str) != .str) return null;
         break :blk p.data(str).str.get(p.zir);
     } else null;
-    if (row == null and s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
+    if (row == null and lane != .bool_true and lane != .bool_false and s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const a = try query.arraySpec(ty);
     if (a.len == 0) return null;
@@ -92634,7 +92644,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
         if (a.elem != .row or a.sentinel != null or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte) or stride != bytes.len) return null;
         break :blk bytes;
     } else blk: {
-        if (a.elem != .scalar or a.elem.scalar != .integer or stride > 8) return null;
+        if (a.elem != .scalar or (a.elem.scalar != .integer and a.elem.scalar != .boolean) or stride > 8) return null;
         const value = try s.scalarValue(a.elem.scalar, lane, depth + 1);
         const fill = s.values.items[value].kind;
         if (fill != .constant) return error.RuntimeArgument;

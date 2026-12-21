@@ -9023,6 +9023,19 @@ test "comptime record slices keep distinct type fields across edits" {
     try tests.checkSource(&s, prefix ++ " u16" ++ suffix, "start", 12);
 }
 
+test "comptime slice reads boolean splats when selecting types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mask(comptime bits: []const bool) type {
+        \\    return if (bits[1]) u32 else u8;
+        \\}
+        \\export fn start() u8 {
+        \\    return @sizeOf(mask(&@as([3]bool, @splat(true)))) * 10 + @sizeOf(mask(&@as([2]bool, @splat(false))));
+        \\}
+    , "start", 41);
+}
+
 test "comptime record result arrays keep the selected types across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
