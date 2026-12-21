@@ -5891,6 +5891,29 @@ test "record array field addresses check bounds and use the padded stride" {
     , "start"));
 }
 
+test "packed element pointer arguments respect array mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\const Format = struct { slots: [2]Slot };
+        \\fn bump(p: *Slot) void { p.y += 5; }
+        \\fn read(f: *const Format) u8 {
+    ;
+    const tail =
+        \\ slots = f.slots;
+        \\    bump(&slots[1]);
+        \\    return slots[1].y;
+        \\}
+        \\export fn start() u8 {
+        \\    const f: Format = .{ .slots = .{ .{ .x = 3, .y = 4 }, .{ .x = 9, .y = 6 } } };
+        \\    return read(&f);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 11);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "named array fields copied through pointers snapshot packed values and check borrows" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

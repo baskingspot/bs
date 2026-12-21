@@ -92041,10 +92041,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (sig.passing[index].isSingle()) {
                 const ptr = try s.packedTarget(arg, depth) orelse blk: {
                     const ref = arg.toIndex() orelse return error.TypeMismatch;
-                    if (p.tag(ref) == .field_ptr or p.tag(ref) == .field_ptr_named) {
-                        const field = try s.infer(arg, depth + 1, null);
-                        if (field != .packed_ptr) return error.TypeMismatch;
-                        break :blk field.packed_ptr;
+                    if (p.tag(ref) == .field_ptr or p.tag(ref) == .field_ptr_named or p.tag(ref) == .elem_ptr_node) {
+                        const address = try s.infer(arg, depth + 1, null);
+                        if (address != .packed_ptr) return error.TypeMismatch;
+                        break :blk address.packed_ptr;
                     }
                     if (p.tag(ref) != .ref or record.* != .record or sig.passing[index] != .read_only) return error.TypeMismatch;
                     const operand = pointerInitializer(p, p.data(ref).un_tok.operand);
