@@ -11,6 +11,23 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anonymous parameter resolves a qualified enum field in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 { return api.read(.{ .index = @fromBackingInt(40), .n = 2 }); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Ast = struct { const Index = enum(u32) { _ }; };
+        \\pub fn read(args: struct { index: Ast.Index, n: u32 }) u32 {
+        \\    return @backingInt(args.index) + args.n;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a union with a slice alternative can publish an enum snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();

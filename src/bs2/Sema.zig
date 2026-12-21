@@ -23921,7 +23921,16 @@ pub const NamedParams = struct {
         const s = params.sema;
         if (try params.capturedSignature(ref)) |ty| return ty;
         if (namespace.structIndex(&p.zir, ref)) |i| {
-            if (!isPacked(p, ref)) return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
+            if (!isPacked(p, ref)) {
+                if (try p.recordType(i)) |record| return .{ .record = record };
+                const decl = p.zir.getStructDecl(i);
+                if (use != .parameter or decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
+                const ns: Files.Namespace = .init(s.files.by_path.getIndex(params.file.path).?, i, null);
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                const record = try PointerLayout.valueRecord(s, ns, params.call orelse &reached) orelse return error.UnsupportedSignature;
+                if (params.call == null) try s.visit(reached.items);
+                return .{ .record = record };
+            }
             var walk: ScalarWalk = .{};
             return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = ref }, &walk) };
         }

@@ -12967,7 +12967,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
                 break :blk .{ .scalar = try resolver.anonymousEnum(index, i) };
-            if (!c_abi and p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl)
+            if (!c_abi and p.tag(i) == .extended and (p.data(i).extended.opcode == .union_decl or p.data(i).extended.opcode == .struct_decl))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (!p.namedSignatureType(i) and p.tag(i) != .field_type_ref and !(p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) and p.backingQuery(i) == null) return err;
             break :blk try resolver.resolve(&sig, index, ref, &passing);
