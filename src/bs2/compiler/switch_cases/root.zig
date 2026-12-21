@@ -1739,6 +1739,7 @@ const Reader = struct {
                 }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
+                    .switch_block => if (body[consumer].toRef() != value or r.zir.getSwitchBlock(body[consumer]).main_operand != i.toRef()) return error.UnsupportedExpression,
                     .field_ptr_named, .field_ptr_named_load => if (r.zir.extraData(Inst.FieldNamed, query.data.pl_node.payload_index).data.field_name != i.toRef()) return error.UnsupportedExpression,
                     .validate_struct_init_ty => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .block_comptime => {

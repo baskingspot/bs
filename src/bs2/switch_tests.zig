@@ -94,6 +94,23 @@ test "a platform switch initializes an array field from the selected call" {
     , "start", 20);
 }
 
+test "a returned nested switch consumes its comptime operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime n: u8, comptime b: u8) u8 {
+        \\    return switch (n) {
+        \\        1 => switch (comptime b + 1) {
+        \\            3 => 42,
+        \\            else => 1,
+        \\        },
+        \\        else => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return pick(1, 2); }
+    , "start", 42);
+}
+
 test "factory integer switch returns short circuit comparisons" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
