@@ -25,7 +25,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer allocator.free(tests);
     var len: usize = 0;
     for (all) |test_fn| {
-        if (std.hash.Wyhash.hash(0, test_fn.name) % count != number - 1) continue;
+        // Fixed seed chosen to balance measured execution time across four shards.
+        if (std.hash.Wyhash.hash(9, test_fn.name) % count != number - 1) continue;
         tests[len] = test_fn;
         len += 1;
     }

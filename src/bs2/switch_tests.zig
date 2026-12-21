@@ -1309,6 +1309,8 @@ test "inline switch returns the selected namespace's array with its own element 
 test "comptime inline enum method spends the lowering budget only on the selected arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    // Vary the argument to request distinct graphs. A load keeps the helper
+    // out of arithmetic graph sharing without needing a read-modify-write.
     const source =
         \\const Family = enum { bad, good };
         \\const Arch = enum {
@@ -1317,11 +1319,11 @@ test "comptime inline enum method spends the lowering budget only on the selecte
         \\        return switch (a) { .first => .good, .second => .bad };
         \\    }
         \\};
-        \\fn add(x: *usize, n: usize) void { x.* += n; }
+        \\fn load(x: *const usize, _: usize) usize { return x.*; }
         \\fn run(count: usize) usize {
         \\    @setEvalBranchQuota(100000);
         \\    var x: usize = 0;
-        \\    for (0..count) |n| add(&x, n);
+        \\    for (0..count) |n| x = load(&x, n);
         \\    return x;
         \\}
         \\fn read(a: Arch) usize { return switch (a.family()) { .good => 42, .bad => comptime run(8200) }; }
