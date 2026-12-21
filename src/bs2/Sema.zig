@@ -2377,6 +2377,7 @@ pub const Retention = struct {
     joined: ?linux_calls.Joined = null,
     futures: []const call_borrow.Frame.Future = &.{},
     group: []const call_borrow.Frame.Future = &.{},
+    nested_submissions: usize = 0,
     outputs: []const call_borrow.Output = &.{},
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
@@ -70307,6 +70308,10 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     }
     if (s.group_loans.items.len != 0) group: {
         const launches = s.group_loans.items;
+        if (call_borrow.Frame.Future.Launch.nested(f, s.bindings.items, launches)) {
+            s.retention.nested_submissions = launches.len;
+            break :group;
+        }
         const tasks = try s.symbols.alloc(call_borrow.Frame.Future, launches.len);
         for (launches, tasks, 0..) |launch, *task, index| {
             if (launch.slot != launches[0].slot) break :group;

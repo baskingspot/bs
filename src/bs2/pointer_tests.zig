@@ -14162,6 +14162,8 @@ test "a fallible group launch needs completion even when a later submission fail
         \\    g.pad = word.*;
         \\    g.token = @intFromPtr(task);
         \\}
+    ;
+    const concurrent_body =
         \\pub fn groupConcurrent(_: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) Io.Failure!void {
         \\    if (g.token != 0) return error.Busy;
         \\    const word: *const usize = @ptrCast(@alignCast(in.ptr));
@@ -14182,7 +14184,8 @@ test "a fallible group launch needs completion even when a later submission fail
         \\    _ = @cmpxchgStrong(usize, &status,
     ;
     const replacement = ", (id << 3) | 2, .monotonic, .monotonic); }";
-    const pool = pool_body ++ "(id << 3) | 1" ++ replacement;
+    const concurrent_pool = concurrent_body ++ "(id << 3) | 1" ++ replacement;
+    const pool = pool_body ++ concurrent_pool;
     const head =
         \\const Io = @import("std").Io;
         \\const Item = struct { n: u32 };
@@ -14293,7 +14296,7 @@ test "a fallible group launch needs completion even when a later submission fail
     try tests.checkFiles(&s, &files, "start", 42);
     // Changing only the comparison can turn a tag update into publication.
     inline for (.{ "1", "(id << 4) | 1", "(id << 3) | 9", "((id +% 1) << 3) | 1" }) |expected| {
-        files[3].bytes = pool_body ++ expected ++ replacement;
+        files[3].bytes = pool_body ++ concurrent_body ++ expected ++ replacement;
         try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     }
     files[3].bytes = pool;
@@ -14302,6 +14305,46 @@ test "a fallible group launch needs completion even when a later submission fail
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = fixed ++ finish ++ "var saved: ?*u32 = null; fn add(n: *u32) void { saved = n; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    // Run the outer task eagerly and leave its child pending until cancel.
+    files[3].bytes =
+        \\const Io = @import("../Io.zig");
+        \\var pending: ?*Io.Group = null;
+        \\pub fn groupAsync(_: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) void {
+        \\    pending = g;
+        \\    task(in.ptr);
+        \\}
+    ++ concurrent_pool;
+    const empty = "_ = &item; group.async(io, noArgs, .{});";
+    const no_args = "fn noArgs() void { result = 42; }";
+    files[0].bytes = head ++ empty ++ done ++ no_args;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ empty ++ "try group.concurrent(io, add, .{&item});" ++ done ++ no_args;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    const nested =
+        \\fn child(n: usize) void { if (n == 42) result = 42; }
+        \\var saved: ?*Io.Group = null;
+        \\fn spawn(io: Io, g: *Io.Group) void {
+        \\    g.concurrent(io, child, .{42}) catch {};
+    ;
+    const outer = "_ = &item; group.async(io, spawn, .{io, &group});";
+    const complete = head ++ "defer group.cancel(io);" ++ outer ++ "return error.Busy; }" ++ nested;
+    files[0].bytes = complete ++ "}";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = complete ++ "saved = g; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = complete ++ "g.cancel(io); }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = complete ++ "var local = Item{ .n = 40 }; g.concurrent(io, add, .{&local}) catch {}; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ outer ++ "return error.Busy; }" ++ nested ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "group.cancel(io);" ++ outer ++ "}" ++ nested ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ outer ++ "try group.concurrent(io, add, .{&item});" ++ done ++ nested ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ outer ++ "group.cancel(io); if (result != 42) return error.Busy; }" ++ nested ++ "}";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[3].bytes = pool;
     files[0].bytes = safe;
     try tests.checkFiles(&s, &files, "start", 42);
 }

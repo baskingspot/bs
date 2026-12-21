@@ -260,6 +260,43 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
     return body;
 }
 
+// The erased entry must only copy the Io into a local argument and pass
+// the last word of the tuple directly to the task. In particular it must
+// not save that word anywhere else before calling the task.
+pub fn forwardsGroup(f: Frame) bool {
+    if (f.calls.len != 1 or f.calls[0].binding == null or f.calls[0].len != 2) return false;
+    const args = f.args[f.calls[0].start..][0..2];
+    var io = false;
+    var group = false;
+    var words: [2]?Ref = .{ null, null };
+    var copied = [_]bool{ false, false };
+    for (f.steps) |step| switch (step.op) {
+        .argument => if (step.dst != 0 or step.src != 0) return false,
+        .stack => {
+            if (step.dst != args[0] or step.bytes != 16) return false;
+            io = true;
+        },
+        .load => {
+            if (step.src != 0) return false;
+            if (step.offset == Offset.from(16) and step.dst == args[1]) {
+                group = true;
+            } else if (step.offset == .zero or step.offset == Offset.from(8)) {
+                words[@intFromBool(step.offset != .zero)] = step.dst;
+            } else return false;
+        },
+        .store => {
+            if (step.dst != args[0] or (step.offset != .zero and step.offset != Offset.from(8))) return false;
+            const i = @intFromBool(step.offset != .zero);
+            if (step.src != words[i]) return false;
+            copied[i] = true;
+        },
+        .move => {},
+        .call => if (!io or !group or !copied[0] or !copied[1]) return false,
+        else => return false,
+    };
+    return io and group;
+}
+
 // The pinned Io.async expansion passes its tuple and result separately.
 // Group.async and Group.concurrent pass the group instead of a result.
 // Retain only binding and value indices. Session checks the actual dispatch
@@ -271,6 +308,7 @@ pub const Future = struct {
     stable_end: Ref,
     completions: u32,
     method: Method,
+    capture: ?Ref = null,
 
     const Method = enum {
         async,
@@ -280,6 +318,12 @@ pub const Future = struct {
 
         pub fn isGroup(m: Method) bool {
             return m == .groupAsync or m == .groupConcurrent;
+        }
+
+        fn offset(m: Method) u32 {
+            return switch (m) {
+                inline else => |tag| @offsetOf(std.Io.VTable, @tagName(tag)),
+            };
         }
     };
 
@@ -291,13 +335,13 @@ pub const Future = struct {
 
         // Check call arguments separately. Only the Io permits field reads:
         // the scheduler must stay the same through completion.
-        fn privateSlot(f: ir.Function, ref: Ref, start: usize, allow_load: bool) bool {
+        fn privateSlot(f: ir.Function, ref: Ref, start: usize, allow_load: bool, capture: ?Ref) bool {
             for (f.values[start..]) |v| switch (v.kind) {
                 .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address => {},
                 .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
                 .atomic_load => |ptr| if (ptr == ref) return false,
-                .store => |a| if (a.ptr == ref or a.value == ref) return false,
+                .store => |a| if (a.ptr == ref or (a.value == ref and a.ptr != capture)) return false,
                 .poison => |a| if (a.dst == ref or a.bytes == ref) return false,
                 .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
                 .copy_bytes => |a| if (a.src == ref or a.dst == ref) return false,
@@ -308,6 +352,52 @@ pub const Future = struct {
                 else => return false,
             };
             for (f.blocks) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == ref) return false;
+            return true;
+        }
+
+        // The only alias permitted here is the last word of a private
+        // .{ io, &group } tuple. Session checks the receiving task on replay.
+        fn captureTuple(f: ir.Function, slot: Ref, io: Ref) ?Ref {
+            for (f.values[slot + 1 ..], slot + 1..) |v, i| {
+                if (v.kind != .store or v.kind.store.value != slot) continue;
+                const tuple = v.kind.store.ptr;
+                if (tuple <= slot or tuple + 5 != i or v.width != .qword or v.kind.store.offset != 16) return null;
+                if (f.values[tuple].kind != .alloc or f.values[tuple].kind.alloc.size != 24) return null;
+                for (0..2) |word| {
+                    const src = tuple + 1 + word * 2;
+                    const load = f.values[src];
+                    const store = f.values[src + 1];
+                    if (load.width != .qword or load.kind != .load or load.kind.load.ptr != io or load.kind.load.offset != word * 8) return null;
+                    if (store.width != .qword or store.kind != .store or store.kind.store.ptr != tuple or store.kind.store.offset != word * 8 or store.kind.store.value != src) return null;
+                }
+                if (std.mem.countScalar(Ref, f.arguments, tuple) != 1 or !privateSlot(f, tuple, i + 1, false, null)) return null;
+                for (f.blocks) |b| if (b.exit == .ret and b.exit.ret == tuple) return null;
+                return tuple;
+            }
+            return null;
+        }
+
+        // A task borrowing its parent's group may only add tasks through
+        // the Io it received. No completion, overwrite or publication.
+        pub fn nested(f: ir.Function, bindings: anytype, launches: []const Launch) bool {
+            const slot = launches[0].slot;
+            if (slot != 1 or f.values[slot].kind != .parameter or f.values[slot].kind.parameter != 1) return false;
+            if (f.values[0].kind != .parameter or f.values[0].kind.parameter != 0) return false;
+            if (!privateSlot(f, slot, 2, false, null) or !privateSlot(f, 0, 2, true, null) or !byValueUses(f, bindings, 0)) return false;
+            if (std.mem.countScalar(Ref, f.arguments, slot) != launches.len) return false;
+            for (f.blocks) |b| if (b.exit == .ret and b.exit.ret == slot) return false;
+            var end: usize = 0;
+            for (launches) |l| {
+                if (l.slot != slot or l.start < end or l.end > f.values.len) return false;
+                end = l.end;
+                for (f.values[l.start..l.end], l.start..) |v, i| {
+                    if (v.kind != .call) continue;
+                    const m = borrow.Handles.methodCall(f, @intCast(i)) orelse return false;
+                    if (m.handle != 0 or v.kind.call.len != 6 or f.arguments[v.kind.call.start + 1] != slot) return false;
+                    if (m.offset != l.method.offset()) return false;
+                    break;
+                } else return false;
+            }
             return true;
         }
 
@@ -421,14 +511,11 @@ pub const Future = struct {
                 if (v.kind == .call) break @intCast(i);
             } else return null;
             const method = borrow.Handles.methodCall(f, producer) orelse return null;
-            const offset: u32 = switch (l.method) {
-                inline else => |m| @offsetOf(std.Io.VTable, @tagName(m)),
-            };
-            if (method.offset != offset) return null;
+            if (method.offset != l.method.offset()) return null;
             const local_io = f.values[method.handle].kind != .parameter;
             if (f.values[method.handle].kind == .alloc) {
                 if (l.method == .async or !initializedPair(f, method.handle, l.slot, .io)) return null;
-                if (!privateSlot(f, method.handle, method.handle + 5, true)) return null;
+                if (!privateSlot(f, method.handle, method.handle + 5, true, null)) return null;
             } else if (local_io) {
                 if (method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
                 const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
@@ -439,9 +526,9 @@ pub const Future = struct {
                 if (factory.len != 2 or factory.target != null) return null;
                 const storage = f.arguments[factory.start + 1];
                 if (storage + 1 != method.handle or f.values[storage].kind != .alloc or std.mem.countScalar(Ref, f.arguments, storage) != 1) return null;
-                if (!privateSlot(f, storage, method.handle, true) or !privateSlot(f, method.handle, method.handle + 1, true)) return null;
+                if (!privateSlot(f, storage, method.handle, true, null) or !privateSlot(f, method.handle, method.handle + 1, true, null)) return null;
             }
-            if (local_io and !group and !byValueUses(f, bindings, method.handle)) return null;
+            if (local_io and !byValueUses(f, bindings, method.handle)) return null;
             const call = f.values[producer].kind.call;
             if (call.len != @as(u8, if (group) 6 else 8)) return null;
             // concurrent has a hidden handle output after the entry point.
@@ -456,10 +543,13 @@ pub const Future = struct {
                 }
             } else return null;
 
-            // No handle copy, overwrite, projection or alias is allowed after
-            // the expansion. Only completion may receive the private slot.
+            // A zero-byte tuple has a constant sentinel instead of storage.
+            // The group itself still needs completion on every live exit.
             const after = if (group) init: {
-                if (f.arguments[call.start + 1] != l.slot or f.values[f.arguments[call.start + 2]].kind != .alloc) return null;
+                if (f.arguments[call.start + 1] != l.slot) return null;
+                const tuple = f.values[f.arguments[call.start + 2]].kind;
+                const bytes = f.values[f.arguments[call.start + 3]].kind;
+                if (tuple != .alloc and !(tuple == .constant and bytes == .constant and bytes.constant == 0)) return null;
                 if (!initializedPair(f, l.slot, producer, .group)) return null;
                 break :init l.slot + 5;
             } else l.end;
@@ -480,7 +570,8 @@ pub const Future = struct {
             }
             const slot = scope.receiver.?;
             const start = if (l.method == .concurrent) scope.after.? + 1 else after;
-            if (!privateSlot(f, slot, start, false)) return null;
+            const capture = if (group) captureTuple(f, slot, method.handle) else null;
+            if (!privateSlot(f, slot, start, false, capture)) return null;
             var completions: u32 = 0;
             for (f.values[start..], start..) |v, i| if (v.kind == .call) {
                 const c = v.kind.call;
@@ -495,7 +586,6 @@ pub const Future = struct {
                 completions += 1;
             };
             if (completions == 0 or std.mem.countScalar(Ref, f.arguments, slot) != completions + submissions) return null;
-            if (local_io and group and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
             for (f.blocks) |b| switch (b.exit) {
                 // Repeating a group submission is fine, reinitializing its
                 // token before completing the previous tasks is not.
@@ -519,6 +609,7 @@ pub const Future = struct {
                 .stable_end = stable_end,
                 .completions = completions,
                 .method = l.method,
+                .capture = capture,
             };
         }
     };
@@ -1443,7 +1534,7 @@ pub const Node = struct {
     allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
-    group_context: ?struct { tuples: []const Ref, slot: Ref, stable_end: Ref } = null,
+    group_context: ?struct { tuples: []const Ref, slot: Ref, stable_end: Ref, capture: ?Ref = null } = null,
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -2359,6 +2450,9 @@ const Scan = struct {
                         for (s.inputs.items) |p| try s.add(step.dst, p);
                     },
                     .store => for (s.values[step.dst].items) |to| {
+                        // A nested submission borrows the same group until
+                        // its parent's completion. Keep all other effects.
+                        if (node.group_context) |ctx| if (step.dst == ctx.capture and step.src == ctx.slot) continue;
                         const dest = to.shift(step.offset);
                         if (step.refinement == .interior) {
                             try s.store(dest, to.shift(f.interiors[step.bytes].offset(node, nodes)));

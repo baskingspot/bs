@@ -1927,6 +1927,25 @@ const Snapshot = struct {
         return frames;
     }
 
+    fn nestedGroup(s: *const Snapshot, nodes: []const call_borrow.Frame.Node, entry: usize) bool {
+        const wrapper = nodes[entry];
+        const body = wrapper.body orelse return false;
+        if (!body.forwardsGroup() or wrapper.targets[0].len != 1) return false;
+        const task = wrapper.targets[0][0];
+        const count = s.units.values()[task].retention.nested_submissions;
+        if (count == 0) return false;
+        const nested = nodes[task].body orelse return false;
+        var found: usize = 0;
+        for (nested.calls, nodes[task].targets) |call, targets| {
+            if (call.len != 6 or nested.args[call.start + 1] != 1) continue;
+            if (targets.len != 1) return false;
+            const name = s.units.keys()[targets[0]];
+            if (!std.mem.eql(u8, name, "std:Io/Threaded.zig:groupConcurrent") and !std.mem.eql(u8, name, "std:Io/Threaded.zig:groupAsync")) return false;
+            found += 1;
+        }
+        return count == found;
+    }
+
     fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, futures: []const call_borrow.Frame.Future) !void {
         const body = node.body orelse return;
         const names = s.units.keys();
@@ -1990,6 +2009,7 @@ const Snapshot = struct {
         const args = try scratch.dupe(ir.Ref, body.args);
         const edges = try scratch.dupe([]const usize, node.targets);
         const tuples = try scratch.alloc(ir.Ref, if (group) futures.len else 0);
+        var capture: ?ir.Ref = null;
         for (futures, 0..) |submission, i| {
             const entry = u.relocations[submission.entry];
             if (entry.kind != .code_address or !std.mem.endsWith(u8, entry.target, ":start")) return;
@@ -2011,6 +2031,10 @@ const Snapshot = struct {
                 args[launch.start + 1] = args[launch.start + 7];
             } else args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
             if (group) tuples[i] = args[launch.start];
+            if (submission.capture == args[launch.start]) {
+                if (!s.nestedGroup(nodes, task)) return;
+                capture = submission.capture;
+            }
             launch.len = if (group) 1 else 2;
             launch.known = null;
             edges[producer] = try scratch.dupe(usize, &.{task});
@@ -2019,8 +2043,9 @@ const Snapshot = struct {
             // Substitution removes the group argument. Completion must not
             // publish that storage even if the task only borrows the tuple.
             const future = futures[0];
+            if (future.capture != capture) return;
             node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = future.slot }} });
-            node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end };
+            node.group_context = .{ .tuples = tuples, .slot = future.slot, .stable_end = future.stable_end, .capture = capture };
         }
         copy.calls = calls;
         copy.args = args;
