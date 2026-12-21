@@ -1641,6 +1641,34 @@ test "optional record field supplies the namespace for a conditional initializer
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ body, "start"));
 }
 
+test "orelse joins a cached record pointer with a fallible labeled fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u8 };
+        \\const Opt = struct { cached: ?*Item = null };
+        \\fn get(p: *Item, fail: bool) error{Bad}!*Item {
+        \\    if (fail) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn pick(o: Opt, p: *Item, fail: bool) error{Bad}!u8 {
+        \\    const selected = o.cached orelse b: {
+        \\        const bad = fail;
+        \\        break :b try get(p, bad);
+        \\    };
+        \\    return selected.x;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Item{ .x = 13 };
+        \\    var b = Item{ .x = 29 };
+        \\    const x = pick(.{ .cached = &a }, &b, true) catch return 1;
+        \\    const y = pick(.{}, &b, false) catch return 2;
+        \\    if (pick(.{}, &b, true)) |_| return 3 else |_| {}
+        \\    return x + y;
+        \\}
+    , "start", 42);
+}
+
 test "optional nested record pointer joins a local fallback by declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

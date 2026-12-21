@@ -84056,6 +84056,7 @@ const RecordPointerPeers = struct {
     immutable: bool = true,
 
     fn arm(peers: *RecordPointerPeers, s: *Sema, value: Local) !ir.Ref {
+        if (value == .incomplete_pointer and (value.incomplete_pointer.captured != null or value.incomplete_pointer.union_slot != null)) return error.UnsupportedExpression;
         const b = try FieldAddress.fromLocal(value);
         if (b.elem != .record and b.elem != .incomplete) return error.TypeMismatch;
         peers.immutable = peers.immutable and value == .record and value.record.borrow == .immutable_data;
@@ -84073,7 +84074,8 @@ const RecordPointerPeers = struct {
 
     fn finish(peers: RecordPointerPeers, ptr: ir.Ref) !Local {
         var address = peers.address.?;
-        if (address.elem != .record) return error.UnsupportedExpression;
+        // Matching nominal pointers need no layout until the joined pointer is dereferenced.
+        if (address.elem == .incomplete and address.elem.incomplete == null) return error.UnsupportedExpression;
         address.ptr = ptr;
         var joined = address.value();
         if (peers.immutable) joined.record.borrow = .immutable_data;
@@ -107076,7 +107078,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const joined = try peers.finish(try s.merge(split, yes, no, .qword));
         if (!optional) return joined;
         var value = try OptionalSingle.fromLocal(joined);
-        value.local_storage = value.local_storage or joined.record.borrows_local;
+        if (joined == .record) value.local_storage = value.local_storage or joined.record.borrows_local;
         return .{ .optional_single = value };
     }
     if (arm_value == .record or arm_value == .optional_record) {
