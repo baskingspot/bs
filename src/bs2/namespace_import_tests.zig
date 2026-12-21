@@ -68,6 +68,39 @@ test "a factory method calls a namespace selected by an enum option across edits
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "an imported factory re-exports a captured integer wider than the scalar reader" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Make = @import("maker.zig").Make;
+        \\const Item = Make(.{ .Schema = @import("schema.zig"), .size = 0x
+    ;
+    const tail = "_0000000000000000_0000000000000000_0000000000000007 }); pub const size = Item.";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const items = @import("items.zig");
+        \\export fn start() u8 {
+        \\    const n: u256 = items.size;
+        \\    return @truncate(n >> 192);
+        \\}
+        },
+        .{ .path = "items.zig", .bytes = head ++ "2a" ++ tail ++ "size;" },
+        .{ .path = "schema.zig", .bytes = "pub const Data = u8;" },
+        .{ .path = "maker.zig", .bytes =
+        \\const Options = struct { Schema: type, size: comptime_int };
+        \\pub fn Make(comptime opts: Options) type {
+        \\    const Schema = opts.Schema;
+        \\    return struct { item: Schema.Data, pub const size = opts.size; };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "11" ++ tail ++ "size;";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = head ++ "11" ++ tail ++ "absent;";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "a nested field alias selects a namespace by switch then if" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -18109,6 +18109,23 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
     }
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
+    // A re-export of a captured option can exceed the scalar reader's i130.
+    // Resolve the specialization in the alias's file, just as for a direct read.
+    if (bound.index != null and bound.field == null and bound.receiver == null and bound.decl.kind == .@"const" and bound.decl.type_body == null) alias: {
+        const owner = &bound.file.program;
+        const body = bound.decl.value_body orelse break :alias;
+        if (body.len != 3 or owner.tag(body[0]) != .decl_ref or owner.tag(body[1]) != .field_ptr_load or try owner.result(body) != body[1].toRef()) break :alias;
+        const field = owner.zir.extraData(Inst.Field, owner.data(body[1]).pl_node.payload_index).data;
+        if (field.lhs != body[0].toRef()) break :alias;
+        const name = try owner.declName(field.lhs);
+        const index = owner.decls.getIndex(name) orelse break :alias;
+        const scope = try s.memberFactory(bound.file, null, .decl(name), .{ .file = index }) orelse break :alias;
+        const decl = try factoryMemberDecl(bound.file, scope.factory_file.?, scope.factory.?, owner.zir.nullTerminatedString(field.field_name_start));
+        if (try s.capturedMember(i, scope.*, decl)) |value| {
+            try s.visit(walk.reached.items);
+            return value;
+        }
+    }
     if (bound.receiver) |r| {
         var origin: Files.Origin = .empty;
         return s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin);
