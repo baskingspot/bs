@@ -17,14 +17,17 @@ test "memmove resolves overlapping slices of factory record elements" {
         \\    return struct { const Slice = []T; items: Slice, capacity: usize };
         \\}
         \\const Box = struct { list: List(S) };
-        \\fn shift(b: *Box) void {
+        \\fn rotate(b: *Box) void {
         \\    const len = b.list.items.len;
+        \\    const first = b.list.items[0];
         \\    @memmove(b.list.items[0 .. len - 1], b.list.items[1..len]);
+        \\    b.list.items[len - 1] = first;
         \\}
         \\export fn start() u8 {
         \\    var a = [3]S{ .{ .n = 1 }, .{ .n = 4 }, .{ .n = 2 } };
         \\    var b = Box{ .list = .{ .items = &a, .capacity = 3 } };
-        \\    shift(&b);
+        \\    rotate(&b);
+        \\    if (a[2].n != 1) return 0;
         \\    return @intCast(a[0].n * 10 + a[1].n);
         \\}
     , "start", 42);

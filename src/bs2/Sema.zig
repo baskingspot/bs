@@ -41201,7 +41201,7 @@ const ElementAddress = union(enum) {
     tuple_field: struct { ptr: ir.Ref, field: *const Program.Record.Field },
     type_id: ir.Ref,
     optional_record_pointer: @FieldType(Local, "borrowed_single_slot"),
-    incomplete_store: struct { ptr: ir.Ref, size: u32, tagged: ?*const Program.Record.Tagged },
+    incomplete_store: struct { ptr: ir.Ref, size: u32, tagged: ?*const Program.Record.Tagged, record: ?Files.Namespace },
     record: RecordValue,
 };
 
@@ -41442,11 +41442,13 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     if (seq.elem == .incomplete and (use == .store or use == .init_record)) {
         if (!writableElement(seq, target.lhs)) return error.TypeMismatch;
         const elem = try s.sliceUnionElement(seq.elem.incomplete);
-        const size = if (elem) |e| e.layout().size else (try s.incompleteElementLayout(seq)).layout.layout.size;
+        const record = if (elem == null) try s.incompleteElementLayout(seq) else null;
+        const size = if (elem) |e| e.layout().size else record.?.layout.layout.size;
         // Poison needs only the stride. A typed copy also requires natural alignment.
         return .{ .incomplete_store = .{
             .ptr = try s.indexPtr(seq.ptr, index, size),
             .size = size,
+            .record = if (record) |r| r.ns else null,
             .tagged = if (elem != null and !underaligned(elem.?, seq.alignment)) elem.?.union_storage.tagged else null,
         } };
     }
@@ -65580,6 +65582,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (addr == .incomplete_store) {
             const slot = addr.incomplete_store;
             if (store.rhs == .undef) return s.poison(slot.ptr, try s.coerce(.{ .literal = slot.size }, usize_type));
+            if (slot.record) |ns| {
+                const ty = try s.resolveValueRecord(ns);
+                const src = try s.recordOperand(store.rhs, ty, 0);
+                return s.copyRecordFields(slot.ptr, src);
+            }
             return s.storeCapturedUnion(slot.ptr, slot.tagged orelse return error.TypeMismatch, store.rhs, null);
         }
         if (addr == .type_id) return s.storeWord(addr.type_id, usize_type, 0, try s.typeIdentity(try s.infer(store.rhs, 0, null)));
