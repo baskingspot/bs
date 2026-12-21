@@ -34,6 +34,7 @@ const Call = struct {
     requires: ?Guard,
     known: ?Guard,
     guarded: bool,
+    scoped_link: bool,
     stderr: enum { none, clear, scoped, debug },
     expanded_end: Ref,
     allocator: ?borrow.Callbacks.AllocatorMethod,
@@ -992,6 +993,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .known = known,
                     .requires = conditions[i],
                     .guarded = guarded,
+                    .scoped_link = if (binding) |b| @hasField(@TypeOf(bindings[b]), "scoped_link") and bindings[b].scoped_link else false,
                     .stderr = stderr,
                     .expanded_end = expanded_end,
                     .allocator = allocator,
@@ -1263,6 +1265,19 @@ const Effect = struct {
 
     const buffer_offset: Offset = .from(@offsetOf(std.Io.File.Writer, "interface") + @offsetOf(std.Io.Writer, "buffer"));
     const writer_offset: Offset = .from(@offsetOf(std.Io.LockedStderr, "file_writer"));
+
+    fn installsLink(e: Effect) bool {
+        if (e.from.base != 1 or e.from.via != .direct or e.from.offset != .zero or e.to.base != 0 or e.to.first != .direct) return false;
+        const List = std.DoublyLinkedList;
+        const first = comptime Offset.from(@offsetOf(List, "first"));
+        const last = comptime Offset.from(@offsetOf(List, "last"));
+        return switch (e.to.via) {
+            .direct => e.to.offset == first or e.to.offset == last,
+            first => e.to.offset == Offset.from(@offsetOf(List.Node, "prev")),
+            last => e.to.offset == Offset.from(@offsetOf(List.Node, "next")),
+            else => false,
+        };
+    }
 
     fn installsBuffer(e: Effect) bool {
         return e.from.base == 1 and e.from.first == .direct and e.from.via == .direct and e.from.offset == .zero and
@@ -1640,10 +1655,10 @@ pub const Summary = struct {
     // Updating an input from itself does not publish it to another owner.
     // Sema tracks returned borrows separately, including indirect results.
     pub fn published(s: Summary, hidden_result: ?u8) borrow.Inputs {
-        return s.publishedLoans(hidden_result, .empty);
+        return s.publishedLoans(hidden_result, .empty, .empty);
     }
 
-    pub fn publishedLoans(s: Summary, hidden_result: ?u8, byte_slice_starts: borrow.Inputs) borrow.Inputs {
+    pub fn publishedLoans(s: Summary, hidden_result: ?u8, byte_slice_starts: borrow.Inputs, leading_slices: borrow.Inputs) borrow.Inputs {
         if (s.unknown) return .full;
         var inputs: borrow.Inputs = .empty;
         for (s.effects.items) |e| {
@@ -1660,7 +1675,10 @@ pub const Summary = struct {
             // have separate owners. Keep their effects for substitution
             // when a caller supplies the actual storage.
             if (e.from.first != .direct) continue;
-            if (e.from.numeric_field) {
+            // A by-value record copied into an erased tuple loses the typed
+            // load of its leading slice's length. Check for overwrites just
+            // as for an explicit numeric field load.
+            if (e.from.numeric_field or (e.from.via == Offset.from(8) and leading_slices.isSet(e.from.base))) {
                 for (s.effects.items) |write_effect| {
                     if (write_effect.to.base != e.from.base or write_effect.from.base != e.from.base) continue;
                     if (write_effect.from.numeric_field or write_effect.from.first != .direct) continue;
@@ -2395,6 +2413,10 @@ const Scan = struct {
                                 if (c.known) |fact| if (e.requires) |g| {
                                     if (g.slot == fact.slot and g.offset == fact.offset and g.value != fact.value) continue;
                                 };
+                                // A paired removal revokes the temporary links. Publishing
+                                // the local node as outside would make later writes through
+                                // the caller's private list escape its frame.
+                                if (c.scoped_link and e.installsLink()) continue;
                                 if (!private and s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
                                 if (c.allocator_param) |slot| if (e.to.base == result and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {

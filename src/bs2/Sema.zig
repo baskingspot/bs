@@ -2415,6 +2415,7 @@ pub const Retention = struct {
     loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
     byte_slice_starts: call_borrow.Inputs = .empty,
+    leading_slices: call_borrow.Inputs = .empty,
     allocator_wrapper: ?u8 = null,
     allocator_input: bool = false,
     check_expanded: ?Location,
@@ -8734,6 +8735,10 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         if (ty.elem == .record or (ty.elem == .incomplete and !ty.elem.isOpaque())) s.typed_record_inputs.set(slot);
         if (ty.elem == .record and ty.passing == .value and !info.signature.optional_records.isSet(index)) {
             if (ty.elem.record.readOnlyBytes()) byte_records.set(slot);
+            for (ty.elem.record.fields) |field| if (field.offset == 0 and field.ty == .slice) {
+                s.retention.leading_slices.set(slot);
+                break;
+            };
             if (ty.elem.record.hasBorrow(.context) and !ty.elem.record.hasBorrow(.slice)) handles.set(slot);
             // Only the standard Allocator interface promises a fresh extent.
             // A user-defined handle with the same layout need not own its result.

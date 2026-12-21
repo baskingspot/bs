@@ -50,6 +50,55 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "a scoped link does not turn a private list into an external destination" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const waiter: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        },
+        .arguments = &.{ 0, 1 },
+        .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
+        .result = .qword,
+    };
+    try waiter.validate();
+    for ([_]bool{ false, true }) |scoped| {
+        const bindings = [_]struct { call_ref: ?ir.Ref, scoped_link: bool }{.{ .call_ref = 2, .scoped_link = scoped }};
+        const helper = try Frame.analyze(a, a, waiter, &bindings, &.{});
+        for ([_]bool{ false, true }) |external| {
+            // A second write of a global pointer survives even when the
+            // node itself is removed. Replay against the same helper.
+            const append = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 1 } } },
+                .{ .width = .qword, .kind = if (external) .{ .data = 0 } else .{ .constant = 0 } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 3 } } },
+                .{ .width = .qword, .kind = .{ .constant = 0 } },
+            }, &.{}, 5);
+            const caller: ir.Function = .{
+                .values = &.{
+                    .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+                    .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+                    .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+                    .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+                    .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 1 } } },
+                },
+                .arguments = &.{0},
+                .blocks = &.{.{ .end = 5, .exit = .{ .ret = 2 } }},
+                .result = .qword,
+            };
+            try caller.validate();
+            const root = try Frame.analyze(a, a, caller, &[_]struct { call_ref: ?ir.Ref }{.{ .call_ref = 2 }}, &.{});
+            const summaries = try Frame.solve(a, testing.allocator, &.{ .init(append, &.{}), .init(helper, &.{&.{0}}), .init(root, &.{&.{1}}) });
+            try testing.expectEqual(scoped and !external, summaries[2].closed());
+        }
+    }
+}
+
 test "a group can borrow an older record unless it reaches an iteration's stack slot" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -341,8 +390,30 @@ test "a saved slice length does not publish the slice or hide a neighboring poin
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 7);
         const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
-        try testing.expectEqual(slot != 1 and slot != 3, summaries[0].publishedLoans(null, slices).isSet(slot));
+        try testing.expectEqual(slot != 1 and slot != 3, summaries[0].publishedLoans(null, slices, .empty).isSet(slot));
         try testing.expect(summaries[0].published(null).isSet(slot));
+    }
+}
+
+test "a copied slice record lends its pointer but not its length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var records: Inputs = .empty;
+    records.set(0);
+    for ([_]u32{ 0, 4, 8 }) |offset| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 1, .bytes = 16 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 6);
+        const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(offset != 8, summaries[0].publishedLoans(null, .empty, records).isSet(0));
+        try testing.expect(summaries[0].published(null).isSet(0));
     }
 }
 
@@ -361,7 +432,7 @@ test "copying input bytes and saving the input address have different loan effec
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 4);
         const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
-        try testing.expectEqual(saved == 0, summaries[0].publishedLoans(null, bytes).isSet(0));
+        try testing.expectEqual(saved == 0, summaries[0].publishedLoans(null, bytes, .empty).isSet(0));
         try testing.expect(summaries[0].published(null).isSet(0));
     }
 }
