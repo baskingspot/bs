@@ -20794,9 +20794,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 } else if (member.ty == .tagged) return taggedField(row.record, member);
             }
             // Reflect the pointer in its owning frame without capturing its address.
-            if (body.len == 6 and body[4].toRef() == result and p.tag(body[0]) == .typeof_builtin and
-                Program.generic.typeInfoMember(p.zir, body[4], "pointer", "child") == body[0].toRef())
-                return s.infer(result, 0, null);
+            if (Program.generic.pointerChildBlock(p.zir, body, result)) return s.infer(result, 0, null);
             // A nested catch must use the interpreter frame that owns the call's mutable arguments.
             if (s.evaluation.depth != 0) {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);

@@ -957,6 +957,16 @@ pub fn typeInfoOperand(zir: Zir, field: Inst.Field) ?Inst.Ref {
     return info.data.un_node.operand;
 }
 
+pub fn pointerChildBlock(zir: Zir, body: []const Inst.Index, result: Inst.Ref) bool {
+    const tags = zir.instructions.items(.tag);
+    if (body.len != 6 and !(body.len == 7 and tags[@backingInt(body[0])] == .str)) return false;
+    const source = body[body.len - 6];
+    const member = body[body.len - 2];
+    const tag = tags[@backingInt(source)];
+    return member.toRef() == result and (tag == .typeof_builtin or tag == .field_type_ref) and
+        typeInfoMember(zir, member, "pointer", "child") == source.toRef();
+}
+
 pub fn typeInfoMember(zir: Zir, i: Inst.Index, kind: []const u8, name: []const u8) ?Inst.Ref {
     const load = zir.instructions.get(@backingInt(i));
     if (load.tag != .field_ptr_load) return null;
@@ -1299,7 +1309,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const block = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(block.end, block.data.body_len);
     const inner = try operand(zir, index, body[body.len - 1]);
-    if (body.len == 1) return inner;
+    if (body.len == 1 or pointerChildBlock(zir, body, inner)) return inner;
     const last = body[body.len - 2];
     if (inner != last.toRef()) return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);

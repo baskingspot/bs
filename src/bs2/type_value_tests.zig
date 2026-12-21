@@ -11,6 +11,20 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime pointer child reflects a named slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime E: type) usize { return @sizeOf(E); }
+        \\fn size(comptime T: type) usize {
+        \\    const Elem = comptime @typeInfo(@FieldType(T, "items")).pointer.child;
+        \\    return width(Elem);
+        \\}
+        \\const Pair = struct { items: []u32 };
+        \\export fn start() usize { return size(Pair); }
+    , "start", 4);
+}
+
 test "explicit comptime field type uses each inline name capture" {
     var s = Session.init(gpa);
     defer s.deinit();
