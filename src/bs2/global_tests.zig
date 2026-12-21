@@ -6,6 +6,27 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "small slice copies after a large inline expansion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // The runtime function exceeds the interpreter's scratch capacity.
+    testing.allocator.free(try s.compile(
+        \\const Pair = struct { a: []const u8 = "a", b: []const u8 = "b" };
+        \\const Four = struct { x: Pair = .{}, y: Pair = .{} };
+        \\const R = struct { buf: [80]u8, tail: []const u8, x: Four = .{}, y: Four = .{}, z: Four = .{} };
+        \\fn check(input: *const R) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..950) |_| {
+        \\        var r = input.*;
+        \\        r.buf[1] = n;
+        \\        n +%= r.buf[1] +% r.tail[0];
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return check(&.{ .buf = undefined, .tail = "x" }); }
+    , "start"));
+}
+
 test "mutable copies of a file record constant are independent" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

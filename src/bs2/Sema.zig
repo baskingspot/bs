@@ -59925,7 +59925,8 @@ fn snapshotArray(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Scalar, len: 
     if (elem.zeroBit()) return;
     if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, (try elem.layout().array(len)).size);
     // Snapshot all loads before emitting stores, since the ranges can overlap.
-    if (len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+    // Bound this expansion, not the unrelated runtime IR preceding it.
+    if (len > Comptime.max_values / 2) return error.NoSpaceLeft;
     const width = elem.storage();
     const size = elem.layout().size;
     const first = s.values.items.len;
