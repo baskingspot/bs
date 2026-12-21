@@ -886,7 +886,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const expr = tree.nodeData(stmt).node;
             var buf: [1]Node = undefined;
-            if (tree.fullCall(&buf, expr) == null and !(simpleIf(tree, expr, true) and guardedExit(tree, expr))) return error.UnsupportedBody;
+            if (!loopControl(tree, expr) and tree.fullCall(&buf, expr) == null and !(simpleIf(tree, expr, true) and guardedExit(tree, expr))) return error.UnsupportedBody;
         } else if (scope != .step and tag == .ensure_result_used and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(stmt)), "@compileLog")) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (z.tag(inner) != .extended or z.data(inner).extended.opcode != .compile_log) return error.UnsupportedBody;

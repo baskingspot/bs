@@ -10660,6 +10660,20 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (label) |scope| {
                 const unroll = scope.continue_block != null;
                 const node = if (unroll and p.tree.nodeTag(stmt) == .@"comptime") p.tree.nodeData(stmt).node else stmt;
+                if (node != stmt and (p.tree.nodeTag(node) == .@"break" or p.tree.nodeTag(node) == .@"continue")) {
+                    const steps = p.comptimeBody(block.toRef()) orelse return unsupported;
+                    for (steps[0 .. steps.len - 1]) |part| switch (p.tag(part)) {
+                        .dbg_stmt, .restore_err_ret_index_unconditional => {},
+                        .check_comptime_control_flow => if (p.data(part).un_node.operand.toIndex() != scope.continue_block) return unsupported,
+                        else => return unsupported,
+                    };
+                    const action = steps[steps.len - 1];
+                    const target = try p.exitTarget(action, .break_inline);
+                    if (target != scope.target and target != scope.continue_block) return unsupported;
+                    if (p.data(action).@"break".operand != .void_value) return unsupported;
+                    scope.ends_break = target == scope.target;
+                    return false;
+                }
                 const wrapped = if (unroll) null else iteration.guardedComptimeBreak(p.tree, node);
                 if (unroll and p.tree.fullIf(stmt) != null and iteration.guardedExit(p.tree, node)) {
                     if (try s.statementIf(block, stmt, result, depth)) return true;

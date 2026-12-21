@@ -5566,6 +5566,25 @@ test "inline for runs the else block only on exhaustion" {
     , "start", 42);
 }
 
+test "explicit comptime exits select the inline loop's break or exhaustion path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() usize {
+        \\    var n: usize = 0;
+        \\    inline for (2..5) |i| {
+        \\        n += i;
+        \\        comptime break;
+        \\    } else n = 9;
+        \\    inline for (2..5) |i| {
+        \\        n += i;
+        \\        comptime continue;
+        \\    } else n += 4;
+        \\    return n;
+        \\}
+    , "start", 15);
+}
+
 test "inline ranges charge expanded back edges and require comptime continue" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
