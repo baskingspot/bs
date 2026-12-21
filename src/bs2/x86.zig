@@ -199,6 +199,7 @@ const Frame = struct {
     size: u32 = 0,
     trace_base: i32 = 0,
     limit_slot: i32 = 0,
+    saved_r12: i32 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
     variadic: ?sysv.Arguments = null,
@@ -312,6 +313,8 @@ const Frame = struct {
         var outgoing: u32 = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
+        var counter: ?usize = null;
+        var observes_registers = false;
         var start: usize = 0;
         for (input.blocks) |block| {
             // Only trust RAX within a block. A use in a successor will
@@ -381,6 +384,7 @@ const Frame = struct {
                             try f.reserve(@intCast(i));
                             continue;
                         }
+                        if (v.width == .qword and f.local and counter == null) counter = i;
                     },
                     .alloc => |a| {
                         // Align full vector copies to RBP's 16-byte boundary.
@@ -455,6 +459,7 @@ const Frame = struct {
                         for (0..4) |j| try f.reserve(@intCast(i + j));
                     },
                     .register_stores => |stores| {
+                        observes_registers = true;
                         try f.reserve(stores.ptr);
                         f.args_intact = false;
                     },
@@ -566,6 +571,12 @@ const Frame = struct {
             }
             start = block.end;
         }
+        // A single loop parameter arrives in RAX and never shares its home
+        // with a backedge result. Use its eight bytes to preserve R12 instead.
+        if (counter) |ref| if (!observes_registers and f.slots[ref] != 0) {
+            f.saved_r12 = f.slots[ref];
+            f.slots[ref] = std.math.minInt(i32) + 12;
+        };
         if (input.trace == .owner) {
             f.size = std.mem.alignForward(u32, f.size, 8) + Trace.saved + 8;
             if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
@@ -1762,6 +1773,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     try e.put(.push_rbp);
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) try e.put(.{ .sub_rsp = e.frame.size });
+    if (e.frame.saved_r12 != 0) try e.explicit(.{ .storeq = .{ .reg = 12, .address = .{ .base = 5, .displacement = e.frame.saved_r12 } } });
     {
         if (input.trace == .owner) {
             const base = e.frame.trace_base;
@@ -1776,8 +1788,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         if (e.frame.variadic) |named| {
             for (named.gp..sysv.gp_count) |index| {
-                try e.put(.{ .mov_rax_arg = @intCast(index) });
-                try e.put(.{ .store_rax_rbp = @as(i32, @intCast(index * 8)) - sysv.save_size });
+                try e.memory(.{ .store_reg_rbp = .{ .reg = gp[index], .displacement = @as(i32, @intCast(index * 8)) - sysv.save_size, .wide = true } });
             }
             for (named.xmm..sysv.xmm_count) |index| {
                 try e.memory(.{ .lea_rax_rbp = sysv.fp_base + @as(i32, @intCast(index * 16)) - sysv.save_size });
@@ -1787,10 +1798,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
             if (slot >= 0 or (v.kind != .parameter and v.kind != .constant)) continue;
-            if (v.kind == .parameter and Frame.register(slot) != null) switch (e.frame.incoming[i]) {
-                .gp => |reg| if (reg != 2 and reg != 3) continue,
-                else => {},
-            };
+            if (v.kind == .parameter and e.frame.incoming[i] == .gp) {
+                const src = gp[e.frame.incoming[i].gp];
+                if (Frame.register(slot)) |dst| {
+                    if (src != dst) try e.move(i, src, dst);
+                } else try e.memory(.{ .store_reg_rbp = .{ .reg = src, .displacement = slot, .wide = v.width == .qword } });
+                continue;
+            }
             if (v.kind == .parameter and input.floats != null and input.floats.?.snapshots().isSet(i)) {
                 switch (e.frame.incoming[i]) {
                     .xmm => |reg| {
@@ -2308,11 +2322,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             try e.memory(.{ .lea_reg_rbp = .{ .reg = gp[reg], .displacement = d } });
                             continue;
                         }
-                        if (value.width == .dword or value.width == .qword) {
-                            if (Frame.register(displacement)) |src| {
-                                try e.move(ref, src, gp[reg]);
-                                continue;
-                            }
+                        // At entry the prologue only saved the incoming GP arguments.
+                        // Earlier transfers in this call write distinct destinations.
+                        const forwarded = index == 0 and offset_before == here and value.kind == .parameter and
+                            e.frame.incoming[ref] == .gp and e.frame.incoming[ref].gp == reg;
+                        const src = if (forwarded) gp[reg] else Frame.register(displacement);
+                        if (src != null and (value.width == .dword or value.width == .qword)) {
+                            if (!forwarded) try e.move(ref, src.?, gp[reg]);
+                            continue;
                         }
                         switch (value.kind) {
                             .constant => |n| if (n <= std.math.maxInt(u32)) {
@@ -2323,11 +2340,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 try e.put(.{ .mov_arg_rax = reg });
                             },
                             else => switch (value.width) {
-                                .byte, .word => {
-                                    try e.load(ref);
-                                    try e.extendAbi(value.width, args.abi.signed.isSet(arg));
-                                    try e.put(.{ .mov_arg_rax = reg });
-                                },
+                                .byte, .word => try e.memory(.{ .extend_arg = .{
+                                    .dst = gp[reg],
+                                    .src = if (src) |r| .{ .reg = r } else .{ .rbp = displacement },
+                                    .word = value.width == .word,
+                                    .signed = args.abi.signed.isSet(arg),
+                                } }),
                                 .dword => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
                                 .qword => try e.put(.{ .load_arg64_rbp = .{ .index = reg, .displacement = displacement } }),
                             },
@@ -2601,6 +2619,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 if (input.result_extension) |sign| try e.extendAbi(input.result, sign == .signed);
                 if (input.floats) |abi| if (abi.result) try e.toXmm(input.result, .xmm0);
                 if (input.trace == .owner) try e.put(.{ .load_r15_rbp = e.frame.trace_base + Trace.saved });
+                if (e.frame.saved_r12 != 0) try e.explicit(.{ .loadq = .{ .reg = 12, .address = .{ .base = 5, .displacement = e.frame.saved_r12 } } });
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
                 try e.put(.pop_rbp);
                 try e.put(.ret);
@@ -3378,6 +3397,36 @@ test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arg
     try testing.expectEqual(high - 1, run(high - 1, 202, 300, 0x80000004, 5, 6, high, 50000, 209));
 }
 
+test "entry call extends narrow arguments in place and from shuffled homes" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    // Supply dirty padding and observe all 32 ABI bits in Debug Zig.
+    const Callee = struct {
+        fn check(a: i32, b: u32, c: i32, d: u32, e: u32, f: i32) callconv(.c) u64 {
+            return @intFromBool(a == -2 and b == 0x8123 and c == -128 and d == 0xed and e == 0x80 and f == -32767);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var abi: ir.CallAbi = .{ .floats = .empty, .signed = .empty, .extended_result = null };
+    for ([_]usize{ 0, 2, 5 }) |i| abi.signed.set(i);
+    var values: [7]ir.Value = undefined;
+    for ([_]ir.Width{ .byte, .word, .byte, .byte, .byte, .word }, 0..) |width, i| {
+        values[i] = .{ .width = width, .kind = .{ .parameter = @intCast(i) } };
+    }
+    values[6] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 6, .abi = &abi } } };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 0, 1, 4, 2, 4, 5 },
+        .blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (u32, u32, u32, u32, u32, u32) callconv(.c) u64 = @ptrCast(page.ptr);
+    try std.testing.expectEqual(1, run(0x1234fe, 0xabcd8123, 0xffffeded, 0, 0x123480, 0x12348001));
+}
+
 fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(std.heap.page_size_min) u8 {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3742,17 +3791,17 @@ test "native scalar copies keep both stack objects and loaded values live across
                 .{ .width = .qword, .kind = .{ .constant = right } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 128, .value = 4 } } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 1, .value = 5 } } },
-                .{ .width = .dword, .kind = .{ .constant = 0 } },
-                .{ .width = .dword, .kind = .{ .constant = 1 } },
-                .{ .width = .dword, .kind = .{ .constant = 3 } },
-                .{ .width = .dword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+                .{ .width = .qword, .kind = .{ .constant = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = 1 } },
+                .{ .width = .qword, .kind = .{ .constant = 3 } },
+                .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
                 .{ .width = width, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
                 .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 3 } } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 13 } } },
                 .{ .width = width, .kind = .{ .store = .{ .ptr = 3, .offset = 1, .value = 12 } } },
                 .{ .width = width, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 15, .rhs = 0 } } },
                 .{ .width = width, .kind = .{ .store = .{ .ptr = 2, .offset = 128, .value = 16 } } },
-                .{ .width = .dword, .kind = .{ .binary = .{ .op = .add, .lhs = 11, .rhs = 9 } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 11, .rhs = 9 } } },
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 1 } } },
                 .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 19 } } },
                 .{ .width = .qword, .line = 9, .kind = .{ .load = .{ .ptr = 2, .offset = 128 } } },
@@ -3780,12 +3829,21 @@ test "native scalar copies keep both stack objects and loaded values live across
             "\x48\x8d\x44\x24\x08" ++ // lea 8(%rsp), %rax
             "\x48\x09\xf8\x48\x09\xf0" ++ // or %rdi, %rax; or %rsi, %rax
             "\x83\xe0\x0f\xc3"; // and $15, %eax; ret
-        const page = try std.posix.mmap(null, code.bytes.len + probe.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        // The counter lives in R12 across the probe. The caller must get its
+        // own R12 back, even when its value has nonzero high bits.
+        try testing.expect(std.mem.find(u8, code.bytes, "\x49\x89\xc4") != null); // mov %rax,%r12
+        const caller = "\x41\x54\x49\x89\xe4" ++ // push %r12; mov %rsp,%r12
+            "\xe8\x0a\x00\x00\x00" ++ // call body
+            "\x49\x39\xe4\x41\x5c" ++ // cmp %rsp,%r12; pop %r12
+            "\x74\x02\x31\xc0\xc3"; // je ok; xor %eax,%eax; ok: ret
+        const page = try std.posix.mmap(null, caller.len + code.bytes.len + probe.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         defer std.posix.munmap(page);
-        @memcpy(page[0..code.bytes.len], code.bytes);
-        @memcpy(page[code.bytes.len..], probe);
+        @memcpy(page[0..caller.len], caller);
+        const body = page[caller.len..];
+        @memcpy(body[0..code.bytes.len], code.bytes);
+        @memcpy(body[code.bytes.len..], probe);
         const at = code.rel32[0];
-        std.mem.writeInt(i32, page[at..][0..4], @intCast(code.bytes.len - at - 4), .little);
+        std.mem.writeInt(i32, body[at..][0..4], @intCast(code.bytes.len - at - 4), .little);
         try std.process.protectMemory(page, .{ .read = true, .execute = true });
         const run: *const fn (u64, *[2]u64) callconv(.c) u64 = @ptrCast(page.ptr);
         var out = [_]u64{ 99, 99 };

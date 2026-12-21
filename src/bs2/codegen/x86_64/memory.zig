@@ -6,6 +6,8 @@ const testing = std.testing;
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
     lea_reg_rbp: struct { reg: u4, displacement: i32 },
+    store_reg_rbp: struct { reg: u4, displacement: i32, wide: bool },
+    extend_arg: struct { dst: u4, src: union(enum) { reg: u4, rbp: i32 }, word: bool, signed: bool },
     movzx_eax_byte_rbp: i32,
     movzx_eax_word_rbp: i32,
     store_al_rbp: i32,
@@ -31,11 +33,23 @@ pub const Instruction = union(enum) {
 pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
     return switch (inst) {
         .lea_rax_rbp => |d| based(out, "\x48\x8d", 5, d),
-        .lea_reg_rbp => |a| {
-            const n = try based(out, "\x48\x8d", 5, a.displacement);
-            if (a.reg >= 8) out[0] |= 4;
-            out[2] |= @as(u8, a.reg & 7) << 3;
-            return n;
+        .lea_reg_rbp => |a| frame(out, "\x8d", a.reg, a.displacement, true),
+        .store_reg_rbp => |a| frame(out, "\x89", a.reg, a.displacement, a.wide),
+        .extend_arg => |a| {
+            // REX selects low byte registers (SIL, DIL), never AH..BH.
+            const op: u8 = (if (a.signed) @as(u8, 0xbe) else 0xb6) + @as(u8, @intFromBool(a.word));
+            switch (a.src) {
+                .reg => |r| {
+                    const rex = prefix(a.dst, a.signed) | (r >> 3);
+                    const modrm = 0xc0 | (@as(u8, a.dst & 7) << 3) | (r & 7);
+                    return put(out, &.{ rex, 0x0f, op, modrm });
+                },
+                .rbp => |d| {
+                    const n = try frame(out, "\x0f\xb6", a.dst, d, a.signed);
+                    out[if (a.signed or a.dst >= 8) @as(usize, 2) else 1] = op;
+                    return n;
+                },
+            }
         },
         .movzx_eax_byte_rbp => |d| based(out, "\x0f\xb6", 5, d),
         .movzx_eax_word_rbp => |d| based(out, "\x0f\xb7", 5, d),
@@ -58,6 +72,20 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
     };
 }
 
+fn prefix(reg: u4, wide: bool) u8 {
+    return 0x40 | (@as(u8, @intFromBool(wide)) << 3) | (@as(u8, reg >> 3) << 2);
+}
+
+fn frame(out: []u8, comptime opcode: []const u8, reg: u4, d: i32, wide: bool) !usize {
+    const rex = prefix(reg, wide);
+    const start = @intFromBool(rex != 0x40);
+    if (out.len == 0) return error.NoSpace;
+    const n = try based(out[start..], opcode, 5, d);
+    if (start != 0) out[0] = rex;
+    out[opcode.len + @as(usize, start)] |= @as(u8, reg & 7) << 3;
+    return n + start;
+}
+
 fn based(out: []u8, comptime opcode: []const u8, comptime base: u8, d: i32) !usize {
     // ModR/M with no displacement and base 5 selects RIP instead of RBP.
     if (base != 5 and d == 0) return put(out, opcode ++ [_]u8{base});
@@ -77,6 +105,12 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .lea_rax_rbp = -128 }, "\x48\x8d\x45\x80" },
         .{ .{ .lea_rax_rbp = -129 }, "\x48\x8d\x85\x7f\xff\xff\xff" },
         .{ .{ .lea_reg_rbp = .{ .reg = 9, .displacement = -129 } }, "\x4c\x8d\x8d\x7f\xff\xff\xff" },
+        .{ .{ .store_reg_rbp = .{ .reg = 8, .displacement = -128, .wide = true } }, "\x4c\x89\x45\x80" },
+        .{ .{ .store_reg_rbp = .{ .reg = 7, .displacement = -4, .wide = false } }, "\x89\x7d\xfc" },
+        .{ .{ .extend_arg = .{ .dst = 7, .src = .{ .reg = 10 }, .word = false, .signed = false } }, "\x41\x0f\xb6\xfa" },
+        .{ .{ .extend_arg = .{ .dst = 8, .src = .{ .reg = 6 }, .word = false, .signed = true } }, "\x4c\x0f\xbe\xc6" },
+        .{ .{ .extend_arg = .{ .dst = 9, .src = .{ .rbp = -129 }, .word = true, .signed = true } }, "\x4c\x0f\xbf\x8d\x7f\xff\xff\xff" },
+        .{ .{ .extend_arg = .{ .dst = 2, .src = .{ .rbp = 16 }, .word = false, .signed = false } }, "\x0f\xb6\x55\x10" },
         .{ .{ .movzx_eax_byte_rbp = -1 }, "\x0f\xb6\x45\xff" },
         .{ .{ .movzx_eax_word_rbp = -2 }, "\x0f\xb7\x45\xfe" },
         .{ .{ .store_al_rbp = -1 }, "\x88\x45\xff" },
