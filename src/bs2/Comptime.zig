@@ -1579,6 +1579,17 @@ const Graph = struct {
     // never a copy of the view or an address in the evaluator's stack.
     fn staticSlice(g: *const Graph, parent: *Sema, slot: u32, ptr: u64, len: u64) !RecordOutput.Word {
         if (len == 0 and ptr == Sema.zeroSizeAddress(1)) return .scalar(slot, .qword, ptr);
+        const index = (ptr -% global_base) >> 32;
+        if (index < g.globals.count()) {
+            const global = g.globals.values()[index].dependency.kind.global;
+            if (global.storage != .direct or global.ty != .record) return error.UnsupportedBody;
+            const offset: u32 = @truncate(ptr);
+            const size = global.ty.record.layout.size;
+            if (offset > size or len > size - offset) return error.OutOfBounds;
+            var word = RecordOutput.Word.scalar(slot, .qword, offset);
+            word.global = try g.freezeGlobal(parent, ptr - offset);
+            return word;
+        }
         for (g.static_bytes.items) |input| {
             const offset = ptr -% input.base;
             if (offset > input.bytes.len or len > input.bytes.len - offset) continue;

@@ -5991,15 +5991,15 @@ fn cloneEnumScope(s: *Sema, file: *const Files.File, f: *const Program.Factory, 
 
 // RecordOutput resolves each view against sealed arrays or literal input.
 // Other slice shapes still need the initializer's own ownership checks.
-fn snapshotViews(record: *const Program.Record) bool {
+fn snapshotViews(record: *const Program.Record, static_slices: bool) bool {
     for (record.fields) |*field| {
         var view = record.*;
         view.fields = field[0..1];
         if (!view.hasBorrow(.slice)) continue;
         switch (field.ty) {
-            .record => |child| if (!snapshotViews(child)) return false,
+            .record => |child| if (!snapshotViews(child, static_slices)) return false,
             .array => |a| if (!a.elem.same(string_element)) return false,
-            .slice => |v| if (v.writable or v.optional or v.alignment != null or !v.elem.same(.byte)) return false,
+            .slice => |v| if ((v.writable and !static_slices) or v.optional or v.alignment != null or !v.elem.same(.byte)) return false,
             else => return false,
         }
     }
@@ -6113,7 +6113,10 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             if (!view.hasBorrow(.slice)) continue;
             // RecordOutput checks the actual optional payload after execution.
             if (field.ty == .slice and field.ty.slice.optional) continue;
-            if ((field.ty == .record or field.ty == .array) and snapshotViews(&view)) continue;
+            if ((field.ty == .record or field.ty == .array) and snapshotViews(&view, initializer.static_slices)) {
+                outputs.static_slices = initializer.static_slices;
+                continue;
+            }
             if (initializer.static_slices and field.ty == .slice and field.ty.slice.elem.same(.byte) and field.ty.slice.alignment == null) {
                 outputs.static_slices = true;
                 continue;
@@ -38597,6 +38600,13 @@ fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
     return aggregate.pointerInitializer(&p.zir, ref);
 }
 
+fn staticMethodReceiver(s: *Sema, i: Inst.Index, p: *const Program, decl: Program.Decl) !?Local {
+    const spec = try p.staticPointer(decl) orelse return null;
+    if (spec.access.optional or (spec.child != null and spec.child.? != .record)) return null;
+    const value = try s.rootLocal(i);
+    return if (value == .record) value else null;
+}
+
 fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     const p = &s.file.program;
     if (try s.localAt(ref, depth)) |local| {
@@ -38620,16 +38630,14 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
             else => return null,
         };
         if (bound.field != null or bound.receiver != null) return null;
-        const spec = try bound.file.program.staticPointer(bound.decl) orelse return null;
-        if (spec.access.optional or (spec.child != null and spec.child.? != .record)) return null;
-        const value = try s.rootLocal(i);
-        return if (value == .record) value else null;
+        return s.staticMethodReceiver(i, &bound.file.program, bound.decl);
     }
-    const scope = s.caller.enclosing orelse return null;
-    if (scope.factory == null and scope.source != null) return null;
     if (p.tag(i) != .decl_ref) return null;
     const name = try p.declName(ref);
     const found = try s.caller.lookup(name);
+    if (found == .file) return s.staticMethodReceiver(i, p, p.decls.values()[found.file]);
+    const scope = s.caller.enclosing orelse return null;
+    if (scope.factory == null and scope.source != null) return null;
     if (found != .sibling) return null;
     // Field layout already specialized the sibling alias with this factory's captures.
     if (scope.factory) |factory| if (factory.members.get(name)) |record| if (record.factory) |child| {

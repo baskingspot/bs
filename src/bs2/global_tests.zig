@@ -60,7 +60,7 @@ test "a reexported pointer to a private global is a method receiver" {
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\const api = @import("lib.zig").api;
-        \\export fn start() u8 { return api.ptr.bump(); }
+        \\export fn start() u8 { _ = api.ptr.bump(); return api.again(); }
         },
         .{ .path = "lib.zig", .bytes = "pub const api = @import(\"api.zig\");" },
         .{ .path = "api.zig", .bytes =
@@ -70,8 +70,9 @@ test "a reexported pointer to a private global is a method receiver" {
         \\};
         \\var item: Item = .{ .n = 41 };
         \\pub const ptr: *Item = &item;
+        \\pub fn again() u8 { return ptr.bump(); }
         },
-    }, "start", 42);
+    }, "start", 43);
 }
 
 test "a static pointer can borrow a record with an imported field type" {
@@ -93,6 +94,24 @@ test "a static pointer can borrow a record with an imported field type" {
         },
         .{ .path = "lib.zig", .bytes = "pub const Cell = struct { n: u8 };" },
     }, "start", 42);
+}
+
+test "a nested constructor preserves a mutable slice of its enclosing global" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: []u8 };
+        \\const Writer = struct {
+        \\    view: View,
+        \\    fn init(buf: []u8, offset: usize) Writer { return .{ .view = .{ .bytes = buf[offset..] } }; }
+        \\};
+        \\const Stream = struct { buf: [4]u8, writer: Writer };
+        \\var stream: Stream = .{ .buf = undefined, .writer = .init(&stream.buf, 1) };
+        \\export fn start() u8 {
+        \\    stream.writer.view.bytes[1] = 39;
+        \\    return stream.buf[2] + @as(u8, @intCast(stream.writer.view.bytes.len));
+        \\}
+    , "start", 42);
 }
 
 test "a nested global field calls a constructor with multiple arguments" {
