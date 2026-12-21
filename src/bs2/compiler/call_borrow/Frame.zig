@@ -519,10 +519,11 @@ pub const Future = struct {
             var slot = l.slot;
             var next = f.blocks[success - 1].end;
             const end = f.blocks[success].end;
-            // An over-aligned result precedes the handle. Its copy needs no
-            // field projections. A void task copies just the handle.
-            const leading = f.values[slot].kind.alloc.alignment > 8;
-            if (!leading and size.constant > 8) return null;
+            // Alignment, not size, puts the result before the handle. Both
+            // must fit in each private slot, including any trailing padding.
+            const storage = f.values[slot].kind.alloc;
+            if (storage.size < 8 or size.constant > storage.size - 8) return null;
+            const leading = storage.alignment > 8;
             const handle = if (leading) size.constant else 0;
             const copy_len: Ref = if (size.constant == 0) 3 else if (leading) 6 else 10;
             while (next < end) {
@@ -533,6 +534,7 @@ pub const Future = struct {
                 if (f.values[next].kind != .alloc or next + copy_len > end) break;
                 const copy = f.values[next..][0..copy_len];
                 if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != handle or copy[1].width != .qword) break;
+                if (copy[0].kind.alloc.size != storage.size) return null;
                 if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != handle or copy[2].width != .qword) return null;
                 if (size.constant == 0) {
                     slot = next;

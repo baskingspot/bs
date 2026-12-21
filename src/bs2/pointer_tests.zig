@@ -14685,6 +14685,45 @@ test "a scoped future rechecks completion and task publication on replay" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = concurrent ++ "if (token == 0) return 5;" ++ record;
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
+    const fallible =
+        \\const Io = @import("std").Io;
+        \\const Item = struct { n: u32 };
+        \\const Result = struct { a: u32, b: u32 };
+        \\var observed: u32 = 0;
+        \\fn consume(r: Result) void { observed += r.a + r.b; }
+        \\fn task(item: *Item) error{Bad}!Result {
+        \\    if (item.n == 0) return error.Bad;
+        \\    return .{ .a = item.n, .b = 2 };
+        \\}
+        \\export fn start() u32 {
+        \\    const io = Io.instance();
+        \\    run(io, 10, false) catch return 3;
+        \\    return observed;
+        \\}
+        \\export fn failedTask() u32 {
+        \\    run(Io.instance(), 0, false) catch return 1;
+        \\    return observed;
+        \\}
+        \\export fn earlyExit() u32 {
+        \\    if (run(Io.instance(), 28, true)) |_| return 5 else |_| {}
+        \\    return observed;
+        \\}
+        \\fn run(io: Io, n: u32, stop: bool) !void {
+        \\    var item = Item{ .n = n };
+        \\    var job = io.concurrent(task, .{&item}) catch |err| switch (err) {
+        \\        error.Busy => return error.SkipZigTest,
+        \\    };
+    ;
+    const cleanup = "defer if (job.await(io)) |r| consume(r) else |_| {};";
+    const failure = "if (stop) return error.Stop;";
+    files[3].bytes = pool_head ++ "var result: [12]u8 align(4) = undefined;" ++ submit_impl;
+    files[0].bytes = fallible ++ cleanup ++ failure ++ "}";
+    try tests.checkFiles(&s, &files, "start", 12);
+    try tests.checkFiles(&s, &files, "failedTask", 0);
+    try tests.checkFiles(&s, &files, "earlyExit", 30);
+    files[0].bytes = fallible ++ failure ++ cleanup ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
 test "temporary intrusive list entry must leave the same list on every return" {

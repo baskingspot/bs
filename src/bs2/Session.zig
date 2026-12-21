@@ -2004,6 +2004,10 @@ const Snapshot = struct {
                     .error_void => {
                         if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
                     },
+                    .error_record => |result| {
+                        if (future.method != .concurrent or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
+                        if (!std.mem.startsWith(u8, name, prefix ++ "!r") or result.payload.publishesBorrow()) return;
+                    },
                     .array, .record => {
                         if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
                         if (dep.kind.call.result == .record) {
