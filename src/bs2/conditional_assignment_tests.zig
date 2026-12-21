@@ -7,6 +7,39 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested switch destructures labeled breaks under inline pointer captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: u8, b: u8 };
+        \\const Box = struct { item: Item, mode: u8 };
+        \\const Kind = enum(u8) { small = 2, large = 5 };
+        \\fn pick(box: *Box) u8 {
+        \\    const n, const k: Kind = out: switch (box.item) {
+        \\        inline else => |*p| switch (box.mode) {
+        \\            0 => {
+        \\                p.* += 1;
+        \\                break :out .{ p.*, .small };
+        \\            },
+        \\            1 => {
+        \\                const v = p.* + 3;
+        \\                break :out .{ v, .large };
+        \\            },
+        \\            else => unreachable,
+        \\        },
+        \\    };
+        \\    return n + @backingInt(k);
+        \\}
+        \\export fn start() u8 {
+        \\    var x: Box = .{ .item = .{ .a = 7 }, .mode = 0 };
+        \\    var y: Box = .{ .item = .{ .b = 24 }, .mode = 1 };
+        \\    if (pick(&x) != 10 or x.item.a != 8) return 1;
+        \\    if (pick(&y) != 32 or y.item.b != 24) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "conditional record array selects a constant or a labeled local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

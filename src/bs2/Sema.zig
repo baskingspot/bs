@@ -52828,9 +52828,23 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     const p = &s.file.program;
     const ds = p.tree.assignDestructure(stmt).ast;
     var start = index;
-    if (start > 0 and p.tag(body[start - 1]) == .make_ptr_const) start -= 1;
-    if (start == 0 or p.tag(body[start - 1]) != .switch_block) return error.UnsupportedBody;
+    if (start > 0 and (p.tag(body[start - 1]) == .make_ptr_const or p.tag(body[start - 1]) == .resolve_inferred_alloc)) start -= 1;
+    if (start == 0 or (p.tag(body[start - 1]) != .switch_block and p.tag(body[start - 1]) != .switch_block_ref)) return error.UnsupportedBody;
     const sw = body[start - 1];
+    if (p.tag(sw) == .switch_block_ref) {
+        const obj = try s.taggedSwitchRef(sw) orelse return error.UnsupportedBody;
+        var dispatch = try s.taggedDispatch(sw, &obj, ds.value_expr, depth);
+        var tuple = try s.tupleDestinations(sw, dispatch.cases, ds.variables);
+        const peers = try s.arena.alloc(?Program.Scalar, ds.variables.len);
+        @memset(peers, null);
+        tuple.peers = peers;
+        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .captured = peers });
+        if (next <= index) return error.UnsupportedBody;
+        dispatch.tuple = tuple;
+        if (try s.dispatchStatements(sw, dispatch, result, depth)) return error.UnsupportedBody;
+        try s.publishDestructure(tuple.fields);
+        return next - index - 1;
+    }
     const sel = try s.typeSwitch(sw) orelse {
         const key, var cases = try s.decodeSwitch(sw, depth, .known_statement);
         if (cases.capture != null) return error.UnsupportedBody;
@@ -52931,8 +52945,24 @@ fn destructureGuard(s: *Sema, sw: Inst.Index, key: Operand, cases: *switch_cases
 const TupleDestinations = struct {
     nodes: []const Ast.Node.Index,
     fields: []Destructure.FieldStore,
+    owner: Inst.Index,
+    peers: ?[]?Program.Scalar = null,
     target: ?Inst.Index = null,
 };
+
+// AstGen closes the outer prong with a synthetic break. The actual tuple
+// stores precede breaks to that same label inside the nested switch.
+fn nestedTupleSwitch(s: *Sema, owner: Inst.Index, arm: switch_cases.Arm) !?struct { inst: Inst.Index, exit: []const Inst.Index } {
+    const p = &s.file.program;
+    const body = arm.body;
+    if (body.len < 2) return null;
+    const inner = body[body.len - 2];
+    if (p.tag(inner) != .switch_block) return null;
+    const node = try switch_cases.statement(arm.index, p.tree, p.data(owner).pl_node.src_node.toAbsolute(s.baseline));
+    if (ungroup(p.tree, node) != p.data(inner).pl_node.src_node.toAbsolute(s.baseline)) return null;
+    const exit = switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(inner), owner) orelse return null;
+    return .{ .inst = inner, .exit = exit };
+}
 
 fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes: []const Ast.Node.Index) !TupleDestinations {
     const p = &s.file.program;
@@ -52940,7 +52970,13 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
         const arm = if (i == cases.cases.len) cases.fallback else cases.cases[i].arm;
         switch (switch_cases.armEnd(p.zir, sw, arm.body)) {
             .terminal, .transfer => continue,
-            .live => return .{ .nodes = nodes, .fields = (try s.switchTupleStores(sw, arm, nodes)).fields },
+            .live => {
+                const stores = if (try s.nestedTupleSwitch(sw, arm)) |inner|
+                    try s.breakStores(sw, nodes, inner.exit)
+                else
+                    try s.switchTupleStores(sw, sw, arm, nodes);
+                return .{ .nodes = nodes, .owner = sw, .fields = stores.fields };
+            },
         }
     }
     return error.UnsupportedBody;
@@ -52948,6 +52984,7 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
 
 const TupleStores = struct {
     fields: []Destructure.FieldStore,
+    peers: ?[]?Program.Scalar = null,
     block: ?Inst.Index = null,
     prong: ?Ast.Node.Index = null,
     inferred: bool = false,
@@ -52963,7 +53000,7 @@ const TupleStores = struct {
     }
 };
 
-fn switchTupleStores(s: *Sema, sw: Inst.Index, arm: switch_cases.Arm, nodes: []const Ast.Node.Index) !TupleStores {
+fn switchTupleStores(s: *Sema, sw: Inst.Index, owner: Inst.Index, arm: switch_cases.Arm, nodes: []const Ast.Node.Index) !TupleStores {
     const p = &s.file.program;
     const body = arm.body;
     if (body.len >= 2 and p.tag(body[body.len - 2]) == .extended) {
@@ -52972,12 +53009,12 @@ fn switchTupleStores(s: *Sema, sw: Inst.Index, arm: switch_cases.Arm, nodes: []c
         const node = try switch_cases.statement(arm.index, p.tree, p.data(sw).pl_node.src_node.toAbsolute(s.baseline));
         var buf: [2]Ast.Node.Index = undefined;
         if (p.tree.blockStatements(&buf, node) != null) {
-            var stores = try s.breakStores(sw, nodes, body);
+            var stores = try s.breakStores(owner, nodes, body);
             stores.prong = node;
             return stores;
         }
     }
-    return s.tupleStores(sw, body, nodes);
+    return s.tupleStores(owner, body, nodes);
 }
 
 fn tupleStores(s: *Sema, sw: Inst.Index, body: []const Inst.Index, nodes: []const Ast.Node.Index) !TupleStores {
@@ -53122,7 +53159,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
                 const next = try s.prepareDestructure(ds.variables, suffix, first.fields, null);
                 const outer = s.tuple_label;
                 defer s.tuple_label = outer;
-                s.tuple_label = .{ .target = block, .nodes = ds.variables, .fields = first.fields };
+                s.tuple_label = .{ .owner = block, .target = block, .nodes = ds.variables, .fields = first.fields };
                 if (try s.lowerStatements(stmts, body[0 .. pos + 1], result, depth + 1)) return error.UnsupportedBody;
                 try s.publishDestructure(first.fields);
                 return next;
@@ -53290,7 +53327,7 @@ fn joinInferredTuple(s: *Sema, split: ir.Ref, first: []const Destructure.FieldSt
 }
 
 fn emitTuple(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, result: Program.Result, depth: u32) !void {
-    const block = stores.block orelse return s.storeDestructureArm(stores.fields);
+    const block = stores.block orelse return s.storeDestructureArm(stores.fields, stores.peers);
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const stmts = p.tree.blockStatements(&buf, stores.prong orelse p.data(block).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
@@ -53413,6 +53450,7 @@ const SwitchPeers = struct {
 };
 
 const TuplePeers = union(enum) {
+    captured: []?Program.Scalar,
     selection: SwitchPeers,
     conditional: struct { block: Inst.Index, other: []const Destructure.FieldStore },
 };
@@ -53433,6 +53471,13 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             .alloc_inferred, .alloc_inferred_mut => .none,
             else => return error.UnsupportedBody,
         };
+        if (operand == .none and peers != null and peers.? == .captured) {
+            if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
+            // An arm-local operand has no type until its capture and prefix run.
+            peers.?.captured[index] = .void_value;
+            try s.variables.put(s.arena, field.lhs, .{ .ty = .void_value, .ref = null });
+            continue;
+        }
         if (p.tag(alloc) == .alloc) if ((try p.typeOperand(operand)).toIndex()) |i| {
             if (try s.isArrayType(i)) {
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -53492,6 +53537,7 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
         if (operand == .none and optional == null) {
             if (source == null) return error.UnsupportedBody;
             const ty = switch (source.?) {
+                .captured => unreachable,
                 .selection => |*sw| try sw.fieldType(s, nodes, index),
                 .conditional => |pair| blk: {
                     // Query both types without emitting either operand before its arm.
@@ -53649,7 +53695,7 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             for (arm, fields) |item, field| if (item.lhs != field.lhs) return error.UnsupportedBody;
             const incoming = s.variables;
             if (edge == .known) {
-                if (edge.known) return s.storeDestructureArm(arm);
+                if (edge.known) return s.storeDestructureArm(arm, stores.peers);
                 if (unwrap) try s.bindConst(owner.toRef(), try s.infer(try p.result(cond.yes), depth + 1, null));
                 return s.destructureExits(block, stmts[1..], body[pos + 1 ..], nodes, stores, result, depth + 1);
             }
@@ -53657,7 +53703,7 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             defer s.runtime_depth -= 1;
             const before = s.early_returns.items.len;
             s.variables = try incoming.clone(s.arena);
-            try s.storeDestructureArm(arm);
+            try s.storeDestructureArm(arm, stores.peers);
             const left = s.variables;
             s.variables = incoming;
             const returned = if (exits) |e| try e.capture(s, before, left) else null;
@@ -53681,11 +53727,18 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
         const edge = try s.conditionBranch(fallback.guard, guard.condition, depth);
         if (try s.guardReturn(edge, fallback.body, result, false, depth)) return error.UnsupportedBody;
     }
-    try s.storeDestructureArm(fields);
+    try s.storeDestructureArm(fields, stores.peers);
 }
 
-fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
-    for (fields) |field| {
+fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore, peers: ?[]?Program.Scalar) !void {
+    for (fields, 0..) |field, index| {
+        if (peers) |types| if (types[index]) |prior| {
+            const ty, const ref = try s.localWord(try s.infer(field.rhs, 0, null));
+            if (prior != .void_value and !std.meta.eql(ty, prior)) return error.UnsupportedBody;
+            types[index] = ty;
+            s.variables.getPtr(field.lhs).?.* = .{ .ty = ty, .ref = ref };
+            continue;
+        };
         if (s.locals.get(field.lhs)) |dest| if (dest == .record) {
             const value = try s.recordOperand(field.rhs, dest.record.ty, 0);
             try s.copyRecordFields(dest.record.ptr, value);
@@ -71705,7 +71758,20 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
         },
         .tuple => |selection| blk: {
             const tuple = selection.destinations;
-            const stores = try s.switchTupleStores(block, selection.arm, tuple.nodes);
+            const p = &s.file.program;
+            defer if (tuple.peers) |peers| {
+                for (tuple.fields, peers) |field, peer| if (peer) |ty| {
+                    incoming.getPtr(field.lhs).?.ty = ty;
+                };
+            };
+            if (block == tuple.owner) if (try s.nestedTupleSwitch(tuple.owner, selection.arm)) |inner| {
+                if (depth >= 63) return error.ExpressionTooDeep;
+                const node = p.data(inner.inst).pl_node.src_node.toAbsolute(s.baseline);
+                const key, const cases = try s.decodeSwitch(inner.inst, depth + 1, .known_statement);
+                break :blk try s.dispatchStatements(inner.inst, .{ .node = node, .key = key, .cases = cases, .tuple = tuple }, result, depth + 1);
+            };
+            var stores = try s.switchTupleStores(block, tuple.owner, selection.arm, tuple.nodes);
+            stores.peers = tuple.peers;
             for (stores.fields, tuple.fields) |store, dest| if (store.lhs != dest.lhs) return error.UnsupportedBody;
             const parent = s.inline_loop;
             var dest: InlineLoop = undefined;
@@ -72622,7 +72688,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
         if (try s.statementsBeforeReturn(arm[0 .. arm.len - 1], stores.prefix, result orelse return error.UnsupportedBody, depth + 1, null)) return true;
-        try s.storeDestructureArm(stores.fields);
+        try s.storeDestructureArm(stores.fields, stores.peers);
         try s.runActions(base, stores.actions, false);
         return false;
     };
@@ -102945,7 +103011,7 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
         }
         return s.lowerArm(block, .{ .switch_value = .{ .slot = slot, .arm = arm } }, arm.body, result, depth, null);
     }
-    if (dispatch.tuple) |tuple| switch (switch_cases.armEnd(zir, block, arm.body)) {
+    if (dispatch.tuple) |tuple| switch (switch_cases.armEnd(zir, tuple.owner, arm.body)) {
         .live => return s.lowerArm(block, .{ .tuple = .{ .destinations = tuple, .arm = arm } }, arm.body, result, depth, null),
         .transfer => {
             // Lower the prefix and close the loop edge as a statement. No
@@ -102954,7 +103020,10 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
             const last = arm.body[arm.body.len - 1];
             if (s.file.program.tag(last) != .@"break" or loop.find(try s.file.program.breakTarget(last)) == null) return error.UnsupportedBody;
         },
-        .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
+        .terminal => if (switch_cases.directExit(zir, arm.body, .@"unreachable")) |exit| {
+            try s.blockFailure(exit);
+            return null;
+        } else if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
     };
     if (arm.forwarded_error != null) {
         try s.switchExit(block, arm, result, stmt, depth, null);
@@ -103081,7 +103150,7 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
         }
     }
     const pending = try s.arena.alloc(PendingArm, sw.cases.len);
-    const target = if (dispatch.destination) |dest| dest.target else block;
+    const target = if (dispatch.destination) |dest| dest.target else if (dispatch.tuple) |tuple| tuple.owner else block;
     const postponed = sw.postponed(zir, target);
     var n: usize = 0;
     var carried = false;
