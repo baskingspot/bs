@@ -1531,6 +1531,21 @@ test "a boolean guard and terminal switch break to the same label" {
     , "start", 6);
 }
 
+test "a switch prong casts an empty generic array reference to a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, comptime n: u8) u8 {
+        \\    const v = switch (n) {
+        \\        0 => @as(u8, 7),
+        \\        else => @as([]const T, &[_]T{}),
+        \\    };
+        \\    return @sizeOf(@TypeOf(v));
+        \\}
+        \\export fn start() u8 { return pick(u32, 0) + 2 * pick(u32, 1); }
+    , "start", 33);
+}
+
 test "a comptime record loop selects an optional cast by enum tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1218,9 +1218,13 @@ const Reader = struct {
                     const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                     if (cast.operand == ref or cast.dest_type == ref) ref = user.toRef();
                 },
-                .optional_type, .bit_not => if (inst.data.un_node.operand == ref) {
+                .ptr_type => if (r.zir.extraData(Inst.PtrType, inst.data.ptr_type.payload_index).data.elem_type == ref) {
                     ref = user.toRef();
                 },
+                .optional_type, .struct_init_empty, .bit_not => if (inst.data.un_node.operand == ref) {
+                    ref = user.toRef();
+                },
+                .array_type,
                 .bit_and,
                 .bit_or,
                 .xor,
@@ -1545,6 +1549,7 @@ const Reader = struct {
             },
             .optional_type => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .ptr_type, .ptr_from_int => |tag| {
+                if (tag == .ptr_type and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .ptr_from_int and r.suppliesResult(i, body[next], value)) continue;
                 const load = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
                 if (load.tag != .deref) return error.UnsupportedExpression;
@@ -1637,8 +1642,10 @@ const Reader = struct {
             .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type => {
                 const result_inst = array.toIndex() orelse return error.UnsupportedExpression;
                 const tag = r.zir.instructions.items(.tag)[@backingInt(result_inst)];
+                if (tag == .struct_init_empty and r.zir.instructions.items(.data)[@backingInt(result_inst)].un_node.operand == i.toRef()) continue;
                 if (tag != .array_init and tag != .array_init_ref and tag != .array_cat) return error.UnsupportedExpression;
             },
+            .struct_init_empty => if (i.toRef() != array) return error.UnsupportedExpression,
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
             .validate_array_init_ref_ty => if (i.toRef() != array_type) return error.UnsupportedExpression,
             .elem_type => if (i.toRef() != record_type) return error.UnsupportedExpression,
@@ -1689,6 +1696,7 @@ const Reader = struct {
                 if (value == i.toRef()) continue;
                 if (union_init) |init| if (init.union_type == i.toRef() or init.field_name == i.toRef()) continue;
                 if (r.feedsResult(i.toRef(), body[next..], value)) continue;
+                if (coercion != .none and r.feedsResult(i.toRef(), body[next..], array)) continue;
                 // The result must consume the block as a value or type operand.
                 var consumer = next;
                 while (consumer < body.len - 1) : (consumer += 1) {
