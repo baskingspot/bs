@@ -46,6 +46,30 @@ test "a null factory field takes its layout from a reflected error union" {
     , "start", 42);
 }
 
+test "an inline try in a record peer exits before the optional field is used" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { x: u8 };
+        \\const State = struct { item: ?Item };
+        \\fn make(n: u8) error{Bad}!Item {
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .x = n };
+        \\}
+        \\inline fn run(n: u8) error{Bad}!Item {
+        \\    const state = State{ .item =
+    ;
+    const tail =
+        \\    };
+        \\    return state.item orelse Item{ .x = 7 };
+        \\}
+        \\fn read(n: u8) u8 { return (run(n) catch return 9).x; }
+        \\export fn start() u8 { return read(26) + read(0) + read(1); }
+    ;
+    try tests.checkSource(&s, head ++ "if (n != 0) try make(n) else null" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "if (n == 0) Item{ .x = 7 } else try make(n)" ++ tail, "start", 42);
+}
+
 test "fallible factory result points to a captured pointer slot" {
     var s = Session.init(gpa);
     defer s.deinit();

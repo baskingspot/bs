@@ -104034,21 +104034,32 @@ fn unionViewPeer(s: *Sema, view: @FieldType(Local, "union_array"), writer: Inst.
     } };
 }
 
-const SliceArmExit = struct {
+const AddressArmExit = struct {
     pending: usize,
     taken: ir.Ref,
     unused: ir.Ref,
 
-    fn words(s: *Sema, arm: PointerPeers.Arm, guard: ?SliceArmExit) ![4]ir.Ref {
+    fn begin(s: *Sema) !AddressArmExit {
+        return .{
+            .pending = s.early_returns.items.len,
+            .taken = try s.coerce(.{ .literal = 1 }, byte),
+            .unused = try s.coerce(.{ .literal = 0 }, usize_type),
+        };
+    }
+
+    // Close a failed try inside its own arm before joining the address
+    // (and length for slices) with the other arm's value.
+    fn words(s: *Sema, comptime n: usize, payload: [n]ir.Ref, guard: ?AddressArmExit) ![2 + n]ir.Ref {
         const live = try s.coerce(.{ .literal = 0 }, byte);
         const empty = try s.coerce(.{ .literal = 0 }, s.body_result.?.storage().integer());
-        const values = [4]ir.Ref{ live, empty, arm.ptr, arm.len orelse arm.ptr };
+        const values = [2]ir.Ref{ live, empty } ++ payload;
         const exit = guard orelse return values;
-        return s.joinReturnArms(exit.pending, 4, .{ exit.taken, undefined, exit.unused, exit.unused }, values, s.variables);
+        const unused: [n]ir.Ref = @splat(exit.unused);
+        return s.joinReturnArms(exit.pending, 2 + n, [2]ir.Ref{ exit.taken, undefined } ++ unused, values, s.variables);
     }
 };
 
-fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice, first_exit: ?SliceArmExit) anyerror!Local {
+fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice, first_exit: ?AddressArmExit) anyerror!Local {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     var arm_value = peer_value;
@@ -104330,17 +104341,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         var pointers: PointerPeers = .{};
         const a = try pointers.arm(s, arm_value);
         const attempt = s.inline_depth != 0 and s.body_result != null;
-        const lhs = if (attempt) try SliceArmExit.words(s, a, first_exit) else undefined;
+        const lhs = if (attempt) try AddressArmExit.words(s, 2, .{ a.ptr, a.len orelse a.ptr }, first_exit) else undefined;
         const yes = try s.endArm(if (first_exit != null) lhs[0] else a.ptr);
         const left = s.variables;
         if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
         try s.beginElse(split);
         // A try in the arm's bindings can exit before either slice word exists.
-        const right_exit: SliceArmExit = if (attempt) .{
-            .pending = s.early_returns.items.len,
-            .taken = try s.coerce(.{ .literal = 1 }, byte),
-            .unused = try s.coerce(.{ .literal = 0 }, usize_type),
-        } else undefined;
+        const right_exit = if (attempt) try AddressArmExit.begin(s) else undefined;
         try second.bind(s);
         const fallback = s.armOperand(else_ref);
         const nested = if (slice == null and s.body_result != null and s.inline_depth == 0 and s.query_depth == 0) try s.returningIf(fallback) else null;
@@ -104365,7 +104372,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const b = try pointers.arm(s, other);
         const peer = try pointers.result();
         const guarded = attempt and (first_exit != null or right_exit.pending != s.early_returns.items.len);
-        const rhs = if (guarded) try SliceArmExit.words(s, b, right_exit) else undefined;
+        const rhs = if (guarded) try AddressArmExit.words(s, 2, .{ b.ptr, b.len orelse b.ptr }, right_exit) else undefined;
         const no = try s.endArm(if (guarded) rhs[0] else b.ptr);
         // Loop headers retain pointers into the incoming table, not either arm's copy.
         var plan: assignment_join.Plan = undefined;
@@ -104411,9 +104418,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;
         const left = s.variables;
         const first_ptr = try s.recordArgument(a);
-        const yes = try s.endArm(first_ptr);
+        const attempt = s.inline_depth != 0 and s.body_result != null;
+        const lhs = if (attempt) try AddressArmExit.words(s, 1, .{first_ptr}, first_exit) else undefined;
+        const yes = try s.endArm(if (first_exit != null) lhs[0] else first_ptr);
         if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
-        try second.beginElse(s, split);
+        try s.beginElse(split);
+        const right_exit = if (attempt) try AddressArmExit.begin(s) else undefined;
+        try second.bind(s);
         // An anonymous initializer can name its enclosing field or call as
         // its result type. The enclosing use still checks the peer's identity.
         const other = other: {
@@ -104438,15 +104449,23 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         };
         if (b) |r| if (!a.ty.sameType(r.ty)) return error.TypeMismatch;
         const second_ptr = if (b) |r| try s.recordArgument(r) else try s.coerce(.{ .literal = 0 }, usize_type);
-        const no = try s.endArm(second_ptr);
+        const guarded = attempt and (first_exit != null or right_exit.pending != s.early_returns.items.len);
+        const rhs = if (guarded) try AddressArmExit.words(s, 1, .{second_ptr}, right_exit) else undefined;
+        const no = try s.endArm(if (guarded) rhs[0] else second_ptr);
         if (second.incoming) |incoming| {
             var plan = try assignment_join.plan(incoming.*, left, s.variables);
             s.variables = incoming.*;
-            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ first_ptr, second_ptr }});
+            if (guarded) {
+                if (plan.len != 0) return error.UnsupportedBody;
+            } else try s.mergeDefinitions(split, yes, no, &plan, &.{.{ first_ptr, second_ptr }});
         }
         const joined: RecordValue = .{
             .ty = a.ty,
-            .ptr = try s.merge(split, yes, no, .qword),
+            .ptr = if (guarded) blk: {
+                const words = try s.mergeWords(split, yes, no, 3, lhs, rhs);
+                try s.resumeGuardedReturn(words[0], words[1]);
+                break :blk words[2];
+            } else try s.merge(split, yes, no, .qword),
             .borrows_local = a.borrows_local or (b != null and b.?.borrows_local),
         };
         return if (arm_value == .record and other == .record) .{ .record = joined } else .{ .optional_record = joined };
