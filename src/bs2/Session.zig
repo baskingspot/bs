@@ -881,13 +881,24 @@ const Snapshot = struct {
                 }
             }
             h.add(@as(u8, 0));
+            const local = scratch.alloc(bool, s.data.count()) catch return null;
+            @memset(local, false);
             // Private file functions cannot be observed by the library. Keep
             // exported names and methods that can satisfy a guarded callback.
             for (s.units.keys(), s.units.values()) |name, *unit| {
                 const private = std.mem.findScalar(u8, name, ':') != null;
                 if (!private or (!tail and q.work.getPtr(name).?.function.decl.enclosing != null)) h.addBytes(name);
                 if (unit.output_facts.require_wait != null or unit.output_facts.joined != null) return null;
-                for (unit.dependencies) |*dep| if (dep.require_outputs.len != 0) return null;
+                for (unit.dependencies, 0..) |*dep, i| {
+                    if (dep.require_outputs.len != 0) return null;
+                    if (i >= unit.relocations.len or dep.target != null or dep.kind != .literal_aggregate) continue;
+                    // An unnamed array without relocations belongs to this
+                    // binding alone. Its caller supplies fresh bytes even when
+                    // the library reads them through a runtime argument.
+                    const t = dep.kind.literal_aggregate;
+                    if (t.symbol == null and t.public == null and t.slots.len == 0)
+                        local[s.data.getIndex(unit.relocations[i].target) orelse return null] = true;
+                }
             }
             h.addBytes("");
             h.add(q.work.count() - s.units.count());
@@ -963,9 +974,9 @@ const Snapshot = struct {
             }
             var cells: std.ArrayList(Data) = .empty;
             cells.ensureTotalCapacity(scratch, s.data.count()) catch return null;
-            for (s.data.values()) |cell| {
-                // Only standalone pool owners can move. Keep descriptor tables,
-                // unpooled constants and their index-derived names byte for byte.
+            for (s.data.values(), local) |cell, private| {
+                if (private) continue;
+                // Keep named storage and descriptor tables byte for byte.
                 if (cell.pointers.len == 0 and cell.bytes.len != 0 and cell.bytes[cell.bytes.len - 1] == 0) {
                     if (q.literals.get(cell.bytes[0 .. cell.bytes.len - 1])) |loc| {
                         if (loc.offset == 0 and std.mem.eql(u8, loc.symbol, cell.name)) continue;

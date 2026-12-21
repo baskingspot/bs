@@ -165,6 +165,29 @@ test "library closure keeps its own literal positions across private function ed
     }
 }
 
+test "library closure leaves private array storage to the current caller" {
+    const root = "const bytes: *const [64]u8 = &@splat(";
+    const call = "); export fn start() u8 { return @import(\"std\").read(bytes); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ root ++ "12" ++ call, 19 },
+        .{ root ++ "35" ++ call, 42 },
+        .{ root ++ "0" ++ call, 7 },
+    }, 0..) |step, i| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = "pub fn read(data: []const u8) u8 { return data[63] + @import(\"leaf.zig\").n; }" },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(i != 0, s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
 test "library closure survives reordered application calls without reordering execution" {
     const lib =
         \\pub fn first() u8 { return @import("leaf.zig").n; }
