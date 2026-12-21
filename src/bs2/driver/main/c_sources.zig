@@ -40,6 +40,13 @@ pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !
     var dirs = std.mem.splitScalar(u8, env.get("PATH") orelse return error.ZigNotFound, Dir.path.delimiter);
     while (dirs.next()) |dir| {
         const path = try Dir.path.join(arena, &.{ if (dir.len == 0) "." else dir, "zig" });
+        // Avoid spawning a child for each missing PATH entry. Only the
+        // version probe can establish that a candidate is usable.
+        Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            error.Canceled => return err,
+            else => {},
+        };
         const candidate = try probe(arena, io, path);
         switch (toolchain.select(null, &.{candidate})) {
             .found => |zig| return zig,
