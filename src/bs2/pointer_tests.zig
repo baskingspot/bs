@@ -18750,6 +18750,12 @@ test "two scalar outputs require independent full stores across edits" {
     ;
     const good = head ++ "x.* = n; ready.* = 1;" ++ tail;
     try tests.checkSource(&s, good, "start", 42);
+    const sum = head ++ "const pair = @addWithOverflow(n, 0xffffffffffffffff); ";
+    try tests.checkSource(&s, sum ++ "x.* = pair[0]; ready.* = pair[1];" ++ tail, "start", 40);
+    try testing.expectError(error.Uninitialized, s.begin(sum ++ "x.* = pair[0]; _ = ready;" ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(sum ++ "_ = x; ready.* = pair[1];" ++ tail, "start"));
+    const product = head ++ "const product = @as(u128, n) * 2; ";
+    try tests.checkSource(&s, product ++ "x.* = @truncate(product); ready.* = @intFromBool(product != 0);" ++ tail, "start", 168);
     inline for (.{
         "x.* = n; _ = ready;",
         "_ = x; ready.* = @truncate(n);",

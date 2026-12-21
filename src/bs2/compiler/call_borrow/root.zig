@@ -1924,6 +1924,9 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
             } else if (purpose == .output or scan.derivedInput(v) == null) scan.use(b.lhs);
             scan.use(b.rhs);
         },
+        // The preceding binary already accounted for both inputs to this flag.
+        .overflow => if (purpose != .output) return .empty,
+        .check_overflow => |ref| if (purpose == .output) scan.use(ref) else return .empty,
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
