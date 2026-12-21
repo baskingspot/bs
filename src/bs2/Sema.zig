@@ -23091,7 +23091,7 @@ pub const NamedParams = struct {
                 if (int.bits() > 64) return error.UnsupportedSignature;
                 return .{ .scalar = .{ .integer = int } };
             }
-            return .{ .scalar = try Program.Scalar.fromRef(def.ref) };
+            return .{ .scalar = try Program.Scalar.fromElementRef(def.ref) };
         }
         if (def.ref.toIndex()) |i| if (def.file.program.tag(i) == .array_type) {
             return (try params.arrayAliasType(def.file, def.baseline, i, reached)).asField();

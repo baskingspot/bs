@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous array element uses an imported float field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "num.zig", .bytes = "pub const Float = f64;" },
+        .{ .path = "root.zig", .bytes =
+        \\const Float = @import("num.zig").Float;
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { scale: Float }{.{ .scale = 42 }};
+        \\    return @intFromFloat(cases[0].scale);
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a field default reads an imported constant with a floating point alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
