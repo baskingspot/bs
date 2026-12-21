@@ -21210,6 +21210,20 @@ test "generic slices preserve packed element identity and mutability" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "local arrays use a generic packed element's stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\fn read(comptime T: type, item: T) u8 {
+        \\    var cache: [4]T = undefined;
+        \\    cache[3] = item;
+        \\    return cache[3].y;
+        \\}
+        \\export fn start() u8 { return read(Slot, Slot{ .x = 3, .y = 42 }); }
+    , "start", 42);
+}
+
 test "generic callbacks compare packed value declarations rather than carriers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

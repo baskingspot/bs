@@ -12719,6 +12719,10 @@ const LayoutQuery = struct {
             if (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null)) {
                 const local = try q.sema.typeBinding(ref);
                 if (recordIdentity(local)) |r| return .{ .record = r };
+                if (local == .struct_type and local.struct_type == .declared and local.struct_type.declared.schema().layout == .@"packed") {
+                    var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
+                    return params.capturedPackedElement(local.struct_type.declared);
+                }
                 if (local == .enum_type) {
                     _ = try local.enum_type.runtimeTag();
                     return .{ .enumeration = local.enum_type };
