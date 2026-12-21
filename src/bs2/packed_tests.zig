@@ -8,6 +8,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed array fields resolve declaration literals at the element stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Slot = packed struct {
+        \\    n: u16,
+        \\    const first: Slot = .{ .n = 2 };
+        \\    const last: Slot = .{ .n = 40 };
+        \\};
+        \\const Format = struct { slots: [2]Slot };
+        \\export fn start() u8 {
+        \\    const f: Format = .{ .slots = .{ .first, .last } };
+        \\    if (f.slots[0].n != 2) return 1;
+        \\    return @intCast(f.slots[1].n);
+        \\}
+    , "start", 40);
+}
+
+test "nested packed layout resolves a qualified tag factory and an enclosing index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn KindOf(comptime T: type) type { _ = T; return enum(u2) { a, b }; }
+        \\const Outer = packed struct {
+        \\    field: Outer.Inner,
+        \\    comptime { if (@sizeOf(Outer) != 1) @compileError("bad size"); }
+        \\    const Index = enum(u1) { a, b };
+        \\    const Inner = packed struct {
+        \\        tag: Inner.Tag,
+        \\        index: Index,
+        \\        payload: Inner.Payload,
+        \\        const Payload = packed union { a: u5, b: u5 };
+        \\        const Tag = KindOf(Inner.Payload);
+        \\    };
+        \\};
+        \\export fn start() u8 { return @bitSizeOf(Outer); }
+    , "start", 8);
+}
+
+test "a packed union tag alias can name a member before layout completes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn KindOf(comptime T: type) type { _ = T; return enum(u2) { a, b }; }
+        \\const Outer = packed struct {
+        \\    payload: Outer.Payload,
+        \\    comptime { if (@sizeOf(Outer) != 8) @compileError("bad width"); }
+        \\    const Payload = packed union {
+        \\        raw: u42,
+        \\        bits: packed struct { index: Index, kind: Payload.Kind, rest: u37 },
+        \\        const Kind = KindOf(Payload.Data);
+        \\        const Data = packed union { a: u8, b: u8 };
+        \\    };
+        \\    const Index = enum(u3) { a, b };
+        \\};
+        \\export fn start() u8 { return @bitSizeOf(Outer); }
+    , "start", 42);
+}
+
 test "a factory captures the same packed row for its array and setter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

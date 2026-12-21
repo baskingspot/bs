@@ -8,6 +8,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline pointer catch separates a label break from returns and fallthrough" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn peek(p: *[2]u8, n: u8) error{End,Other}!*[2]u8 {
+        \\    if (n == 1) return error.End;
+        \\    if (n == 2) return error.Other;
+        \\    return p;
+        \\}
+        \\inline fn run(n: u8) u8 {
+        \\    var bytes = [2]u8{ 1, 20 };
+        \\    var result: u8 = 10;
+        \\    done: {
+        \\        const p = peek(&bytes, n) catch |err| switch (err) {
+        \\            error.End => break :done,
+        \\            else => return 12,
+        \\        };
+        \\        if (p[1] == 20 and n == 0) return 20;
+        \\        result = 7;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 20 or run(1) != 10) return 1;
+        \\    if (run(2) != 12 or run(3) != 7) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "builtin mode switch resolves legacy Optimize aliases to their tags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

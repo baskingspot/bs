@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible factory result points to a captured pointer slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Result = struct { ptr: *T };
+        \\        value: T,
+        \\        fn get(self: *@This()) error{Bad}!Result {
+        \\            return .{ .ptr = &self.value };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 42;
+        \\    var box: Box(*u8) = .{ .value = &x };
+        \\    const r = box.get() catch return 1;
+        \\    return r.ptr.*.*;
+        \\}
+    , "start", 42);
+}
+
 test "an expanded switch joins try failures before using the selected slice" {
     var s = Session.init(gpa);
     defer s.deinit();

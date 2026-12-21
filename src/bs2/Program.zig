@@ -1926,7 +1926,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record, .record_storage => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .address_ptr, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide, .extended => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -2375,6 +2375,7 @@ pub const Record = struct {
         optional_record: *const Record,
         empty_error_record: *const Record,
         single: SingleField,
+        address_ptr: Element.Address,
         enum_pointer: @FieldType(TypeValue, "tuple_pointer"),
         descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
@@ -2556,7 +2557,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
+                .record_pointer, .enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .address_ptr, .descriptor_ptr, .record_many => .qword,
                 .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_void_storage => .word,
                 .tag => |backing| ir.Width.forBits(backing.ty.bits()) orelse error.UnsupportedBody,
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
@@ -2594,7 +2595,7 @@ pub const Record = struct {
             .record_many => |ptr| if (access == .any or access == .descriptor or (access == .writable and ptr.passing.isMutableMany())) return true,
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             // The pointee can also be a field of a borrowed receiver.
-            .single => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.passing == .writable)) return true,
+            inline .single, .address_ptr => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.passing == .writable)) return true,
             .enum_pointer => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.mutable)) return true,
             .descriptor_ptr => if (access == .any or access == .descriptor or access == .record_address or access == .writable) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
@@ -7205,6 +7206,7 @@ pub const Factory = struct {
                 if (ty != .single) return error.UnsupportedSignature;
                 return switch (ty.single.child) {
                     .scalar => |scalar| .{ .single = .{ .child = scalar, .passing = ptr.passing } },
+                    .address => |inner| .{ .address_ptr = try inner.wrap(ptr.passing, false) },
                     .enumeration => |e| blk: {
                         // The record can outlive this lowering. Resolve the declaration again on use.
                         const owner = &e.key.file.program;
