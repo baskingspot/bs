@@ -34,6 +34,45 @@ test "method through a sibling local record field follows edits" {
     try tests.checkSource(&s, head ++ "6" ++ tail, "start", 79);
 }
 
+test "a captured callback keeps the receiver layout of a sibling local field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const options = @import("options.zig");
+        \\inline fn invoke(comptime f: anytype, args: anytype) !void {
+        \\    const Entry = struct { fn call(a: anytype) !void { try f(a[0]); } };
+        \\    try Entry.call(args);
+        \\}
+        \\export fn start() u8 {
+        \\    const delta = options.delta;
+        \\    const Barrier = struct {
+        \\        state: ?u8 = null,
+        \\        count: u8 = 1,
+        \\        fn wait(self: *@This()) !void { self.count += delta.n; }
+        \\    };
+        \\    const Context = struct {
+        \\        first: Barrier = .{},
+        \\        last: Barrier = .{},
+        \\        fn run(self: *@This()) !void {
+        \\            try self.first.wait();
+        \\            try self.last.wait();
+        \\        }
+        \\    };
+        \\    var ctx = Context{ .last = .{ .count = 3 } };
+        \\    invoke(Context.run, .{&ctx}) catch return 0;
+        \\    return ctx.first.count * 10 + ctx.last.count;
+        \\}
+    ;
+    const prefix = "pub const Delta = struct { n: u8 }; pub const delta = Delta{ .n = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "options.zig", .bytes = prefix ++ "2 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 35);
+    files[1].bytes = prefix ++ "6 };";
+    try tests.checkFiles(&s, &files, "start", 79);
+}
+
 test "factory argument names a namespace member specialized with another factory" {
     var s = Session.init(gpa);
     defer s.deinit();

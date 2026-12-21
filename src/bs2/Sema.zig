@@ -44770,7 +44770,7 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
             return s.argumentMethodScope(file, arg.inferred_record.ty);
         }
     };
-    return s.containerMethodScope(record.file, record.inst) catch |err| {
+    const scope = s.containerMethodScope(record.file, record.inst) catch |err| {
         if (err != error.UnknownNamespace) return err;
         const p = &file.program;
         if (namespace.structIndex(&p.zir, record.inst.toRef()) == null) return err;
@@ -44797,6 +44797,12 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
         }
         return err;
     };
+    // A sibling field already has its declaring body's layout. The method
+    // scope supplies captures, but cannot rebuild that layout in a callback.
+    if (scope == .factory and record.factory == null) if (scope.factory.factory) |factory| {
+        if (factory.origin == .local and factory.owner == record.inst and factory.record == null) factory.record = record;
+    };
+    return scope;
 }
 
 fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope {
