@@ -20761,19 +20761,25 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 if (row != .record or row.record.frozen == null or row.record.writer != null or row.record.borrow != .none) return error.RuntimeArgument;
                 return row;
             }
-            // Keep the active tag of a frozen record selected directly or by @field.
-            if (body.len == 2 or body.len == 4) projection: {
-                const root = body[body.len - 2];
-                if (root.toRef() != result or p.tag(root) != .field_ptr_load) break :projection;
+            // Read a frozen field in its owning frame so tags and optional
+            // presence survive without interpreting the record's address.
+            if (body.len >= 2 and body.len <= 4) projection: {
+                const unwrap = body.len == 3;
+                if (unwrap and (body[1].toRef() != result or p.tag(body[1]) != .optional_payload_safe or
+                    p.data(body[1]).un_node.operand != body[0].toRef())) break :projection;
+                const root = if (unwrap) body[0] else body[body.len - 2];
+                if ((!unwrap and root.toRef() != result) or p.tag(root) != .field_ptr_load) break :projection;
                 const field = p.zir.extraData(Inst.Field, p.data(root).pl_node.payload_index).data;
-                const row = if (body.len == 2) s.locals.get(referenceBase(p, field.lhs)) orelse break :projection else blk: {
+                const row = if (body.len != 4) s.locals.get(referenceBase(p, field.lhs)) orelse break :projection else blk: {
                     if (p.tag(body[0]) != .field_ptr or p.tag(body[1]) != .field_ptr_named) break :projection;
                     if (field.lhs != body[1].toRef() or (try p.namedField(body[1])).object != body[0].toRef()) break :projection;
                     break :blk try s.indexedField(body[1], 0);
                 };
                 if (row != .record or row.record.frozen == null or row.record.writer != null or row.record.borrow == .writable) break :projection;
                 const member = row.record.ty.fields[try row.record.ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start))];
-                if (member.ty == .tagged) return taggedField(row.record, member);
+                if (unwrap) {
+                    if (member.ty.scalarOptional() != null) return s.inferPayload(body[1], 0);
+                } else if (member.ty == .tagged) return taggedField(row.record, member);
             }
             // Reflect the pointer in its owning frame without capturing its address.
             if (body.len == 6 and body[4].toRef() == result and p.tag(body[0]) == .typeof_builtin and
@@ -97413,6 +97419,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 return value;
             }
         },
+        .optional => |payload| return s.optionalScalarConstant(payload, optionalTagBits(output, f)),
         .optional_tag => |tag| return s.constantOptionalTag(try s.fieldEnum(record.ty, .{ .tag = tag }), optionalTagBits(output, f)),
         .scalar, .tag => {
             const word = output.wordAt(f.offset);

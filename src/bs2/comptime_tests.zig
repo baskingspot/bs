@@ -11,6 +11,23 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime unwrap reads the presence and payload of a frozen field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: void, T: type };
+        \\const Row = struct { number: ?u32, kind: Choice };
+        \\fn make(comptime n: ?u32) Row { return Row{ .number = n, .kind = .a }; }
+        \\const Table = struct { pub const rows = .{ .x = make(42), .y = make(0) }; };
+        \\fn read(comptime T: type, comptime name: []const u8) u32 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    const n = comptime row.number.?;
+        \\    return n;
+        \\}
+        \\export fn start() u32 { return read(Table, "x") - read(Table, "y"); }
+    , "start", 42);
+}
+
 test "typed comptime field selection keeps the imported row identity" {
     var s = Session.init(gpa);
     defer s.deinit();
