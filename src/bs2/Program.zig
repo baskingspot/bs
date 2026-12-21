@@ -8518,6 +8518,9 @@ pub const Signature = struct {
         const count = try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
+        if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
+            if (ptr.passing.isMany()) return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
+        };
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
             if (ty == .record or ty == .file_record) {
@@ -8591,6 +8594,13 @@ pub const Signature = struct {
             else => return error.UnsupportedSignature,
         }
         return true;
+    }
+
+    fn addressArrayParameter(sig: *Signature, index: usize, p: *const Program, array: TypeValue.AddressArray, mode: generic.Array.Mode) !void {
+        const shape: NestedArray = .{ .len = array.len, .elem = .{ .address = array.elem } };
+        sig.arrayParameter(index, .{ .len = array.len, .elem = .{ .integer = .usize } }, mode);
+        sig.nested_arrays.set(index);
+        sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
     }
 
     fn vectorArrayParameter(sig: *Signature, index: usize, p: *const Program, a: TypeValue.VectorArray, mode: generic.Array.Mode) !void {
@@ -9181,14 +9191,8 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .pointer and !ptr.many)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
-                if (arg_type.type_arg == .address_array and !ptr.many and !param.optional) {
-                    const array = arg_type.type_arg.address_array;
-                    const shape: NestedArray = .{ .len = array.len, .elem = .{ .address = array.elem } };
-                    sig.arrayParameter(index, .{ .len = array.len, .elem = .{ .integer = .usize } }, if (ptr.writable) .writable else .read_only);
-                    sig.nested_arrays.set(index);
-                    sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
-                    return;
-                }
+                if (arg_type.type_arg == .address_array and !ptr.many and !param.optional)
+                    return sig.addressArrayParameter(index, p, arg_type.type_arg.address_array, if (ptr.writable) .writable else .read_only);
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional) {
                     const array = arg_type.type_arg.array;
                     return sig.arrayPointerParameter(index, p, array.ty, if (ptr.writable) .writable else .read_only, array.sentinel);

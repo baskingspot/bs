@@ -3267,6 +3267,31 @@ test "nested union slice field follows enclosing payload declarations across edi
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "by-value many pointer arrays preserve count edits and element constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn last(comptime n: comptime_int, slots: [n][*]";
+    const body =
+        \\u8) u8 {
+        \\    return slots[n - 1][1];
+        \\}
+        \\export fn start() u8 {
+    ;
+    const two =
+        \\    const slots = [2][*]const u8{ "ab", "cd" };
+        \\    return last(2, slots);
+        \\}
+    ;
+    const three =
+        \\    const slots = [3][*]const u8{ "ab", "cd", "ef" };
+        \\    return last(3, slots);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const " ++ body ++ two, "start", 'd');
+    try tests.checkSource(&s, head ++ "const " ++ body ++ three, "start", 'f');
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ two, "start"));
+}
+
 test "many pointer cursors preserve the stride and writability of pointer slots" {
     var s = Session.init(gpa);
     defer s.deinit();
