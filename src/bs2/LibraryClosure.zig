@@ -6,17 +6,49 @@ const std = @import("std");
 const Cache = std.Build.Cache;
 const Allocator = std.mem.Allocator;
 
+const Data = @import("atom").Data;
 const atom_cache = @import("atom_cache");
 const import_path = @import("import_path");
 
 const Files = @import("Files.zig");
 const Runtime = @import("math_symbols.zig").Runtime;
 
+pub const Literals = std.StringHashMapUnmanaged(struct {
+    symbol: []const u8,
+    offset: u32 = 0,
+    used: bool = true,
+});
+
 pub const Boundary = struct {
     id: Cache.BinDigest,
     units: usize,
     data: usize,
     files: usize,
+    literals: []const atom_cache.Literal = &.{},
+
+    /// A library literal either reused the first address in the application
+    /// or allocated its own. Remember misses too: a later edit can create a
+    /// new alias. Borrow bytes from permanent cells, never from the queue.
+    pub fn record(cut: *Boundary, arena: Allocator, pool: *const Literals, cells: *const std.array_hash_map.String(Data)) !void {
+        if (pool.count() > atom_cache.max_size / @sizeOf(atom_cache.Literal)) return error.RecordTooLarge;
+        const entries = try arena.alloc(atom_cache.Literal, pool.count());
+        var n: usize = 0;
+        var it = pool.iterator();
+        while (it.next()) |entry| {
+            const loc = entry.value_ptr;
+            if (!loc.used) continue;
+            const index = cells.getIndex(loc.symbol).?;
+            const cell = cells.values()[index];
+            const bytes = cell.bytes[loc.offset..][0..entry.key_ptr.len];
+            std.debug.assert(std.mem.eql(u8, bytes, entry.key_ptr.*));
+            entries[n] = .{
+                .bytes = bytes,
+                .prefix = if (index < cut.data) .{ .symbol = cell.name, .offset = loc.offset } else null,
+            };
+            n += 1;
+        }
+        cut.literals = entries[0..n];
+    }
 };
 
 const source_limit = 32 << 20;
@@ -54,7 +86,7 @@ pub const Seed = struct {
             try inputs.append(out.allocator, .{ .path = file.path, .digest = digest(source) });
         }
         if (inputs.items.len == 0) return;
-        const group: atom_cache.Group = .{ .inputs = inputs.items, .image = image, .runtime = @backingInt(math), .auxv = auxv };
+        const group: atom_cache.Group = .{ .inputs = inputs.items, .literals = cut.literals, .image = image, .runtime = @backingInt(math), .auxv = auxv };
         try out.writer.writeAll(&cut.id);
         try group.write(&out.writer, limit - 4 - cut.id.len);
     }
@@ -66,12 +98,19 @@ pub const Hit = struct {
     group: atom_cache.Group,
     math: Runtime,
 
-    pub fn open(arena: Allocator, scratch: Allocator, record: []const u8, id: Cache.BinDigest, files: *const Files) !?Hit {
+    pub fn open(arena: Allocator, scratch: Allocator, record: []const u8, id: Cache.BinDigest, files: *const Files, pool: *const Literals) !?Hit {
         if (!std.mem.startsWith(u8, record, &id) or record.len > atom_cache.max_size) return null;
         const owned = try arena.dupe(u8, record);
         const group = try atom_cache.Group.read(arena, owned[id.len..]);
         const math = std.enums.fromInt(Runtime, group.runtime) orelse return null;
         if (group.image.atoms.len == 0 or group.inputs.len == 0) return null;
+        for (group.literals) |literal| {
+            const current = pool.get(literal.bytes);
+            if (literal.prefix) |expected| {
+                const loc = current orelse return null;
+                if (loc.offset != expected.offset or !std.mem.eql(u8, loc.symbol, expected.symbol)) return null;
+            } else if (current != null) return null;
+        }
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (group.inputs) |input| {
             if (import_path.stdRelative(input.path) == null or !import_path.canonical(input.path) or

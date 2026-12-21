@@ -62,7 +62,13 @@ pub fn key(files: *const Files, decl: Files.Decl, scratch: std.mem.Allocator) ?C
                 if (!arguments(&h, files, f.args)) return null;
                 h.add(f.record != null);
                 if (f.record) |r| {
-                    if (r.factory != f or r.inst != e.owner or !std.mem.eql(u8, r.file, file.path)) return null;
+                    if (r.inst != e.owner or !std.mem.eql(u8, r.file, file.path)) return null;
+                    // Method lookup can copy a resolved factory. Accept only an
+                    // exact copy sharing the receiver and both binding slices.
+                    // Addresses are compared within this snapshot, never hashed.
+                    const owner = r.factory orelse return null;
+                    h.add(owner == f);
+                    if (owner != f and !std.meta.eql(owner.*, f.*)) return null;
                     if (!receiver(&h, files, r)) return null;
                 }
             } else {
@@ -86,6 +92,7 @@ fn receiver(h: *Cache.HashHelper, files: *const Files, r: *const Program.Record)
     if (r.projected or r.reified != null or r.tuple_schema != null) return false;
     h.addBytes(r.name);
     h.addBytes(r.literal);
+    h.add(@backingInt(r.baseline));
     h.add(r.kind);
     h.add(r.layout.size);
     h.add(r.layout.alignment);
@@ -110,15 +117,20 @@ fn receiver(h: *Cache.HashHelper, files: *const Files, r: *const Program.Record)
                 h.addBytes(child.file);
                 h.add(@backingInt(child.inst));
             },
-            .scalar => |s| {
+            inline .scalar, .optional => |s| {
                 if (s != .integer) return false;
                 h.add(@as(i32, @backingInt(s.integer)));
             },
             .slice => |s| {
-                if (s.elem != .slice or s.elem.slice.child != .integer) return false;
                 h.add(s.writable);
                 h.add(s.optional);
                 h.addOptional(s.alignment);
+                h.add(std.meta.activeTag(s.elem));
+                if (s.elem == .scalar and s.elem.scalar == .integer) {
+                    h.add(@as(i32, @backingInt(s.elem.scalar.integer)));
+                    continue;
+                }
+                if (s.elem != .slice or s.elem.slice.child != .integer) return false;
                 const inner = s.elem.slice;
                 h.add(@as(i32, @backingInt(inner.child.integer)));
                 h.add(inner.writable);
@@ -149,17 +161,23 @@ fn callback(h: *Cache.HashHelper, files: *const Files, cb: *const Program.Argume
     if (!std.mem.eql(u8, method.name, cb.name)) return false;
 
     // Even a capture-free method can read an application constant. Reject
-    // possible file references except aliases of the guarded std import.
+    // possible file references except a direct import of the guarded std.
     const tree = &p.tree;
     const node = method.decl.src_node;
     if (tree.nodeTag(node) != .fn_decl) return false;
+    h.addBytes(tree.getNodeSource(node));
     var token = tree.firstToken(node);
     const last = tree.lastToken(node);
     while (token <= last) : (token += 1) switch (tree.tokenTag(token)) {
         .builtin => return false,
         .identifier => {
             const name = tree.tokenSlice(token);
-            if (name[0] == '@' or (p.decls.contains(name) and !p.isImport(name, "std"))) return false;
+            if (name[0] == '@') return false;
+            const binding = p.decls.get(name);
+            h.add(binding != null);
+            if (binding) |decl| {
+                if (!p.isImport(name, "std") or p.tag(decl.value_body.?[0]) != .import) return false;
+            }
         },
         else => {},
     };
@@ -169,7 +187,9 @@ fn callback(h: *Cache.HashHelper, files: *const Files, cb: *const Program.Argume
     h.addBytes(cb.name);
     h.addBytes(e.prefix);
     h.add(@backingInt(e.owner));
-    h.addBytes(tree.getNodeSource(node));
+    // A runtime callback's atom includes absolute source positions.
+    h.add(method.decl.src_line);
+    h.add(method.decl.src_column);
     h.addBytes(e.source orelse return false);
     return true;
 }
@@ -307,8 +327,51 @@ test "library input distinguishes receiver layout and slice captures under one m
     const fields = try a.dupe(Program.Record.Field, r.fields);
     r.fields = fields;
     try testing.expectEqual(original, key(&files, d, a).?);
+    var copy = f;
+    d.enclosing.?.factory = &copy;
+    const copied = key(&files, d, a).?;
+    try testing.expect(!std.meta.eql(original, copied));
+    // Change only the layout owner's captures, not the method or symbol.
+    f.args = &.{.{ .enum_arg = "other" }};
+    try testing.expect(key(&files, d, a) == null);
+    f = copy;
+    f.scratch_receiver = true;
+    try testing.expect(key(&files, d, a) == null);
+    f = copy;
+    f.record = null;
+    try testing.expect(key(&files, d, a) == null);
+    f = copy;
+    try testing.expectEqual(copied, key(&files, d, a).?);
+    args[0].type_arg.pointer.attrs.alignment = .@"4";
+    try testing.expect(!std.meta.eql(copied, key(&files, d, a).?));
+    args[0].type_arg.pointer.attrs.alignment = null;
     fields[0].ty.slice.elem.slice.writable = true;
-    try testing.expect(!std.meta.eql(original, key(&files, d, a).?));
+    try testing.expect(!std.meta.eql(copied, key(&files, d, a).?));
+    fields[0].ty.slice.elem = .byte;
+    const scalar = key(&files, d, a).?;
+    try testing.expect(!std.meta.eql(copied, scalar));
+    const capacity = fields[1].ty;
+    fields[1].ty = .{ .optional = .{ .integer = capacity.scalar.integer } };
+    const optional = key(&files, d, a).?;
+    try testing.expect(!std.meta.eql(scalar, optional));
+    fields[1].ty.optional.integer = byte;
+    try testing.expect(!std.meta.eql(optional, key(&files, d, a).?));
+    fields[1].ty.optional = .boolean;
+    try testing.expect(key(&files, d, a) == null);
+    fields[1].ty = capacity;
+    const slice = fields[0].ty.slice;
+    var variants: [5]@TypeOf(slice) = @splat(slice);
+    variants[0].writable = !slice.writable;
+    variants[1].optional = !slice.optional;
+    variants[2].alignment = .@"4";
+    variants[3].elem.scalar.integer = try Int.init(.signed, 8);
+    variants[4].elem.scalar.integer = try Int.init(.unsigned, 16);
+    for (variants) |variant| {
+        fields[0].ty.slice = variant;
+        try testing.expect(!std.meta.eql(scalar, key(&files, d, a).?));
+    }
+    fields[0].ty.slice.elem = .{ .scalar = .boolean };
+    try testing.expect(key(&files, d, a) == null);
     fields[0].ty = .layout_only;
     try testing.expect(key(&files, d, a) == null);
 }

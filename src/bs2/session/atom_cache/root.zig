@@ -13,8 +13,13 @@ pub const Image = struct { atoms: []const Atom, data: []const Data };
 pub const max_size = 64 << 20;
 
 pub const Input = struct { path: []const u8, digest: std.Build.Cache.BinDigest };
+pub const Literal = struct {
+    bytes: []const u8,
+    prefix: ?struct { symbol: []const u8, offset: u32 },
+};
 pub const Group = struct {
     inputs: []const Input,
+    literals: []const Literal,
     runtime: u8,
     auxv: ?[]const u8,
     image: Image,

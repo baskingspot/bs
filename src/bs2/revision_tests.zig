@@ -213,6 +213,80 @@ test "library closure rechecks comptime callbacks and factory arguments" {
     }
 }
 
+test "library closure replays only the guarded runtime callback" {
+    const start = "export fn start() u8 { ";
+    const method = "return @import(\"std\").apply((struct { fn add(n: u8) u8 { ";
+    const call = method ++ "return n + ";
+    const before = start ++ call;
+    const after = "; } }).add) + other(); }\n";
+    const other = "fn other() u8 { return 1; }";
+    const root = before ++ "2" ++ after;
+    const lib = "pub fn apply(comptime f: anytype) u8 { return f(@import(\"leaf.zig\").n); }";
+    const leaf = "pub const n: u8 = 10;";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, bool }{
+        .{ root ++ other, leaf, 13, false },
+        .{ root ++ "fn other() u8 { return 4; }", leaf, 16, true },
+        .{ "\n" ++ root ++ other, leaf, 13, false },
+        .{ " " ++ root ++ other, leaf, 13, false },
+        .{ before ++ "3" ++ after ++ other, leaf, 14, false },
+        .{ root ++ other, "pub const n: u8 = 11;", 14, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = step[1] },
+        }, step[2]);
+        try testing.expectEqual(step[3], s.committed.?.cached != null);
+        if (saved.len == 0) saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+
+    // Keep the method text fixed while changing what it reads.
+    const capture = call ++ "bias" ++ after ++ other;
+    const nested = "const std = @import(\"std\"); " ++ before ++ "std.read()" ++ after ++ other ++ "pub const bias: u8 = ";
+    for ([_]struct { [:0]const u8, [:0]const u8, [:0]const u8 }{
+        .{ start ++ "const bias = 2; " ++ capture, start ++ "const bias = 3; " ++ capture, lib },
+        .{ nested ++ "2;", nested ++ "3;", lib ++ "pub fn read() u8 { return @import(\"root\").bias; }" },
+    }) |pair| {
+        var prior: []const u8 = &.{};
+        for ([_][:0]const u8{ pair[0], pair[1] }, [_]u8{ 13, 14 }) |source, expected| {
+            var s = Session.init(testing.allocator);
+            defer s.deinit();
+            try checkDiskImage(&s, prior, &.{
+                .{ .path = "root.zig", .bytes = source },
+                .{ .path = "std:std.zig", .bytes = pair[2] },
+                .{ .path = "std:leaf.zig", .bytes = leaf },
+            }, expected);
+            try testing.expect(s.committed.?.cached == null);
+            prior = try s.saveDeclarations(pool.allocator(), 4096);
+        }
+    }
+
+    for ([_][]const u8{ &.{}, saved }) |prior| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", "start");
+        s.restoreDeclarations(prior);
+        _ = try s.supplyAndGenerate(start ++ method ++ "if (true) @compileError(\"bad callback\"); return n + 2" ++ after ++ other);
+        _ = try s.supplyAndGenerate(lib);
+        try testing.expectError(error.ComptimeError, s.supplyAndGenerate(leaf));
+        try testing.expectEqualStrings("root.zig", s.diagnostic.?.file);
+        try testing.expectEqualStrings("bad callback", s.diagnostic.?.reason.lowering);
+
+        _ = try s.request("root.zig", "start");
+        s.restoreDeclarations(prior);
+        _ = try s.supplyAndGenerate(root ++ other);
+        _ = try s.supplyAndGenerate(lib);
+        try testing.expectError(error.ComptimeError, s.supplyAndGenerate(leaf ++ "comptime { @compileError(\"bad leaf\"); }"));
+        try testing.expectEqualStrings("std:leaf.zig", s.diagnostic.?.file);
+        try testing.expectEqualStrings("bad leaf", s.diagnostic.?.reason.lowering);
+    }
+}
+
 test "library closure checks error numbering and shared string storage" {
     const lib =
         \\pub fn read(s: []const u8) u8 {
@@ -232,6 +306,8 @@ test "library closure checks error numbering and shared string storage" {
         .{ ab ++ "\"xy\"); }\n", 18, 2 },
         .{ ba ++ "\"xy\"); }", 19, 3 },
         .{ ba ++ "\"xz\"); }", 29, 3 },
+        .{ ba ++ "\"z\\x00y\"); }", 29, 2 },
+        .{ ba ++ "\"other\"); }", 29, 2 },
         .{ ba ++ "\"xy\"); }", 19, 3 },
     }) |step| {
         var s = Session.init(testing.allocator);
@@ -242,6 +318,35 @@ test "library closure checks error numbering and shared string storage" {
             .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
         }, step[1]);
         try testing.expectEqual(step[2], s.committed.?.files.parsed);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure rechecks which argument owns a shared literal" {
+    const call = "export fn start() u8 { return @import(\"std\").read(";
+    const lib =
+        \\pub fn read(a: []const u8, b: []const u8) u8 {
+        \\    const s: []const u8 = "xy";
+        \\    return @import("leaf.zig").n + @as(u8, if (a.ptr == s.ptr) 10 else if (b.ptr == s.ptr) 20 else 30);
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, bool }{
+        .{ call ++ "\"xy\", \"a\"); }", 17, false },
+        .{ call ++ "\"xy\", \"b\"); }", 17, true },
+        .{ call ++ "\"b\", \"xy\"); }", 27, false },
+        .{ call ++ "\"a\", \"xy\"); }", 27, true },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
         saved = try s.saveDeclarations(pool.allocator(), 4096);
     }
 }
@@ -307,6 +412,37 @@ test "library replay follows method calls and rebinds literals after application
         .{ .path = "num.zig", .bytes = "pub const n: u8 = 10;" },
         .{ .path = "std:std.zig", .bytes = "\n" ++ lib },
     }, 111, 3);
+}
+
+test "library replay survives reordered files but not changed inputs or folded error numbers" {
+    const lib =
+        \\pub const a = @import("a.zig");
+        \\pub const b = @import("b.zig");
+        \\pub fn read() u8 { return a.n * 2 + b.n; }
+    ;
+    const head = "const std = @import(\"std\"); export fn start() u8 { return ";
+    const tail = " + std.read() + @as(u8, @intCast(std.a.folded())); }";
+    const folded = "pub fn folded() u16 { return @intFromError(error.Alpha); }";
+    const a: Session.Source = .{ .path = "std:a.zig", .bytes = folded ++ "pub const n: u8 = 3;" };
+    const b: Session.Source = .{ .path = "std:b.zig", .bytes = "const E = error{Beta}; pub const n: u8 = 7;" };
+    const changed: Session.Source = .{ .path = a.path, .bytes = folded ++ "pub const n: u8 = 5;" };
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, Session.Source, Session.Source, u8, usize }{
+        .{ head ++ "std.a.n + std.b.n" ++ tail, a, b, 24, 0 },
+        .{ head ++ "std.b.n + std.a.n" ++ tail, b, a, 25, 1 },
+        .{ head ++ "std.a.n + std.b.n" ++ tail, changed, b, 30, 0 },
+        // The same source bytes assigned to different paths change read().
+        .{ head ++ "std.a.n + std.b.n + std.read(); }", .{ .path = a.path, .bytes = b.bytes }, .{ .path = b.path, .bytes = changed.bytes }, 31, 0 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            step[1],
+            step[2],
+        }, step[3], step[4]);
+    }
 }
 
 test "library replay rebinds runtime errors but recomputes folded codes" {

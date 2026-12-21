@@ -257,7 +257,8 @@ const Snapshot = struct {
         probe: ?LibraryClosure.Probe = null,
         buffered: Files.Inputs = .empty,
         called_application: bool = false,
-        literals: std.StringHashMapUnmanaged(struct { symbol: []const u8, offset: u32 = 0 }) = .empty,
+        guarded_callback: ?*const Program.Argument.Callback = null,
+        literals: LibraryClosure.Literals = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
         retry: ?usize = null,
@@ -547,10 +548,19 @@ const Snapshot = struct {
             for (sema.evaluation.queries.items) |decl| try q.demand(decl, 0);
         }
 
+        fn guardedCallback(q: *const Queue, decl: Files.Decl) bool {
+            const cb = q.guarded_callback orelse return false;
+            // bindMethod copies the enclosing scope. Compare its live slices
+            // by identity, not just the anonymous method's symbol.
+            return decl.instance.len == 0 and std.mem.eql(u8, decl.file.path, cb.file) and
+                std.meta.eql(decl.enclosing orelse return false, (cb.local orelse return false).*) and
+                std.mem.eql(u8, decl.file.program.zir.nullTerminatedString(decl.decl.name), cb.name);
+        }
+
         fn demand(q: *Queue, decl: Files.Decl, quota: u32) !void {
             if (decl.decl.linkage == .@"extern") return;
             if (q.recording) |*r| r.demand(decl, quota);
-            if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null) q.called_application = true;
+            if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null and !q.guardedCallback(decl)) q.called_application = true;
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
@@ -621,7 +631,7 @@ const Snapshot = struct {
                                 const storage = try a.dupeSentinel(u8, r.value, 0);
                                 try s.data.put(a, name, .rodata(name, storage[0 .. storage.len + 1], 1));
                                 slot.value_ptr.* = .{ .symbol = name };
-                            }
+                            } else slot.value_ptr.used = true;
                             rel.* = .data(slot.value_ptr.symbol, r.offset, slot.value_ptr.offset, 0);
                         },
                     }
@@ -729,7 +739,7 @@ const Snapshot = struct {
                                 // The table may belong to a temporary lowering arena.
                                 entry.key_ptr.* = try q.scratch.dupe(u8, bytes);
                                 entry.value_ptr.* = .{ .symbol = symbol, .offset = offset };
-                            }
+                            } else entry.value_ptr.used = true;
                             break :blk .{ .offset = field.offset, .target = entry.value_ptr.symbol, .target_offset = entry.value_ptr.offset, .encoding = .abs64 };
                         }
                         break :blk .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 };
@@ -747,7 +757,7 @@ const Snapshot = struct {
         // The library can observe more than the list of callees. In particular
         // the first address for an equal string and the integer assigned to an
         // error both depend on what the application discovered before this cut.
-        fn boundary(q: *const Queue, s: *const Snapshot, scratch: Allocator) ?LibraryClosure.Boundary {
+        fn boundary(q: *Queue, s: *const Snapshot, scratch: Allocator) ?LibraryClosure.Boundary {
             if (!q.closed(s) or s.files.overlap != null or q.assembly.count() != 0 or q.weak_exports.count() != 0) return null;
             var h: std.Build.Cache.HashHelper = .{};
             h.addBytes(s.entry.?);
@@ -787,6 +797,14 @@ const Snapshot = struct {
                 const f = &work.function;
                 if (import_path.stdRelative(f.decl.file.path) == null) continue;
                 h.addBytes(&(LibraryInput.key(&s.files, f.decl, scratch) orelse return null));
+                // The key above covers one-method local scopes. Keep at most
+                // one direct application callback; other demands veto replay.
+                if (q.guarded_callback == null) for (f.decl.instance) |arg| {
+                    if (arg == .function and import_path.stdRelative(arg.function.file) == null) {
+                        q.guarded_callback = arg.function;
+                        break;
+                    }
+                };
                 h.add(f.quota);
             }
             h.addBytes(std.mem.sliceAsBytes(q.seen_files.items));
@@ -796,15 +814,21 @@ const Snapshot = struct {
                 h.add(key[0]);
                 h.add(@backingInt(key[1]));
             }
-            h.add(q.literals.count());
+            // The application relinks its own strings. The library observes
+            // their values only through the pool lookups recorded below.
+            const cells = scratch.dupe(Data, s.data.values()) catch return null;
             var literals = q.literals.iterator();
             while (literals.next()) |literal| {
-                h.addBytes(literal.key_ptr.*);
-                h.addBytes(literal.value_ptr.symbol);
-                h.add(literal.value_ptr.offset);
+                const loc = literal.value_ptr;
+                loc.used = false;
+                const cell = &cells[s.data.getIndex(loc.symbol).?];
+                if (cell.pointers.len != 0) continue; // Keep the whole descriptor table.
+                assert(loc.offset == 0);
+                assert(cell.bytes.len == literal.key_ptr.len + 1);
+                cell.bytes = "\x00";
             }
             var data: Io.Writer.Allocating = .init(scratch);
-            atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = s.data.values() }) catch return null;
+            atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = cells }) catch return null;
             h.addBytes(data.written());
             return .{ .id = h.peekBin(), .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
         }
@@ -1185,7 +1209,7 @@ const Snapshot = struct {
             if (app and !queue.applications_first and s.prefix != null and emission == .synchronous) {
                 s.boundary = queue.boundary(s, scratch);
                 if (s.boundary) |cut| {
-                    const candidate = LibraryClosure.Hit.open(a, scratch, s.seed.record, cut.id, &s.files) catch null;
+                    const candidate = LibraryClosure.Hit.open(a, scratch, s.seed.record, cut.id, &s.files, &queue.literals) catch null;
                     if (candidate) |hit| {
                         queue.retry = i;
                         queue.probe = .{ .hit = hit };
@@ -1358,7 +1382,8 @@ const Snapshot = struct {
                     .data => binding.decl.symbol,
                     .string => |str| blk: {
                         if (str != .literal) break :blk null;
-                        const location = queue.literals.get(str.literal) orelse break :blk null;
+                        const location = queue.literals.getPtr(str.literal) orelse break :blk null;
+                        location.used = true;
                         literal_offset = location.offset;
                         break :blk location.symbol;
                     },
@@ -1505,6 +1530,9 @@ const Snapshot = struct {
             try queue.addUnit(s, key, unit);
         }
         if (s.files.observations.root or !queue.closed(s)) s.boundary = null;
+        if (s.boundary) |*cut| cut.record(a, &queue.literals, &s.data) catch {
+            s.boundary = null;
+        };
         if (queue.needs_error_table) {
             const codes = try s.files.errorCodes(a);
             const name = error_flow.Codes.symbol;

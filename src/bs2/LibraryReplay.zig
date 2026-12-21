@@ -1,4 +1,4 @@
-//! Reuse a library body only after seeing the same ordered library inputs.
+//! Reuse a library body only after seeing the same set of library inputs.
 //! A changed application may reach it through a different path. Replay its
 //! namespace visits and demands, never the previous queue's reachability.
 
@@ -19,22 +19,37 @@ const Sema = @import("Sema.zig");
 
 pub const Prefix = struct {
     hash: Cache.HashHelper = .{},
+    inputs: std.ArrayList(Cache.BinDigest) = .empty,
     count: usize = 0,
     // Stop accumulating optional transcripts long before a large application
     // could retain a whole lowering arena's worth of them per declaration.
     remaining: usize = 4 << 20,
 
+    fn order(a: Cache.BinDigest, b: Cache.BinDigest) std.math.Order {
+        return std.mem.order(u8, &a, &b);
+    }
+
     pub fn key(p: *Prefix, scratch: Allocator, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
         if (import_path.stdRelative(decl.file.path) == null or files.is_test or files.embeds.count() != 0) return null;
         const target = Locator.Target.capture(scratch, files, decl) orelse return null;
-        // The owner and its methods can read any earlier library file. A
-        // library import cannot select an application module except via root.
-        for (files.by_path.values()[p.count..files.observed]) |file| {
-            if (import_path.library(file.path) == null) continue;
-            p.hash.addBytes(file.path);
-            p.hash.addBytes(file.program.tree.source);
+        // Hash each source once. Discovery order can change error numbers,
+        // but Recorder rejects folded codes and replay relocates by name.
+        if (p.count != files.observed) {
+            const added = files.by_path.values()[p.count..files.observed];
+            p.inputs.ensureUnusedCapacity(files.discovery.?.arena, added.len) catch return null;
+            for (added) |file| {
+                if (import_path.library(file.path) == null) continue;
+                var input: Cache.HashHelper = .{};
+                input.addBytes(file.path);
+                input.addBytes(file.program.tree.source);
+                const digest = input.peekBin();
+                const index = std.sort.lowerBound(Cache.BinDigest, p.inputs.items, digest, order);
+                p.inputs.insertAssumeCapacity(index, digest);
+            }
+            p.count = files.observed;
+            p.hash = .{};
+            p.hash.addBytes(std.mem.sliceAsBytes(p.inputs.items));
         }
-        p.count = files.observed;
         var hash = p.hash;
         hash.addBytes(decl.file.path);
         hash.addBytes(decl.symbol);
