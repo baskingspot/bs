@@ -329,6 +329,7 @@ const Writer = struct {
     queries: []const Sema.Binding = &.{},
     demands: []const Demand = &.{},
     callback_indices: std.StringHashMapUnmanaged(u32) = .empty,
+    tables: std.StringHashMapUnmanaged(void) = .empty,
 
     // Preserve initializer order, including default callbacks after explicit
     // fields. Queue.table sorts the finished pointers only after interning.
@@ -365,9 +366,16 @@ const Writer = struct {
         }
     }
 
-    fn put(w: *Writer, value: anytype) !void {
-        const T = @TypeOf(value);
+    fn put(w: *Writer, input: anytype) !void {
+        const T = @TypeOf(input);
+        var value = input;
         if (T == *const Table) return w.table(value, false);
+        // A relocation to an already defined cell needs only its name. Keep
+        // tables with slots in full: their children have initializer effects.
+        if (T == Reference and value.kind == .aggregate) if (value.table) |t| {
+            if (t.slots.len == 0 and (try w.tables.getOrPut(w.out.allocator, value.value)).found_existing)
+                value.table = null;
+        };
         const out = &w.out.writer;
         switch (@typeInfo(T)) {
             .@"struct" => |s| inline for (s.field_names) |name| try w.put(@field(value, name)),
@@ -396,6 +404,7 @@ const Reader = struct {
     bytes: []const u8,
     remaining: usize,
     demands: []const Demand = &.{},
+    tables: std.StringHashMapUnmanaged(*const Table) = .empty,
 
     fn table(r: *Reader, name: ?[]const u8) anyerror!*const Table {
         const bytes = try r.get([]const u8);
@@ -458,6 +467,11 @@ const Reader = struct {
             .@"struct" => |s| {
                 var value: T = undefined;
                 inline for (s.field_names) |name| @field(value, name) = try r.get(@FieldType(T, name));
+                if (T == Reference and value.kind == .aggregate) {
+                    if (value.table) |t| {
+                        if (t.slots.len == 0) try r.tables.put(r.arena, value.value, t);
+                    } else value.table = r.tables.get(value.value) orelse return error.InvalidRecord;
+                }
                 return value;
             },
             .pointer => |p| {
@@ -514,6 +528,30 @@ test "library replay rejects malformed aggregate slots before discovery" {
             for (0..bytes.len) |i| try testing.expect(Transcript.read(a, bytes[0..i], &.empty, 4) == null);
         } else try testing.expect(result == null);
     }
+}
+
+test "library replay stores one definition for repeated reads of a named table" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try a.alloc(u8, Writer.limit / 2);
+    @memset(data, 43);
+    const table: Table = .{ .alignment = 4, .bytes = data, .slots = &.{} };
+    var refs = [_]Reference{
+        .{ .kind = .aggregate, .offset = 0, .value = "rows", .table = &table },
+        .{ .kind = .literal, .offset = 4, .value = "rows" },
+        .{ .kind = .aggregate, .offset = 8, .value = "rows", .table = &table },
+    };
+    const trace: Transcript = .{ .membership = null, .visits = &.{}, .demands = &.{}, .references = &refs };
+    var w: Writer = .{ .out = .init(a) };
+    try w.put(trace);
+    try testing.expectEqualDeep(trace, Transcript.read(a, w.out.written(), &.empty, 12).?);
+    // A literal with the same spelling is not a table definition.
+    refs[0].value = "other";
+    refs[2].table = null;
+    w = .{ .out = .init(a) };
+    try w.put(trace);
+    try testing.expect(Transcript.read(a, w.out.written(), &.empty, 12) == null);
 }
 
 test "library replay requires complete and disjoint relocations within code" {
