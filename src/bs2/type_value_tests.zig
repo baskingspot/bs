@@ -12059,6 +12059,21 @@ test "inline peer queries preserve array, record and tuple identity" {
     }
 }
 
+test "inline peer forwards a tuple to an array parameter" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    const source =
+        \\inline fn forward(a: anytype, b: anytype) i16 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) i16 { return a[0] + b[1]; }
+        \\export fn start() i16 { return forward([2]i16{-471, 0}, .{7,
+    ;
+    try tests.checkSource(&s, source ++ "513}); }", "start", 42);
+    try testing.expectError(error.OutOfRange, s.compile(source ++ "32768}); }", "start"));
+}
+
 test "inline equality forwards peer types to a type info switch" {
     var session: Session = .init(gpa);
     defer session.deinit();

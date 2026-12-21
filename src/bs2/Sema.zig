@@ -91913,6 +91913,9 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
         return seq;
     }
     if (value == .undefined_value and sentinel == null) return s.arrayStorage(elem, len, null);
+    if (value == .tuple or value == .tuple_storage) {
+        return (try s.checkArraySpec(.{ .elem = elem, .len = len, .sentinel = sentinel }, value)).sequence;
+    }
     if (value == .record and value.record.ty.kind == .tuple and (elem == .enumeration or elem == .scalar)) {
         const tuple = value.record.ty;
         if (tuple.fields.len != len or sentinel != null) return error.TypeMismatch;
