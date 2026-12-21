@@ -11,6 +11,29 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a pointer field preserves a forwarded factory's enum argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum { byte, word };
+        \\fn List(comptime T: type) type { return Aligned(T, null); }
+        \\fn Aligned(comptime T: type, comptime a: ?A) type {
+        \\    if (a) |_| unreachable;
+        \\    return struct {
+        \\        items: []T,
+        \\        const empty: @This() = .{ .items = &.{} };
+        \\    };
+        \\}
+        \\const Code = struct { const Index = enum(u32) { _ }; };
+        \\const State = struct { list: *List(Code.Index), count: usize };
+        \\export fn start() usize {
+        \\    var list: List(Code.Index) = .empty;
+        \\    const st: State = .{ .list = &list, .count = 42 };
+        \\    return st.count;
+        \\}
+    , "start", 42);
+}
+
 test "anonymous union field carries a qualified enum payload" {
     var s = Session.init(gpa);
     defer s.deinit();

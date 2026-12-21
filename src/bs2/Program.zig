@@ -2862,6 +2862,17 @@ pub const Record = struct {
             // when one view has computed the pointer layout alone.
             if (mode == .specialization and ((x.ty == .layout_only and y.ty == .record_pointer) or
                 (y.ty == .layout_only and x.ty == .record_pointer))) continue;
+            // A forwarded factory can resolve the same enum in two analysis
+            // scopes. Compare its declaration without relaxing replay checks.
+            if (mode == .specialization and x.ty == .slice and y.ty == .slice and
+                x.ty.slice.elem == .enumeration and y.ty.slice.elem == .enumeration and
+                x.ty.slice.elem.enumeration.sameType(y.ty.slice.elem.enumeration))
+            {
+                var normalized = y.ty;
+                normalized.slice.elem = x.ty.slice.elem;
+                if (!x.ty.same(normalized)) return false;
+                continue;
+            }
             // Comparing the pointees here would restart this record comparison.
             if (x.ty == .array and x.ty.array.elem == .optional_record_address and x.ty.array.elem.optional_record_address == a) {
                 if (y.ty != .array or y.ty.array.elem != .optional_record_address or y.ty.array.elem.optional_record_address != b or x.ty.array.len != y.ty.array.len) return false;

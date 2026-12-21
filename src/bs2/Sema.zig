@@ -22825,6 +22825,15 @@ pub const NamedParams = struct {
         const ty = try PointerLayout.BoundFactory.elementType(body, s, params.file, scope, i, &reached);
         if (target.params.len == 2) {
             // The wrapper supplies the second argument in its own namespace.
+            if (namespace.containerIndex(&ty.file.program.zir, ty.ref)) |inst| {
+                if (ty.file.program.data(inst).extended.opcode == .enum_decl) {
+                    try s.visit(reached.items);
+                    const factory = try s.arena.create(Program.Factory);
+                    factory.* = try target.specialize(s, .{ .inline_enum = try s.fileEnum(ty.file, inst, null) });
+                    const specialized = (try s.borrowedMethod(target.file, factory, i)).factory;
+                    return .{ .record = try s.factoryLayout(specialized) };
+                }
+            }
             const arg = try pointeeArgument(s, ty, &reached);
             try s.visit(reached.items);
             const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
