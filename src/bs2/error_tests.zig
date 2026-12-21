@@ -10014,6 +10014,33 @@ test "returning a caught void call runs the handler before the outer defers" {
     , "start", 50);
 }
 
+test "a nested catch leaves the enclosing return cleanup for its own exit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Empty}!u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    return n;
+        \\}
+        \\fn log(e: error{Empty}) error{Bad}!void {
+        \\    if (e == error.Empty) return error.Bad;
+        \\}
+        \\fn parse(n: u8, p: *u8) error{Empty}!u8 {
+        \\    defer p.* += 10;
+        \\    return read(n) catch |err| {
+        \\        log(err) catch |e| { if (e == error.Bad) p.* += 1; };
+        \\        return 3;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    const a = parse(0, &x) catch return 1;
+        \\    const b = parse(18, &x) catch return 2;
+        \\    return a + b + x;
+        \\}
+    , "start", 42);
+}
+
 test "explicit catch exits and the success payload each run the outer defer once" {
     var s = Session.init(gpa);
     defer s.deinit();

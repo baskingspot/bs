@@ -68527,6 +68527,18 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     const status = try s.errorStatus(call);
     const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
+        // A returned catch's success path owns the outer return's cleanups.
+        // Explicit exits in the handler carry their own ZIR cleanup runs.
+        const outer = s.exit_defers;
+        const errors = s.error_defers;
+        if (use == .returned) {
+            s.exit_defers = &.{};
+            s.error_defers = null;
+        }
+        defer if (use == .returned) {
+            s.exit_defers = outer;
+            s.error_defers = errors;
+        };
         try s.locals.put(s.arena, body[0].toRef(), try s.capturedFailure(codes, status));
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
