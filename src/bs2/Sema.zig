@@ -3547,6 +3547,24 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                     try s.endReturn(seq.ptr);
                     return s.finish(.qword);
                 }
+                // A mutable counter is still an IR load until the interpreter
+                // runs the block. Convert its final word to a literal then.
+                if (plan.fallback.toIndex()) |i| if (p.tag(i) == .as_node) {
+                    const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+                    if (cast.dest_type == .comptime_int_type) {
+                        var inner = plan;
+                        inner.fallback = cast.operand;
+                        const value = try s.wrapValueBlock(root, inner, 0) orelse return s.finish(.qword);
+                        if (value == .integer and value.integer == .value) {
+                            const word = value.integer.value;
+                            result.* = .{ .integer_literal = word.ty };
+                            try s.endReturn(word.ref);
+                            return s.finish(Program.storageWidth(word.ty));
+                        }
+                        block_value = try s.integerResult(.{ .ref = .comptime_int_type }, null, try s.coercedInteger(value, null));
+                        break :block;
+                    }
+                };
                 block_value = try s.wrapValueBlock(root, plan, 0) orelse return s.finish(.qword);
                 break :block;
             }

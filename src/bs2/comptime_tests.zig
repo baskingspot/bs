@@ -1003,6 +1003,21 @@ test "comptime loop reflects array pointer attributes before the extent is known
     , "start", 6);
 }
 
+test "comptime block breaks with a mutable typed counter into comptime_int" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const count: comptime_int = comptime b: {
+        \\        var n: usize = 0;
+        \\        while (7 * n < @bitSizeOf(u32)) n += 1;
+        \\        break :b n;
+        \\    };
+        \\    return count;
+        \\}
+    , "start", 5);
+}
+
 test "comptime requirements blame the use, the runtime operand and the enclosing demand" {
     var s = Session.init(gpa);
     defer s.deinit();

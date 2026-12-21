@@ -715,6 +715,7 @@ pub const Outputs = struct {
     static_slices: bool = false,
     result: union(enum) {
         direct: Result,
+        integer_literal: Int,
         words: Int,
         vector: Program.Vector,
         integer_lanes: Program.IntVector,
@@ -1267,6 +1268,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
     // Freeze the wrapper's result before committing any scalar writes.
     var global: ?*const Sema.Binding = null;
     const result: Result = switch (graph.outputs.result) {
+        .integer_literal => |ty| .{ .literal = .{ .small = Sema.decode(ty, bits) } },
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
                 .single, .optional_single, .descriptor_ptr, .slice, .optional_slice => {
