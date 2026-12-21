@@ -2684,7 +2684,11 @@ pub const Record = struct {
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,
-                .relocate, .cast => if (!ptr.optional or ptr.writable) return false,
+                .cast => if (!ptr.optional or ptr.writable) return false,
+                .relocate => {
+                    if (ptr.writable) return false;
+                    if (!ptr.optional and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
+                },
                 .many => {
                     if (ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false;
                     found = true;

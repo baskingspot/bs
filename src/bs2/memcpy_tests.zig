@@ -1084,6 +1084,29 @@ test "memcpy and memmove use the same loop sizes and scratch for one byte and a 
     try testing.expectEqual(sizes[0], sizes[1]);
 }
 
+test "relocating nested descriptors preserves a const table and a writable buffer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { id: u8 };
+        \\const Writer = struct { table: *const Table, buf: []u8, end: usize };
+        \\const Entry = struct { writer: Writer, count: usize };
+        \\fn view(bytes: []u8) usize {
+        \\    const a: []Entry = @ptrCast(@alignCast(bytes));
+        \\    a[1].writer.buf[0] = a[1].writer.table.id;
+        \\    return a.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var b = [_]u8{1};
+        \\    const t = Table{ .id = 42 };
+        \\    var a: [2]Entry = undefined;
+        \\    a[1] = .{ .writer = .{ .table = &t, .buf = &b, .end = 0 }, .count = 3 };
+        \\    if (view(@ptrCast(&a)) != 2) return 1;
+        \\    return b[0];
+        \\}
+    , "start", 42);
+}
+
 test "relocating records with imported fields retains sibling slice descriptors" {
     var s = Session.init(gpa);
     defer s.deinit();
