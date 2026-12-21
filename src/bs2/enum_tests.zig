@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory switch selects an enum for computed field access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Grid(comptime n: usize) type {
+        \\    return struct {
+        \\        const Field = switch (n) { 2 => enum { x, y }, 3 => enum { y, x, z }, else => unreachable };
+        \\        fn idx(comptime name: []const u8) u8 { return @backingInt(@field(Field, &.{name[0]})); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return 41 + Grid(2).idx("y") - Grid(3).idx("y"); }
+    , "start", 42);
+}
+
 test "enum field selected by a comptime byte array in a switch arm" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -6037,6 +6037,19 @@ fn selectedMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, a
     if (path.start != .decl or path.fields.len != 1) return null;
     const idx = try names.findMember(&p.zir, factory.scope, p.zir.typeDecls(factory.owner), path.start.decl) orelse return null;
     const impl = p.zir.getDeclaration(idx);
+    const owner = try selectedContainer(p, factory, impl) orelse return null;
+    if (p.data(owner).extended.opcode != .struct_decl) return null;
+    try p.checkDecl(alias);
+    _ = try p.scalarBody(alias.value_body.?);
+    const method = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), path.fields[0]) orelse return error.MissingMember;
+    const parent = try s.arena.create(Program.Enclosing);
+    parent.* = scope;
+    const child = try s.armScope(parent, impl, owner);
+    const bound = try s.bindMethod(file, child.*, method);
+    return bound;
+}
+
+fn selectedContainer(p: *const Program, factory: *const Program.Factory, impl: Program.Decl) !?Inst.Index {
     if (impl.kind != .@"const" or impl.type_body != null or impl.linkage != .normal) return null;
     const body = impl.value_body orelse return null;
     const sw = (try p.result(body)).toIndex() orelse return null;
@@ -6044,20 +6057,17 @@ fn selectedMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, a
     const block = p.zir.getSwitchBlock(sw);
     const slot = Program.generic.captureSlot(p.zir, block.main_operand.toIndex() orelse return null) orelse return null;
     const arg = try factory.capture(p, slot);
-    if (arg != .literal) return null;
-    try p.checkDecl(alias);
-    _ = try p.scalarBody(alias.value_body.?);
+    const value = switch (arg) {
+        .literal => |n| n,
+        .value_arg => |v| if (v.ty == .integer and v.value == .bits) decode(v.ty.integer, v.value.bits) else return null,
+        else => return null,
+    };
     try p.checkDecl(impl);
     _ = try p.scalarBody(body);
-    const arm = try switch_cases.selectInteger(p.zir, sw, block, std.math.cast(i128, arg.literal) orelse return error.UnsupportedExpression);
-    const owner = namespace.structIndex(&p.zir, try p.result(arm)) orelse return null;
+    const arm = try switch_cases.selectInteger(p.zir, sw, block, std.math.cast(i128, value) orelse return error.UnsupportedExpression);
+    const owner = namespace.containerIndex(&p.zir, try p.result(arm)) orelse return null;
     for (arm[0 .. arm.len - 1]) |step| if (step != owner and p.tag(step) != .dbg_stmt) return error.UnsupportedExpression;
-    const method = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), path.fields[0]) orelse return error.MissingMember;
-    const parent = try s.arena.create(Program.Enclosing);
-    parent.* = scope;
-    const child = try s.armScope(parent, impl, owner);
-    const bound = try s.bindMethod(file, child.*, method);
-    return bound;
+    return owner;
 }
 
 fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, member: Inst.Index, reached: *std.ArrayList(Files.Namespace)) anyerror!Files.Decl {
@@ -45705,6 +45715,9 @@ fn nestedContainer(s: *Sema, ref: Inst.Ref, depth: u32) !?Inst.Index {
     const index = try names.findMember(&p.zir, scope, decls, name) orelse return null;
     const first = p.zir.getDeclaration(index);
     if (first.kind != .@"const" or first.type_body != null) return null;
+    if (s.caller.enclosing) |e| if (e.factory) |factory| if (factory.owner == owner) {
+        if (try selectedContainer(p, factory, first)) |child| return child;
+    };
     const decl = try p.nestedAlias(scope, decls, first, s.files.platform());
     const child = namespace.container(&p.zir, decl) orelse return null;
     return switch (p.data(child).extended.opcode) {
