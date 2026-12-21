@@ -8569,3 +8569,25 @@ test "optional field from a switch checks only the labeled prong" {
         \\}
     , "start", 42);
 }
+
+test "switch returns resolve tag literals in optional union fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Event = union(enum) { key: u32, begin, end };
+        \\const Result = struct { event: ?Event, n: u8 };
+        \\fn parse(x: u8) Result {
+        \\    const key: u32 = switch (x) {
+        \\        1 => return .{ .event = .begin, .n = x },
+        \\        2 => return .{ .event = .end, .n = x },
+        \\        else => x,
+        \\    };
+        \\    return .{ .event = .{ .key = key }, .n = x };
+        \\}
+        \\export fn start() u8 {
+        \\    if (parse(1).event.? != .begin) return 1;
+        \\    if (parse(2).event.? != .end) return 2;
+        \\    return parse(39).n + parse(1).n + parse(2).n;
+        \\}
+    , "start", 42);
+}

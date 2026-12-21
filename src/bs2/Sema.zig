@@ -44749,6 +44749,7 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
     const union_ref = location: {
         if (p.tag(target) != .elem_type) break :location ref;
         const ptr = s.resultLocationPtr(target) catch break :location ref;
+        if (s.contextual_union) |ctx| if (ptr == ctx.target) break :location ptr;
         const alloc = ptr.toIndex() orelse break :location ref;
         if (p.tag(alloc) != .alloc and p.tag(alloc) != .alloc_mut) break :location ref;
         break :location try p.typeOperand(p.data(alloc).un_node.operand);
@@ -64588,8 +64589,13 @@ fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, ki
         if (operand.toIndex()) |i| if (p.tag(i) == .call and !s.locals.contains(operand))
             break :blk try s.contextualCall(i, depth + 1, .{ .container_type = .{ .file = u.file, .ref = u.owner.toRef() } });
         // Nested expression arms refer to the field type, not the outer record.
-        if (field.result_location.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
-            try s.locals.put(s.arena, field.result_location, .{ .union_type = slot.ty });
+        const previous = s.contextual_union;
+        defer s.contextual_union = previous;
+        if (field.result_location.toIndex()) |t| switch (p.tag(t)) {
+            .struct_init_field_type => try s.locals.put(s.arena, field.result_location, .{ .union_type = slot.ty }),
+            .struct_init_field_ptr => s.contextual_union = .{ .target = field.result_location, .ty = slot.ty },
+            else => {},
+        };
         break :blk try s.infer(operand, depth + 1, null);
     };
     if (kind == .optional) {
