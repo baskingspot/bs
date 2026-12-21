@@ -57505,7 +57505,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             if (seq.writer == .none) return error.UnsupportedBody;
             // A factory's slice field may carry only the element declaration.
             // Recover the element type before matching the source.
-            if (seq.elem == .incomplete and p.tag(inst) == .memcpy) {
+            if (seq.elem == .incomplete and (p.tag(inst) == .memcpy or p.tag(inst) == .memmove)) {
                 if (try s.sliceUnionElement(seq.elem.incomplete)) |elem| {
                     if (underaligned(elem, seq.alignment)) return error.TypeMismatch;
                     seq.elem = elem;

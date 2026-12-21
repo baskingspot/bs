@@ -8,6 +8,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "memmove resolves overlapping slices of factory record elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: u32 };
+        \\fn List(comptime T: type) type {
+        \\    return struct { const Slice = []T; items: Slice, capacity: usize };
+        \\}
+        \\const Box = struct { list: List(S) };
+        \\fn shift(b: *Box) void {
+        \\    const len = b.list.items.len;
+        \\    @memmove(b.list.items[0 .. len - 1], b.list.items[1..len]);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [3]S{ .{ .n = 1 }, .{ .n = 4 }, .{ .n = 2 } };
+        \\    var b = Box{ .list = .{ .items = &a, .capacity = 3 } };
+        \\    shift(&b);
+        \\    return @intCast(a[0].n * 10 + a[1].n);
+        \\}
+    , "start", 42);
+}
+
 test "generic volatile slices write through array borrows" {
     var s = Session.init(gpa);
     defer s.deinit();
