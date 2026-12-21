@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record switch capture preserves input slice provenance" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\const Input = struct { choice: union(enum) { view: View, text: []const u8 } };
+        \\fn select(input: Input) View {
+        \\    const result = switch (input.choice) {
+        \\        .view => |v| v,
+        \\        .text => |t| View{ .bytes = t },
+        \\    };
+        \\    return result;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn run() u8 {
+        \\    var buf = [_]u8{1};
+        \\    const a = select(.{ .choice = .{ .view = .{ .bytes = &buf } } });
+        \\    const b = select(.{ .choice = .{ .text = "!" } });
+        \\    buf[0] = 9;
+        \\    return a.bytes[0] + b.bytes[0];
+        \\}
+    , "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\fn escape() View {
+        \\    var buf = [_]u8{42};
+        \\    const v = select(.{ .choice = .{ .view = .{ .bytes = &buf } } });
+        \\    return v;
+        \\}
+        \\export fn run() u8 { return escape().bytes[0]; }
+    , "run"));
+}
+
 test "record switch initializer joins live arms and returns from terminal arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

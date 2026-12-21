@@ -100270,7 +100270,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             }
             // A value read must outlive subsequent writes through the record
             // or another alias. Copy the descriptor, not its slice storage.
-            if (record.writer == null and record.borrow == .none) break :blk taggedField(record, f);
+            if (record.writer == null and record.borrow == .none) {
+                var value = taggedField(record, f);
+                value.tagged_field.input_snapshot = record.whole_parameter and !record.borrows_local and s.inputStorage(record.ptr);
+                break :blk value;
+            }
             break :blk try s.snapshotVariant(record.ptr, f.offset, ty, record.borrows_local);
         },
         .context, .optional_context => |writable| .{ .incomplete_pointer = .{
@@ -105294,6 +105298,7 @@ const UnionExpression = struct {
     source: union(enum) { slot: UnionSlot, tagged: *const Local },
     fields: *const switch_cases.UnionFields,
     arms: []const switch_cases.UnionArm,
+    input_snapshot: bool = false,
 
     fn bind(u: UnionExpression, s: *Sema, sw: switch_cases.Switch, arm: switch_cases.Arm) !void {
         // unionCases allocates one range per inhabited field. The capture
@@ -105312,7 +105317,7 @@ const UnionExpression = struct {
         }
         const file, const value = switch (u.source) {
             .slot => |slot| .{ slot.ty.file, if (slot.tagged) |tagged|
-                try s.variantPayload(.{ .tagged_field = .{ .ptr = slot.ptr, .ty = tagged, .borrows_local = slot.borrows_local } }, try tagged.index(name), sw.capture.?.ref)
+                try s.variantPayload(.{ .tagged_field = .{ .ptr = slot.ptr, .ty = tagged, .borrows_local = slot.borrows_local, .input_snapshot = u.input_snapshot } }, try tagged.index(name), sw.capture.?.ref)
             else
                 try slot.readActive(s, u.fields.values()[active.field], name, sw.capture.?.ref) },
             .tagged => |obj| .{ s.files.by_path.get(obj.tagged_field.ty.file).?, try s.variantPayload(obj.*, active.field, sw.capture.?.ref) },
@@ -105358,7 +105363,8 @@ fn unionExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, cont
             .borrows_local = field.borrows_local,
         };
     };
-    const key, var sw, const captured = try s.unionSwitch(owner, slot, depth);
+    const key, var sw, var captured = try s.unionSwitch(owner, slot, depth);
+    if (operand == .tagged_field) captured.input_snapshot = operand.tagged_field.input_snapshot;
     try s.switchReturns(owner, key, &sw, depth, captured);
     return s.switchArms(key, sw, depth, context, captured);
 }
