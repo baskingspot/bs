@@ -52127,6 +52127,15 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) initialized += 1;
             continue;
         }
+        if (!field.fixed and (field.ty == .tag or field.ty == .tagged) and
+            try s.files.by_path.get(record.file).?.program.undefinedDefault(field.default_body.?))
+        {
+            if (overridden) continue;
+            const size = if (field.ty == .tagged) field.ty.tagged.layout.size else (Program.Scalar{ .integer = field.ty.tag.ty }).layout().size;
+            if (size != 0) try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = size }, usize_type));
+            initialized += 1;
+            continue;
+        }
         if (field.default_body != null and !field.fixed and field.ty == .tagged) direct: {
             const file = s.files.by_path.get(record.file).?;
             const p = &file.program;

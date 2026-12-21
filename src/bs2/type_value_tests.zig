@@ -34,6 +34,24 @@ test "a pointer field preserves a forwarded factory's enum argument" {
     , "start", 42);
 }
 
+test "undefined enum and tagged union defaults leave explicit fields intact" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { _ };
+        \\const State = struct {
+        \\    index: Index = undefined,
+        \\    target: union(enum) { none, jump: Index } = undefined,
+        \\    n: u32,
+        \\};
+        \\export fn start() u32 {
+        \\    const a: State = .{ .n = 2 };
+        \\    const b: State = .{ .n = 1, .index = @fromBackingInt(10), .target = .{ .jump = @fromBackingInt(29) } };
+        \\    return a.n + b.n + @backingInt(b.index) + @backingInt(b.target.jump);
+        \\}
+    , "start", 42);
+}
+
 test "anonymous union field carries a qualified enum payload" {
     var s = Session.init(gpa);
     defer s.deinit();
