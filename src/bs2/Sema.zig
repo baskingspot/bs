@@ -49255,6 +49255,12 @@ fn nullableStrings(ty: Program.Record.FieldType) bool {
 }
 
 fn stringVector(s: *Sema, operand: Inst.Ref, depth: u32) !struct { ptr: ir.Ref, len: ir.Ref } {
+    if (operand.toIndex()) |i| if (try aggregate.referenceOperands(&s.file.program.zir, i)) |items| {
+        const elem: Program.Element = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = false } };
+        const seq = (try s.immutableArray(.literal(elem, items, null), depth)).sequence;
+        if (seq.local_storage) return error.UnsupportedBody;
+        return .{ .ptr = seq.ptr, .len = seq.len };
+    };
     if (PointerCast.read(&s.file.program, operand)) |cast| {
         const source = (try cast.operand(s, depth)).tableSequence();
         if (source != .sequence) return error.TypeMismatch;

@@ -6854,6 +6854,17 @@ test "a loop lends a temporary slice table beside a handle with opaque userdata"
     , "start", 5);
 }
 
+test "string literals form a slice of sentinel pointers at a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(rows: []const [*:0]const u8) usize {
+        \\    return rows.len + rows[0][0] + rows[1][1] + rows[1][2];
+        \\}
+        \\export fn start() usize { return read(&.{ "A", "bc" }); }
+    , "start", 166);
+}
+
 test "nested slice arguments capture runtime bytes and descriptors in order" {
     var s = Session.init(gpa);
     defer s.deinit();
