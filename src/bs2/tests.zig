@@ -3908,6 +3908,30 @@ test "while results evaluate only the chosen exit and preserve the last writes" 
     if (native) try execute(image, .{ .exited = 137 });
 }
 
+test "an aggregate return exits a loop inside a value block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { n: usize };
+        \\inline fn read(input: []const u8) R {
+        \\    const end: usize = blk: {
+        \\        var i: usize = 0;
+        \\        while (i < input.len) : (i += 1) {
+        \\            if (input[i] == 'b') return .{ .n = 0 };
+        \\            if (input[i] == 'a') break :blk i + 1;
+        \\        }
+        \\        return .{ .n = 0 };
+        \\    };
+        \\    return .{ .n = end + 10 };
+        \\}
+        \\fn run(input: []const u8) u8 { return @intCast(read(input).n); }
+        \\export fn start() u8 {
+        \\    if (run("xb") != 0 or run("x") != 0) return 1;
+        \\    return run("xa") + 30;
+        \\}
+    , "start", 42);
+}
+
 test "a returned block joins loop breaks but not a direct return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

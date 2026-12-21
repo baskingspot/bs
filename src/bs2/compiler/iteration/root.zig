@@ -436,6 +436,10 @@ pub const Branch = struct {
 
     pub const Order = enum { then_first, else_first, invalid_value };
 
+    fn terminatesArm(tag: Inst.Tag) bool {
+        return exitsFunction(tag) or tag == .ret_load or tag == .switch_continue;
+    }
+
     /// Isolate a terminating arm so the live arm can bind the enclosing value.
     /// A possible exit can change emission order but cannot prove termination.
     pub fn statementOrder(b: Branch, tree: Ast, zir: Zir, block: Inst.Index, fallback: ?Node, targets: Targets) Order {
@@ -443,11 +447,10 @@ pub const Branch = struct {
         const first = b.yes[b.yes.len - 1];
         const last = b.no[b.no.len - 1];
         if (z.tag(first) != .@"break") {
-            // Redispatch terminates this arm without supplying the enclosing block's value.
-            if (targets.value_block and !targets.inline_loop and !exitsFunction(z.tag(first)) and z.tag(first) != .switch_continue) return .invalid_value;
+            if (targets.value_block and !targets.inline_loop and !terminatesArm(z.tag(first))) return .invalid_value;
             return .then_first;
         }
-        if (fallback != null and (exitsFunction(z.tag(last)) or z.tag(last) == .ret_load or z.tag(last) == .switch_continue)) return .else_first;
+        if (fallback != null and terminatesArm(z.tag(last))) return .else_first;
 
         const yes = z.breakTarget(first);
         const no = if (z.tag(last) == .@"break") z.breakTarget(last) else null;
