@@ -49,6 +49,50 @@ test "array literals keep multiword constants through element type aliases" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Wide{ 1, true " ++ tail, "start"));
 }
 
+test "for captures wide integer rows with their full storage stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    var total: u8 = 0;
+        \\    for ([_][3]u256{ .{ 1, 2 << 200, 3 }, .{ 4, 5 << 200,
+    ;
+    const tail =
+        \\ } }) |row| {
+        \\        if (@TypeOf(row) != [3]u256) return 1;
+        \\        total *= 6;
+        \\        total += @truncate(row[0]);
+        \\        total += @truncate(row[1] >> 200);
+        \\        total += @truncate(row[2]);
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 6" ++ tail, "start", 51);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " true" ++ tail, "start"));
+}
+
+test "wide integer rows preserve padded elements through a local alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Row = [2]u129;
+        \\    const rows = [_]Row{ .{ 1 << 128, 7 }, .{ 0, 13 }, .{ 1 << 128, 20 } };
+        \\    for (&rows, 0..) |*row, i| {
+        \\        if (@intFromPtr(row) - @intFromPtr(&rows) != i * 64) return 2;
+        \\    }
+        \\    var total: u8 = 0;
+        \\    for (rows) |row| {
+        \\        if (@TypeOf(row) != Row) return 1;
+        \\        total += @truncate(row[0] >> 128);
+        \\        total += @truncate(row[1]);
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 42);
+}
+
 test "wide file integers keep signed and non-word widths across imports" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

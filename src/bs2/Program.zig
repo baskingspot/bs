@@ -2845,7 +2845,8 @@ pub const Element = union(enum) {
     enumeration: *const Enum,
     packed_record: PackedElement,
     extended: Inst.Ref,
-    wide_integer: struct { ty: Int, layout: Layout },
+    wide_integer: WideInteger,
+    wide_row: struct { elem: WideInteger, len: u32 },
     row: Row,
     vector_row: VectorRow,
     packed_row: struct { elem: PackedElement, len: u32 },
@@ -2947,6 +2948,7 @@ pub const Element = union(enum) {
         }
     };
 
+    pub const WideInteger = struct { ty: Int, layout: Layout };
     pub const VectorRow = struct { len: u32, vector: Vector };
 
     pub const Row = struct {
@@ -3101,6 +3103,7 @@ pub const Element = union(enum) {
     pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32, sentinel: ?u64 = null } {
         return switch (e) {
             .row => |r| .{ .elem = r.element(), .len = r.len(), .sentinel = r.sentinel },
+            .wide_row => |r| .{ .elem = .{ .wide_integer = r.elem }, .len = r.len },
             .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
             .packed_row => |r| .{ .elem = .{ .packed_record = r.elem }, .len = r.len },
             .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
@@ -3119,6 +3122,7 @@ pub const Element = union(enum) {
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .wide_integer) return e.wide_integer.layout;
+        if (e == .wide_row) return e.wide_row.elem.layout.array(e.wide_row.len) catch unreachable;
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .error_vector) return e.error_vector.storage.layout;
         if (e == .error_record) return e.error_record.storage.layout;

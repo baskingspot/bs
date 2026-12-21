@@ -8719,7 +8719,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .error_record, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .wide_row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .error_record, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .union_storage => |u| .{ .tagged_field = .{ .ptr = try s.parameter(slot, .qword), .ty = u.tagged orelse return error.UnsupportedSignature, .borrows_local = false } },
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
@@ -12359,7 +12359,15 @@ const LayoutQuery = struct {
                     rows = std.math.cast(u32, try q.length(outer.len, 0)) orelse return error.Overflow;
                     child = outer.elem_type;
                 }
-                const ty = try q.resolveType(child, 0);
+                // Indirect integers need the target's storage layout, which
+                // the scalar FixedArray representation cannot carry.
+                const ty = if (rows == null and q.scalar == null and q.file == q.sema.file and p.tag(i) == .array_type) blk: {
+                    const binding = try q.sema.typeBinding(child);
+                    if (binding == .type_value) break :blk binding.type_value;
+                    if (binding != .inline_array_type or binding.inline_array_type.elem != .wide_integer) return error.TypeMismatch;
+                    const a = binding.inline_array_type;
+                    return .{ .wide_row = .{ .elem = a.elem.wide_integer, .len = a.len.? } };
+                } else try q.resolveType(child, 0);
                 if (ty.is(.void_type)) return .{ .scalar = .void_value };
                 if (ty.is(.type_type) and rows == null) return .type_value;
                 if (allow_pair and rows == null) if (ty.wordPair()) |int| return .{ .scalar = .{ .integer = int } };
@@ -12626,6 +12634,11 @@ const LayoutQuery = struct {
             }
         }
         const child = try q.resolveType(ty.elem_type, depth + 1);
+        if (ty.sentinel == .none) if (child.indirectInt()) |int| {
+            const elem = q.wideElement(int);
+            _ = try elem.layout().array(len);
+            return .{ .inline_array_type = .{ .elem = elem, .len = len } };
+        };
         if (ty.sentinel == .none and child == .array) {
             const row: Program.Element.Row = .{ .leaf = child.array.ty, .rows = null, .sentinel = child.array.sentinel };
             try row.validate();
@@ -41888,6 +41901,11 @@ fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     }
     if (isTypeQuery(p, i)) try s.bindLocal(ref);
     const local = try s.findLocal(ref) orelse return null;
+    if (local == .inline_array_type) {
+        const a = local.inline_array_type;
+        if (a.attrs != null or (a.elem != .row and a.elem != .wide_integer)) return null;
+        return .{ .elem = a.elem, .len = a.len orelse return null, .sentinel = null };
+    }
     if (local != .type_value) return null;
     return switch (local.type_value) {
         .array => |a| .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
@@ -47765,7 +47783,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 if (value.local_storage) nonlocal_children = false;
             },
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
-            .row, .record_row, .packed_row, .vector_row => {
+            .row, .wide_row, .record_row, .packed_row, .vector_row => {
                 const row = elem.rowInfo().?;
                 try s.copyArray(try s.fieldPtr(ptr, offset), row.elem, row.len, row.sentinel, operand, depth + 1);
             },
@@ -51287,7 +51305,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
     if (seq.elem.rowInfo() != null) return s.arrayCopy(try s.rowElement(seq, .none, index, .none));
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
-        .incomplete, .const_indirect, .packed_record, .row, .record_row, .packed_row, .vector_row => unreachable,
+        .incomplete, .const_indirect, .packed_record, .row, .wide_row, .record_row, .packed_row, .vector_row => unreachable,
         .union_storage => |u| if (u.tagged) |tagged| s.snapshotVariant(ptr, 0, tagged, seq.local_storage) else blk: {
             var slot = try s.sequenceUnionSlot(seq);
             slot.ptr = ptr;
@@ -56795,7 +56813,7 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
     switch (elem) {
         .scalar => |scalar| try s.snapshotArray(dst, src, scalar, len),
         .row => |row| try s.snapshotArray(dst, src, row.leaf.elem, len * row.count()),
-        .record, .record_row, .packed_row, .record_address, .vector, .vector_row, .wide_integer => try s.snapshotStorage(dst, src, try elem.layout().array(len)),
+        .record, .record_row, .packed_row, .record_address, .vector, .vector_row, .wide_integer, .wide_row => try s.snapshotStorage(dst, src, try elem.layout().array(len)),
         else => return error.TypeMismatch,
     }
 }
@@ -57075,7 +57093,7 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
 fn arrayCopyFrom(s: *Sema, seq: Sequence, variant: ?u8) !Local {
     switch (seq.elem) {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
-        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
+        .scalar, .wide_integer, .enumeration, .slice, .row, .wide_row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .named_address => |ptr| if (ptr.writable or !seq.local_storage) return error.UnsupportedBody,
         // Only an immutable array still has the descriptors checked at initialization.
         .record => |record| if (record.hasBorrow(.any) and
@@ -75826,6 +75844,7 @@ const InlineArrayType = struct {
             .optional_record_address => true,
             .packed_record => value.sequence.array_ptr,
             .record, .vector => value.arrayValue(),
+            .wide_integer => |int| !int.ty.isWordPair() and value.arrayValue(),
             .union_storage => |u| if (u.tagged) |t| value.sequence.writer == .none and !t.captured and t.factory == null else false,
             .row => |row| row.rows == null,
             .slice => |slice| !slice.optional and slice.child == .integer,
@@ -91002,7 +91021,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
         if (local == .inline_array_type) {
             const a = local.inline_array_type;
-            if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
+            if (a.attrs != null or (a.elem != .row and a.elem != .wide_integer)) return error.UnsupportedSignature;
             break :blk .{ .inline_array_type = .{ .elem = a.elem, .len = a.len orelse return error.RuntimeArgument } };
         }
         if (local == .nominal_type) {
