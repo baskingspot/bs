@@ -168,6 +168,38 @@ test "a late import retries frozen rows and named records only within this revis
     try helpers.checkFiles(&s, &files, "start", 44);
 }
 
+test "late imports replay generated labels but edits recompute them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, names: {
+        \\        var names: [2][]const u8 = undefined;
+        \\        names[0] = @import("input.zig").first;
+        \\        names[1] = @import("input.zig").second;
+        \\        break :names &names;
+        \\    }, &.{ 37, 9 });
+        \\    return @backingInt(E.long) + @import("std").n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "input.zig", .bytes = "pub const first = \"long\"; pub const second = \"b\";" },
+        .{ .path = "std:std.zig", .bytes = "pub const n = 5;" },
+    };
+    _ = try s.request("root.zig", "start");
+    try testing.expectEqualStrings("input.zig", (try s.supply(root)).?);
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(files[1].bytes)).?);
+    try testing.expectEqual(1, s.state.discovering.queue.?.initializers.ready);
+    try testing.expectEqual(null, try s.supply(files[2].bytes));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    try helpers.checkImage(&files, "start", 42, image);
+    files[1].bytes = "pub const first = \"b\"; pub const second = \"long\";";
+    try helpers.checkFiles(&s, &files, "start", 14);
+}
+
 test "empty imported arrays retain nominal record identity after alias edits" {
     var s = Session.init(gpa);
     defer s.deinit();

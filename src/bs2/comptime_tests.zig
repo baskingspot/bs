@@ -5825,6 +5825,35 @@ test "reified labels release temporary graphs but share branch charges" {
     ;
     // One names block plus two dimensions and two frozen byte arrays.
     try checkLowerings(source, 5, 8);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    var cache: Sema.Initializers = .{ .arena = a };
+    for ([_]bool{ false, true, true, false }, 0..) |reuse, attempt| {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var evaluation = Comptime.init(gpa, scratch.allocator(), a);
+        evaluation.retry = &cache;
+        if (attempt == 3) try evaluation.budget.branches.charge();
+        var sema = Sema.init(scratch.allocator(), a, &files, start, &evaluation);
+        _ = try sema.analyze(null);
+        try testing.expectEqual(1, cache.entries.count());
+        const entry = cache.entries.values()[0];
+        try testing.expectEqualStrings("a", entry.value.labels.names[0]);
+        try testing.expectEqualStrings("ab", entry.value.labels.names[1]);
+        try testing.expectEqual(5, evaluation.budget.graph.limit - evaluation.budget.graph.remaining);
+        try testing.expectEqual(@as(u32, if (attempt == 3) 9 else 8), evaluation.budget.branches.quota - evaluation.budget.branches.left);
+        try testing.expectEqual(2, evaluation.memo.count());
+        // Only retries with the same starting budget borrow frozen bytes.
+        var it = evaluation.reified_enums.keyIterator();
+        const names = it.next().?.labels;
+        try testing.expectEqual(reuse, entry.value.labels.names[1].ptr == names[1].ptr);
+        cache.ready = cache.entries.count();
+    }
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 42);

@@ -885,6 +885,14 @@ const Memo = struct {
         return bytes;
     }
 
+    fn copyWords(a: Allocator, source: []const RecordOutput.Word) ![]RecordOutput.Word {
+        const words = try a.dupe(RecordOutput.Word, source);
+        for (words) |*w| if (w.bytes) |bytes| {
+            w.bytes = try a.dupe(u8, bytes);
+        };
+        return words;
+    }
+
     fn save(ctx: *Comptime, pending: Pending, bits: u64, result: Result) !void {
         if (pending.quota != ctx.budget.branches.quota or pending.log != ctx.log.text.items.len) return;
         var words: ?[]RecordOutput.Word = null;
@@ -892,12 +900,41 @@ const Memo = struct {
             const out = result.record;
             if (out.storage != null) return;
             for (out.words.items) |w| if (w.global != null or w.interior != null) return;
-            words = try ctx.scratch.dupe(RecordOutput.Word, out.words.items);
-            for (words.?) |*w| if (w.bytes) |bytes| {
-                w.bytes = try ctx.scratch.dupe(u8, bytes);
-            };
+            words = try copyWords(ctx.scratch, out.words.items);
         }
         try ctx.memo.put(ctx.scratch, try ctx.scratch.dupe(u8, pending.key), .{ .bits = if (words == null) bits else 0, .words = words, .branches = pending.left - ctx.budget.branches.left });
+    }
+};
+
+// A completed label producer spends the caller's quota and can populate
+// its call memo. Retain immutable payloads, never the graph or its frames.
+pub const Labels = struct {
+    names: []const []const u8,
+    before: comptime_budget.Budget,
+    after: comptime_budget.Budget,
+    queries: []const Files.Decl,
+    memo: std.array_hash_map.String(Memo),
+
+    pub fn freeze(snapshot: *const Labels, a: Allocator) !*const Labels {
+        const copy = try a.dupe([]const u8, snapshot.names);
+        for (copy) |*name| name.* = try a.dupe(u8, name.*);
+        var memo = try snapshot.memo.clone(a);
+        for (memo.keys(), memo.values()) |*key, *value| {
+            key.* = try a.dupe(u8, key.*);
+            if (value.words) |words| value.words = try Memo.copyWords(a, words);
+        }
+        // demand already copied query symbols and arguments into the snapshot.
+        const saved = try a.create(Labels);
+        saved.* = .{ .names = copy, .before = snapshot.before, .after = snapshot.after, .queries = try a.dupe(Files.Decl, snapshot.queries), .memo = memo };
+        return saved;
+    }
+
+    pub fn restore(saved: *const Labels, ctx: *Comptime) !void {
+        assert(ctx.memo.count() == 0);
+        assert(ctx.queries.items.len == 0);
+        ctx.memo = try saved.memo.clone(ctx.scratch);
+        try ctx.queries.appendSlice(ctx.scratch, saved.queries);
+        ctx.budget = saved.after;
     }
 };
 

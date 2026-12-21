@@ -7288,25 +7288,34 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     return value;
 }
 
-// Only the current declaration can retry after a missing import. Its completed
-// file initializers had private graphs and quotas. Keep their frozen tables
-// and ordered visits in the queue, never in the next revision.
+// Only the current declaration can retry after a missing import. Keep frozen
+// results and ordered visits in the queue, never in the next revision. File
+// initializers have private quotas; label blocks share the caller's budget.
 pub const Initializers = struct {
     arena: Allocator = undefined,
     entries: std.array_hash_map.Auto(Key, Entry) = .empty,
     ready: usize = 0,
 
     const Key = struct { file: *const Files.File, root: Inst.Index, depth: usize, kind: std.meta.Tag(Value) };
-    const Value = union(enum) { array: struct { row: Files.Namespace, storage: @FieldType(Program.Array, "storage") }, record: constant_data.Table };
+    const Value = union(enum) {
+        array: struct { row: Files.Namespace, storage: @FieldType(Program.Array, "storage") },
+        record: constant_data.Table,
+        labels: *const Comptime.Labels,
+    };
     const Entry = struct { reached: Target, value: Value };
 
     fn eligible(s: *Sema) bool {
         const c = s.evaluation;
+        return c.queries.items.len == 0 and c.memo.count() == 0 and quiet(s);
+    }
+
+    fn quiet(s: *Sema) bool {
+        const c = s.evaluation;
         // Only replay effects represented by the entry. In particular, a
         // nested receiver must still go through the dependency loop check.
         return (c.depth == 0 or (c.depth == 1 and c.active_receivers[0] == null)) and
-            c.queries.items.len == 0 and c.templates.items.len == 0 and c.log.text.items.len == 0 and
-            c.checked_namespaces.count() == 0 and c.memo.count() == 0 and c.type_ids.count() == 0 and
+            c.templates.items.len == 0 and c.log.text.items.len == 0 and
+            c.checked_namespaces.count() == 0 and c.type_ids.count() == 0 and
             c.reified_enums.count() == 0 and c.fixed_structs.items.len == 0 and
             !c.reads_error_codes and !s.files.reads_output_mode and
             (c.namespace_errors == null or c.namespace_errors.?.first() == null);
@@ -7321,7 +7330,13 @@ pub const Initializers = struct {
 
     fn save(s: *Sema, key: Key, start: usize, value: Value) !void {
         const cache = s.evaluation.retry orelse return;
-        if (cache.entries.contains(key) or !eligible(s)) return;
+        if (cache.entries.contains(key)) return;
+        if (value == .labels) {
+            if (!quiet(s) or s.evaluation.next_scope != 1 or s.evaluation.frame_errors.count() != 0) return;
+            for (s.evaluation.queries.items) |q| if (q.enclosing) |e| {
+                if (e.source != null or e.factory != null or e.local_record != null or e.factory_parent != null or e.element_owner != null) return;
+            };
+        } else if (!eligible(s)) return;
         const a = cache.arena;
         // Array output resolves its row in the caller before finish records
         // the graph's visits. Repeat that lookup, never retain its layout.
@@ -7333,6 +7348,7 @@ pub const Initializers = struct {
         }
         var stored = value;
         switch (stored) {
+            .labels => |labels| stored = .{ .labels = try labels.freeze(a) },
             .array => |*array| array.row.name = try a.dupe(u8, array.row.name.?),
             .record => |*table| {
                 table.bytes = try a.dupe(u8, table.bytes);
@@ -26985,7 +27001,32 @@ fn reifiedBlock(s: *Sema, operand: Inst.Ref, elem: Program.Element) !?Comptime.R
     const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
     var buf: [2]Ast.Node.Index = undefined;
     if (p.tree.blockStatements(&buf, node) == null) return null;
-    return (try s.evaluateExpression(s.caller, root, .{ .node = node, .reify_element = elem })).result;
+    const c = s.evaluation;
+    // Only a closed, outermost producer has no caller cells to read or
+    // write back. Its result is valid for this declaration's retries only.
+    const reuse = c.retry != null and elem.same(string_element) and c.depth == 0 and s.inline_parent == null and
+        s.inline_loop == null and s.outer == null and s.locals.count() == 0 and s.variables.count() == 0 and
+        s.caller.enclosing == null and s.caller.instance.len == 0 and Initializers.eligible(s);
+    const key: Initializers.Key = .{ .file = s.file, .root = root, .depth = c.depth, .kind = .labels };
+    const before = c.budget;
+    const start = s.evaluations.items.len;
+    if (reuse) if (Initializers.get(s, key)) |hit| {
+        const labels = hit.value.labels;
+        if (std.meta.eql(before, labels.before)) {
+            try labels.restore(c);
+            try s.visit(hit.reached);
+            return .{ .labels = labels.names };
+        }
+    };
+    const result = (try s.evaluateExpression(s.caller, root, .{ .node = node, .reify_element = elem })).result;
+    if (reuse) try Initializers.save(s, key, start, .{ .labels = &.{
+        .names = result.labels,
+        .before = before,
+        .after = c.budget,
+        .queries = c.queries.items,
+        .memo = c.memo,
+    } });
+    return result;
 }
 
 fn reifiedSlice(s: *Sema, operand: Inst.Ref) !?InlineArray {
