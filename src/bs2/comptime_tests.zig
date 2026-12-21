@@ -496,6 +496,24 @@ test "comptime anonymous struct holds direct and factory functions" {
     , "run", 42);
 }
 
+test "callback factory captures locals from the selected type info arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) fn (anytype) T {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => |info| {
+        \\            if (info.signedness != .unsigned) @compileError("signed");
+        \\            const bits = @bitSizeOf(T);
+        \\            return (struct { fn apply(v: anytype) T { return v + bits; } }).apply;
+        \\        },
+        \\        else => @compileError("wrong type"),
+        \\    }
+        \\}
+        \\export fn start() u8 { const f = make(u8); return f(@as(u8, 34)); }
+    , "start", 42);
+}
+
 test "a returned method has the same identity across callers only for equal captures" {
     var s = Session.init(gpa);
     defer s.deinit();

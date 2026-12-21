@@ -91055,8 +91055,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     // An inline body runs in the caller. Only its result must be known.
     const inline_result = declared_inline and (kind == .type_value or kind == .null_value or kind == .undefined_value or kind == .literal or kind == .float_literal);
-    const expands_function = kind == .function and spec.?.result == .prototype and
-        (decl.enclosing != null or callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type);
+    const expands_function = kind == .function and spec.?.result == .prototype and blk: {
+        if (decl.enclosing != null or callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type) break :blk true;
+        const body = callee.zir.getFnInfo((try callee.result(decl.decl.value_body.?)).toIndex().?).body;
+        for (body) |inst| if (callee.tag(inst) == .switch_block) break :blk true;
+        break :blk false;
+    };
     if (kind != .emitted) {
         if (inline_result and !fallible) sig.result = .plain_void;
         if (kind == .descriptor_symbol) {
