@@ -6422,8 +6422,8 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             if (receiver) |out| method: {
                 if (bound.owner != null) break :method;
                 const def = try s.packedDefinition(bound.file, annotation, &walk);
-                const container = def.extended() orelse break :method;
                 const z = &def.file.program.zir;
+                const container = if (names.isThis(z, def.ref)) Inst.Index.main_struct_inst else def.extended() orelse break :method;
                 if (def.file.program.data(container).extended.opcode != .struct_decl) break :method;
                 if (try names.findMember(z, .file, z.typeDecls(container), name) == null) break :method;
                 var base = bound;

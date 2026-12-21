@@ -24,6 +24,27 @@ test "method initializes a mutable This with an imported field" {
     }, "start", 42);
 }
 
+test "method on an imported constant annotated with the file's @This alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Mat = @import("mat.zig");
+        \\export fn start() u8 {
+        \\    const t = Mat.identity.add(1).add(1);
+        \\    return @intFromFloat(t.n);
+        \\}
+        },
+        .{ .path = "mat.zig", .bytes =
+        \\const Mat = @This();
+        \\const Float = f64;
+        \\n: Float,
+        \\pub const identity: Mat = .{ .n = 40 };
+        \\pub fn add(m: Mat, n: Float) Mat { return .{ .n = m.n + n }; }
+        },
+    }, "start", 42);
+}
+
 test "a type argument alias follows a namespace member's factory across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
