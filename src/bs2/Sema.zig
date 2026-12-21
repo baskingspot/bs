@@ -57535,19 +57535,22 @@ const PointerLayout = struct {
             const owner = s.files.by_path.values()[ns.file];
             const view = try pointer.decode(&owner.program.zir, f.raw.ty) orelse return null;
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
-            const child = view.elem.toIndex() orelse return null;
-            if (owner.program.tag(child) == .array_type or owner.program.tag(child) == .array_type_sentinel) {
-                // An erased callback can copy this field in a different file.
-                var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
-                const query = try PointerLayout.fieldQuery(s, owner, &walk);
-                const elem = try query.element(view.elem);
-                try s.visit(walk.reached.items);
-                if (elem != .row) return null;
-                return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
-            }
-            const elem = try namedElement(s, ns, view.elem, .slice) orelse return null;
-            if (elem != .record and elem != .enumeration and elem != .union_storage) return null;
+            if (view.elem.toIndex() == null) return null;
+            const elem = try arraySliceElement(s, ns, view.elem) orelse try namedElement(s, ns, view.elem, .slice) orelse return null;
+            if (elem != .row and elem != .record and elem != .enumeration and elem != .union_storage) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
+        }
+
+        fn arraySliceElement(s: *Sema, ns: Files.Namespace, ref: Inst.Ref) anyerror!?Program.Element {
+            const owner = s.files.by_path.values()[ns.file];
+            const tag = owner.program.tag(ref.toIndex().?);
+            if (tag != .array_type and tag != .array_type_sentinel) return null;
+            // An erased callback can copy this field in a different file.
+            var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
+            const query = try PointerLayout.fieldQuery(s, owner, &walk);
+            const elem = try query.element(ref);
+            try s.visit(walk.reached.items);
+            return elem;
         }
 
         // Layout alone suffices for undefined storage. Resolve the element
@@ -61030,6 +61033,15 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     const many = ptr.passing == .many or ptr.passing == .mutable_many;
     if (!many and ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
     if (ptr.elem.toIndex() == null) return null;
+    if (!many) if (try PointerLayout.Field.arraySliceElement(s, ns, ptr.elem)) |elem| {
+        if (elem != .row) return null;
+        if (underaligned(elem, alignment)) return error.TypeMismatch;
+        const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
+        const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset + 8 } } });
+        var seq: Sequence = .sliceValue(.{ .elem = elem, .passing = ptr.passing, .alignment = alignment }, owner, addr, len);
+        seq.local_storage = local;
+        return .{ .sequence = seq };
+    };
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, ptr.elem, null, &fields);
     var reached: std.ArrayList(Files.Namespace) = .empty;

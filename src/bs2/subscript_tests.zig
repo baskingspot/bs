@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a computed subscript copies a row from a slice field across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Batch = struct { rows: [][2]u32, index: usize };
+        \\fn read(b: Batch) u32 {
+        \\    const row = b.rows[
+    ;
+    const tail =
+        \\];
+        \\    return row[1];
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [4][2]u32{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 42 }, .{ 7, 19 } };
+        \\    return read(.{ .rows = &data, .index = 1 });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "b.index * 2" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "b.index * 2 + 1" ++ tail, "start", 19);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
+}
+
 test "a returned record keeps computed row bounds across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
