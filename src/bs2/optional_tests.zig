@@ -9,6 +9,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "casts to a reflected optional slice distinguish null from a present payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Arg = struct { value: ?[]const u8 = null };
+        \\fn read(arg: Arg, input: ?[]const u8) u8 {
+        \\    const none = @as(@TypeOf(arg.value), null);
+        \\    if (none != null) return 1;
+        \\    const value = @as(@TypeOf(arg.value), input) orelse return 2;
+        \\    return value[0];
+        \\}
+        \\export fn start() u8 { return read(.{}, "*"); }
+    , "start", 42);
+}
+
 test "a method returns an optional tagged union declared inside its container" {
     var s = Session.init(gpa);
     defer s.deinit();

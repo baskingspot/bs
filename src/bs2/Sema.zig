@@ -33270,6 +33270,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (binding == .optional_union_type) return s.optionalUnionCast(binding.optional_union_type, cast.operand, depth + 1);
             if (binding == .error_union_type) return AddressJoin.cast(s, binding.error_union_type, cast.operand, depth + 1);
             if (binding == .reflected_pointer) return .{ .sequence = try s.sequenceAs(cast.operand, try s.reflectedSliceType(binding.reflected_pointer), depth + 1) };
+            if (binding == .optional_pointer_type and binding.optional_pointer_type.size == .slice) {
+                const slice = try s.reflectedSliceType(binding.optional_pointer_type);
+                return .{ .optional_slice = try s.optionalSliceValue(slice, cast.operand, depth + 1) };
+            }
             if (binding == .struct_type and binding.struct_type == .anonymous) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value != .anonymous or !try binding.struct_type.anonymous.sameType(value.anonymous.ty)) return error.TypeMismatch;
