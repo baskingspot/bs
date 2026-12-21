@@ -8,6 +8,16 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic runtime parameter accepts an optional qualified record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const lib = struct { pub const Item = struct { x: u8 }; };
+        \\fn check(n: anytype, a: ?lib.Item) u8 { if (a) |item| return item.x; return n; }
+        \\export fn start() u8 { return check(@as(u8, 11), null) + check(@as(u8, 10), .{ .x = 31 }); }
+    , "start", 42);
+}
+
 test "tuple argument preserves a factory slice of nested records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

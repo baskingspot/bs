@@ -298,12 +298,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 const array_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .array_type;
                 const call_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .call;
                 const pointer_payload = body.len >= 4 and tags[@backingInt(body[body.len - 3])] == .ptr_type;
-                if ((inst.tag == .param_comptime or array_payload or call_payload or pointer_payload) and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
+                const qualified_payload = body.len >= 4 and tags[@backingInt(body[body.len - 3])] == .field_ptr_load;
+                if ((inst.tag == .param_comptime or array_payload or call_payload or pointer_payload or qualified_payload) and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     var ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
                     if (inst.tag == .param) {
+                        if (qualified_payload and ty == .ref) break :blk .{ .ref = wrapper.toRef() };
                         if (ty == .pointer and ty.pointer.child == .named) {
                             const call = ty.pointer.child.named;
                             const expr = body[0 .. body.len - 3];
