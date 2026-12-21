@@ -20089,6 +20089,34 @@ test "diagnostic attachment cannot leave a helper local in the caller" {
     , "start"));
 }
 
+test "scratch slices in a private receiver expire with the call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct { bytes: []const u8, tail: []const u8, count: usize };
+        \\fn install(state: *State, bytes: []const u8) void {
+        \\    state.bytes = bytes;
+        \\    state.tail = bytes[1..];
+        \\}
+        \\fn run(state: *State) u8 {
+        \\    var buf = [_]u8{ 9, 32 };
+        \\    install(state, &buf);
+        \\    return state.bytes[0] + state.tail[0];
+        \\}
+        \\export fn start() usize {
+        \\    var state = State{ .bytes = "", .tail = "", .count = 1 };
+        \\    const n = run(&state);
+    ;
+    try tests.checkSource(&s, head ++ "return n + state.count; }", "start", 42);
+    inline for (.{ "return n + state.bytes[0]; }", "return n + state.tail[0]; }", "return n + @intFromPtr(state.tail.ptr); }" }) |tail| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ tail, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(head ++ tail, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+}
+
 test "diagnostic attachment ends with a private receiver's last use" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

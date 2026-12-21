@@ -1427,6 +1427,7 @@ pub const Node = struct {
     body: ?*const Frame,
     hidden_result: ?u8 = null,
     unused_inputs: borrow.Inputs = .empty,
+    address_loans: borrow.Inputs = .empty,
     // Solve roots and their transitive callees. Other summaries stay unknown.
     root: bool = true,
     allocator_wrapper: ?u8 = null,
@@ -1443,14 +1444,31 @@ pub const Node = struct {
     }
 };
 
-// A helper may leave a stack pointer in one dead field of its caller's
+// A helper may leave views of one stack buffer in dead fields of its caller's
 // private record. The receiver itself and the installed pointer must not
 // reach a second destination, including through a reload in the helper.
 pub const Attachment = struct {
     slot: Ref,
     offset: Offset,
+    last: Offset,
 
-    const invalid: Attachment = .{ .slot = outside, .offset = .any };
+    const invalid: Attachment = .{ .slot = outside, .offset = .any, .last = .any };
+
+    fn include(previous: ?Attachment, to: Address) Attachment {
+        if (to.base >= outside or to.via != .direct or @backingInt(to.offset) > std.math.maxInt(i16)) return invalid;
+        var field = previous orelse return .{ .slot = to.base, .offset = to.offset, .last = to.offset };
+        if (to.base != field.slot) return invalid;
+        if (@backingInt(to.offset) < @backingInt(field.offset)) field.offset = to.offset;
+        if (@backingInt(to.offset) > @backingInt(field.last)) field.last = to.offset;
+        return field;
+    }
+
+    // Include the gaps between views. A dynamic read must miss the entire span.
+    fn overlaps(field: Attachment, read: Offset) bool {
+        if (field.offset == field.last) return read.overlaps(field.offset);
+        if (@backingInt(read) >= 0x10000) return true;
+        return read.residue() + 8 > field.offset.residue() and read.residue() < field.last.residue() + 8;
+    }
 
     fn isolated(field: Attachment, summary: Summary) bool {
         if (field.slot == outside or summary.unknown or summary.expanded_copy_end != 0) return false;
@@ -1458,9 +1476,9 @@ pub const Attachment = struct {
             if (e.from.base != field.slot) continue;
             if (e.from.via == .direct) return false;
             const first = if (e.from.first == .direct) e.from.via else e.from.first;
-            if (!first.overlaps(field.offset)) continue;
+            if (!field.overlaps(first)) continue;
             // Updating counters inside the attached record is local to it.
-            if (e.from.first != field.offset or !e.advancesInPlace()) return false;
+            if (field.offset != field.last or e.from.first != field.offset or !e.advancesInPlace()) return false;
         }
         return true;
     }
@@ -1484,7 +1502,7 @@ pub const Attachment = struct {
         const body = node.body.?;
         for (body.steps) |step| switch (step.op) {
             .argument, .stack, .external => {},
-            .load => if (step.src == ref and offset.plus(step.offset).overlaps(field.offset)) return false,
+            .load => if (step.src == ref and field.overlaps(offset.plus(step.offset))) return false,
             .move => if (step.src == ref) {
                 if (budget.* == 0 or @backingInt(step.offset) > std.math.maxInt(i16)) return false;
                 budget.* -= 1;
@@ -1537,7 +1555,7 @@ pub const Attachment = struct {
         var budget: usize = 32;
         for (body.steps) |step| switch (step.op) {
             .stack => if (step.dst == storage) {
-                fresh = step.bytes >= @backingInt(field.offset) + 8;
+                fresh = step.bytes >= @backingInt(field.last) + 8;
             },
             .argument, .external => {},
             .call => {
@@ -1551,6 +1569,7 @@ pub const Attachment = struct {
                     if (!field.cleanup(nodes, targets[0], slot, &budget)) return false;
                 }
             },
+            .load => if ((step.src == ref or step.src == storage) and field.overlaps(step.offset)) return false,
             else => if (step.src == ref or step.src == storage) return false,
         };
         return fresh;
@@ -2139,11 +2158,11 @@ const Scan = struct {
             if (self_store) {
                 s.arenaUse(from.allocation(), .stored_handle);
             } else {
-                const field: Attachment = .{ .slot = to.base, .offset = to.offset };
-                s.summary.attachment = if (s.current.op == .call and s.guarded and to.base < outside and
-                    (s.summary.guarded_call orelse s.current.src) == s.current.src and
-                    to.via == .direct and @backingInt(to.offset) <= std.math.maxInt(i16) and
-                    std.meta.eql(s.summary.attachment orelse field, field)) field else Attachment.invalid;
+                s.summary.attachment = if (s.current.op == .call and s.guarded and
+                    (s.summary.guarded_call orelse s.current.src) == s.current.src)
+                    Attachment.include(s.summary.attachment, to)
+                else
+                    Attachment.invalid;
                 if (s.current.op != .store or to.base != outside or to.data or s.current.src != from.allocation() or
                     (s.summary.escape_destination orelse s.current.dst) != s.current.dst)
                 {
@@ -2525,10 +2544,10 @@ const Scan = struct {
                     s.summary.loan_escapes = true;
                     s.summary.sole_escape = s.soleEscape();
                 }
-                // Limit this proof to a pair of records linked by one call.
-                // In particular it cannot discharge a forwarded slice loan.
+                // Only a single allocation owned by this frame can expire
+                // with the receiver's last use. Never discharge a forwarded loan.
                 if (s.summary.attachment) |field| if (field.slot != outside) {
-                    if (!s.linkedPair(f, field)) s.summary.attachment = Attachment.invalid;
+                    if (!s.localAttachment(node, field)) s.summary.attachment = Attachment.invalid;
                 };
                 return;
             }
@@ -2536,12 +2555,29 @@ const Scan = struct {
         return error.TooComplex;
     }
 
-    fn linkedPair(s: *const Scan, body: *const Frame, field: Attachment) bool {
+    fn localAttachment(s: *const Scan, node: Node, field: Attachment) bool {
+        const body = node.body.?;
         const storage = s.soleEscape() orelse return false;
-        const call = body.calls[s.summary.guarded_call orelse return false];
-        if (call.binding == null or call.len != 2 or body.args[call.start + 1] != storage) return false;
+        const install = s.summary.guarded_call orelse return false;
+        const call = body.calls[install];
+        if (call.binding == null or call.len < 2) return false;
         const receiver = s.values[body.args[call.start]].items;
         if (receiver.len != 1 or receiver[0].base != field.slot or receiver[0].via != .direct) return false;
+        // Distinguish local scratch use from a setter that only publishes
+        // an address. Isolation and caller checks still cover every path.
+        if (s.memory[storage].items.len == 0) {
+            if (!node.address_loans.isSet(field.slot)) return false;
+            var installed = false;
+            for (body.steps) |step| {
+                if (step.op == .call and step.src == install) installed = true;
+                if (!installed or step.op != .load) continue;
+                for (s.values[step.src].items) |p| {
+                    if (p.base == field.slot and p.via == .direct and p.offset.plus(step.offset) == field.offset) return true;
+                }
+            }
+            return false;
+        }
+        if (call.len != 2 or field.offset != field.last or body.args[call.start + 1] != storage) return false;
         for (s.memory[storage].items) |entry| {
             if (entry.from.base == field.slot and entry.from.via == .direct) return true;
         }

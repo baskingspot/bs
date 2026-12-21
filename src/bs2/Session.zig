@@ -1864,6 +1864,7 @@ const Snapshot = struct {
                 .body = u.frame,
                 .hidden_result = u.retention.hidden_result,
                 .unused_inputs = u.retention.unused_inputs,
+                .address_loans = u.retention.loans.addresses,
                 // Only expanded borrows consult the erased callback proof.
                 .root = indirect == .resolved or for (u.bindings()) |*dep| {
                     if (dep.expanded_borrow != null) break true;
