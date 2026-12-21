@@ -1919,15 +1919,28 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             try e.load(r.dst);
                             try e.put(if (bytes == 8) .movq_m64_rax_xmm0 else .{ .movdqu_m128_rax_xmm = .xmm0 });
                         },
-                        else => {
+                        17...143 => {
+                            // Keep every displacement in a signed byte. Disjoint
+                            // ranges let the last vector repeat bytes of the
+                            // previous one without reading past the source.
+                            try e.loadRcx(r.src);
                             try e.load(r.dst);
-                            try e.put(.{ .mov_arg_rax = 0 });
+                            var offset: i32 = 0;
+                            const last: i32 = @intCast(bytes - 16);
+                            while (true) : (offset = @min(offset + 16, last)) {
+                                try e.memory(.{ .movups_xmm0_rcx = offset });
+                                try e.memory(.{ .movups_rax_xmm0 = offset });
+                                if (offset == last) break;
+                            }
+                        },
+                        else => {
+                            // Leave the original destination in RAX as the result.
                             try e.load(r.src);
                             try e.put(.{ .mov_arg_rax = 1 });
-                            try e.put(.{ .mov_eax = bytes });
-                            try e.put(.mov_ecx_eax);
-                            try e.put(.rep_movsb);
                             try e.load(r.dst);
+                            try e.put(.{ .mov_arg_rax = 0 });
+                            try e.put(.{ .mov_arg = .{ .index = 3, .value = bytes } });
+                            try e.put(.rep_movsb);
                         },
                     }
                 },
@@ -3567,6 +3580,43 @@ test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
         // mov (%rax),%rax: both sides of the call must read memory.
         const reads: usize = if (case == .forward or case == .repeat or case == .live_ptr) 2 else 3;
         try testing.expectEqual(reads, std.mem.count(u8, code.bytes, "\x48\x8b\x00"));
+    }
+}
+
+test "fixed copies end at a guard page, preserve surrounding bytes and return the destination" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const size = std.heap.pageSize();
+    const pages = try std.posix.mmap(null, 2 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(pages);
+    try std.process.protectMemory(@alignCast(pages[size..]), .{});
+    for (pages[0..size], 0..) |*byte, i| byte.* = @truncate(i);
+    for (1..146) |len| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 1, .bytes = @intCast(len) } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 3, .exit = .{ .ret = 2 } }},
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn ([*]const u8, [*]u8) callconv(.c) [*]u8 = @ptrCast(page.ptr);
+        const src = pages[size - len .. size];
+        var dst: [150]u8 = @splat(0x55);
+        var expected = dst;
+        @memcpy(expected[3..][0..len], src);
+        try testing.expect(run(src.ptr, dst[3..].ptr) == dst[3..].ptr);
+        try testing.expectEqualSlices(u8, &expected, &dst);
     }
 }
 
