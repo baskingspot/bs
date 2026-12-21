@@ -262,6 +262,14 @@ fn publish(io: Io, path: []const u8, parts: []const []const u8, mode: enum { tem
         .make_path = mode != .explicit,
     });
     defer file.deinit(io);
+    // On ext4, replacing a file can force delayed allocation of the entire
+    // new image or manifest. Reserve its blocks on the private inode first.
+    // Unsupported filesystems still take the ordinary checked write path.
+    if (builtin.os.tag == .linux and (mode == .explicit or mode == .cache)) {
+        var size: usize = 0;
+        for (parts) |part| size += part.len;
+        if (size >= 1 << 20) _ = std.os.linux.fallocate(file.file.handle, 0, 0, @intCast(size));
+    }
     for (parts) |part| try file.file.writeStreamingAll(io, part);
     if (mode == .temporary) try file.link(io) else try file.replace(io);
 }
@@ -749,7 +757,7 @@ const Host = struct {
         }
         // Publish exactly the bytes we verified, never reopen the path.
         const image = try Dir.cwd().readFileAlloc(io, output, h.process.gpa, .limited(1 << 28));
-        hit = std.mem.eql(u8, &imageDigest(image), &entry.output);
+        hit = std.mem.eql(u8, &directDigest(image), &entry.output);
         if (hit) return .{ .image = image };
         h.process.gpa.free(image);
         return null;
@@ -783,7 +791,7 @@ const Host = struct {
     }
 
     fn storeDirect(h: Host, r: *Revision, opts: *const cli.Build, path: []const u8, image: []const u8) void {
-        const digest = imageDigest(image);
+        const digest = directDigest(image);
         const output = cacheOutput(r.arena, opts.cache_dir, "exe", digest) catch return;
         h.publishCache(output, image, .Exe) catch return;
         h.storeManifest(r, path, digest) catch return;
@@ -808,6 +816,15 @@ const Host = struct {
         try publish(h.process.io, path, &.{ index, entry.declarations }, .cache, .Obj);
     }
 };
+
+// Only the compiler-scoped manifest consumes this digest. Maker still
+// publishes a BLAKE3 digest that it can verify by streaming the file.
+fn directDigest(image: []const u8) std.Build.Cache.BinDigest {
+    if (!std.crypto.core.aes.has_hardware_support) return imageDigest(image);
+    var hash: std.Build.Cache.HashHelper = .{};
+    executable_cache.hashContent(&hash, image);
+    return hash.peekBin();
+}
 
 fn imageDigest(image: []const u8) std.Build.Cache.BinDigest {
     var digest: std.Build.Cache.BinDigest = undefined;
@@ -1152,7 +1169,7 @@ test "direct hits verify the selected library and return only the original bytes
     try process.environ_map.put("ZIG_LIB_DIR", "elsewhere");
     try testing.expect(try host.reuse(&fresh, &command.run, manifest) == null);
     try process.environ_map.put("ZIG_LIB_DIR", dir);
-    const output = try cacheOutput(arena, dir, "exe", imageDigest(image));
+    const output = try cacheOutput(arena, dir, "exe", directDigest(image));
     image[image.len - 1] ^= 1;
     try Dir.cwd().writeFile(io, .{ .sub_path = output, .data = image });
     fresh = .init(arena, root);
@@ -1208,14 +1225,17 @@ test "a failed declaration write leaves the previous manifest intact" {
     var vtable = io.vtable.*;
     vtable.operate = struct {
         fn operate(_: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
-            if (op == .file_write_streaming and std.mem.eql(u8, op.file_write_streaming.data[0], "payload"))
+            if (op == .file_write_streaming and op.file_write_streaming.data[0].len == 1 << 20)
                 return .{ .file_write_streaming = error.NoSpaceLeft };
             return testing.io.operate(op);
         }
     }.operate;
     var failing = io;
     failing.vtable = &vtable;
-    try testing.expectError(error.NoSpaceLeft, publish(failing, path, &.{ "index", "payload" }, .cache, .Obj));
+    const payload = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(payload);
+    @memset(payload, 1);
+    try testing.expectError(error.NoSpaceLeft, publish(failing, path, &.{ "index", payload }, .cache, .Obj));
     var buf: [32]u8 = undefined;
     try testing.expectEqualStrings("previous", try tmp.dir.readFile(io, "manifest", &buf));
 }
