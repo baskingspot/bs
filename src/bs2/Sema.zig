@@ -94078,6 +94078,14 @@ const RecordAttributes = struct {
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
+        // A factory's return declaration alone loses its arguments. Use the
+        // same specialization for reflection as for stores into this field.
+        if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call) {
+            const record = a.record orelse try s.resolveValueRecord(.init(s.files.by_path.getIndex(a.owner.file.path).?, a.owner.inst, null));
+            const ty = record.fields[a.index].ty;
+            if (ty == .record and ty.record.factory != null)
+                return .{ .record_type = try s.recordTypeArgument(ty.record) orelse return error.UnsupportedSignature };
+        };
         if (ref.toIndex()) |i| if (isTupleDecl(p, i)) {
             const record = try p.tupleRecord(i, a.owner.inst);
             return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = record } } };
@@ -94120,6 +94128,12 @@ const RecordAttributes = struct {
         const expected = try a.fieldType(s);
         const p = &a.owner.file.program;
         const body = a.field().default_body;
+        if (expected == .record_type and expected.record_type.record.factory != null) {
+            const record = expected.record_type.record;
+            if (!record.sameType(recordIdentity(binding) orelse return error.TypeMismatch)) return error.TypeMismatch;
+            if (body != null) return error.UnsupportedSignature;
+            return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
+        }
         if (expected == .indirect_type) {
             if (binding != .indirect_type or !expected.indirect_type.same(binding.indirect_type)) return error.TypeMismatch;
             if (body != null) return error.UnsupportedSignature;

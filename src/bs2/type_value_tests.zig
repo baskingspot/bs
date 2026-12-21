@@ -1461,6 +1461,47 @@ test "nested write follows a pointer in a shallow record" {
     , "start", 42);
 }
 
+test "reflected field types retain factory arguments across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib =
+        \\pub const Size = struct {
+        \\    n: u8,
+        \\    pub fn make(n: u8) Size { return .{ .n = n }; }
+        \\};
+        \\pub fn Box(comptime size: Size) type {
+        \\    return struct { bytes: []const u8, pub fn len(_: @This()) u8 { return size.n; } };
+        \\}
+    ;
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Size = lib.Size;
+        \\const Row = struct { first: lib.Box(Size.make(3)), second: lib.Box(Size.make(
+    ;
+    const tail =
+        \\)) };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Row).@"struct";
+        \\    const A = info.field_types[0];
+        \\    const B = info.field_types[1];
+        \\    if (A == B) return 0;
+        \\    if (info.field_attrs[1].defaultValue(B)) |_| return 1;
+        \\    const b = B{ .bytes = "cat" };
+        \\    return b.len();
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "8" ++ tail },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = head ++ "false" ++ tail;
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    try testing.expectEqual(78, s.diagnostic.?.location.column);
+    files[0].bytes = head ++ "3" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 0);
+}
+
 test "reflected optional fields preserve a nested record's identity across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
