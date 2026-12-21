@@ -21246,6 +21246,27 @@ test "a factory can capture a pointer to a declared record as its slice element"
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "record pointer slice parameters preserve the declaration and both const qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\fn read(ops:
+    ;
+    const tail =
+        \\) u8 { return ops[0].n; }
+        \\export fn start() u8 {
+        \\    const e: Entry = .{ .n = 42 };
+        \\    const a = [_]*const Entry{&e};
+        \\    return read(&a);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]const *const Entry" ++ tail, "start", 42);
+    inline for (.{ "[]const *const Other", "[]const *Entry", "[]*const Entry" }) |ty|
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ tail, "start"));
+}
+
 test "a local context captures a mutable slice of packed elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

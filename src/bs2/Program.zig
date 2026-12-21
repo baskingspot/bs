@@ -10410,7 +10410,7 @@ pub const Signature = struct {
     }
 
     pub fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
-        if (elem != .row and elem != .packed_record and elem != .vector) return sig.setElement(index, elem);
+        if (elem != .row and elem != .packed_record and elem != .vector and elem != .named_address) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -10809,6 +10809,19 @@ pub const Function = struct { signature: Signature, params: []const Inst.Index, 
 fn optionalComptimeInt(p: *const Program, ref: Inst.Ref) bool {
     const i = ref.toIndex() orelse return false;
     return p.tag(i) == .optional_type and p.data(i).un_node.operand == .comptime_int_type;
+}
+
+fn namedTableElement(p: *const Program, body: []const Inst.Index, ptr: pointer.Type, resolver: anytype) !?Element {
+    if (@TypeOf(resolver) == @TypeOf(null) or (ptr.passing != .slice and ptr.passing != .mutable_slice) or body.len < 4) return null;
+    if (ptr.elem != body[body.len - 3].toRef()) return null;
+    const inner = try pointer.decode(&p.zir, ptr.elem) orelse return null;
+    if (inner.passing != .read_only and inner.passing != .writable) return null;
+    const child = body[body.len - 4];
+    if (inner.elem != child.toRef() or (p.tag(child) != .decl_val and p.tag(child) != .field_ptr_load)) return null;
+    _ = try names.setPrefix(&p.zir, body, inner.elem);
+    const elem = try resolver.nestedSelfPointer(inner.elem) orelse try resolver.pointerIdentity(inner.elem);
+    if (elem != .incomplete or elem.incomplete == null) return null;
+    return .{ .named_address = .{ .identity = elem.incomplete.?, .writable = inner.passing == .writable } };
 }
 
 fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
@@ -11790,14 +11803,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                         if (try p.recordAddressElement(ptr.elem, resolver, context)) |elem|
                             return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
                     }
-                    if (@TypeOf(resolver) != @TypeOf(null) and ptr.passing == .slice and inner.passing == .read_only and
-                        inner.elem == child.toRef() and (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load))
-                    {
-                        _ = try names.setPrefix(&p.zir, body, inner.elem);
-                        const elem = try resolver.nestedSelfPointer(inner.elem) orelse try resolver.pointerIdentity(inner.elem);
-                        if (elem == .incomplete) if (elem.incomplete) |id|
-                            return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = false } }, .passing = .slice } };
-                    }
+                    if (ptr.passing == .slice and inner.passing == .read_only)
+                        if (try p.namedTableElement(body, ptr, resolver)) |elem| return .{ .slice = .{ .elem = elem, .passing = .slice } };
                 }
                 const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
                 const qualified = body.len >= 4 and ptr.elem == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .field_ptr_load;
@@ -12815,7 +12822,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 }
             };
             if (decl.linkage == .normal) {
-                if (try p.tableElement(ptr)) |elem| {
+                const named = if (c_abi) null else try p.namedTableElement(param_body, ptr, resolver);
+                if (named != null) {
+                    nested = named;
+                } else if (try p.tableElement(ptr)) |elem| {
                     try error_flow.optionalChild(p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body));
                     nested = elem;
                 } else if (passing.terminated()) nested = try p.optionalElement(ref);
