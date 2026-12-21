@@ -45,6 +45,30 @@ test "imported comptime constructor preserves nested union discriminants" {
     }, "start", 42);
 }
 
+test "a comptime method accepts a frozen record with a tagged field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { other: void, n: u8, T: type };
+        \\const Row = struct {
+        \\    choice: Choice,
+        \\    fn answer(comptime self: Row) u8 {
+        \\        switch (comptime self.choice) {
+        \\            .n => |n| return n,
+        \\            else => return 0,
+        \\        }
+        \\    }
+        \\};
+        \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
+        \\const Table = struct { const rows = .{ .x = make(.{ .n = 42 }) }; };
+        \\fn read(comptime T: type, comptime name: []const u8) u8 {
+        \\    const row: Row = @field(T.rows, name);
+        \\    return row.answer();
+        \\}
+        \\export fn start() u8 { return read(Table, "x"); }
+    , "start", 42);
+}
+
 test "comptime switch captures a union from a record parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

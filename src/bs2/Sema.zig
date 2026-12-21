@@ -88866,7 +88866,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (receiver != null and spec != null and spec.?.params[0].is_comptime) {
         const obj = receiver.?;
         const param = spec.?.params[0];
-        if (param.ty != .ref or param.optional or try named.selfType(param.ty.ref, true) != obj.ty) return error.TypeMismatch;
+        if (param.ty != .ref or param.optional) return error.TypeMismatch;
+        const expected = try named.selfType(param.ty.ref, true) orelse try named.fileRecord(param.ty.ref, .value) orelse return error.TypeMismatch;
+        if (!expected.sameType(obj.ty)) return error.TypeMismatch;
         instance[0] = named.comptimeRecord(0, obj) catch |err| return s.argumentFailure(i, decl, 0, skip, err);
         inline_only = true;
     } else if (receiver) |obj| {
