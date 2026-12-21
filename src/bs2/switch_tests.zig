@@ -38,6 +38,88 @@ test "an inline switch assignment skips the store and loop tail on continue" {
     , "start"));
 }
 
+test "inline else switches on a recursive slice union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { len: usize, ptr: [*]u32 };
+        \\const B = extern struct { ptr: [*]A, len: usize };
+        \\const U = union(enum(u8)) { a: A, b: B, c: []const u8, d: []U };
+        \\fn size(u: U) usize { return switch (u) { inline else => |v| v.len }; }
+        \\fn length(u: U) usize {
+        \\    const Tag = @typeInfo(U).@"union".tag_type.?;
+        \\    const info = @typeInfo(Tag).@"enum";
+        \\    inline for (info.field_names, info.field_values) |name, value| {
+        \\        if (value == @backingInt(u)) return @field(u, name).len;
+        \\    }
+        \\    unreachable;
+        \\}
+        \\export fn run() u8 {
+        \\    const u = U{ .c = "abc" };
+        \\    return @intCast(length(u) + size(u));
+        \\}
+    , "run", 6);
+}
+
+test "fallible return dispatches a switch continue before wrapping the payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = enum { add, end };
+        \\fn eval(code: []const Op) !i32 {
+        \\    var i: usize = 0;
+        \\    var n: i32 = 12;
+        \\    return vm: switch (code[i]) {
+        \\        .add => { n += 15; i += 1; continue :vm code[i]; },
+        \\        .end => n,
+        \\    };
+        \\}
+        \\export fn run() u8 { return @intCast(eval(&.{ .add, .add, .end }) catch return 1); }
+    , "run", 42);
+}
+
+test "qualified union labels mix grouped and writable captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn run() u8 {
+        \\    const Point = struct { x: u8, y: u8 };
+        \\    const U = union(enum) { a: u32, c: Point, d, e: u32 };
+        \\    var u = U{ .c = Point{ .x = 1, .y = 2 } };
+        \\    const n = switch (u) {
+        \\        U.a, U.e => |v| v,
+        \\        U.c => |*p| blk: { p.*.x += 1; break :blk 40; },
+        \\        U.d => 8,
+        \\    };
+        \\    if (u.c.x != 2) return 1;
+        \\    const other = U{ .e = 2 };
+        \\    const m = switch (other) { .a, U.e => |v| v, else => 0 };
+        \\    return @intCast(n + m);
+        \\}
+    , "run", 42);
+}
+
+test "inline integer switch captures index reflected field types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: ?u32 };
+        \\fn optional(comptime T: type, n: usize) !bool {
+        \\    const fields = @typeInfo(T).@"struct".field_types;
+        \\    return switch (n) {
+        \\        inline 0, 1 => |i| @typeInfo(fields[i]) == .optional,
+        \\        else => return error.Bounds,
+        \\    };
+        \\}
+        \\export fn run() u8 {
+        \\    if (optional(Pair, 0) catch return 1) return 2;
+        \\    if (!(optional(Pair, 1) catch return 3)) return 4;
+        \\    _ = optional(Pair, 2) catch return 42;
+        \\    return 5;
+        \\}
+    , "run", 42);
+}
+
 test "record switch capture preserves input slice provenance" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

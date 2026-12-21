@@ -1198,11 +1198,11 @@ const UnionType = struct {
 
     // Inline prongs bind just the active field. A grouped prong must be
     // valid for every label, even when the active tag is known.
-    fn captureAlignment(ty: *const UnionType, p: *const Program, storage: Layout.Union, base: ?std.mem.Alignment, ptr: *Pointer, sel: switch_cases.Selection) void {
-        if (sel.capture_items.len < 2 or ty.alignments.len == 0) return;
+    fn captureAlignment(ty: *const UnionType, storage: Layout.Union, base: ?std.mem.Alignment, ptr: *Pointer, sel: switch_cases.Selection) void {
+        if (ty.alignments.len == 0) return;
         const elem = ptr.element();
-        for (sel.capture_items) |item| {
-            const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
+        for (sel.capture_fields) |index| {
+            const name = ty.fields.keys()[index];
             const other = ty.fieldAlignment(storage, base, elem, name);
             if (ptr.field_alignment == other) continue;
             ptr.field_alignment = .fromByteUnits(@min(alignmentBytes(elem, ptr.field_alignment), alignmentBytes(elem, other)));
@@ -13953,6 +13953,12 @@ const LayoutQuery = struct {
                 const layouts = try arena.alloc(Layout, decl.field_names.len);
                 while (fields.next()) |field| {
                     const ty = try p.scalarBody(field.type_body);
+                    // A many-pointer's storage is independent of its pointee,
+                    // which can itself be an extern record.
+                    if (pointer.decode(&p.zir, ty) catch null) |ptr| if (ptr.passing.isMany()) {
+                        layouts[field.idx] = (try pointerShape(false, ptr.passing.acceptsZero())).layout;
+                        continue;
+                    };
                     // A sibling type belongs to the extern container even when
                     // a file-level constant asks for its layout.
                     if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and try names.findMember(&p.zir, .checked, p.zir.typeDecls(inst), try p.declName(ty)) != null) {
@@ -62763,7 +62769,7 @@ const PointerLayout = struct {
         const sel = try switch_cases.selectUnion(s.arena, p.zir, block, &value.ty.fields, value.active, null);
         if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
         if (sel.capture == .by_val) {
-            if (sel.whole_union or sel.capture_items.len > 1) return error.UnsupportedExpression;
+            if (sel.whole_union or sel.capture_fields.len > 1) return error.UnsupportedExpression;
             if (value.payload != .scalar) return error.UnsupportedExpression;
             walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = value.payload.scalar };
         }
@@ -75700,13 +75706,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     return;
                 }
             }
-            if (p.tag(i) == .switch_block and result == .scalar) {
+            // A continue replaces the operand. Let switchLoop produce the
+            // return value only after the final prong exits.
+            const tail_switch = p.tag(i) == .switch_block and !p.zir.getSwitchBlock(i).has_continue;
+            if (tail_switch and result == .scalar) {
                 // An expanded union parameter can still have a runtime tag.
                 if (s.locals.get(p.zir.getSwitchBlock(i).main_operand)) |obj| {
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth, null);
                 }
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
+            if (tail_switch and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);
@@ -102463,14 +102472,11 @@ fn switchSource(s: *const Sema, i: Inst.Index) Inst.Ref {
 }
 
 fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.UnionFields, sel: switch_cases.Selection, value: Local) !Local {
-    if (sel.capture_items.len < 2) return value;
-    const p = &s.file.program;
-    const first = p.zir.nullTerminatedString(sel.capture_items[0].unwrap().enum_literal);
-    const initial = fields.get(first).?;
+    if (sel.capture_fields.len < 2) return value;
+    const initial = fields.values()[sel.capture_fields[0]];
     var peer: ?Int = null;
-    for (sel.capture_items[1..]) |item| {
-        const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
-        const field = fields.get(name).?;
+    for (sel.capture_fields[1..]) |index| {
+        const field = fields.values()[index];
         if (field == initial) continue;
         // Each spelling of a slice can have its own ptr_type instruction.
         if (try pointer.decode(&owner.zir, initial)) |ptr| {
@@ -102968,7 +102974,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
                     // A receiver's storage belongs to the caller. The call
                     // restores the local borrow on the returned pointer.
                     if (p.tag(operand) == .ref_deref and slot.writable) value.pointer.local_storage = false;
-                    slot.ty.captureAlignment(p, slot.storage, slot.alignment, &value.pointer, selected);
+                    slot.ty.captureAlignment(slot.storage, slot.alignment, &value.pointer, selected);
                 }
                 break :blk value;
             } else if (local == .tagged_field) try s.variantPayload(local, active, capture.toRef()) else try s.loadVariant(local, fields.keys()[active], null);
@@ -103647,7 +103653,7 @@ fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode
         const result = if (statement) .void_value else try sel.expression(zir, i);
         var prong = switch_cases.Arm.init(sel.body, result, sel.index);
         if (sel.capture != .none) {
-            if (statement and sel.capture_items.len > 1) return error.UnsupportedUnionType;
+            if (statement and sel.capture_fields.len > 1) return error.UnsupportedUnionType;
             sw.capture = .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false };
             prong.union_field = arm.field;
         }
@@ -103990,7 +103996,7 @@ const UnionDispatch = struct {
                         try slot.activeAddress(s, name, s.switchSource(owner))
                     else
                         try slot.readActive(s, field, name, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
-                    if (value == .pointer) d.ty.captureAlignment(p, slot.storage, slot.alignment, &value.pointer, sel);
+                    if (value == .pointer) d.ty.captureAlignment(slot.storage, slot.alignment, &value.pointer, sel);
                 } else if (d.tagged) |tagged| {
                     if (sel.capture == .by_ref) return error.UnsupportedUnionType;
                     value = try s.variantPayload(.{ .tagged_field = .{ .ptr = d.payload, .ty = tagged, .borrows_local = false } }, index, (block.payload_capture_placeholder.unwrap() orelse owner).toRef());
