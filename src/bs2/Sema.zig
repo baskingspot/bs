@@ -70999,12 +70999,16 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             try loop.terminate(s, last, result);
             return false;
         }
+        s.inline_loop = loop.parent;
+        s.trace_targets.on_transfer = outer_trace;
+        if (iteration.continuesOuter(tree, handler)) {
+            if (loop.pending.items.len != 0) return error.UnsupportedBody;
+            return s.selectedStatements(updates.block, handler, updates.exhaustion, result, 1);
+        }
         // Only the fallthrough path reaches the else block. Join earlier
         // runtime breaks after its stores and cleanups have run.
         const p = &s.file.program;
         if (!exitsFunction(p.tag(last)) and (try p.exitTarget(last, .break_inline) != updates.block or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
-        s.inline_loop = loop.parent;
-        s.trace_targets.on_transfer = outer_trace;
         var buf: [2]Ast.Node.Index = undefined;
         const stmts = tree.blockStatements(&buf, handler) orelse &.{handler};
         if (try s.lowerStatements(stmts, updates.exhaustion, result, 1)) {

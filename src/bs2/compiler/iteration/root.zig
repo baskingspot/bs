@@ -939,7 +939,9 @@ pub fn returnsOnExhaustion(tree: Ast, other: Node) bool {
 
 pub fn continuesOuter(tree: Ast, other: Node) bool {
     const action = singleAction(tree, other) orelse return false;
-    return tree.nodeTag(action) == .@"continue" and loopControl(tree, action);
+    // The exhausted loop is out of scope. A label can select any enclosing
+    // loop; Sema resolves the target from the break instruction.
+    return tree.nodeTag(action) == .@"continue" and tree.nodeData(action).opt_token_and_opt_node[1] == .none;
 }
 
 pub fn guardedExit(tree: Ast, node: Node) bool {

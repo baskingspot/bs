@@ -5271,6 +5271,25 @@ test "the last inner arm continues the outer loop without stepping its exhaustio
     , "start", 20);
 }
 
+test "inline for exhaustion continues the labeled outer inline loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() usize {
+        \\    var score: usize = 0;
+        \\    outer: inline for (0..3) |i| {
+        \\        inner: inline for (0..2) |j| {
+        \\            if (i == j + 1) break :inner;
+        \\        } else {
+        \\            continue :outer;
+        \\        }
+        \\        score = score * 10 + i + 1;
+        \\    }
+        \\    return score;
+        \\}
+    , "start", 23);
+}
+
 test "nested loops seed fresh counters from each row and expand inline updates in order" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
