@@ -928,6 +928,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             return .{ .optional_error = try set.fieldCodes(arena) };
         }
         if (steps.len != 2) return error.UnsupportedSignature;
+        if (p.countType(child.toRef())) |int| return .{ .optional = .{ .integer = int } };
         if (f.default_body == null) if (try pointer.decode(&p.zir, child.toRef())) |ptr| {
             if (ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
                 return .{ .optional_context = ptr.passing == .writable };
@@ -7060,7 +7061,7 @@ pub const Factory = struct {
         if (body.len >= 3 and p.tag(body[body.len - 2]) == .optional_type and p.tag(body[body.len - 3]) == .array_type)
             return p.autoField(arena, field, f.owner, "", null);
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
-            if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", resolver);
+            if (p.tag(body[0]) == .ptr_type or p.tag(body[0]) == .int_type) return p.autoField(arena, field, f.owner, "", resolver);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val) {
                 const member = try f.signatureMember(p, body[0].toRef()) orelse return error.UnsupportedSignature;
                 const arg = try resolver.projectedArgument(f, p.zir.getDeclaration(member)) orelse return error.UnsupportedSignature;

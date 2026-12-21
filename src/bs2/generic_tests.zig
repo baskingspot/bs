@@ -2108,6 +2108,16 @@ test "generic operands concatenate named type arrays for inline iteration" {
     , "start", 48);
 }
 
+test "factory result carries a nonstandard optional integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { x: T, code: ?u21 }; }
+        \\fn make(x: u8) Box(u8) { return .{ .x = x, .code = 0x10002 }; }
+        \\export fn start() u8 { const x = make(40); return x.x + @as(u8, @truncate(x.code.?)); }
+    , "start", 42);
+}
+
 test "factory result stores a named packed field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
