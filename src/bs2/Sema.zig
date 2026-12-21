@@ -28093,7 +28093,7 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
             const inst = field.payload.toIndex();
             if (inst == null or p.tag(inst.?) != .call) {
                 var layout: ?Layout = null;
-                const resolved = try s.resolveUnionPayload(file, i, field.payload, if (decl.tag == .inferred) &layout else null);
+                const resolved = try s.resolveUnionPayload(file, i, field.payload, if (ty.kind == .tagged) &layout else null);
                 if (layout) |storage| {
                     if (ty.factory_layouts.len == 0) {
                         ty.factory_layouts = try s.arena.alloc(?Layout, count);
@@ -33417,7 +33417,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 const ty = expected orelse Program.Scalar{ .integer = usize_type };
                 try s.variables.put(s.arena, ref, .{ .ty = ty, .ref = try s.add(undefinedWord(ty)) });
                 defer _ = s.variables.orderedRemove(ref);
-                if (try s.dispatchUnion(i, node, slot, depth, &word)) return error.UnsupportedBody;
+                if (try s.dispatchUnion(i, node, slot, depth, .{ .word = &word })) return error.UnsupportedBody;
                 _ = try word.resolveLiterals(s);
                 word.ref = s.variables.get(ref).?.ref.?;
                 return word.result();
@@ -75987,7 +75987,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             }
             if (p.tag(i) == .switch_block_ref and !p.zir.getSwitchBlock(i).has_continue) {
                 if (try s.switchPointee(i)) |slot| {
-                    if (!try s.dispatchUnion(i, node, slot, depth, null)) return error.UnsupportedBody;
+                    if (!try s.dispatchUnion(i, node, slot, depth, .{ .returned = result })) return error.UnsupportedBody;
                     return;
                 }
             }
@@ -101632,7 +101632,7 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
             return s.taggedStatement(i, input, result, node, depth);
         }
         temporary = try s.bindSwitchSnapshot(block, input);
-        if (temporary != null and tail == null) return s.dispatchUnion(i, node, input.union_slot, depth, null);
+        if (temporary != null and tail == null) return s.dispatchUnion(i, node, input.union_slot, depth, .statement);
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
     if (tail) |ret| {
@@ -101918,17 +101918,19 @@ fn recordUnionSlot(s: *Sema, record: RecordValue, field: Program.Record.Field, m
 
 fn unionStatement(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, depth: u32) !?bool {
     const slot = try s.statementSlot(block) orelse return null;
-    const terminated = try s.dispatchUnion(block, stmt, slot, depth, null);
+    const terminated = try s.dispatchUnion(block, stmt, slot, depth, .statement);
     return terminated;
 }
 
-fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionSlot, depth: u32, word: ?*LoopValue) !bool {
+const UnionUse = union(enum) { statement, word: *LoopValue, returned: Program.Result };
+
+fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionSlot, depth: u32, use: UnionUse) !bool {
     const tag = try slot.ty.switchTag(s, block);
     const key = try s.enumValue(block, tag, .{ .union_slot = slot });
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
-    const terminated = try UnionDispatch.emit(slot, s, block, stmt, .{ .ty = tag.tag, .ref = key.enum_value.ref }, depth, word);
+    const terminated = try UnionDispatch.emit(slot, s, block, stmt, .{ .ty = tag.tag, .ref = key.enum_value.ref }, depth, use);
     if (terminated) try s.joinReturns(pending);
     return terminated;
 }
@@ -102020,7 +102022,7 @@ const UnionDispatch = struct {
         return .{ key, d.payload };
     }
 
-    fn emit(d: anytype, s: *Sema, owner: Inst.Index, node: Ast.Node.Index, key: Typed, depth: u32, word: ?*LoopValue) !bool {
+    fn emit(d: anytype, s: *Sema, owner: Inst.Index, node: Ast.Node.Index, key: Typed, depth: u32, use: UnionUse) !bool {
         const p = &s.file.program;
         const block = p.zir.getSwitchBlock(owner);
         const tag = d.ty.tag.?;
@@ -102078,10 +102080,15 @@ const UnionDispatch = struct {
                 try s.locals.put(s.arena, (block.payload_capture_placeholder.unwrap() orelse owner).toRef(), try s.capturePeer(&d.ty.file.program, &d.ty.fields, sel, value));
             }
             const before = s.early_returns.items.len;
-            const source: ArmSource = if (word) |w|
-                .{ .switch_value = .{ .slot = .{ .word = w }, .arm = .init(sel.body, .void_value, sel.index) } }
-            else
-                .{ .node = try switch_cases.statement(sel.index, p.tree, node) };
+            const source: ArmSource = switch (use) {
+                .returned => |ty| {
+                    try s.returnSelection(owner, sel, ty, node, depth + 1);
+                    if (split) |guard| try s.afterGuard(guard);
+                    continue;
+                },
+                .word => |w| .{ .switch_value = .{ .slot = .{ .word = w }, .arm = .init(sel.body, .void_value, sel.index) } },
+                .statement => .{ .node = try switch_cases.statement(sel.index, p.tree, node) },
+            };
             const vars = try s.lowerArm(owner, source, sel.body, result, depth, null) orelse {
                 if (pending.items.len != 0 and exits != null and s.inline_result != null) {
                     const guard = split orelse return error.UnsupportedBody;
@@ -102512,7 +102519,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     defer s.switch_loop = loop.parent;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     if (dispatch) |d| {
-        if (!try UnionDispatch.emit(d, s, i, node, key, depth, null)) return error.UnsupportedBody;
+        if (!try UnionDispatch.emit(d, s, i, node, key, depth, .statement)) return error.UnsupportedBody;
     } else if (wide) |ty| {
         try WideDispatch.emit(s, i, node, ty, key.ref, depth);
     } else {

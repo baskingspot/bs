@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned union switch borrows a captured record or its field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const F = struct { r: R };
+        \\const U = union(enum) {
+        \\    memory: R,
+        \\    file: F,
+        \\    fn get(self: *U) *R {
+        \\        return switch (self.*) {
+        \\            .memory => |*m| m,
+        \\            .file => |*f| &f.r,
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var a = U{ .memory = .{ .n = 10 } };
+        \\    var b = U{ .file = .{ .r = .{ .n = 27 } } };
+        \\    a.get().n += 2;
+        \\    b.get().n += 3;
+        \\    return a.memory.n + b.file.r.n;
+        \\}
+    , "start", 42);
+}
+
 test "comptime slice length switch dispatches single, grouped and fallback arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

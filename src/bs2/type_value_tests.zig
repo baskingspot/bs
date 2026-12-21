@@ -10402,6 +10402,31 @@ test "imported union layout resolves an alias to a scalar type factory" {
     }, "start", 42);
 }
 
+test "a method on an explicitly tagged union resolves a factory payload alias" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("factory.zig");
+        \\export fn start() u8 {
+        \\    const r = lib.read() catch return 1;
+        \\    return if (r.u.check()) 42 else 2;
+        \\}
+        },
+        .{ .path = "factory.zig", .bytes =
+        \\fn Buffer(comptime T: type) type { return struct { indices: []T }; }
+        \\const Data = Buffer(u1);
+        \\const E = enum(u16) { empty = 3, data = 258 };
+        \\const U = union(E) {
+        \\    empty: void, data: Data,
+        \\    pub fn check(self: U) bool { return self == .empty; }
+        \\};
+        \\pub const R = struct { u: U };
+        \\pub fn read() error{Bad}!R { return .{ .u = .empty }; }
+        },
+    }, "start", 42);
+}
+
 test "imported error record switches on a sparse wide union tag" {
     var session = Session.init(gpa);
     defer session.deinit();
