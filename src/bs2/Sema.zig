@@ -10791,30 +10791,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (edge == .runtime) {
                         if (unroll) return error.UnsupportedCondition;
-                        // A guard inside a void label leaves the surrounding
-                        // value block live, just like an `orelse break`.
-                        if (s.value_block != null or scope.ends_continue) if (s.catch_label) |inner| {
+                        // Keep a returning tail on the fallthrough edge. A later
+                        // loop can break to this same label before the return.
+                        if (s.value_block != null or scope.ends_continue or exitsFunction(p.tag(body[body.len - 1]))) {
+                            const inner = s.catch_label orelse return unsupported;
                             if (target != inner.target or s.runtime_depth != inner.depth + inner.pending.items.len) return unsupported;
                             try inner.exit(s, edge.runtime, guard.yes, null);
                             continue;
-                        };
-                        // A returning tail can itself break to this label. Join
-                        // those definitions with the ones on the first break.
-                        if (exitsFunction(p.tag(body[body.len - 1]))) {
-                            if (s.deferred.items.len != 0 or s.folded_return != null or s.value_block != null) return error.UnsupportedBody;
-                            s.runtime_depth += 1;
-                            defer s.runtime_depth -= 1;
-                            s.invertBranch(edge.runtime);
-                            var rest: BreakScope = .{ .target = scope.target, .statements = scope.statements[count..] };
-                            if (try s.lowerArm(block, .{ .label = &rest }, body[index + 1 ..], result, depth, null)) |left| {
-                                if (!rest.ends_break) return unsupported;
-                                const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
-                                const yes = try s.endArm(operand);
-                                try s.beginElse(edge.runtime);
-                                try s.joinAssignments(edge.runtime, yes, try s.endArm(operand), left, s.variables);
-                            } else try s.afterGuard(edge.runtime);
-                            scope.ends_break = true;
-                            return false;
                         }
                         const tail: LabelTail = .{ .scope = scope, .statements = statements[count..], .body = body[index + 1 ..] };
                         try tail.join(s, edge.runtime, s.variables, null, result, depth, null);
@@ -72516,7 +72499,6 @@ const ArmSource = union(enum) {
     guarded_node: Ast.Node.Index,
     break_value: Ast.Node.Index,
     statements: []const Ast.Node.Index,
-    label: *BreakScope,
     dispatch: StatementSwitch,
     switch_value: struct { slot: SwitchValue, arm: switch_cases.Arm },
     tuple: struct { destinations: TupleDestinations, arm: switch_cases.Arm },
@@ -72550,7 +72532,6 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
             break :blk false;
         },
         .statements => |stmts| try s.lowerStatements(stmts, body, result, depth + 1),
-        .label => |scope| try s.scopedStatements(scope.statements, body, result, depth + 1, scope),
         .dispatch => |d| try s.dispatchStatements(block, d, result, depth),
         .destination => |dest| blk: {
             try dest.initialize(s, body, result, depth);
@@ -73876,11 +73857,20 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
         // in the fallthrough first, then carry their flag across the breaks.
         var inner = pending;
         while (inner < s.early_returns.items.len and s.early_returns.items[inner].split < label.pending.items[0].split) inner += 1;
-        if (inner < s.early_returns.items.len or (errors_only and caught != null)) {
+        if (inner < s.early_returns.items.len or (terminated and s.inline_result != null)) {
             const failure = caught orelse return error.UnsupportedBody;
-            if (inner < s.early_returns.items.len and s.early_returns.items[inner].split < label.pending.getLast().split) return error.UnsupportedBody;
+            const last_break = label.pending.getLast();
+            if (inner < s.early_returns.items.len and s.early_returns.items[inner].split < last_break.split) return error.UnsupportedBody;
             var returned = if (terminated) blk: {
-                try s.joinReturns(inner);
+                if (inner < s.early_returns.items.len) {
+                    try s.joinReturns(inner);
+                    // Only breaks reach the continuation. Definitions made after
+                    // an early return need not dominate the joined return edge.
+                    for (s.variables.keys(), s.variables.values()) |key, *v| {
+                        v.* = last_break.left.get(key) orelse return error.UnsupportedBody;
+                        if (v.ref) |ref| if (ref >= s.blocks.items[last_break.split].end) return error.UnsupportedBody;
+                    }
+                }
                 break :blk [2]ir.Ref{ try s.coerce(.{ .literal = 1 }, byte), s.inline_result orelse return error.UnsupportedBody };
             } else blk: {
                 const live = s.variables;

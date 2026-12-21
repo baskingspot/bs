@@ -13708,6 +13708,34 @@ test "a fallible tagged result preserves a named nested union's tag and payload"
     , "start", 98);
 }
 
+test "a guard and a loop break to one label before a returning tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn scan(name: []const u8) u8 {
+        \\    var n: u8 = 3;
+        \\    outer: {
+        \\        if (name.len == 0) break :outer;
+        \\        n += 2;
+        \\        for (name) |c| {
+        \\            switch (c) {
+        \\                'a'...'z' => continue,
+        \\                else => break :outer,
+        \\            }
+        \\        }
+        \\        if (name.len == 1) return 0;
+        \\        n += 2;
+        \\        return n;
+        \\    }
+        \\    return n;
+        \\}
+        \\fn run(a: []const u8) u8 { return scan(a); }
+        \\export fn start() u8 { return run("") + run("ab!") * 2 + run("abc") * 4 + run("a"); }
+    ;
+    try tests.checkSource(&s, source, "start", 41);
+    try tests.checkSource(&s, "inline " ++ source, "start", 41);
+}
+
 test "a runtime labeled break bypasses a returning tail and its writes" {
     var s = Session.init(gpa);
     defer s.deinit();

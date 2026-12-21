@@ -3856,6 +3856,32 @@ test "each arm supplies every merge with a visible value of the right width" {
     try testing.expectError(error.InvalidRef, f.validate());
 }
 
+test "a nested join cannot take the enclosing branch's other arm" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .merge = .{ .branch = 1, .yes = 2, .no = 3 } } },
+        .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 5, .no = 4 } } },
+    };
+    var blocks = [_]Block{
+        branches(1, 0, .eq, 0, 1, 4),
+        branches(1, 0, .eq, 0, 2, 3),
+        jumps(1, 5, 0),
+        jumps(1, 5, 0),
+        jumps(1, 6, 0),
+        jumps(2, 6, 1),
+        returns(3, 2),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    try f.validate();
+    // Both joins still have two matching jumps, but block 4 bypasses split 1.
+    blocks[3].exit.jump.target = 6;
+    blocks[4].exit.jump.target = 5;
+    values[1].kind.merge.no = 4;
+    values[2].kind.merge.yes = 3;
+    values[2].kind.merge.no = 5;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
 test "a scalar join requires one leading merge and two matching forward jumps in split order" {
     const constant: Value = .{ .width = .byte, .kind = .{ .constant = 9 } };
     const merge: Value = .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 2, .no = 1 } } };
