@@ -105318,8 +105318,21 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     if (arm_value == .optional and arm_value.optional.status != null) {
         const a = arm_value.optional;
         const yes = try s.endArm(a.ref);
+        const left = s.variables;
+        if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
         try second.beginElse(s, split);
         const b = try s.wideOptionalValue(a.ty, else_ref, depth + 1);
+        if (second.incoming) |incoming| {
+            var plan = try assignment_join.plan(incoming.*, left, s.variables);
+            s.variables = incoming.*;
+            const no = try s.endArm(b.ref);
+            try s.mergeDefinitions(split, yes, no, &plan, &.{ .{ a.ref, b.ref }, .{ a.status.?, b.status.? } });
+            return .{ .optional = .{
+                .ty = a.ty,
+                .ref = try s.merge(split, yes, no, .qword),
+                .status = try s.merge(split, yes, no, .byte),
+            } };
+        }
         return .{ .optional = try s.mergeWideOptional(split, yes, a, b) };
     }
     if (arg_type == null and (arm_value == .integer or arm_value == .wide or arm_value == .wide_int or arm_value == .spill)) {

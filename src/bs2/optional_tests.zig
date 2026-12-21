@@ -70,6 +70,23 @@ test "an optional record pointer field borrows the unwrapped payload or null" {
     }, "start", 42);
 }
 
+test "wide optional arm joins outer assignments alongside the presence byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(flag: bool) usize {
+        \\    var consumed: usize = 2;
+        \\    const len: ?usize = if (flag) b: {
+        \\        consumed += 3;
+        \\        if (consumed > 9) return 0;
+        \\        break :b @as(usize, 7);
+        \\    } else null;
+        \\    return consumed + (len orelse 1);
+        \\}
+        \\export fn start() usize { return read(true) * 10 + read(false); }
+    , "start", 123);
+}
+
 test "conditional optional scalar field preserves null and widens the payload" {
     var s = Session.init(gpa);
     defer s.deinit();
