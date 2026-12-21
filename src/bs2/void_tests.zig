@@ -363,6 +363,27 @@ test "test roots call empty and fallthrough functions and propagate only errors"
     if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x02");
 }
 
+test "fallthrough and bare return produce present optional void" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(n: u8) ?void {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return;
+        \\}
+        \\export fn start() u8 {
+        \\    if (take(0) != null) return 1;
+        \\    if (take(1) == null) return 2;
+        \\    if (take(2) == null) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn take() ?u8 {}
+        \\export fn start() u8 { return take() orelse 1; }
+    , "start"));
+}
+
 test "a noreturn call closes the remaining path of a scalar function" {
     var s = Session.init(gpa);
     defer s.deinit();

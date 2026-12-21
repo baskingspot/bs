@@ -72182,6 +72182,19 @@ fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Ind
     return s.finish(s.record_result orelse result.storage());
 }
 
+fn voidReturnValue(s: *Sema, result: Program.Result) !?ir.Ref {
+    if (result == .scalar and result.scalar == .optional and result.scalar.optional == .void_value) {
+        const value = try s.optionalOperand(.void_value, .void_value);
+        return value;
+    }
+    // The IR requires a return register. Plain void callers ignore it.
+    if (result == .plain_void or result == .error_void) {
+        const value = try s.coerce(.{ .literal = 0 }, result.storage().integer());
+        return value;
+    }
+    return null;
+}
+
 fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !void {
     s.body_result = result;
     const p = &s.file.program;
@@ -72192,7 +72205,7 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     const body = if (implicit and !tail_switch) all[0 .. all.len - 2] else all;
     if (!try s.lowerStatements(statements, body, result, 0)) {
         if (!implicit) return error.UnsupportedTest;
-        if (result != .plain_void and result != .error_void) {
+        const value = try s.voidReturnValue(result) orelse {
             var buf: [1]Ast.Node.Index = undefined;
             const proto = p.tree.fullFnProto(&buf, s.baseline) orelse return error.UnsupportedTest;
             const ty = proto.ast.return_type.unwrap() orelse return error.UnsupportedTest;
@@ -72204,8 +72217,8 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
             s.report(s.file, p.tree.nodeToSpan(ty), .{ .lowering = message });
             try s.addNote(&s.diagnostic.?, s.file, p.tree.tokenToSpan(p.tree.lastToken(s.caller.decl.src_node)), "control flow reaches end of body here");
             return error.TypeMismatch;
-        }
-        try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+        };
+        try s.endReturn(value);
     }
 }
 
@@ -74836,7 +74849,7 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
         return s.endReturn((try s.vectorArray(value)).ptr);
     }
     switch (p.tag(inst)) {
-        .ret_implicit => if (result != .error_void and result != .plain_void) return error.TypeMismatch,
+        .ret_implicit => {},
         .ret_err_value => return s.returnError(inst, result),
         .ret_node => {
             const ret = p.data(inst).un_node;
@@ -74845,7 +74858,7 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
             errdefer if (p.tree.nodeTag(node) == .@"return") s.statementFailure(node);
             const expr = p.tree.nodeData(node).opt_node.unwrap();
             if (result == .never) return s.rejectNeverReturn(p.tree.nodeToSpan(expr orelse node));
-            if (operand != .void_value or (result != .plain_void and result != .error_void)) {
+            if (operand != .void_value or (expr != null and result != .plain_void and result != .error_void)) {
                 const value = expr orelse return error.UnsupportedBody;
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(value))).?;
                 const previous = s.return_site;
@@ -74856,8 +74869,7 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
         },
         else => return error.UnsupportedTest,
     }
-    // The IR requires a return register. Plain void callers ignore it.
-    try s.endReturn(try s.coerce(.{ .literal = 0 }, result.storage().integer()));
+    try s.endReturn(try s.voidReturnValue(result) orelse return error.TypeMismatch);
 }
 
 fn directTrap(p: *const Program, body: []const Inst.Index) bool {
