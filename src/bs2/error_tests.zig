@@ -3130,7 +3130,7 @@ test "a diagnostic tuple formats a captured record with optional packed metadata
     , "start", 42);
 }
 
-test "an immediate tuple accepts a record of read-only byte variants" {
+test "an immediate tuple accepts an inactive union with either slice qualifier" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "const Extra = union(enum) { raw: []";
@@ -3145,7 +3145,7 @@ test "an immediate tuple accepts a record of read-only byte variants" {
         \\}
     ;
     try tests.checkSource(&s, head ++ "const " ++ body, "start", 42);
-    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ body, "start"));
+    try tests.checkSource(&s, head ++ body, "start", 42);
 }
 
 test "anytype keeps an indirect integer payload with its error status" {

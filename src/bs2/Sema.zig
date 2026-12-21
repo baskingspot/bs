@@ -81895,9 +81895,8 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional, .function_pointer => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .wide_enum, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| {
-                if (r.borrow == .none and !r.ty.hasBorrow(.any)) continue;
                 if (r.borrow == .none) {
-                    if (!try s.tupleRecordAllowed(r.ty)) return error.UnsupportedExpression;
+                    // The tuple owns a snapshot of the fields, not their pointees.
                     if (r.writer != null) element.* = try s.recordCopy(r);
                     continue;
                 }
@@ -81922,50 +81921,6 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
     const ty = &value.optional_single.ty;
     if (ty.child != .incomplete or ty.passing != .read_only or ty.nested or ty.alignment != null) return;
     if (s.forwardedRecord(ty.child)) |r| ty.child = .{ .record = r.record };
-}
-
-fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record) !bool {
-    for (ty.fields, 0..) |field, index| switch (field.ty) {
-        .scalar, .tag, .optional, .packed_record, .single, .address_ptr, .many, .record_many, .optional_many, .descriptor_ptr, .indirect_optional, .context, .optional_context => {},
-        .record_pointer => |ptr| if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false,
-        .array => |a| switch (a.elem) {
-            .scalar, .optional_record_address => {},
-            else => return false,
-        },
-        .slice => |view| if (view.elem != .scalar) return false,
-        .sentinel_slice => |view| if (view.optional or view.end != .zero_byte) return false,
-        .record_slice => |view| if (view.optional_element or view.target == null) return false,
-        .record => |child| if (!try s.tupleRecordAllowed(child)) return false,
-        .tagged => |tagged| if (!tagged.read_only_bytes and (tagged.has_slice or tagged.mayBorrowPointer())) {
-            if (tagged.has_record_pointer) return false;
-            const p = &s.files.by_path.get(tagged.file).?.program;
-            for (tagged.variants) |variant| {
-                const ptr = try variantPointerType(p, variant.ty) orelse return false;
-                if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return false;
-            }
-        },
-        .optional_storage => |opt| if (opt.view != .read_only_bytes and opt.presence != null) return false,
-        .layout_only => {
-            if (ty.factory != null or ty.reified != null) return false;
-            const member = try PointerLayout.recordMember(s, ty, index);
-            if (member.factory) |child| {
-                if (child.scalarFields()) continue;
-                // A nominal enum or packed capture hides its integer carrier
-                // behind layout_only. Other factories can hide pointers.
-                if (child.factory.?.nominal != null and child.fields.len == 1 and child.fields[0].ty == .layout_only) {
-                    _ = try factoryWordScalar(child);
-                    continue;
-                }
-            }
-            const file = s.files.by_path.get(ty.file).?;
-            if (try pointer.decode(&file.program.zir, member.raw.ty)) |ptr| {
-                if (ptr.passing.isMany()) continue;
-            }
-            if (try s.constArrayField(file, ty.inst, member.raw.ty) == null) return false;
-        },
-        else => return false,
-    };
-    return true;
 }
 
 fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, remaining: *usize, depth: u32) !bool {

@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tuple snapshots an optional sentinel slice beside a pointer to its owner" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = struct { value: ?[:0]const u8 = null };
+        \\fn inspect(pair: anytype) u8 {
+        \\    const ptr = pair[1];
+        \\    ptr.value = "x";
+        \\    if (pair[0].value) |old| return @intCast(old.len);
+        \\    return 39;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Opt{ .value = "abc" };
+        \\    var b = Opt{};
+        \\    const n = inspect(.{ a, &a });
+        \\    if (a.value.?.len != 1) return 2;
+        \\    return n + inspect(.{ b, &b });
+        \\}
+    , "start", 42);
+}
+
 test "optional field snapshots mix a pointer with a slice array" {
     var s = Session.init(gpa);
     defer s.deinit();
