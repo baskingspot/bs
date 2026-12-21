@@ -17907,26 +17907,32 @@ fn memberFactory(s: *Sema, file: *const Files.File, container: ?names.Container,
             .missing => return null,
         };
         var origin: Files.Origin = .empty;
-        const imported = s.files.bindScoped(.scalar, s.arena, file, container, prefix, &reached, &origin) catch |err| switch (err) {
+        var parent = prefix;
+        if (s.files.bindScoped(.scalar, s.arena, file, container, prefix, &reached, &origin)) |imported| {
+            if (imported.index) |index| break :blk imported.file.declaration(index);
+            // A container member has no file index. Follow its alias in the
+            // declaring scope to find the file that owns the specialization.
+            const p = &imported.file.program;
+            const body = imported.decl.value_body orelse return null;
+            if (p.tag((try p.result(body)).toIndex() orelse return null) != .field_ptr_load) return null;
+        } else |err| switch (err) {
             error.MissingFile, error.OutOfMemory => return err,
             error.ExpectedNamespace => {
                 // For Page.Row.size, follow Page's re-exports to the call before
                 // looking up Row in the resulting specialization.
                 if (prefix.fields.len == 0) return null;
-                var parent = prefix;
                 parent.fields = prefix.fields[0 .. prefix.fields.len - 1];
-                origin = .empty;
-                const target = s.files.memberTypeOrCall(s.arena, file, container, parent, &reached, &origin) catch |failure| switch (failure) {
-                    error.MissingFile, error.OutOfMemory => return failure,
-                    else => return null,
-                };
-                if (target != .call) return null;
                 nested = prefix.fields[parent.fields.len];
-                break :blk target.call.file.declaration(target.call.index);
             },
             else => return null,
+        }
+        origin = .empty;
+        const target = s.files.memberTypeOrCall(s.arena, file, container, parent, &reached, &origin) catch |failure| switch (failure) {
+            error.MissingFile, error.OutOfMemory => return failure,
+            else => return null,
         };
-        break :blk imported.file.declaration(imported.index orelse return null);
+        if (target != .call) return null;
+        break :blk target.call.file.declaration(target.call.index);
     };
     const source = &root.file.program;
     if (root.decl.kind != .@"const" or root.decl.type_body != null or root.decl.linkage != .normal) return null;

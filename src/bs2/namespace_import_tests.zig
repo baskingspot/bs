@@ -5,6 +5,35 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a container re-exports an imported factory specialization and its constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Box = struct {
+        \\    pub const Item = @import("items.zig").Item;
+        \\    item: Item,
+        \\};
+        \\export fn start() u8 {
+        \\    const box: Box = .{ .item = Box.Item.first };
+        \\    return box.item.n;
+        \\}
+    ;
+    const common =
+        \\const Options = struct { n: comptime_int };
+        \\pub fn Make(comptime options: Options) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub const first = @This(){ .n = options.n };
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "items.zig", .bytes = "const Make = @import(\"common.zig\").Make; pub const Item = Make(.{ .n = 42 });" },
+        .{ .path = "common.zig", .bytes = common },
+    }, "start", 42);
+}
+
 test "a factory method calls a namespace selected by an enum option across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
