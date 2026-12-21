@@ -26,6 +26,25 @@ test "comptime slice length switch dispatches single, grouped and fallback arms"
     , "start", 42);
 }
 
+test "returning switch prong runs its stores before leaving an enum assignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b, none };
+        \\const S = struct { tag: Tag = .none };
+        \\fn choose(n: i8) u8 {
+        \\    var s = S{};
+        \\    s.tag = switch (n) {
+        \\        -1 => .a,
+        \\        1 => .b,
+        \\        else => { s.tag = .a; return if (s.tag == .a) 2 else 0; },
+        \\    };
+        \\    return if (s.tag == .b) 40 else 0;
+        \\}
+        \\export fn start() u8 { return choose(1) + choose(0); }
+    , "start", 42);
+}
+
 test "runtime switch prongs initialize the enclosing record return pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

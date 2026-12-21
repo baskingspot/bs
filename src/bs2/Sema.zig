@@ -47412,11 +47412,12 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             if (switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(i), label.target) == null) break :blk null;
             break :blk label;
         } else null;
-        const key, var sw = try s.decodeSwitch(i, depth, if (exit) |label| .{ .catch_label = label.target } else .expression);
+        const key, var sw = try s.decodeSwitch(i, depth, if (exit) |label| .{ .catch_label = label.target } else .inferred);
         if (exit) |label| {
             const site = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             if (try label.splitSwitchExits(s, key, &sw, site, s.body_result orelse return error.UnsupportedBody, depth, .statement)) return error.UnsupportedBody;
         }
+        try s.switchReturns(i, key, &sw, depth, null);
         const value = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
         return value.integer.value.ref;
     }
