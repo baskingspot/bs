@@ -3436,6 +3436,26 @@ test "a packed field resolves its enclosing enum in a nested namespace" {
     , "start", 0x3fff_ffff_ffff_ffff);
 }
 
+test "bitcast assignment to a packed record field uses the field width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Flags = packed struct(u8) { shift: bool = false, bits: u7 = 0 };
+        \\const Key = struct { code: u32, mods: Flags = .{} };
+        \\fn run(mask: u8) u8 {
+        \\    var key: Key = .{ .code = 7 };
+        \\    key.mods = @bitCast(
+    ;
+    const tail =
+        \\    );
+        \\    return @bitCast(key.mods);
+        \\}
+        \\export fn start() u8 { return run(0) + run(172); }
+    ;
+    try tests.checkSource(&s, head ++ "mask -| 1" ++ tail, "start", 171);
+    try testing.expectError(error.InvalidBitCast, s.begin(head ++ "@as(u16, mask)" ++ tail, "start"));
+}
+
 test "reject invalid defaults, fields, enum types and bit widths" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

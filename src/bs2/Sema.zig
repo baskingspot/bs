@@ -47911,6 +47911,10 @@ fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
         const ptr = try s.resultLocationPtr(dest);
         if (try s.packedSlot(ptr)) |slot| return if (slot.ty == .record) slot.ty.record else null;
         const alloc = ptr.toIndex() orelse return null;
+        if (p.tag(alloc) == .field_ptr or p.tag(alloc) == .field_ptr_named) {
+            const field = try s.fieldTarget(ptr, false) orelse return null;
+            return if (field.ty == .packed_record) try s.packedChild(field.ty.packed_record) else null;
+        }
         if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return null;
         target = p.data(alloc).un_node.operand;
     };
