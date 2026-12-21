@@ -75,12 +75,7 @@ discovery: ?struct {
         branches: u32,
         reached: []const Namespace,
     }) = .empty,
-    bindings: std.StringHashMapUnmanaged(struct {
-        observations: Observations,
-        result: union(enum) { scalar: ScalarDecl, alias: ?Namespace },
-        reached: []const Namespace,
-        origin: Origin,
-    }) = .empty,
+    bindings: std.StringHashMapUnmanaged(*const Binding) = .empty,
     arms: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, struct {
         observations: Observations,
         body: []const Inst.Index,
@@ -1162,6 +1157,9 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         const outer = files.observations.take();
         defer files.mergeObservations(outer);
         body = try files.selectedArm(p, i, &budget);
+        // Output mode is tracked per unit, outside Observations. Every
+        // consumer of a mode-dependent arm must observe that read itself.
+        if (files.reads_output_mode) continue;
         const visits = try Namespace.saveVisits(cache.arena, reached.items[start..]);
         try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits, .observations = files.observations });
     }
@@ -1549,13 +1547,26 @@ pub fn bind(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: 
     return files.bindScoped(kind, scratch, caller, null, target, reached, origin);
 }
 
+const Binding = struct {
+    observations: Observations,
+    result: union(enum) { scalar: ScalarDecl, projection: ScalarDecl, alias: ?Namespace, call: Function },
+    reached: []const Namespace,
+    origin: Origin,
+};
+
 // File identity lasts through discovery. Lengths distinguish quoted names
 // containing dots from separate selectors. Long paths take the ordinary walk.
-fn bindingKey(buf: *[128]u8, kind: BindKind, caller: *const File, target: names.Path) ?[]const u8 {
+fn bindingKey(buf: *[128]u8, kind: BindKind, caller: *const File, enclosing: ?names.Container, target: names.Path) ?[]const u8 {
     const id = std.mem.asBytes(&caller);
     @memcpy(buf[0..id.len], id);
     buf[id.len] = @backingInt(kind);
-    var n: usize = id.len + 1;
+    buf[id.len + 1] = if (enclosing) |ns| 1 + @as(u8, @backingInt(ns.scope)) else 0;
+    var n: usize = id.len + 2;
+    if (enclosing) |ns| {
+        const owner = std.mem.asBytes(&ns.owner);
+        @memcpy(buf[n..][0..owner.len], owner);
+        n += owner.len;
+    }
     for (0..target.fields.len + 1) |i| {
         const part = if (i == 0) target.start.decl else target.fields[i - 1];
         if (part.len >= buf.len - n) return null;
@@ -1568,32 +1579,45 @@ fn bindingKey(buf: *[128]u8, kind: BindKind, caller: *const File, target: names.
 }
 
 pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !Bound(kind) {
-    // Share only file lookups, never a specialization or a selector's work.
+    // Share the lexical lookup, never a specialization or a selector's work.
     // Each consumer still records the ordered reads and checks the declaration.
-    if ((kind == .alias or kind == .scalar) and enclosing == null and !target.explicit_container and target.start == .decl and
+    if ((kind == .alias or kind == .scalar or kind == .call or kind == .projection) and !target.explicit_container and target.start == .decl and
         (kind == .alias or target.fields.len != 0) and files.active_selector == null and files.discovery != null)
     cacheable: {
         const cache = &files.discovery.?;
         var buf: [128]u8 = undefined;
-        const key = bindingKey(&buf, kind, caller, target) orelse break :cacheable;
+        const key = bindingKey(&buf, kind, caller, enclosing, target) orelse break :cacheable;
         if (cache.bindings.get(key)) |hit| {
             files.mergeObservations(hit.observations);
             try reached.appendSlice(scratch, hit.reached);
             origin.* = hit.origin;
             return @field(hit.result, @tagName(kind));
         }
-        if (cache.bindings.count() >= 1024) break :cacheable;
+        if (files.reads_output_mode or cache.bindings.count() >= 4096) break :cacheable;
         const start = reached.items.len;
         const outer = files.observations.take();
         defer files.mergeObservations(outer);
-        const result = try files.bindTarget(kind, scratch, caller, null, target, reached, origin);
-        const value = if (kind == .scalar) result else if (result == .ns) result.ns else null;
-        try cache.bindings.put(cache.arena, try cache.arena.dupe(u8, key), .{
+        const result = try files.bindTarget(kind, scratch, caller, enclosing, target, reached, origin);
+        // Factory captures, receiver paths and synthesized names borrow scratch.
+        switch (kind) {
+            .call => if (result.factory_method != null or result.receiver != null or
+                (result.member != null and result.member.?.nested != null)) return result,
+            .projection => if (result.factory != null or result.receiver != null or result.field != null) return result,
+            else => {},
+        }
+        const value = if (kind != .alias) result else if (result == .ns) result.ns else null;
+        if (files.reads_output_mode) return value;
+        const saved = try cache.arena.create(Binding);
+        saved.* = .{
             .observations = files.observations,
-            .result = if (kind == .scalar) .{ .scalar = value } else .{ .alias = if (value) |ns| try ns.clone(cache.arena) else null },
+            .result = if (kind == .alias)
+                .{ .alias = if (value) |ns| try ns.clone(cache.arena) else null }
+            else
+                @unionInit(@FieldType(Binding, "result"), @tagName(kind), value),
             .reached = try Namespace.saveVisits(cache.arena, reached.items[start..]),
             .origin = origin.*,
-        });
+        };
+        try cache.bindings.put(cache.arena, try cache.arena.dupe(u8, key), saved);
         return value;
     }
     const result = try files.bindTarget(kind, scratch, caller, enclosing, target, reached, origin);

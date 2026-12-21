@@ -34,6 +34,26 @@ test "qualified file record initialized by a conditional with a fallible arm" {
     }, "start", 42);
 }
 
+test "qualified calls keep sibling imports separate across specializations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const A = struct {
+        \\    const lib = @import("a.zig");
+        \\    fn get(comptime n: u8) u8 { return lib.read() + n; }
+        \\};
+        \\const B = struct {
+        \\    const lib = @import("b.zig");
+        \\    fn get() u8 { return lib.read(); }
+        \\};
+        \\export fn probe() u8 { return A.get(1) + A.get(2) + B.get(); }
+        },
+        .{ .path = "a.zig", .bytes = "pub fn read() u8 { return 10; }" },
+        .{ .path = "b.zig", .bytes = "pub fn read() u8 { return 19; }" },
+    }, "probe", 42);
+}
+
 test "a local record field selects a union through a captured import member" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3070,6 +3090,25 @@ test "backend guards read the builtin namespace through aliases, never its spell
     defer gpa.free(restored);
     try testing.expectEqual(1, s.committed.?.reused);
     try testing.expectEqualSlices(u8, initial, restored);
+}
+
+test "each caller observes the output mode of a shared namespace selector" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = struct { fn read() u8 { return 1; } };
+        \\const B = struct { fn read() u8 { return 2; } };
+        \\const Selected = if (@import("builtin").output_mode == .Obj) A else B;
+        \\export fn first() u8 { return Selected.read(); }
+        \\export fn second() u8 { return Selected.read(); }
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    gpa.free(try s.finish());
+    for ([_][]const u8{ "first", "second" }) |name| {
+        try testing.expect(s.committed.?.units.get(name).?.reads_output_mode);
+    }
 }
 
 test "builtin output and test modes follow the request in unchanged source" {
