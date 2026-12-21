@@ -63592,7 +63592,13 @@ const PointerLayout = struct {
                 _ = try specializedLayout(s, file, walk.container, decl.fields_baseline_src_node, body, call, .{ .member = .{ .name = name, .result = .{ .record = &record } } }, &reached) orelse return error.UnsupportedSignature;
                 break :projection record;
             } else null;
-            const integer = if (factory != null and order == .auto and (tag == .decl_val or tag == .field_ptr_load)) try factoryInteger(q, f.ty, depth) else null;
+            const integer = if (factory != null and order == .@"extern" and f.type_body.len == 2 and f.ty == first.toRef() and Program.generic.captureSlot(p.zir, first) != null) blk: {
+                const arg = try factory.?.capturedParameter(p, f.type_body) orelse return error.UnsupportedSignature;
+                if (arg != .type_arg) return error.UnsupportedSignature;
+                const int = try arg.type_arg.integer();
+                try checkExternInt(int);
+                break :blk int;
+            } else if (factory != null and order == .auto and (tag == .decl_val or tag == .field_ptr_load)) try factoryInteger(q, f.ty, depth) else null;
             if (integer) |int| {
                 layout.* = integerLayout(s, int);
                 if (int.bits() <= 64) field.value = .{ .scalar = .{ .integer = int } };

@@ -10458,6 +10458,29 @@ test "record union projections snapshot mutable storage and guard inactive reads
     try tests.checkSource(&session, source ++ "_ = saved; return read(r.state); }", "start", error.ReachedUnreachable);
 }
 
+test "extern factory fields keep explicit alignment on captured integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("ext.zig");
+        \\export fn start() u8 {
+        \\    const r = lib.read() catch return 1;
+        \\    return if (r.u == .empty) @sizeOf(lib.R) else 2;
+        \\}
+        },
+        .{ .path = "ext.zig", .bytes =
+        \\fn Pair(comptime T: type) type {
+        \\    return extern struct { a: T align(1), b: T align(1) };
+        \\}
+        \\const Wide = Pair(u16);
+        \\const U = union(enum) { empty, data: Wide };
+        \\pub const R = struct { u: U };
+        \\pub fn read() error{Bad}!R { return .{ .u = .empty }; }
+        },
+    }, "start", 5);
+}
+
 test "qualified union payload resolves a private factory in the alias file" {
     var s = Session.init(gpa);
     defer s.deinit();
