@@ -15358,7 +15358,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     break :init .{ .ty = null, .operand = operand };
                 },
                 .integer => |int| .{ .integer = int },
-                .parameter_scalar => |scalar| if (scalar == .void_value) scalar else return err,
+                .parameter_scalar => |scalar| if (scalar == .void_value or scalar == .float) scalar else return err,
                 else => return err,
             };
             site = .initializer;

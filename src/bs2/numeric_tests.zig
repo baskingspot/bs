@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a field default reads an imported constant with a floating point alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "precision.zig", .bytes = "const Float = f32; pub const value: Float = 0.1;" },
+        .{ .path = "root.zig", .bytes =
+        \\const Options = struct { tolerance: f32 = @import("precision.zig").value };
+        \\export fn start() u8 {
+        \\    const o: Options = .{};
+        \\    return if (o.tolerance == 0.1) 42 else 0;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "method result preserves a floating point alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
