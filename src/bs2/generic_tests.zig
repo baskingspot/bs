@@ -60,6 +60,26 @@ test "generic fallible slice results preserve array stride and constness" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
 }
 
+test "generic factory method returns a captured local record across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    const Result = struct { value: T };
+        \\    return struct {
+        \\        pub fn make(comptime args: anytype) Result {
+        \\            return Result{ .value = args.n };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box(u8).make(.{ .n =
+    ;
+    const tail = " }).value; }";
+    try tests.checkSource(&s, head ++ " 42" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " false" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " 17" ++ tail, "start", 17);
+}
+
 test "generic array length uses enum tag bits in parameter order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

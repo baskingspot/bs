@@ -24143,6 +24143,7 @@ pub const NamedParams = struct {
             const p = &params.file.program;
             if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| captured: {
                 const arg = factory.capture(p, slot) catch break :captured;
+                if (try Program.Factory.resultRecord(arg, params)) |record| return .{ .record = record };
                 if (arg == .type_arg and arg.type_arg == .array) {
                     const a = arg.type_arg.array;
                     return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
@@ -44314,6 +44315,10 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
             const capture = namespace.captures(&p.zir, c.factory.owner)[slot].unwrap();
             if (capture == .decl_val or (capture == .instruction and std.mem.findScalar(Inst.Index, c.factory.params, capture.instruction) != null)) {
                 const local = try s.findLocal(owner.toRef()) orelse return null;
+                if (local == .factory) {
+                    const record = try s.factoryLayout(local.factory);
+                    return record;
+                }
                 if (local == .struct_type and local.struct_type == .declared) {
                     const record = try named.declaredRecord(local.struct_type.declared);
                     return record;
@@ -89655,7 +89660,7 @@ fn vectorArrayCapture(s: *Sema, i: Inst.Index) ?*Sema {
 }
 
 // Keep runtime slots opaque until demanded, just like runtime parameters.
-fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Program.Argument {
+fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyerror!Program.Argument {
     const p = &s.file.program;
     if (p.tag(i) == .str) return .{ .string = .whole(p.data(i).str.get(p.zir)) };
     // @TypeOf(param) needs the specialization's pointer type, never the caller's address.
@@ -89667,7 +89672,17 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
             if (ptr.passing.isSingle() and !ptr.optional and ptr.ty.record.fileOwned()) return .{ .record_pointer_type = ptr };
         }
     }
-    const value = s.locals.get(i.toRef()) orelse return .fixed;
+    const value = s.locals.get(i.toRef()) orelse {
+        // A local struct lives in the namespace table, not the value table.
+        // Keep its own captures so a method can demand its layout later.
+        if (i == factory.owner or namespace.structIndex(&p.zir, i.toRef()) == null) return .fixed;
+        const ordinal = s.localOrdinal(i) catch return .fixed;
+        const scope = try s.localScope(ordinal);
+        if (scope.factory == null) return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = i } } };
+        const saved = try s.symbols.create(Program.Enclosing);
+        saved.* = scope;
+        return .{ .factory_type = saved };
+    };
     if (value == .type_value and value.type_value == .ref) {
         if (namespace.structIndex(&p.zir, value.type_value.ref)) |owner| {
             return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
