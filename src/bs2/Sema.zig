@@ -19192,7 +19192,7 @@ fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
         return s.visit(walk.reached.items);
     };
     var origin: Files.Origin = .empty;
-    const ns = s.files.bindScoped(.alias, s.arena, file, scope, .decl(name), &walk.reached, &origin) catch |err| switch (err) {
+    const alias = s.files.bindScoped(.reflection, s.arena, file, scope, .decl(name), &walk.reached, &origin) catch |err| switch (err) {
         error.ExpectedNamespace, error.ExpectedName, error.UnsupportedExpression => {
             try s.demandConstant(.{ .file = file, .decl = decl, .index = index, .owner = walk.owner() }, &walk);
             return s.visit(walk.reached.items);
@@ -19200,12 +19200,7 @@ fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
         else => return err,
     };
     try s.visit(walk.reached.items);
-    if (ns == null) {
-        var reached: std.ArrayList(Files.Namespace) = .empty;
-        const f = try s.files.bindScoped(.call, s.arena, file, scope, .decl(name), &reached, &origin);
-        if (f.member != null or f.receiver != null or f.factory_method != null) return error.UnsupportedExpression;
-        try s.demandFunction(f.file.declaration(f.index));
-    }
+    if (alias == .function) try s.demandFunction(alias.function.file.declaration(alias.function.index));
 }
 
 // An address alone gives no arguments with which to expand an inline or generic body.

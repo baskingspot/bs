@@ -1315,13 +1315,14 @@ pub fn memberTypeOrCall(files: *Files, scratch: Allocator, caller: *const File, 
     return error.NameTooDeep;
 }
 
-pub const BindKind = enum { call, factory, scalar, projection, alias };
+pub const BindKind = enum { call, factory, scalar, projection, alias, reflection };
 
 fn Bound(comptime kind: BindKind) type {
     return switch (kind) {
         .call, .factory => Function,
         .scalar, .projection => ScalarDecl,
         .alias => ?Namespace,
+        .reflection => AliasTarget,
     };
 }
 
@@ -1381,7 +1382,8 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
 
 const AliasTarget = union(enum) { ns: Namespace, function: struct { file: *const File, index: usize } };
 
-pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(if (kind == .alias) AliasTarget else Bound(kind)) {
+pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(if (request == .alias) AliasTarget else Bound(request)) {
+    const kind = if (request == .reflection) BindKind.alias else request;
     var file = caller;
     var start = target.start;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -1593,9 +1595,9 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             if (kind == .alias or kind == .scalar or kind == .projection or rest < fields.len) {
                 const first = rest;
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
-                    // Only the final record must be a struct. Other containers
-                    // can own the declaration along the way.
-                    if (kind == .alias and rest == fields.len) break :blk namespace.structIndex(&p.zir, ref);
+                    // Reflection visits any namespace without requiring a record layout.
+                    if (request == .reflection and rest == fields.len) break :blk namespace.containerIndex(&p.zir, ref);
+                    if (request == .alias and rest == fields.len) break :blk namespace.structIndex(&p.zir, ref);
                     if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
@@ -1656,7 +1658,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     }
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
                     parent = i;
-                    container = if (rest + 1 == fields.len)
+                    container = if (request != .reflection and rest + 1 == fields.len)
                         namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace
                     else
                         namespace.containerIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;

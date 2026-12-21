@@ -2566,6 +2566,28 @@ test "reflected declaration addresses specialize factories with fixed byte array
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "300 } });", "start"));
 }
 
+test "reflected declaration addresses discover tests in a re-exported tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("main.zig", &.{});
+    try testing.expectEqualStrings("types.zig", (try s.supply(
+        \\pub const Item = @import("types.zig").Choice;
+        \\fn visit(comptime T: type) void { _ = &@field(T, "Item"); }
+        \\test { visit(@This()); }
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\const Tag = enum { off, on };
+        \\pub const Choice = union(Tag) {
+        \\    off: void,
+        \\    on: u8,
+        \\    test "inside" {}
+        \\};
+    ));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("types.Choice.test.inside", selected[1].name);
+}
+
 test "reflected nested enum declarations keep the full path and demand ordinary methods" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
