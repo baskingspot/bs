@@ -47335,7 +47335,16 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             defer s.endSelection(i, sel);
             return s.enumFieldValue(ty, try sel.expression(p.zir, i), depth + 1);
         }
-        const key, const sw = try s.decodeSwitch(i, depth, .expression);
+        // A prong that breaks out of the enclosing block bypasses the store.
+        const exit = if (s.catch_label) |label| blk: {
+            if (switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(i), label.target) == null) break :blk null;
+            break :blk label;
+        } else null;
+        const key, var sw = try s.decodeSwitch(i, depth, if (exit) |label| .{ .catch_label = label.target } else .expression);
+        if (exit) |label| {
+            const site = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            if (try label.splitSwitchExits(s, key, &sw, site, s.body_result orelse return error.UnsupportedBody, depth, .statement)) return error.UnsupportedBody;
+        }
         const value = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
         return value.integer.value.ref;
     }

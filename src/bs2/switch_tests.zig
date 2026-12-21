@@ -8,6 +8,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime slice length switch dispatches single, grouped and fallback arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn classify(input: []const u8) u8 {
+        \\    return switch (input.len) {
+        \\        1 => 2,
+        \\        2, 4...6 => 10,
+        \\        else => 20,
+        \\    };
+        \\}
+        \\fn run() u8 {
+        \\    return classify("a") + classify("ab") + classify("abcde") + classify("abc");
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    , "start", 42);
+}
+
+test "switch prong breaking to a label bypasses the enum field assignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b, none };
+        \\const S = struct { tag: Tag = .none };
+        \\fn choose(n: i8) u8 {
+        \\    var s = S{};
+        \\    label: {
+        \\        s.tag = switch (n) {
+        \\            -1 => .a,
+        \\            1 => .b,
+        \\            else => { s.tag = .a; break :label; },
+        \\        };
+        \\        return if (s.tag == .b) 40 else 0;
+        \\    }
+        \\    return if (s.tag == .a) 2 else 0;
+        \\}
+        \\export fn start() u8 { return choose(1) + choose(0); }
+    , "start", 42);
+}
+
 test "inline switch captures a mutable slice in a tagged record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
