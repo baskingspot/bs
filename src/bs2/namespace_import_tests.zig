@@ -5,6 +5,37 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union payload uses the same forwarded factory for layout and initialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Match = struct { n: u8 };
+        \\const Mode = union(enum) { given: u8, search: lib.Map(?Match) };
+        \\const Cmd = struct { mode: Mode, flag: bool };
+        \\fn run(enabled: bool) u8 {
+        \\    var mode: ?Mode = null;
+        \\    if (enabled) mode = .{ .given = 1 };
+        \\    const cmd: Cmd = .{ .mode = mode orelse .{ .search = .empty }, .flag = enabled };
+        \\    return if (cmd.flag) cmd.mode.given else cmd.mode.search.size;
+        \\}
+        \\export fn start() u8 { return run(true) + run(false); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Map(comptime V: type) type { return Impl(u8, V, 41); }
+        \\fn Impl(comptime K: type, comptime V: type, comptime n: u8) type {
+        \\    return struct {
+        \\        pub const empty: @This() = .{};
+        \\        size: u8 = n,
+        \\        pub fn key() K { return 0; }
+        \\        pub fn value() V { return null; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "direct factory fields retain the scope of a sibling element type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

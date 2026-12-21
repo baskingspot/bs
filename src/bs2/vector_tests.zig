@@ -4665,6 +4665,17 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     try testing.expectError(error.TypeMismatch, s.begin(mask ++ "return @bitCast(@as(@Vector(8, bool), matches)); }", "main"));
 }
 
+test "a runtime parameter takes the vector computed from an earlier argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(4, u8);
+        \\fn Width(comptime T: type) type { return if (@typeInfo(T) == .vector) V else u8; }
+        \\fn run(a: anytype, b: Width(@TypeOf(a))) u8 { return (a + b)[2]; }
+        \\export fn start() u8 { return run(V{ 1, 2, 3, 4 }, @as(V, @splat(39))); }
+    , "start", 42);
+}
+
 test "a type helper selects a vector mask from peer arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

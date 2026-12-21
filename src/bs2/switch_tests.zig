@@ -9600,6 +9600,24 @@ test "a switch initializes a tagged union field from tag literals" {
     , "start", 42);
 }
 
+test "guarded breaks take void tags from the destination union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = union(enum) { ref, ref_const, none, ty: u32 };
+        \\const Info = struct { rl: Loc };
+        \\fn choose(n: u8) u8 {
+        \\    const info: Info = .{ .rl = loc: {
+        \\        if (n == 1) break :loc .ref;
+        \\        if (n == 3) break :loc .ref_const;
+        \\        break :loc .none;
+        \\    } };
+        \\    return switch (info.rl) { .ref => 1, .ref_const => 42, else => 0 };
+        \\}
+        \\export fn start() u8 { return choose(3) + choose(1) + choose(0); }
+    , "start", 43);
+}
+
 test "conditional breaks in switch arms skip the enclosing label tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -10141,6 +10159,25 @@ test "redispatch checks whether a bool was initialized on the selected path" {
         \\}
         \\export fn start() u8 { return read(.{ .init = true }) + read(.{ .init = false }); }
         \\export fn bad() u8 { return read(.done); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
+test "a switch supplying a union argument preserves the payload unwrap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn wrap(u: U) u8 { return u.a; }
+        \\fn read(x: ?u8) u8 {
+        \\    return wrap(switch (@as(u8, 1)) {
+        \\        1 => .{ .a = x.? },
+        \\        else => .{ .b = 0 },
+        \\    });
+        \\}
+        \\export fn start() u8 { return read(42); }
+        \\export fn bad() u8 { return read(null); }
     ;
     try tests.checkSource(&s, source, "start", 42);
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);

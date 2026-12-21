@@ -1606,9 +1606,13 @@ const Reader = struct {
                 const cast = r.zir.extraData(Inst.As, ptr.data.pl_node.payload_index).data;
                 if ((if (tag == .ptr_type) cast.dest_type else cast.operand) != i.toRef()) return error.UnsupportedExpression;
             },
-            .block, .@"try" => |tag| {
-                // A conditional or try must be on the result walk. Otherwise
+            .block, .@"try", .deref, .optional_payload_safe => |tag| {
+                // A trapping or effectful instruction must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
+                if (tag == .deref or tag == .optional_payload_safe) {
+                    if (value.toIndex()) |user| if (tags[@backingInt(user)] == .switch_block and
+                        r.zir.getSwitchBlock(user).main_operand == i.toRef()) continue;
+                }
                 if (tag == .block) {
                     const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
                     const nested = r.zir.bodySlice(block.end, block.data.body_len);
@@ -1690,13 +1694,6 @@ const Reader = struct {
                     if (inst.tag == .field_ptr_load) break;
                 }
                 if (ptr != source) return error.UnsupportedExpression;
-            },
-            .deref, .optional_payload_safe => if (value != i.toRef()) {
-                // Both can trap. A coercion or nested switch must consume this operand.
-                if (r.suppliesResult(i, body[next], value)) continue;
-                const user = value.toIndex() orelse return error.UnsupportedExpression;
-                if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
-                    r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
             },
             .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type => {
                 const result_inst = array.toIndex() orelse return error.UnsupportedExpression;

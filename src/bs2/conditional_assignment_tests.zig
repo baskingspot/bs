@@ -3973,6 +3973,68 @@ test "a slice arm can fill and borrow an array after a side effect" {
     , "start", 42);
 }
 
+test "a record declared inside a loop can receive a later conditional literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { n: u8 };
+        \\fn run(items: []const u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    for (items) |v| {
+        \\        var local: Scope = undefined;
+        \\        if (v != 0) {
+        \\            local = .{ .n = v + 1 };
+        \\            sum += local.n;
+        \\        }
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(&.{ 1, 0, 39 }); }
+    , "start", 42);
+}
+
+test "guarded tuple exits carry enum receivers and run only the selected prefix" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u8) {
+        \\    _,
+        \\    fn number(i: Index) u8 { return @intFromEnum(i); }
+        \\};
+        \\fn run(has: bool, busy: bool, i: Index) u8 {
+        \\    var occupied = busy;
+        \\    const index, const placeholder = inst: {
+        \\        if (!has) break :inst .{ undefined, false };
+        \\        if (!occupied) {
+        \\            occupied = true;
+        \\            break :inst .{ i, false };
+        \\        }
+        \\        break :inst .{ @as(Index, @enumFromInt(42)), true };
+        \\    };
+        \\    if (!has) return @intFromBool(occupied);
+        \\    return index.number() + @as(u8, @intFromBool(placeholder)) + @as(u8, @intFromBool(occupied));
+        \\}
+        \\export fn start() u8 {
+        \\    const i: Index = @enumFromInt(9);
+        \\    return run(false, false, i) + run(true, false, i) + run(true, true, i);
+        \\}
+    , "start", 54);
+}
+
+test "known tuple selection binds an unused undefined element without a runtime peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ref = enum(u8) { first = 1, last = 42 };
+        \\fn run(comptime use: bool, raw: Ref) u8 {
+        \\    const a, const b = if (use) .{ Ref.first, raw } else .{ raw, undefined };
+        \\    if (use) return @intFromEnum(b) + @intFromEnum(a);
+        \\    return @intFromEnum(a);
+        \\}
+        \\export fn start() u8 { return run(false, .last) + run(true, .last); }
+    , "start", 85);
+}
+
 test "a conditional record joins a copied parameter with a fallible union field switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4088,4 +4150,144 @@ test "a typed initializer ignores the synthetic void break after two returns" {
         \\}
         \\export fn start() u8 { return read(.a, null) + read(.b, 3) + read(null, 8) + read(null, null); }
     , "start", 42);
+}
+
+test "both branches of a switch prong can break to the switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: u8, b: bool) u8 {
+        \\    var sum: u8 = 0;
+        \\    const item: u8 = blk: switch (x) {
+        \\        0 => { const v = x + 1; break :blk v; },
+        \\        1 => { const v = x + 2; break :blk v; },
+        \\        else => if (b) { break :blk x + 5; } else {
+        \\            sum += 2;
+        \\            break :blk x + 38;
+        \\        },
+        \\    };
+        \\    return item + sum;
+        \\}
+        \\export fn start() u8 { return pick(0, false) + pick(2, true) + pick(2, false); }
+    , "start", 50);
+}
+
+test "a labeled pointer fallback skips the binding and the remaining stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { n: u8 };
+        \\fn pick(v: ?u8, root: *Scope, comptime stop: bool) u8 {
+        \\    var inner: Scope = undefined;
+        \\    const ptr: *Scope = scope: {
+        \\        const n = v orelse break :scope root;
+        \\        if (stop) return n;
+        \\        inner = .{ .n = n + 1 };
+        \\        root.n += 1;
+        \\        break :scope &inner;
+        \\    };
+        \\    return ptr.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var root: Scope = .{ .n = 7 };
+        \\    if (pick(null, &root, true) != 7 or pick(41, &root, true) != 41) return 1;
+        \\    if (pick(null, &root, false) != 7 or pick(41, &root, false) != 42) return 2;
+        \\    return root.n;
+        \\}
+    , "start", 8);
+}
+
+test "a nested return exits the function while the other fallback exits the label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { n: u8 };
+        \\fn pick(has: bool, invalid: bool, root: *Scope) u8 {
+        \\    var inner: Scope = undefined;
+        \\    const ptr: *Scope = scope: {
+        \\        const token = if (has) blk: {
+        \\            break :blk root.n + 1;
+        \\        } else if (invalid) { return 13; } else break :scope root;
+        \\        inner = .{ .n = token };
+        \\        root.n += 2;
+        \\        break :scope &inner;
+        \\    };
+        \\    return ptr.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var root: Scope = .{ .n = 41 };
+        \\    if (pick(false, false, &root) != 41 or pick(false, true, &root) != 13) return 1;
+        \\    if (pick(true, true, &root) != 42) return 2;
+        \\    return root.n;
+        \\}
+    , "start", 43);
+}
+
+test "a scoped pointer still borrows the record after multiple effects in a loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { n: u8, parent: ?*Scope = null };
+        \\fn sum(root: *Scope, items: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (items) |v| {
+        \\        const ptr: *Scope = scope: {
+        \\            root.n += v;
+        \\            root.n += 1;
+        \\            break :scope root;
+        \\        };
+        \\        total += ptr.n;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    var root: Scope = .{ .n = 2 };
+        \\    return sum(&root, &.{1, 33});
+        \\}
+    , "start", 42);
+}
+
+test "a loop-local enum loses the previous iteration's initialized bit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Name = enum(u8) { empty, item };
+        \\const Value = enum(u8) { first = 13, second = 29 };
+        \\fn sum(items: []const u8, force: bool) u8 {
+        \\    var total: u8 = 0;
+        \\    for (items) |n| {
+        \\        var name: Name = .empty;
+        \\        var value: Value = undefined;
+        \\        if (n != 0) {
+        \\            name = .item;
+        \\            value = if (n == 1) .first else .second;
+        \\        }
+        \\        if (name != .empty or force) total += @backingInt(value);
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(&.{1, 0, 2},
+    ;
+    try tests.checkSource(&s, source ++ "false); }", "start", 42);
+    try tests.checkSource(&s, source ++ "true); }", "start", error.ReachedUnreachable);
+}
+
+test "nested switches infer enum literals from either side of the join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { none = 13, item = 29 };
+        \\fn pick(n: u8, e: E) u8 {
+        \\    const a = switch (n) {
+        \\        0 => return 7,
+        \\        1 => .none,
+        \\        else => switch (n) { 2 => e, else => .none },
+        \\    };
+        \\    return @backingInt(a);
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(0, .item) != 7 or pick(1, .item) != 13 or pick(3, .item) != 13) return 1;
+        \\    return pick(2, .item);
+        \\}
+    , "start", 29);
 }

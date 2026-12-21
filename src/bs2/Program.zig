@@ -2414,7 +2414,7 @@ pub const Record = struct {
         record_pointer: struct {
             target: ?names.Path,
             captured: ?*const Record = null,
-            captured_union: ?StructFields.Declaration = null,
+            captured_decl: ?StructFields.Declaration = null,
             writable: bool,
             is_volatile: bool = false,
             optional: bool = false,
@@ -2587,7 +2587,7 @@ pub const Record = struct {
                 if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
                 if (a.record_pointer.array_sentinel != b.record_pointer.array_sentinel) return false;
                 if (!std.meta.eql(a.record_pointer.array_scalar, b.record_pointer.array_scalar)) return false;
-                if (!std.meta.eql(a.record_pointer.captured_union, b.record_pointer.captured_union)) return false;
+                if (!std.meta.eql(a.record_pointer.captured_decl, b.record_pointer.captured_decl)) return false;
                 if (a.record_pointer.captured) |r| return r.same(b.record_pointer.captured orelse return false);
                 if (b.record_pointer.captured != null) return false;
                 return sameTarget(a.record_pointer.target, b.record_pointer.target);
@@ -3675,15 +3675,18 @@ fn globalInitField(p: *const Program, record: *const Record, value: Inst.Ref, ta
 pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype, record: *const Record) !struct { operand: Inst.Ref, evaluated: ?[]const aggregate.InitField } {
     const result_ref = try p.result(body);
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
-    const init = if (block) |i| p.blockBody(i) else body;
+    var init = if (block) |i| p.blockBody(i) else body;
+    var selected: ?Inst.Ref = null;
     if (block) |i| {
         if (@TypeOf(resolver) != @TypeOf(null) and init.len != 0 and p.tag(init[init.len - 1]) == .condbr) {
-            if (try resolver.globalConditional(i) != .undef) return error.UnsupportedExpression;
-            return .{ .operand = .undef, .evaluated = null };
+            const arm = try resolver.globalConditional(i);
+            if (arm.operand == .undef) return .{ .operand = .undef, .evaluated = null };
+            selected = arm.operand;
+            init = arm.body;
         }
         try p.checkGlobalBreak(init, i);
     }
-    const value = try p.result(init);
+    const value = selected orelse try p.result(init);
     var evaluated: ?[]aggregate.InitField = null;
     for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
         .decl_literal_no_coerce, .dbg_stmt => {},
@@ -3741,6 +3744,8 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             } else _ = try p.globalOperand(i.toRef());
         },
         .as_node => {
+            // scalarResult already stripped the selected arm's declaration coercion.
+            if (selected != null and i.toRef() == try p.result(init) and value != i.toRef()) continue;
             if (p.splatOperand(i.toRef()) != i.toRef()) continue;
             if (block == null) return error.UnsupportedExpression;
             _ = try p.globalOperand(i.toRef());
@@ -3970,7 +3975,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 if (@TypeOf(resolver) != @TypeOf(null) and steps.len == 1 and operand == last.toRef() and p.tag(last) == .block) {
                     const init = p.blockBody(last);
                     if (init.len != 0 and p.tag(init[init.len - 1]) == .condbr)
-                        return p.scalarGlobal(decl, &.{}, declared, try resolver.globalConditional(last));
+                        return p.scalarGlobal(decl, &.{}, declared, (try resolver.globalConditional(last)).operand);
                 }
                 if (operand == last.toRef() and p.tag(last) == .int_from_bool) {
                     _ = try intType(declared);
@@ -7465,12 +7470,13 @@ pub const Factory = struct {
                         break :blk .{ .enum_pointer = .{ .file = e.key.file.path, .inst = e.key.index, .mutable = ty.single.writable, .alignment = ty.single.alignment } };
                     },
                     .record => |record| .{ .record_pointer = .{ .target = null, .captured = record, .writable = ty.single.writable } },
+                    .packed_record => |r| .{ .record_pointer = .{ .target = null, .captured_decl = r.decl, .writable = ty.single.writable } },
                     .incomplete => blk: {
                         const arg = try f.capture(p, generic.captureSlot(p.zir, body[0]).?);
                         if (arg != .inline_union) return error.UnsupportedSignature;
                         const u = arg.inline_union;
                         if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedSignature;
-                        break :blk .{ .record_pointer = .{ .target = null, .captured_union = .{ .file = u.file, .inst = u.index }, .writable = ty.single.writable } };
+                        break :blk .{ .record_pointer = .{ .target = null, .captured_decl = .{ .file = u.file, .inst = u.index }, .writable = ty.single.writable } };
                     },
                     else => error.UnsupportedSignature,
                 };
@@ -10694,15 +10700,19 @@ pub const Signature = struct {
             sig.result = if (int.bits() > 64) .{ .wide = int } else .{ .scalar = .{ .integer = int } };
             return;
         }
+        if (spec.wrapper == .plain and spec.result == .type_of) {
+            if (sig.valueRecord(spec.result.type_of)) |r| {
+                sig.result = .{ .record = r };
+                return;
+            }
+        }
         if (spec.wrapper == .plain and spec.result == .peers) {
             var it = spec.result.peers;
             var record: ?*const Record = null;
             while (it.next()) |i| {
-                if (!sig.runtime(i) or sig.named_params.isSet(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) break;
-                const param = sig.parameter(i);
-                if (param.passing != .value or param.elem != .record) break;
-                if (record) |r| if (!r.sameType(param.elem.record)) return error.TypeMismatch;
-                record = param.elem.record;
+                const next = sig.valueRecord(i) orelse break;
+                if (record) |r| if (!r.sameType(next)) return error.TypeMismatch;
+                record = next;
             } else if (record) |r| {
                 sig.result = .{ .record = r };
                 return;
@@ -10880,6 +10890,12 @@ pub const Signature = struct {
         if (sig.named_params.isSet(index) or sig.void_params.isSet(index) or sig.callbacks.isSet(index)) return error.UnsupportedSignature;
         if (sig.parameter(index).elem != .scalar) return error.UnsupportedSignature;
         return sig.scalarParameter(index);
+    }
+
+    fn valueRecord(sig: *const Signature, i: usize) ?*const Record {
+        if (!sig.runtime(i) or sig.named_params.isSet(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) return null;
+        const param = sig.parameter(i);
+        return if (param.passing == .value and param.elem == .record) param.elem.record else null;
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {

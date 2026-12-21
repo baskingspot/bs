@@ -26899,6 +26899,30 @@ test "generic aligned slices keep enum row stride and tag identity" {
     , "start", 42);
 }
 
+test "generic aligned slices retain nested record pointer identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct { const Namespace = struct { n: u8 }; };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8, n: usize) error{Empty}![]align(@alignOf(T)) T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\inline fn check(bytes: [*]align(8) u8) u8 {
+        \\    const ptrs = view(*Scope.Namespace, bytes, 2) catch return 1;
+        \\    var a: Scope.Namespace = .{ .n = 19 };
+        \\    var b: Scope.Namespace = .{ .n = 23 };
+        \\    ptrs[0] = &a;
+        \\    ptrs[1] = &b;
+        \\    return ptrs[0].n + ptrs[1].n;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [16]u8 align(8) = undefined;
+        \\    return check(&bytes);
+        \\}
+    , "start", 42);
+}
+
 test "a generic slice of nested unions resolves a sibling record payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -27130,6 +27154,61 @@ test "a comptime switch selects the layout of a mutable loop local" {
         \\    return result;
         \\}
         \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
+    , "start", 42);
+}
+
+test "a generic result takes the type of one by-value record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn inc(a: anytype) @TypeOf(a) { return .{ .x = a.x + 1 }; }
+        \\export fn start() u8 { return inc(R{ .x = 41 }).x; }
+    , "start", 42);
+}
+
+test "a return type helper switches on a generated record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Gen(comptime T: type) type { return @Struct(.auto, null, &.{"x"}, &.{T}, &.{.{}}); }
+        \\const R = Gen(u8);
+        \\fn Width(comptime T: type) type { return switch (T) { R => u8, else => u16 }; }
+        \\fn run(a: anytype) Width(@TypeOf(a)) { return a.x; }
+        \\export fn start() u8 { return run(R{ .x = 42 }); }
+    , "start", 42);
+}
+
+test "a local method queries captured record peers without capturing their storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Gen(comptime T: type) type { return @Struct(.auto, null, &.{"x"}, &.{T}, &.{.{}}); }
+        \\const R = Gen(u8);
+        \\fn run(a: anytype, b: anytype) u8 {
+        \\    const Ops = struct {
+        \\        fn calc() u8 { return if (@TypeOf(a, b) == R) 42 else 0; }
+        \\    };
+        \\    return Ops.calc();
+        \\}
+        \\export fn start() u8 { return run(R{ .x = 21 }, R{ .x = 13 }); }
+    , "start", 42);
+}
+
+test "a local method calls an unqualified function in its enclosing container" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct {
+        \\    fn twice(n: u8) u8 { return n * 2; }
+        \\    fn run(n: anytype) u8 {
+        \\        const Ops = struct {
+        \\            fn calc(x: anytype) u8 { return twice(x); }
+        \\        };
+        \\        return Ops.calc(n);
+        \\    }
+        \\};
+        \\export fn start() u8 { return A.run(@as(u8, 21)); }
     , "start", 42);
 }
 

@@ -6,6 +6,19 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional threadlocal record evaluates only the selected constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn init(n: u8) R { return .{ .n = n }; }
+        \\};
+        \\threadlocal var r: R = if (true) .init(41) else @compileError("wrong arm");
+        \\export fn start() u8 { r.n += 1; return r.n; }
+    , "start", 42);
+}
+
 test "a frozen conditional void default occupies no storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

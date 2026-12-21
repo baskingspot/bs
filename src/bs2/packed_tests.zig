@@ -4200,6 +4200,51 @@ test "bitcast assignment to a packed record field uses the field width" {
     try testing.expectError(error.InvalidBitCast, s.begin(head ++ "@as(u16, mask)" ++ tail, "start"));
 }
 
+test "factory result retains packed pointer type and mutability" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u32) { data: u32 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { ptr: *T };
+        \\        fn get(ptr: *
+    ;
+    const tail =
+        \\P) error{Bad}!Entry { return .{ .ptr = ptr }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var p = P{ .data = 42 };
+        \\    const e = Box(P).get(&p) catch unreachable;
+        \\    return e.ptr.data;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
+test "selected union payload initializes a packed return" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u16, b: u16 };
+        \\const P = packed struct(u32) { tag: enum(u3) { a, b }, data: u29 };
+        \\fn wrap(u: U) P {
+        \\    return switch (u) {
+        \\        .a => |x| .{ .tag = .a, .data = x },
+        \\        .b => |x| .{ .tag = .b, .data = x },
+        \\    };
+        \\}
+        \\fn run(x: u16) u32 { return @bitCast(wrap(.{ .b = x })); }
+        \\export fn start() u32 { return run(42); }
+    , "start", 337);
+}
+
 test "reject invalid defaults, fields, enum types and bit widths" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -4219,6 +4264,93 @@ test "reject invalid defaults, fields, enum types and bit widths" {
         defer s.gpa.free(src);
         try testing.expectError(case[1], s.begin(src, "start"));
     }
+}
+
+test "a loop can replace a packed memory slot before reading its fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = packed struct(u8) { n: u7, flag: bool };
+        \\fn run(items: []const u8) u8 {
+        \\    var info: Info = undefined;
+        \\    var sum: u8 = 0;
+        \\    for (items) |v| {
+        \\        info = .{ .n = @intCast(v), .flag = v != 0 };
+        \\        sum += info.n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(&.{ 1, 0, 41 }) + run(&.{}); }
+    , "start", 42);
+}
+
+test "a repeated guard can read a whole packed store across a labeled exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = packed struct(u8) { n: u7, flag: bool };
+        \\fn run(wanted: bool, n: u7) u8 {
+        \\    var info: Info = undefined;
+        \\    init: {
+        \\        if (!wanted) break :init;
+        \\        info = .{ .n = n, .flag = false };
+        \\    }
+        \\    if (wanted) return @bitCast(info);
+        \\    return 17;
+        \\}
+        \\export fn start() u8 { return run(false, 42) + run(true, 42); }
+    , "start", 59);
+}
+
+test "a packed store in a second pass checks the initialized bit only on a read" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Info = packed struct(u8) { n: u7, flag: bool };
+        \\fn run(items: []const u8, force: bool) u8 {
+        \\    var has_item = false;
+        \\    for (items) |n| {
+        \\        if (n == 42) has_item = true;
+        \\    }
+        \\    var info: Info = undefined;
+        \\    for (items) |n| {
+        \\        if (n == 42) {
+        \\            info = .{ .n = @intCast(n), .flag = n != 0 };
+        \\        }
+        \\    }
+        \\    if (has_item or force) return info.n;
+        \\    return 17;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(&.{42, 4}, false) != 42 or run(&.{1, 2}, false) != 17) return 1;
+        \\    return run(&.{},
+    ;
+    try tests.checkSource(&s, source ++ "false); }", "start", 17);
+    const invalid = source ++ "true); }";
+    try tests.checkSource(&s, invalid, "start", error.ReachedUnreachable);
+    const image = try s.compile(invalid, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
+test "packed stores keep static field diagnostics and proven reads need no branch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct(u16) { lo: u8, hi: u8 = undefined };
+        \\export fn start() u16 {
+        \\    var n: u8 = 1;
+        \\    _ = &n;
+        \\    var p: P = undefined;
+        \\
+    ;
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "if (n > 0) p.lo = n; return p.hi; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "if (n > 0) p = P{ .lo = n, .hi = 2 }; p = P{ .lo = 1 }; return p.hi; }", "start"));
+    try s.begin(prefix ++ "p = P{ .lo = n, .hi = 2 }; return @bitCast(p); }", "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    try testing.expectEqual(1, f.blocks.len);
 }
 
 test "a nested field address needs only the undefined packed host's type" {

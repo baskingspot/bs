@@ -9508,6 +9508,37 @@ test "an argument tuple preserves a nullable wide integer in expansion" {
     , "start", 42);
 }
 
+test "a boolean field supplies the type of the orelse fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cmd = struct { flag: bool };
+        \\fn run(enabled: bool) u8 {
+        \\    var flag: ?bool = null;
+        \\    if (enabled) flag = true;
+        \\    const cmd: Cmd = .{ .flag = flag orelse false };
+        \\    return if (cmd.flag) 40 else 2;
+        \\}
+        \\export fn start() u8 { return run(true) + run(false); }
+    , "start", 42);
+}
+
+test "a tagged union field takes the present payload or initializes its fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { given: u8, search: u8 };
+        \\const Cmd = struct { mode: Mode, flag: bool };
+        \\fn run(enabled: bool) u8 {
+        \\    var mode: ?Mode = null;
+        \\    if (enabled) mode = .{ .given = 40 };
+        \\    const cmd: Cmd = .{ .mode = mode orelse .{ .search = 2 }, .flag = enabled };
+        \\    return if (cmd.flag) cmd.mode.given else cmd.mode.search;
+        \\}
+        \\export fn start() u8 { return run(true) + run(false); }
+    , "start", 42);
+}
+
 test "a conditional field initializer uses the optional child's declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9573,6 +9604,25 @@ test "a typed enum initializer only calls its orelse fallback on null" {
         \\}
         \\export fn start() u8 { return run(1); }
     , "start", 42);
+}
+
+test "assigning a record literal to an owned optional field initializes defaults and presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Scope = struct {
+        \\    label: ?Label = null,
+        \\    const Label = struct { token: u8, used: bool = false };
+        \\};
+        \\fn make() Scope { return .{}; }
+        \\fn run(n: ?u8) u8 {
+        \\    var scope = make();
+        \\    if (n) |token| scope.label = .{ .token = token };
+        \\    const label = scope.label orelse return 7;
+        \\    return if (label.used) 0 else label.token;
+        \\}
+        \\export fn start() u8 { return run(null) + run(42); }
+    , "start", 49);
 }
 
 test "optional slice array elements distinguish an empty slice from null" {

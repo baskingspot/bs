@@ -11,6 +11,46 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tuple union payload coerces to an enum array on the selected edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u8) { a = 3, b = 39 };
+        \\const Data = union(enum) { pair: struct { Index, Index }, none };
+        \\fn run(is_range: bool, data: Data, value: Index) u8 {
+        \\    const range: [2]Index = if (is_range) data.pair else undefined;
+        \\    const nodes: []const Index = if (is_range) &range else &.{value};
+        \\    var sum: u8 = 0;
+        \\    for (nodes) |item| sum += @intFromEnum(item);
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(true, .{ .pair = .{ .a, .b } }, .a) + run(false, .none, .a); }
+    , "start", 45);
+}
+
+test "a nested union tag resolves the enclosing packed type's qualified enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Info = packed struct(u8) {
+        \\        kind: Info.Kind,
+        \\        data: u7,
+        \\        const Kind = enum(u1) { number, none };
+        \\        const Input = union(Info.Kind) { number: u8, none };
+        \\        fn wrap(input: Info.Input) Info {
+        \\            const n: u8 = switch (input) { .number => |v| v, .none => 0 };
+        \\            return .{ .kind = input, .data = @intCast(n) };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const item: Outer.Info = .wrap(.{ .number = 42 });
+        \\    return if (item.kind == .number) item.data else 0;
+        \\}
+    , "start", 42);
+}
+
 test "a generic slice and its element pointer agree on a capture-free local record" {
     var s = Session.init(gpa);
     defer s.deinit();

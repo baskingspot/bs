@@ -63,6 +63,25 @@ test "a copied optional integer uses its ABI presence offset beyond two words" {
     , "start", 42);
 }
 
+test "a pointer to an embedded union writes the original field at its offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cmd = struct {
+        \\    pad: u64,
+        \\    mode: Mode,
+        \\    const Mode = union(enum) { a: u8, b };
+        \\};
+        \\fn mutate(m: *Cmd.Mode) void { m.* = .{ .a = 42 }; }
+        \\fn update(cmd: *Cmd) void { mutate(&cmd.mode); }
+        \\export fn start() u8 {
+        \\    var cmd: Cmd = .{ .pad = 11, .mode = .b };
+        \\    update(&cmd);
+        \\    return if (cmd.pad == 11) cmd.mode.a else 1;
+        \\}
+    , "start", 42);
+}
+
 test "constCast of a borrowed record field preserves its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
