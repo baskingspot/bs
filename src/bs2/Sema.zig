@@ -83953,6 +83953,7 @@ const CallArguments = struct {
         var slots: call_borrow.Inputs = .empty;
         var local = false;
         var tuple = false;
+        var factory = false;
         for (a.records.items) |arg| {
             // The tuple is copied, not its pointee. Only expansion can follow
             // the descriptor loan and its stores in this same frame.
@@ -83966,11 +83967,18 @@ const CallArguments = struct {
             slots.set(slot);
             if (arg.ty == null or arg.writable or arg.local_address or arg.temporary_slot != null) return .none;
             if (!arg.local) continue;
-            if (s.values.items[a.inputs[slot]].kind != .alloc) return .none;
+            switch (s.values.items[a.inputs[slot]].kind) {
+                .alloc => {},
+                .call => factory = true,
+                else => return .none,
+            }
             local = true;
         }
         if (slots.count() + @as(usize, @intFromBool(result.indirectLayout() != null)) != a.layout.count) return .none;
+        // A factory can supply a context alongside the tuple. Keep the full
+        // frame check: the call result is not an independent allocation.
         if (tuple) return .tuple_loan;
+        if (factory) return .none;
         return if (local) .values else .none;
     }
 

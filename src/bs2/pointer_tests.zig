@@ -14539,6 +14539,21 @@ test "a scoped future rechecks completion and task publication on replay" {
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = value ++ "_ = early;" ++ read ++ answer;
     try tests.checkFiles(&s, &files, "start", 42);
+
+    files[3].bytes = pool_head ++ "var result: [16]u8 align(16) = undefined;" ++ submit_impl ++ "pub fn io(_: *u8) Io { return Io.instance(); }";
+    const record =
+        \\    const a = job.await(io);
+        \\    return a.words[0] + a.words[3];
+        \\}
+        \\const Result = struct { words: [4]u32 align(16) };
+        \\fn add(item: *Item) Result {
+        \\    return .{ .words = .{ 2, 3, 4, item.n } };
+        \\}
+    ;
+    files[0].bytes = concurrent ++ record;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = concurrent ++ "if (token == 0) return 5;" ++ record;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
 test "temporary intrusive list entry must leave the same list on every return" {

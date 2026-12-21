@@ -1958,9 +1958,11 @@ const Snapshot = struct {
                     .error_void => {
                         if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
                     },
-                    .array => {
+                    .array, .record => {
                         if (group or call.len != 3 or s.units.values()[choices[0]].retention.hidden_result != 2) return;
-                        if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
+                        if (dep.kind.call.result == .record) {
+                            if (!std.mem.startsWith(u8, name, prefix ++ "D") or dep.kind.call.result.record.publishesBorrow()) return;
+                        } else if (!std.mem.startsWith(u8, name, prefix ++ "A0:")) return;
                     },
                     else => return,
                 }

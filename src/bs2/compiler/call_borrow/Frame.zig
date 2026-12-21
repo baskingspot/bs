@@ -352,12 +352,16 @@ pub const Future = struct {
             const success = successBlock(f, ok.jump.target, status) orelse return null;
             const call = f.values[producer].kind.call;
             const size = f.values[f.arguments[call.start + 1]].kind;
-            if (size != .constant or size.constant > 8) return null;
+            if (size != .constant) return null;
             var slot = l.slot;
             var next = f.blocks[success - 1].end;
             const end = f.blocks[success].end;
-            // A void task copies just the handle, with no result bytes.
-            const copy_len: Ref = if (size.constant == 0) 3 else 10;
+            // An over-aligned result precedes the handle. Its copy needs no
+            // field projections. A void task copies just the handle.
+            const leading = f.values[slot].kind.alloc.alignment > 8;
+            if (!leading and size.constant > 8) return null;
+            const handle = if (leading) size.constant else 0;
+            const copy_len: Ref = if (size.constant == 0) 3 else if (leading) 6 else 10;
             while (next < end) {
                 if (f.values[next].kind == .trace_restore) {
                     next += 1;
@@ -365,24 +369,24 @@ pub const Future = struct {
                 }
                 if (f.values[next].kind != .alloc or next + copy_len > end) break;
                 const copy = f.values[next..][0..copy_len];
-                if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != 0 or copy[1].width != .qword) break;
-                if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != 0 or copy[2].width != .qword) return null;
+                if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != handle or copy[1].width != .qword) break;
+                if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != handle or copy[2].width != .qword) return null;
                 if (size.constant == 0) {
                     slot = next;
                     next += copy_len;
                     continue;
                 }
-                // Only the disjoint error union follows the handle. A direct
-                // integer payload and its status fit in one word.
-                for ([_]Ref{ next, slot }, 0..) |base, i| {
+                if (!leading) for ([_]Ref{ next, slot }, 0..) |base, i| {
                     const offset = copy[3 + 2 * i].kind;
                     const ptr = copy[4 + 2 * i].kind;
                     if (offset != .constant or offset.constant != 8 or ptr != .binary or ptr.binary.op != .add or ptr.binary.lhs != base or ptr.binary.rhs != next + 3 + 2 * i) return null;
-                }
-                if (copy[7].kind != .alloc or copy[8].kind != .copy_bytes or copy[9].kind != .copy_bytes) return null;
-                const read = copy[8].kind.copy_bytes;
-                const dest = copy[9].kind.copy_bytes;
-                if (read.src != next + 6 or read.dst != next + 7 or dest.src != read.dst or dest.dst != next + 4 or read.bytes != size.constant or dest.bytes != size.constant) return null;
+                };
+                const temp = copy_len - 3;
+                if (copy[temp].kind != .alloc or copy[temp + 1].kind != .copy_bytes or copy[temp + 2].kind != .copy_bytes) return null;
+                const read = copy[temp + 1].kind.copy_bytes;
+                const dest = copy[temp + 2].kind.copy_bytes;
+                if (read.src != (if (leading) slot else next + 6) or dest.dst != (if (leading) next else next + 4)) return null;
+                if (read.dst != next + temp or dest.src != read.dst or read.bytes != size.constant or dest.bytes != size.constant) return null;
                 slot = next;
                 next += copy_len;
             }
@@ -437,7 +441,7 @@ pub const Future = struct {
                 if (storage + 1 != method.handle or f.values[storage].kind != .alloc or std.mem.countScalar(Ref, f.arguments, storage) != 1) return null;
                 if (!privateSlot(f, storage, method.handle, true) or !privateSlot(f, method.handle, method.handle + 1, true)) return null;
             }
-            if (local_io and l.method == .concurrent and !byValueUses(f, bindings, method.handle)) return null;
+            if (local_io and !group and !byValueUses(f, bindings, method.handle)) return null;
             const call = f.values[producer].kind.call;
             if (call.len != @as(u8, if (group) 6 else 8)) return null;
             // concurrent has a hidden handle output after the entry point.
@@ -481,8 +485,8 @@ pub const Future = struct {
             for (f.values[start..], start..) |v, i| if (v.kind == .call) {
                 const c = v.kind.call;
                 if (c.len == 0 or f.arguments[c.start] != slot) continue;
-                if (c.target != null or !completionArity(l.method == .async, c.len) or f.arguments[c.start + 1] != method.handle) return null;
-                // A returned array adds a fresh destination after the Io.
+                if (c.target != null or !completionArity(!group, c.len) or f.arguments[c.start + 1] != method.handle) return null;
+                // A returned aggregate adds a fresh destination after the Io.
                 // Session checks the resolved signature on every revision.
                 if (c.len == 3) {
                     const dst = f.arguments[c.start + 2];
@@ -491,7 +495,7 @@ pub const Future = struct {
                 completions += 1;
             };
             if (completions == 0 or std.mem.countScalar(Ref, f.arguments, slot) != completions + submissions) return null;
-            if (local_io and l.method != .concurrent and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
+            if (local_io and group and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
             for (f.blocks) |b| switch (b.exit) {
                 // Repeating a group submission is fine, reinitializing its
                 // token before completing the previous tasks is not.
@@ -520,8 +524,8 @@ pub const Future = struct {
     };
 };
 
-fn completionArity(array_allowed: bool, len: u8) bool {
-    return len == 2 or (array_allowed and len == 3);
+fn completionArity(aggregate_allowed: bool, len: u8) bool {
+    return len == 2 or (aggregate_allowed and len == 3);
 }
 
 // A list stores the node both in the receiver and in neighboring nodes.
