@@ -474,6 +474,35 @@ test "conditional null initializes an optional union selected by a type factory"
     , "start", 19);
 }
 
+test "callback field in a generic local record is not a captured pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { n: u8 };
+        \\fn one(n: u8) u8 { return n + 1; }
+        \\fn two(n: u8) u8 { return n + 3; }
+        \\fn run(T: type, state: *T, flip: bool) u8 {
+        \\    const Joiner = struct { ptr: *T, call: *const fn (u8) u8 };
+        \\    const j: Joiner = if (flip) .{ .ptr = state, .call = one } else .{ .ptr = state, .call = two };
+        \\    return j.call(j.ptr.n);
+        \\}
+        \\export fn start() u8 { var s: State = .{ .n = 19 }; return run(State, &s, true) + run(State, &s, false); }
+    , "start", 42);
+}
+
+test "callback field names its receiver directly with This" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    n: u8,
+        \\    call: *const fn (*const @This()) u8,
+        \\    fn get(self: *const @This()) u8 { return self.n; }
+        \\};
+        \\export fn start() u8 { const t: Table = .{ .n = 42, .call = Table.get }; return t.call(&t); }
+    , "start", 42);
+}
+
 test "generic optional pointer parameter preserves the qualified node type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

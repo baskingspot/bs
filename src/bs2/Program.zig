@@ -7219,6 +7219,8 @@ pub const Factory = struct {
             const child = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
             return .{ .optional_many = .{ .child = child, .passing = ptr.passing } };
         }
+        if (body.len == 3 and p.tag(body[0]) == .block_inline and p.tag(body[1]) == .ptr_type)
+            return p.autoField(arena, field, f.owner, "", resolver);
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
