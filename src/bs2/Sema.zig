@@ -76661,6 +76661,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .function_type and right == .function_type and try left.function_type.same(right.function_type.*, s, cmp);
             return .{ .known = equal == (op == .eq) };
         }
+        if (left == .optional_tagged_type or right == .optional_tagged_type) {
+            _ = try typeId(if (left == .optional_tagged_type) right else left);
+            const equal = left == .optional_tagged_type and right == .optional_tagged_type and left.optional_tagged_type == right.optional_tagged_type;
+            return .{ .known = equal == (op == .eq) };
+        }
         if ((left == .optional_union_type) != (right == .optional_union_type)) {
             _ = try typeId(if (left == .optional_union_type) right else left);
             return .{ .known = op == .neq };
@@ -79983,6 +79988,7 @@ fn optionalType(s: *Sema, i: Inst.Index) !?Local {
     if (child.toIndex()) |idx| if (p.tag(idx) == .call or p.tag(idx) == .field_call or p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load or p.tag(idx) == .error_union_type or isTypeQuery(p, idx)) try s.bindLocal(child);
     const ty = if (try s.findLocal(child)) |local| switch (local) {
         .enum_type => |e| return .{ .optional_enum_type = e },
+        .union_type => |u| return .{ .optional_tagged_type = u },
         .error_set => |set| return .{ .optional_error_type = set },
         .error_union_type => |eu| return .{ .optional_union_type = eu },
         .type_value => |ty| ty,

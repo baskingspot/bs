@@ -209,6 +209,23 @@ test "a comptime call reflects the payload captured from an optional type" {
     , "start", 'b');
 }
 
+test "optional union type comparison preserves nominal identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: bool, b: u8 };
+        \\const Other = union(enum) { a: bool, b: u8 };
+        \\const Result = struct { value: ?Choice };
+        \\export fn start() u8 {
+        \\    const r = Result{ .value = null };
+        \\    if (?Choice != @TypeOf(r.value)) return 1;
+        \\    if (@TypeOf(r.value) == ?Other) return 2;
+        \\    if (?Choice == Choice) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "named field address through a captured union pointer updates the payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
