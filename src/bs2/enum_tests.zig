@@ -9,6 +9,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method returns a directly declared anonymous enum" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Batch = struct {
+        \\    n: u8,
+        \\    fn decide(batch: *const Batch) enum { empty, full } {
+        \\        if (batch.n == 0) return .empty;
+        \\        return .full;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const batch: Batch = .{ .n = 1 };
+        \\    return if (batch.decide() == .full) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "an undefined enum argument can be forwarded on an unused path" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 3, b = 39 };
+        \\fn pick(use: bool, e: E) u8 {
+        \\    if (use) return @intFromEnum(e);
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return pick(false, undefined) + pick(true, .b); }
+    , "start", 42);
+}
+
 test "a guarded enum payload is initialized only for its own iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

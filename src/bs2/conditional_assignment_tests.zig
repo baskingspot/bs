@@ -3789,3 +3789,53 @@ test "a loop block retains its selected record pointer after assignments" {
         \\}
     , "start", 42);
 }
+
+test "an indexed loop checks a scratch integer only on the path that reads it" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(xs: []const u8, read: bool) u8 {
+        \\    var pos: u8 = undefined;
+        \\    for (xs) |x| {
+        \\        if (x != 0) {
+        \\            pos = x;
+        \\            pos += 1;
+        \\        }
+        \\    }
+        \\    if (read) return pos;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return pick(&.{}, false) + pick(&.{ 38, 0 }, true); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return pick(&.{}, true); }", "start", error.ReachedUnreachable);
+}
+
+test "a nested guard after a capture prefix joins borrowed record pointers" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(x: ?u8, a: *const R, b: *const R) u8 {
+        \\    var n: u8 = 1;
+        \\    const ptr: *const R = blk: {
+        \\        if (x) |v| {
+        \\            const k = v + 1;
+        \\            if (k < 3) {
+        \\                if (v == 0) return 5;
+        \\                break :blk a;
+        \\            }
+        \\            n = k;
+        \\            break :blk b;
+        \\        } else {
+        \\            break :blk a;
+        \\        }
+        \\    };
+        \\    return ptr.n + n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 10 };
+        \\    return pick(null, &a, &b) + pick(0, &a, &b) + pick(1, &a, &b) + pick(18, &a, &b);
+        \\}
+    , "start", 42);
+}

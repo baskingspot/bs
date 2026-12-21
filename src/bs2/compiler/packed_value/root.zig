@@ -163,6 +163,8 @@ pub const Initialization = struct {
     block: usize,
     local_block: ?usize = null,
     written: []Word,
+    missing_slot: ?u32 = null,
+    has_full_store: bool = false,
 
     const Word = struct { known: u64 = 0, local: u64 = 0 };
 
@@ -188,6 +190,7 @@ pub const Initialization = struct {
 
     /// Even a conditional assignment can invalidate a previous proof.
     pub fn forget(state: *Initialization, offset: u16, bits: u16) void {
+        state.missing_slot = null;
         var pieces: Pieces = .init(offset, bits);
         while (pieces.next()) |piece| {
             const word = &state.written[piece.host / 64];

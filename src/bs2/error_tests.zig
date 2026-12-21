@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an embedded tagged union preserves its active anyerror identity" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { code: anyerror, other };
+        \\const R = struct { value: U };
+        \\fn read(r: R) u8 { return if (r.value.code == error.Bad) 42 else 0; }
+        \\export fn start() u8 {
+        \\    const r: R = .{ .value = .{ .code = error.Bad } };
+        \\    return read(r);
+        \\}
+    , "start", 42);
+}
+
 test "explicit error set wraps a factory result with a captured argument" {
     var s = Session.init(gpa);
     defer s.deinit();

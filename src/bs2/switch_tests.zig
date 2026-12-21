@@ -70,6 +70,25 @@ test "a union pointer calls a by-value method through implicit dereference" {
     , "start", 42);
 }
 
+test "nested switches resolve leading and trailing enum literals from the typed arm" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { none = 3, item = 36 };
+        \\fn pick(x: u8, y: bool, e: E) u8 {
+        \\    const op = switch (x) {
+        \\        0 => return 0,
+        \\        1 => .none,
+        \\        else => switch (y) { true => e, false => .none },
+        \\    };
+        \\    return @intFromEnum(op);
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(0, true, .item) + pick(1, true, .item) + pick(2, false, .item) + pick(2, true, .item);
+        \\}
+    , "start", 42);
+}
+
 test "a nested ordinary union initializer overrides the default field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

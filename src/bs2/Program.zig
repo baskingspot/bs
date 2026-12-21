@@ -9549,7 +9549,7 @@ pub const Signature = struct {
             }
             if (param.ty.slice.namedChild()) {
                 const elem = if (try pointer.decode(&p.zir, param.ty.slice.elem)) |inner|
-                    try sig.sliceChild(p, decl, index, inner)
+                    try sig.sliceChild(p, decl, index, inner, resolver)
                 else if (generic.captureSlot(p.zir, param.ty.slice.elem.toIndex().?)) |slot|
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
                 else if (try p.factorySliceInteger(param.ty.slice.elem, resolver)) |integer_elem|
@@ -10034,12 +10034,16 @@ pub const Signature = struct {
         };
     }
 
-    fn sliceChild(sig: *const Signature, p: *const Program, decl: Decl, count: usize, inner: pointer.Type) !Element {
+    fn sliceChild(sig: *const Signature, p: *const Program, decl: Decl, count: usize, inner: pointer.Type, resolver: anytype) !Element {
         const child = inner.elem.toIndex() orelse return Element.sliceType(inner);
         if (inner.passing != .slice and inner.passing != .mutable_slice) return error.UnsupportedSignature;
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         const params = p.zir.getFnInfo(func).param_body[0..count];
-        const slot = std.mem.findScalar(Inst.Index, params, child) orelse return error.UnsupportedSignature;
+        const slot = std.mem.findScalar(Inst.Index, params, child) orelse return .{ .slice = .{
+            .child = .{ .record = try p.resultRecord(inner.elem, resolver, null) orelse return error.UnsupportedSignature },
+            .writable = inner.passing.isMutableSlice(),
+            .optional = false,
+        } };
         const arg = sig.instance[slot];
         if (arg != .type_arg) return error.UnsupportedSignature;
         return .{ .slice = .{
@@ -10525,7 +10529,7 @@ pub const Signature = struct {
                 if (child.parameter == null and child.sentinel == null) {
                     if (child.elem.toIndex()) |i| if (p.tag(i) == .ptr_type) {
                         if (p.data(i).ptr_type.size == .slice) break :blk .{
-                            .elem = try sig.sliceChild(p, decl, spec.params.len, (try pointer.decode(&p.zir, child.elem)).?),
+                            .elem = try sig.sliceChild(p, decl, spec.params.len, (try pointer.decode(&p.zir, child.elem)).?, resolver),
                             .passing = .forSlice(!child.writable, false),
                         };
                         if (!child.writable and spec.wrapper == .plain and p.data(i).ptr_type.size == .one) {
@@ -12113,6 +12117,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const last = body[body.len - 2];
         if (try p.result(body) == last.toRef()) {
             if (p.tag(last) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, last) };
+            if (!c_abi and body.len == 2 and p.tag(last) == .extended and p.data(last).extended.opcode == .enum_decl) {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                return resolver.enumResult(try resolver.anonymousEnumType(last), false);
+            }
             if (!c_abi and body.len == 2 and p.tag(last) == .extended and p.data(last).extended.opcode == .struct_decl) {
                 if (@TypeOf(resolver) == @TypeOf(null) or p.zir.getStructDecl(last).captures.len == 0)
                     if (try p.recordType(last)) |record| return .{ .record = record };

@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anytype argument keeps both the presence and high word of an optional integer" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn unwrap(value: anytype) u8 {
+        \\    if (value) |n| return @intCast(n >> 128);
+        \\    return 41;
+        \\}
+        \\const R = struct { n: ?i130 };
+        \\fn run(p: *const R) u8 { const r = p.*; return unwrap(r.n); }
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
+        \\    @memset(bytes, 0);
+        \\    const a = run(&r);
+        \\    bytes[16] = 1;
+        \\    bytes[@sizeOf(i130)] = 1;
+        \\    return a + run(&r);
+        \\}
+    , "start", 42);
+}
+
 test "assign a nested optional record with defaults in an owned return value" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4211,6 +4233,27 @@ test "while else breaks from a labeled block with an optional anonymous record" 
         \\}
         \\export fn start() u64 { return find(5) + find(2); }
     , "start", 26);
+}
+
+test "expanded loop polls a fallible tagged union until null or error" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { n: u32, end };
+        \\fn next(n: *u32) error{Bad}!?Item {
+        \\    n.* += 1;
+        \\    if (n.* == 3) return null;
+        \\    if (n.* > 3) return error.Bad;
+        \\    return .{ .n = n.* * 10 };
+        \\}
+        \\inline fn sum(start_at: u32) error{Bad}!u32 {
+        \\    var n = start_at;
+        \\    var total: u32 = 0;
+        \\    while (try next(&n)) |item| total += item.n;
+        \\    return total;
+        \\}
+        \\export fn start() u32 { return (sum(0) catch 99) + (sum(3) catch 12); }
+    , "start", 42);
 }
 
 test "while else breaks from a fallible iterator with an optional record" {

@@ -31,6 +31,22 @@ test "an imported packed constant uses its specialization for a method call" {
     }, "start", 42);
 }
 
+test "a later guard checks whether the full packed store executed" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const P = packed struct(u8) { low: u7, high: bool };
+        \\fn pick(x: u7, read: bool) u8 {
+        \\    var p: P = undefined;
+        \\    if (x != 0) p = .{ .low = x, .high = false };
+        \\    if (read) return @bitCast(p);
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return pick(0, false) + pick(39, true); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return pick(0, true); }", "start", error.ReachedUnreachable);
+}
+
 test "packed factory Self result feeds another method through a type parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

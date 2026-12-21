@@ -1217,7 +1217,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 const tag = zir.instructions.items(.tag)[@backingInt(end)];
                 if (ptr.size == .slice and !ptr.flags.is_mutable and tag == .ptr_type and body.len >= 3) {
                     const inner = try typeExpr(zir, child_expr, elem, params);
-                    if (inner != .pointer or inner.pointer.writable or inner.pointer.child != .named) return error.UnsupportedSignature;
+                    if (inner != .slice and (inner != .pointer or inner.pointer.writable or inner.pointer.child != .named)) return error.UnsupportedSignature;
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = false } };
                 }
                 if (ptr.size == .slice and tag == .field_ptr_load) {

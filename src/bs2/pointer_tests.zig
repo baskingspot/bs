@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a byte slice can relocate a tagged record with nested const views" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { text: []const u8, data: struct { name: []const u8 } };
+        \\const Row = struct { n: u8, value: U };
+        \\fn read(bytes: []u8) u8 {
+        \\    const rows: []Row = @ptrCast(@alignCast(bytes));
+        \\    return rows[0].n;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = undefined;
+        \\    @memset(&bytes, 42);
+        \\    return read(&bytes);
+        \\}
+    , "start", 42);
+}
+
 test "a record initializer stores all three words of an i130 field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

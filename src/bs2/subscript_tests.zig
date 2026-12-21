@@ -10,6 +10,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "concatenating mutable record arrays snapshots their slice descriptors" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { text: []const u8 };
+        \\export fn start() u8 {
+        \\    var rows = [_]R{.{ .text = "aa" }};
+        \\    const before = rows ++ rows;
+        \\    rows[0].text = "abcd";
+        \\    return @intCast(before[1].text.len + 10 * rows[0].text.len);
+        \\}
+    , "start", 42);
+}
+
+test "a loop initializes a tagged field through an indexed record address" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, other };
+        \\const R = struct { value: U };
+        \\export fn start() u8 {
+        \\    const items = [_]R{.{ .value = .other }};
+        \\    var total: u8 = 0;
+        \\    for (0..2) |_| {
+        \\        var batch = items ++ items;
+        \\        batch[1].value = .{ .n = 21 };
+        \\        total += batch[1].value.n;
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 42);
+}
+
 test "an array of tuples keeps the resolved union and the adjacent slice" {
     var s = Session.init(gpa);
     defer s.deinit();

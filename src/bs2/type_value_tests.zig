@@ -683,6 +683,42 @@ test "array pointer type names preserve constness and sentinels" {
     , "start", 0);
 }
 
+test "a forwarded factory scopes a sibling list over its captured entry" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const R = struct {
+        \\    const Item = struct { n: u8 };
+        \\    entries: lib.Map(Item) = .empty,
+        \\};
+        \\export fn start() u8 {
+        \\    var batch: R = .{};
+        \\    batch.entries.items.len = 24;
+        \\    return @intCast(batch.entries.items.len);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Map(comptime V: type) type { return Custom([]const u8, V, true); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime store: bool) type {
+        \\    return struct {
+        \\        const Entry = struct { key: K, value: V };
+        \\        const Entries = @import("list.zig").List(Entry);
+        \\        items: Entries = .{},
+        \\        pub const empty: @This() = .{};
+        \\        pub const flag = store;
+        \\    };
+        \\}
+        },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime E: type) type {
+        \\    return struct { len: usize = 0, pub const Element = E; };
+        \\}
+        },
+    }, "start", 24);
+}
+
 test "a forwarded factory field preserves a declared packed key alongside an enum" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -11399,6 +11435,22 @@ test "forward a reflected pointer child to a generic namespace query" {
     try tests.checkSource(&session, prefix ++ "return if (child(*S)) 42 else 7; }", "start", 42);
     try tests.checkSource(&session, prefix ++ "return if (child(*[2]S)) 42 else 7; }", "start", 7);
     try tests.checkSource(&session, prefix ++ "return if (child([]S)) 42 else 7; }", "start", 42);
+}
+
+test "method reflection resolves a file record's Self pointer" {
+    var session: Session = .init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Canvas = struct {
+        \\    const Self = @This();
+        \\    width: usize,
+        \\    pub fn draw(_: *const Self, _: u32) void {}
+        \\};
+        \\inline fn check(comptime T: type, comptime name: []const u8) bool {
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\export fn start() u8 { return if (check(Canvas, "draw")) 42 else 1; }
+    , "start", 42);
 }
 
 test "factory record arguments retain fields and callable declarations" {

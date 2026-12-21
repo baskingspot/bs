@@ -26054,6 +26054,23 @@ test "a factory slice alias keeps the alignment of its slice elements" {
     , "start", 42);
 }
 
+test "generic nested slice parameter retains named record elements" {
+    var s: Session = .init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32, y: u32 };
+        \\fn read(i: anytype, rows: []const []const Point) u32 {
+        \\    return rows[i][1].y;
+        \\}
+        \\fn draw(points: []const Point) u32 {
+        \\    return read(@as(usize, 0), &[_][]const Point{points});
+        \\}
+        \\export fn start() u32 {
+        \\    return draw(&[_]Point{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 42 } });
+        \\}
+    , "start", 42);
+}
+
 test "dependent nested slice parameters feed a fallible mutable result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
