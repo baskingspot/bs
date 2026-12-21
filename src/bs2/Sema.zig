@@ -81747,7 +81747,7 @@ fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
     if (r.file == s.file) if (s.observedRecord(r.index)) |record| {
         if (record.factory == null) return record;
     };
-    const name = fileContainerName(r.file, r.index) catch return error.UnsupportedSignature;
+    const name = if (r.index == .main_struct_inst) null else fileContainerName(r.file, r.index) catch return error.UnsupportedSignature;
     return s.resolveValueRecord(.init(s.files.by_path.getIndex(r.file.path).?, r.index, name));
 }
 

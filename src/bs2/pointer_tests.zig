@@ -14823,6 +14823,29 @@ test "a fallible group launch compiles with or without deferred cancellation" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "reflected tuple pointers resolve an imported file struct without a declaring member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const P = @import("P.zig");
+        \\export fn start() usize { var p: P = .{ .x = 3 }; P.invoke(P.task, .{ &p }); return p.x; }
+    ;
+    const child =
+        \\fn Params(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\const P = @This();
+        \\x: usize, extra: ?Slot(void) = null,
+        \\fn Slot(T: type) type { return struct { x: T, y: usize }; }
+        \\pub fn task(p: *P) void { p.x += 7; }
+        \\pub fn invoke(f: anytype, args: Params(@TypeOf(f))) void { @call(.auto, f, args); }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "P.zig", .bytes = child } }, "start", 10);
+}
+
 test "reflected argument tuples pass a mutable record pointer and an optional record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
