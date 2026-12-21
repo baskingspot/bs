@@ -427,6 +427,10 @@ pub const Decl = struct {
                     } else if (field.ty == .tuple_record) {
                         const r = field.ty.tuple_record;
                         try name.writer.print("R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
+                    } else if (field.ty == .tuple_optional_record) {
+                        const r = field.ty.tuple_optional_record;
+                        if (!r.fileOwned() or r.reified != null) return error.UnsupportedSignature;
+                        try name.writer.print("?R{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
                     } else if (field.ty == .tuple_enum) {
                         const key = field.ty.tuple_enum.key;
                         try name.writer.print("E{d}:{s}:{d}", .{ key.file.path.len, key.file.path, @backingInt(key.index) });

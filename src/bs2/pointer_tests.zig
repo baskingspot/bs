@@ -14932,14 +14932,26 @@ test "reflected argument tuples pass a mutable record pointer and an optional re
         \\const V = struct { y: usize };
         \\fn task(p: *P, v: ?V) void { if (v) |a| { p.x += a.y; } else p.x *= 2; }
         \\fn invoke(f: anytype, args: Params(@TypeOf(f))) void { @call(.auto, f, args); }
+        \\fn erased(comptime f: anytype, args: Params(@TypeOf(f))) void {
+        \\    const Args = @TypeOf(args);
+        \\    const Handler = struct {
+        \\        fn enter(ctx: *const anyopaque) void {
+        \\            const ptr: *const Args = @ptrCast(@alignCast(ctx));
+        \\            @call(.auto, f, ptr.*);
+        \\        }
+        \\    };
+        \\    Handler.enter(&args);
+        \\}
         \\export fn start() usize {
         \\    var p: P = .{ .x = 3 };
         \\    const v: ?V = .{ .y = 12 };
         \\    invoke(task, .{ &p, v });
         \\    invoke(task, .{ &p, null });
+        \\    erased(task, .{ &p, v });
+        \\    erased(task, .{ &p, null });
         \\    return p.x;
         \\}
-    , "start", 30);
+    , "start", 84);
 }
 
 test "optional factory field retains the inferred error set of the reflected function" {

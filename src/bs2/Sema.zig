@@ -91033,6 +91033,11 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
                         schema[index].ty.tuple_enum = saved[0].inline_enum;
                         break :blk member.*;
                     },
+                    .tuple_optional_record => |child| blk: {
+                        const member = (param orelse break :typed_tuple).fields[index].ty;
+                        if (member != .optional_record or !member.optional_record.sameType(child)) break :typed_tuple;
+                        break :blk member;
+                    },
                     .tuple_record => blk: {
                         if (param) |r| {
                             const member = r.fields[index].ty;
