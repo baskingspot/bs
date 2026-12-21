@@ -168,6 +168,22 @@ test "a comptime call reflects the payload captured from an optional type" {
     , "start", 'b');
 }
 
+test "assign a tagged union to an optional field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: bool, b: u8 };
+        \\const Result = struct { value: ?Choice };
+        \\fn read(n: u8) u8 {
+        \\    var r = Result{ .value = null };
+        \\    r.value = @unionInit(Choice, "b", n);
+        \\    if (r.value == null) return 1;
+        \\    return r.value.?.b;
+        \\}
+        \\export fn start() u8 { return read(42); }
+    , "start", 42);
+}
+
 test "conditional null initializes an optional union selected by a type factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

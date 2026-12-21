@@ -64786,6 +64786,16 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return s.storeScalar(dst, field.ty.optional_storage.presence.?, .{ .integer = byte }, .one, 0);
             }
             const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
+            if (member.tagged_union) |u| {
+                if (member.underaligned) return error.UnsupportedUnionAlignment;
+                const dst = try s.fieldPtr(field.ptr, field.offset);
+                try s.assignUnion(.{
+                    .ptr = dst,
+                    .ty = try s.namedUnion(u.file, u.owner),
+                    .storage = u.storage,
+                }, store.rhs);
+                return s.storePresence(dst, u.storage.layout, .{ .known = true });
+            }
             const ty = try member.optionalPayload(s, .alias);
             try s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty, store.rhs, null);
             return;
