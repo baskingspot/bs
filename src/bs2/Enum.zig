@@ -66,7 +66,12 @@ large_values: ?[]Number = null,
 // Separate lowerings may resolve one declaration twice. Reified enums can
 // share an instruction without sharing a type.
 pub fn sameType(a: *const Enum, b: *const Enum) bool {
-    return a == b or (std.meta.eql(a.key, b.key) and a.hasDeclarationIdentity());
+    if (a == b) return true;
+    if (a.key.file != b.key.file or a.key.index != b.key.index or !a.hasDeclarationIdentity()) return false;
+    // A constructor evaluated in a fresh graph rebuilds the member scope.
+    // Its symbol includes the enclosing factory specialization.
+    if (a.key.scope()) |scope| return std.mem.eql(u8, scope.prefix, (b.key.scope() orelse return false).prefix);
+    return std.meta.eql(a.key.capture, b.key.capture);
 }
 
 pub fn hasDeclarationIdentity(a: *const Enum) bool {

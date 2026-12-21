@@ -477,7 +477,11 @@ pub const Decl = struct {
             .captured_enum => |t| try name.writer.print("E{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
             .frozen_records => |r| {
                 try name.writer.print("Q{d}:{s}{d}:{x}:", .{ r.ty.symbol.len, r.ty.symbol, r.len, r.table.bytes });
-                for (r.table.slots) |slot| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, slot.target.interior, @intFromBool(slot.string_descriptor) });
+                for (r.table.slots) |slot| switch (slot.target) {
+                    .interior => |offset| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, offset, @intFromBool(slot.string_descriptor) }),
+                    .evaluated => |symbol| try name.writer.print("{d}:F{d}:{s};", .{ slot.offset, symbol.len, symbol }),
+                    .callback, .named => unreachable,
+                };
                 try name.writer.writeByte(']');
             },
             .function => |key| try writeCallback(&name.writer, key),

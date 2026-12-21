@@ -269,6 +269,55 @@ test "returned switch arms propagate try on void calls" {
     , "start", 42);
 }
 
+test "try initializes a union payload inside a record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { data: []const u8 };
+        \\const Kind = union(enum) { data: P, empty };
+        \\const Row = struct { kind: Kind };
+        \\fn make(bytes: []const u8) !P {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    return .{ .data = bytes };
+        \\}
+        \\fn read(row: Row) u8 { return row.kind.data.data[0]; }
+        \\fn run(bytes: []const u8) !u8 {
+        \\    return read(.{ .kind = .{ .data = try make(bytes) } });
+        \\}
+        \\export fn start() u8 {
+        \\    const a = run(")") catch return 0;
+        \\    const b = run("") catch 1;
+        \\    return a + b;
+        \\}
+    , "start", 42);
+}
+
+test "nested union return copies the capture but shares the caller's slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { bytes: []u8, n: usize };
+        \\const Inner = union(enum) { saved: P, empty };
+        \\const Kind = union(enum) { input: P, output: Inner };
+        \\const Row = struct { kind: Kind };
+        \\fn convert(r: Row) !Row {
+        \\    return switch (r.kind) {
+        \\        .input => |p| .{ .kind = .{ .output = .{ .saved = p } } },
+        \\        else => r,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 3, 39 };
+        \\    var r = Row{ .kind = .{ .input = .{ .bytes = &bytes, .n = 2 } } };
+        \\    const a = convert(r) catch return 0;
+        \\    r.kind.input.n = 0;
+        \\    const p = a.kind.output.saved;
+        \\    p.bytes[1] += 1;
+        \\    return @intCast(bytes[1] + p.n);
+        \\}
+    , "start", 42);
+}
+
 test "union switch forwards an existing record through an error union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

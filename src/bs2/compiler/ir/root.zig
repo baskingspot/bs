@@ -810,6 +810,8 @@ pub const Value = struct {
         copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
         comptime_snapshot: struct { src: Ref, len: Ref, seal: ?struct { ty: u32, alignment: u32 } = null },
+        /// A projection and its inverse share a declaration identity, even at offset zero.
+        comptime_field: struct { ptr: Ref, identity: *const anyopaque, recover: bool },
         /// Copy one unaligned vector into a private allocation and return its address.
         snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
         store_widened_bytes: struct { src: Ref, dst: Ref },
@@ -1374,6 +1376,9 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.len) != .qword) return error.WidthMismatch;
                 },
+                .comptime_field => |r| {
+                    if (v.width != .qword or try f.widthOf(chain, index, i, r.ptr) != .qword) return error.WidthMismatch;
+                },
                 .store_widened_bytes => |r| {
                     if (v.width != .qword) return error.WidthMismatch;
                     try f.vectorAddress(chain, index, i, r.src, .byte);
@@ -1657,7 +1662,7 @@ pub const Function = struct {
             var budget: Budget = .{ .blocks = fuel };
             var remaining = calls;
             while (true) {
-                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, null, &frame.trace, &pending)) |result| {
+                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, null, &frame.trace, &pending, &.{})) |result| {
                     if (remaining.len != 0) return error.CallMismatch;
                     return result;
                 }
@@ -1710,8 +1715,23 @@ pub const Function = struct {
         return @intFromBool(overflow);
     }
 
+    // Follow only unchanged arguments. The same callee can be invoked with
+    // different projections, so check the live call chain on each recovery.
+    fn projectedField(f: *const Function, callers: []const Frame, ptr: Ref) ?*const anyopaque {
+        var value = f.values[ptr].kind;
+        var n = callers.len;
+        while (value == .parameter and n != 0) {
+            n -= 1;
+            const caller = callers[n];
+            const call = caller.body.values[caller.next.? - 1].kind.call;
+            const ref = caller.body.arguments[call.start + value.parameter];
+            value = caller.body.values[ref].kind;
+        }
+        return if (value == .comptime_field and !value.comptime_field.recover) value.comptime_field.identity else null;
+    }
+
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, fold: ?*Machine.Fold, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, fold: ?*Machine.Fold, trace: *Trace, pending: ?*Trace.Addresses, callers: []const Frame) !?u64 {
         const folded = fold != null;
         if (f.naked != null) return error.UnsupportedExecution;
         var index = frame.block;
@@ -1818,6 +1838,10 @@ pub const Function = struct {
                         const len = scratch[r.len];
                         if (r.seal) |s| break :blk try mem.seal(scratch[r.src], len, s.alignment, s.ty);
                         break :blk try mem.immutableCopy(scratch[r.src], len, 1);
+                    },
+                    .comptime_field => |r| blk: {
+                        if (r.recover and f.projectedField(callers, r.ptr) != r.identity) return error.TypeMismatch;
+                        break :blk scratch[r.ptr];
                     },
                     .store_widened_bytes => |r| blk: {
                         const bytes: [8]u8 = try mem.loadBytes(scratch[r.src], 8);
@@ -2278,7 +2302,7 @@ pub const Machine = struct {
                 const caller = &m.frames[m.depth - 2];
                 break :blk &caller.body.values[caller.next.? - 1];
             };
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending)) |result| {
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending, m.frames[0 .. m.depth - 1])) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;

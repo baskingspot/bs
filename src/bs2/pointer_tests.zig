@@ -15899,6 +15899,30 @@ test "futures support edits to completion and task bodies on replay" {
     s.gpa.free(try s.compileFiles(&files, "start"));
 }
 
+test "comptime fieldParentPtr follows forwarded arguments and distinguishes identical layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { x: u8 };
+        \\const Owner = struct { count: usize, view: View };
+        \\const Other = struct { count: usize, view: View };
+        \\fn recover(v: *View) u8 {
+        \\    const o: *Owner = @alignCast(@fieldParentPtr("view", v));
+        \\    return @intCast(o.count + v.x);
+        \\}
+        \\fn forward(v: *View, f: *const fn (*View) u8) u8 { return f(v); }
+        \\fn run() u8 { var o:
+    ;
+    const tail =
+        \\ = .{ .count = 38, .view = .{ .x = 4 } };
+        \\    return forward(&o.view, recover);
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    ;
+    try tests.checkSource(&s, head ++ "Owner" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "fieldParentPtr recovers an intrusive node's parent from the result type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

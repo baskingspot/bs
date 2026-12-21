@@ -39,6 +39,12 @@ pub const Table = struct {
         return true;
     }
 
+    // Evaluated callbacks have symbols, not query indices in the caller.
+    pub fn capturable(table: Table) bool {
+        for (table.slots) |slot| if (slot.target != .interior and slot.target != .evaluated) return false;
+        return true;
+    }
+
     /// Place the strings after their pointers in a single read-only atom.
     /// Even the empty string has an addressable trailing zero.
     pub fn strings(arena: Allocator, p: *const Program, array: Program.Array) !?Table {

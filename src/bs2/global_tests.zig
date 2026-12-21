@@ -488,6 +488,65 @@ test "an inferred constant from an imported constructor passes by value" {
     }, "start", 42);
 }
 
+test "a typed constant calls a factory constructor with a nested union type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { const Item = union(enum) { skip, number: u32 }; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: usize,
+        \\        pub fn init(n: usize) @This() { return .{ .value = n + @sizeOf(T) }; }
+        \\    };
+        \\}
+        \\const item: Box(Data.Item) = .init(34);
+        \\export fn start() u8 { const x = item; return @intCast(x.value); }
+    , "start", 42);
+}
+
+test "a factory constructor passes a comptime array of captured unions to a generic slice parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { skip, number: u32 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: u32,
+        \\        fn fill(n: anytype, slots: []T) void { slots[1] = .{ .number = n }; }
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var slots: [2]T = undefined;
+        \\                fill(@as(u32, 42), &slots);
+        \\                return .{ .value = slots[1].number };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Item) = .init();
+        \\export fn start() u8 { const x = box; return @intCast(x.value); }
+    , "start", 42);
+}
+
+test "a factory pointer default resolves the union captured by its nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { skip, number: u32 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        entries: *const Entries = &initial,
+        \\        const Entries = struct { values: [*]const T, len: u32 };
+        \\        const empty = [0]T{};
+        \\        const initial = Entries{ .values = &empty, .len = 0 };
+        \\        pub fn init() @This() { return .{}; }
+        \\        pub fn size(self: @This()) u32 { return self.entries.len; }
+        \\    };
+        \\}
+        \\const box: Box(Item) = .init();
+        \\export fn start() u8 { return @intCast(box.size()); }
+    , "start", 0);
+}
+
 test "a typed constant calls a constructor on a factory alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

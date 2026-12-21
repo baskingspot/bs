@@ -1340,6 +1340,80 @@ test "callback prototype binds an earlier enum type by identity" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other, read); }", "start"));
 }
 
+test "a captured constructor table keeps callback relocations in its specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Op = *const fn (u8) u8;
+        \\fn Row(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        op: Op,
+        \\        fn init(n: T, op: Op) @This() { return .{ .n = n, .op = op }; }
+        \\    };
+        \\}
+        \\fn Table(comptime T: type, comptime rows: []const Row(T)) type {
+        \\    return struct {
+        \\        fn apply(i: usize) T { return rows[i].op(rows[i].n); }
+        \\    };
+        \\}
+        \\const Ops = struct {
+        \\    fn add(comptime text: []const u8) Op {
+        \\        return struct { fn apply(n: u8) u8 { return n + text[0]; } }.apply;
+        \\    }
+        \\    fn inc(n: u8) u8 { return n + 1; }
+        \\};
+        \\export fn start() u8 {
+        \\    const R = Row(u8);
+        \\    const A = Table(u8, &[_]R{ R.init(2, Ops.add("A")), R.init(7, Ops.inc) });
+        \\    const B = Table(u8, &[_]R{ R.init(2, Ops.add("B")), R.init(7, Ops.inc) });
+        \\    return A.apply(0) + A.apply(1) + B.apply(0) * 2 + B.apply(1);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 219);
+    const edit = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", "\"B\"", "\"C\"");
+    defer testing.allocator.free(edit);
+    try tests.checkSource(&s, edit[0 .. edit.len - 1 :0], "start", 221);
+    try tests.checkSource(&s, source, "start", 219);
+}
+
+test "constructor rows keep the local member enum across evaluations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "librow.zig", .bytes =
+        \\pub fn Row(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub fn init(n: T) @This() { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\pub fn Table(comptime T: type, comptime rows: []const Row(T)) type {
+        \\    return struct {
+        \\        i: usize,
+        \\        pub fn read(self: @This()) u8 { return @intFromEnum(rows[self.i].n); }
+        \\    };
+        \\}
+        \\pub const Cell = struct { n: u8 };
+        },
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const Cell = @import("librow.zig").Cell;
+        \\    var cell = Cell{ .n = 0 };
+        \\    const Parser = struct {
+        \\        const lib = @import("librow.zig");
+        \\        const E = enum { a, b };
+        \\        const R = lib.Row(E);
+        \\        const A = lib.Table(E, &[_]R{ R.init(.b), R.init(.a) });
+        \\        cell: *Cell, t: A,
+        \\    };
+        \\    const x = Parser{ .cell = &cell, .t = .{ .i = 0 } };
+        \\    return 41 + x.t.read();
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "comptime slice parameter computes its record element from an earlier argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

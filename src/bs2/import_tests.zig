@@ -1264,6 +1264,25 @@ test "local arrays follow imported record aliases across stride edits" {
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "a comptime anytype argument retains a ZON tuple slice across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Data = struct { rows: []const struct { []const u8, u8 } };
+        \\const data: Data = @import("data.zon");
+        \\fn score(comptime rows: anytype) usize { return rows.len + rows[1][0].len; }
+        \\export fn main() u8 { return @intCast(score(data.rows)); }
+    };
+    const data: Session.Source = .{ .path = "data.zon", .bytes =
+        \\.{ .rows = .{ .{ "ab", 4 }, .{ "def", 8 } } }
+    };
+    const edit: Session.Source = .{ .path = "data.zon", .bytes =
+        \\.{ .rows = .{ .{ "abc", 4 }, .{ "x", 8 }, .{ "", 0 } } }
+    };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 5);
+    try helpers.checkFiles(&s, &.{ root, edit }, "main", 4);
+}
+
 test "ZON file constants rebind string slices and tagged tuple rows across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

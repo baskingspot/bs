@@ -6413,7 +6413,11 @@ pub const Argument = union(enum) {
                 if (b != .frozen_records) return false;
                 const y = b.frozen_records;
                 if (x.len != y.len or !std.mem.eql(u8, x.ty.symbol, y.ty.symbol) or !std.mem.eql(u8, x.table.bytes, y.table.bytes) or x.table.slots.len != y.table.slots.len) return false;
-                for (x.table.slots, y.table.slots) |lhs, rhs| if (!std.meta.eql(lhs, rhs)) return false;
+                for (x.table.slots, y.table.slots) |lhs, rhs| {
+                    if (lhs.target == .evaluated) {
+                        if (rhs.target != .evaluated or lhs.offset != rhs.offset or !std.mem.eql(u8, lhs.target.evaluated, rhs.target.evaluated)) return false;
+                    } else if (!std.meta.eql(lhs, rhs)) return false;
+                }
                 break :blk true;
             },
             .function => a.sameFunction(b),
