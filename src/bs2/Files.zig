@@ -970,7 +970,7 @@ pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, 
 
 pub const FactoryAliasTarget = union(enum) {
     bound: BoundFactory,
-    unresolved: struct { file: *const File, inst: Inst.Index, index: ?usize = null },
+    unresolved: struct { file: *const File, inst: Inst.Index, source: ?ScalarDecl = null },
 
     fn direct(files: *Files, scratch: Allocator, file: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?FactoryAliasTarget {
         if (body.len != 4) return null;
@@ -1006,7 +1006,7 @@ pub fn factoryAtPath(files: *Files, scratch: Allocator, caller: *const File, sco
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const selected = try files.selectedBody(scratch, &target.file.program, decl.value_body orelse return null, reached);
     var alias = try FactoryAliasTarget.direct(files, scratch, target.file, selected, reached) orelse return null;
-    if (alias == .unresolved) alias.unresolved.index = target.index;
+    if (alias == .unresolved) alias.unresolved.source = target;
     return alias;
 }
 

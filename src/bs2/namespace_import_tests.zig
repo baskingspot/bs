@@ -5,6 +5,30 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a type argument alias follows a namespace member's factory across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const make = "fn Make(comptime n: u8) type { return struct { pub const value: u8 = n; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("catalog.zig").Kinds.Item;
+        \\fn read(comptime T: type) u8 { return T.read(); }
+        \\export fn start() u8 { return read(Item); }
+        },
+        .{ .path = "catalog.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\pub const Kinds = struct { pub const Item = Wrap(data.Entry); };
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct { pub fn read() u8 { return T.value; } };
+        \\}
+        },
+        .{ .path = "data.zig", .bytes = "pub const Entry = Make(42);" ++ make },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Entry = Make(17);" ++ make;
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "a union payload named through a direct import follows record edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

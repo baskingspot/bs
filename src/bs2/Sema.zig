@@ -18800,10 +18800,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     if (try s.resolvedFactoryScope(alias, &reached)) |factory| break :blk .{ .factory = factory };
                     // Guards and forwarded calls need the defining initializer's scope.
                     const call = alias.unresolved;
-                    const root = if (owner.tag(result) == .call)
-                        try s.initializerOwner(bound, &walk, result)
-                    else
-                        call.file.declaration(call.index orelse break :probe);
+                    const root = try s.initializerOwner(call.source orelse bound, &walk, call.inst);
                     break :blk try s.fileTypeCall(root, call.inst) orelse break :probe;
                 },
                 else => break :probe,
