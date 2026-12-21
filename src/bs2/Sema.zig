@@ -85171,13 +85171,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     };
     const pointer_expr = switch (p.tag(address)) {
         .optional_payload_unsafe, .call, .field_call => true,
-        .deref => blk: {
-            const field = s.localProjection(p.data(address).un_node.operand) orelse break :blk false;
-            if (field.obj != .record) break :blk false;
-            const ty = field.obj.record.ty;
-            break :blk ty.fields[try ty.fieldIndex(field.name)].ty == .address_ptr;
-        },
-        .block => !s.locals.contains(arg),
+        .deref, .block => !s.locals.contains(arg),
         .extended => p.data(address).extended.opcode == .field_parent_ptr,
         else => cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional,
     };

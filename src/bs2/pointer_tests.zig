@@ -10,6 +10,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a dereferenced record pointer argument retains const and local borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const item = "const Item = struct { n: u8 };";
+    const local =
+        \\    var item: Item = .{ .n = 42 };
+        \\    const ptr: *const Item = &item;
+        \\    return read(&ptr);
+        \\}
+    ;
+    const read =
+        \\fn read(slot: *const *const Item) u8 { return get(slot.*); }
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, item ++ "fn get(p: *const Item) u8 { return p.n; }" ++ read ++ local, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(item ++ "fn get(p: *Item) u8 { return p.n; }" ++ read ++ local, "start"));
+
+    const escape =
+        \\fn id(p: *const Item) *const Item { return p; }
+        \\fn read(slot: *const *const Item) *const Item { return id(slot.*); }
+        \\fn leak() *const Item {
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(item ++ escape ++ local ++ "export fn start() u8 { return leak().n; }", "start"));
+}
+
 test "a local record stores a returned pointer to an optional slice pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
