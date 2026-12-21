@@ -2698,6 +2698,28 @@ test "factory fields preserve mutable terminated byte views" {
     , "start"));
 }
 
+test "a catch arm passes optional record fields in an immediate tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Row = struct { item: ?Item };
+        \\fn read(args: anytype) u8 {
+        \\    if (args[0]) |item| return item.n;
+        \\    if (args[1]) |item| return item.n + 2;
+        \\    return 0;
+        \\}
+        \\fn check(ok: bool) error{Missing}!void { if (!ok) return error.Missing; }
+        \\fn run(a: Row, b: Row) u8 {
+        \\    check(a.item != null) catch return read(.{ a.item, b.item });
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    return run(.{ .item = null }, .{ .item = .{ .n = 40 } });
+        \\}
+    , "start", 42);
+}
+
 test "an immediate tuple preserves a captured record's terminated byte view" {
     var s = Session.init(gpa);
     defer s.deinit();

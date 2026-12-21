@@ -81785,6 +81785,9 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .borrowed_single_slot => |v| if (use != .argument or v.writable or v.slot.ty.writable()) return error.UnsupportedExpression,
             .descriptor => |d| if (use != .argument or d.writable or d.child.writable or d.child.optional or d.table != null) return error.UnsupportedExpression,
             .optional_union => |u| if (use != .argument or u.ty != .error_array or u.ty.error_array.wrapper != .optional or u.ty.error_array.payload.elem != .scalar) return error.UnsupportedExpression,
+            // loadOptionalRecord already copied the present payload. Keep the
+            // nullable snapshot intact for expansion rather than copying null.
+            .optional_record => |r| if (use != .argument or r.borrow != .none or r.writer != null or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional, .function_pointer => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .wide_enum, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
