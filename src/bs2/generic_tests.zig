@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch label names a type in the enclosing namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = struct { x: u8 };
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        fn get(comptime T: type) u8 {
+        \\            return switch (T) { Inner => 0, else => 42 };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Outer.Inner.get(Key); }
+    , "start", 42);
+}
+
 test "a by-value array copies the records but shares their pointees" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -27211,14 +27227,16 @@ test "a local method calls an unqualified function in its enclosing container" {
     try tests.checkSource(&s,
         \\const A = struct {
         \\    fn twice(n: u8) u8 { return n * 2; }
-        \\    fn run(n: anytype) u8 {
-        \\        const Ops = struct {
-        \\            fn calc(x: anytype) u8 { return twice(x); }
-        \\        };
-        \\        return Ops.calc(n);
-        \\    }
+        \\    const B = struct {
+        \\        fn run(n: anytype) u8 {
+        \\            const Ops = struct {
+        \\                fn calc(x: anytype) u8 { return twice(x); }
+        \\            };
+        \\            return Ops.calc(n);
+        \\        }
+        \\    };
         \\};
-        \\export fn start() u8 { return A.run(@as(u8, 21)); }
+        \\export fn start() u8 { return A.B.run(@as(u8, 21)); }
     , "start", 42);
 }
 

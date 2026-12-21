@@ -8,6 +8,59 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a runtime union slice indexes a packed method receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = packed struct(u16) {
+        \\    x: u8,
+        \\    y: u8,
+        \\    fn read(self: @This()) u8 { return self.y; }
+        \\};
+        \\const Tag = enum { cells, empty };
+        \\const View = union(Tag) { cells: []Cell, empty: []Cell };
+        \\fn read(v: View, i: usize) u8 {
+        \\    switch (v) { .cells => |items| return items[i].read(), .empty => return 0 }
+        \\}
+        \\export fn start() u8 {
+        \\    var cells = [_]Cell{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 42 } };
+        \\    const v: View = if (cells[0].x == 1) .{ .cells = &cells } else .{ .empty = &cells };
+        \\    return read(v, 1);
+        \\}
+    , "start", 42);
+}
+
+test "a selected cast takes its width from the packed destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = packed struct { x: u6 };
+        \\const B = packed struct { x: u8 };
+        \\fn make(comptime T: type, n: u16) T {
+        \\    var dst: T = undefined;
+        \\    dst.x = switch (T) { B => 3, else => @intCast(n) };
+        \\    return dst;
+        \\}
+        \\export fn start() u8 { return make(A, 42).x; }
+    , "start", 42);
+}
+
+test "returning a partially written packed record preserves initialized bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { lo: u3, gap: u2 = 3, hi: u3 };
+        \\fn make(n: u3) P {
+        \\    var p: P = undefined;
+        \\    p.hi = n;
+        \\    p.lo = 2;
+        \\    return p;
+        \\}
+        \\comptime { if (make(6).gap != 0) @compileError("unexpected comptime bits"); }
+        \\export fn probe() u8 { return @as(u8, @bitCast(make(6))) & 0xe7; }
+    , "probe", 0xc2);
+}
+
 test "a recursive packed factory method takes a tagged snapshot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

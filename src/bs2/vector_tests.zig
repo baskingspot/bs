@@ -11,6 +11,19 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a mutable vector initialized through typeof accumulates runtime lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mul(x: anytype, n: usize) @TypeOf(x) {
+        \\    var z: @TypeOf(x) = @splat(0);
+        \\    for (0..n) |_| z += x;
+        \\    return z;
+        \\}
+        \\export fn start() u8 { return mul(@Vector(4, u8){ 1, 2, 14, 4 }, 3)[2]; }
+    , "start", 42);
+}
+
 test "a returned array bitcast takes its byte count from the result type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

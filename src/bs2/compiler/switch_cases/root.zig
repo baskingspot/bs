@@ -1265,6 +1265,18 @@ const Reader = struct {
                     const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                     if (cast.operand == ref or cast.dest_type == ref) ref = user.toRef();
                 },
+                .struct_init => {
+                    const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
+                    var pos = init.end;
+                    for (0..init.data.fields_len) |_| {
+                        const field = r.zir.extraData(Inst.StructInit.Item, pos);
+                        if (field.data.init == ref) {
+                            ref = user.toRef();
+                            break;
+                        }
+                        pos = field.end;
+                    }
+                },
                 .ptr_type => if (r.zir.extraData(Inst.PtrType, inst.data.ptr_type.payload_index).data.elem_type == ref) {
                     ref = user.toRef();
                 },
@@ -1728,7 +1740,7 @@ const Reader = struct {
                 const field = r.zir.extraData(Inst.FieldTypeRef, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
                 if (field.container_type != init.union_type or field.field_name != init.field_name) return error.UnsupportedExpression;
             },
-            .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+            .struct_init => if (!r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
             .struct_init_anon, .switch_block, .switch_block_err_union => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;

@@ -8,6 +8,71 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested record initializer feeds a switch arm's union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const Pair = struct { x: u8, y: *const U };
+        \\const V = union(enum) { n: Pair, other: u8 };
+        \\const Row = struct { dst: V };
+        \\fn get(rows: []const Row) u8 { return rows[0].dst.n.x; }
+        \\fn read(p: *const U) u8 {
+        \\    return get(&.{.{ .dst = switch (p.*) {
+        \\        .a => |x| .{ .n = .{ .x = x, .y = p } },
+        \\        .b => .{ .other = 4 },
+        \\    } }});
+        \\}
+        \\export fn probe() u8 { return read(&.{ .a = 42 }); }
+    , "probe", 42);
+}
+
+test "both conditional arms initialize a union through the enclosing label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn read(x: u8) u8 {
+        \\    const u: U = if (x != 0) choice: {
+        \\        if (
+    ;
+    const tail =
+        \\) { break :choice .{ .a = x }; } else { break :choice .{ .b = x }; }
+        \\    } else choice: {
+        \\        const y = x + 2;
+        \\        break :choice .{ .a = y };
+        \\    };
+        \\    const val, const add = switch (u) { .a => |v| .{ v, false }, .b => |v| .{ v, true } };
+        \\    return val + @as(u8, @intFromBool(add));
+        \\}
+        \\export fn start() u8 { return read(1) + read(38) + read(0); }
+    ;
+    try tests.checkSource(&s, head ++ "x == 1" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "true" ++ tail, "start", 41);
+}
+
+test "destructured tagged field switch keeps the enum peer across captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { low = 3, high = 39, _ };
+        \\const U = union(enum) { none, typed: struct { inst: E }, inferred: E };
+        \\const Box = struct { u: U };
+        \\fn pick(box: Box) u8 {
+        \\    const value, const flag = switch (box.u) {
+        \\        .none => unreachable,
+        \\        .typed => |t| .{ t.inst, false },
+        \\        .inferred => |v| .{ v, true },
+        \\    };
+        \\    if (flag and value != .high) unreachable;
+        \\    return @intCast(@intFromEnum(value));
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(.{ .u = .{ .typed = .{ .inst = .low } } }) + pick(.{ .u = .{ .inferred = .high } });
+        \\}
+    , "start", 42);
+}
+
 test "a switch over a union snapshot initializes the return slot from a capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1500,9 +1565,18 @@ test "inline union initialization recovers each variant's parent pointer" {
         \\        inline else => |tag| @unionInit(U, @tagName(tag), @alignCast(@fieldParentPtr("base", base))),
         \\    };
         \\}
+        \\fn read(first: *Base, last: *Base) u8 {
+        \\    var saved: *A = undefined;
+        \\    again: switch (unwrap(first)) {
+        \\        .a => |ptr| { saved = ptr; continue :again unwrap(last); },
+        \\        .b => break :again,
+        \\    }
+        \\    return saved.n;
+        \\}
         \\export fn start() u8 {
         \\    var a = A{ .base = .{ .tag = .a }, .n = 17 };
         \\    var b = B{ .base = .{ .tag = .b }, .n = 25 };
+        \\    if (read(&a.base, &b.base) != 17) unreachable;
         \\    return unwrap(&a.base).a.n + unwrap(&b.base).b.n;
         \\}
     , "start", 42);
@@ -9975,12 +10049,15 @@ test "a switch on a union pointee joins a sentinel slice and record across a cat
         \\const Pair = struct { src: [:0]const u8, item: Item };
         \\const Mode = union(enum) { given: Pair, other: u8 };
         \\fn read(n: u8) error{Missing, Bad}![:0]const u8 {
-        \\    if (n == 0) return error.Missing;
+        \\    if (n <= 1) return error.Missing;
         \\    if (n == 100) return error.Bad;
         \\    return "\x0a";
         \\}
-        \\fn get(n: u8) !Pair { return .{ .src = "\x10", .item = .{ .n = n + 4 } }; }
-        \\fn run(m: *Mode) !u8 {
+        \\fn get(n: u8) !Pair {
+        \\    if (n == 1) return error.Absent;
+        \\    return .{ .src = "\x10", .item = .{ .n = n + 4 } };
+        \\}
+        \\inline fn run(m: *Mode) !u8 {
         \\    const src, const item = switch (m.*) {
         \\        .given => |p| .{ p.src, p.item },
         \\        .other => |*v| blk: {
@@ -10001,6 +10078,8 @@ test "a switch on a union pointee joins a sentinel slice and record across a cat
         \\    var a: Mode = .{ .other = 0 };
         \\    var b: Mode = .{ .other = 7 };
         \\    var c: Mode = .{ .given = .{ .src = "\x02", .item = .{ .n = 3 } } };
+        \\    var d: Mode = .{ .other = 1 };
+        \\    if ((run(&d) catch 9) != 9) return 1;
         \\    return (run(&a) catch 0) + (run(&b) catch 0) + (run(&c) catch 0);
         \\}
     , "start", 42);

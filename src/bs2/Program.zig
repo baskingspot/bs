@@ -6330,7 +6330,7 @@ pub const Argument = union(enum) {
         };
     }
 
-    fn sameCapture(a: Argument, b: Argument) bool {
+    pub fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
             .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
@@ -7457,6 +7457,22 @@ pub const Factory = struct {
                     .array_len = row.row.leaf.len,
                     .array_scalar = row.row.leaf.elem,
                 } };
+                if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, body[0])) |slot| {
+                    if (namespace.captures(&p.zir, f.owner)[slot].unwrap() != .decl_val) {
+                        const arg = try f.capture(p, slot);
+                        if (arg == .type_arg and arg.type_arg == .optional_schema) {
+                            const schema = arg.type_arg.optional_schema;
+                            if (schema.owner != null) return error.UnsupportedSignature;
+                            const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
+                            return .{ .record_pointer = .{
+                                .target = null,
+                                .writable = ptr.passing == .writable,
+                                .optional_child = child,
+                                .captured = try resolver.declaredRecord(.{ .file = schema.file, .inst = child }),
+                            } };
+                        }
+                    }
+                };
                 const ty = try f.capturedPointer(p, body[0], field.ty, resolver);
                 if (ty == .descriptor_ptr) return .{ .descriptor_ptr = ty.descriptor_ptr };
                 if (ty != .single) return error.UnsupportedSignature;

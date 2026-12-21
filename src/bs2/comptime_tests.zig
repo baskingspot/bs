@@ -6925,6 +6925,27 @@ test "runtime inline bodies release explicit comptime graphs without refunding b
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "generic result alignments reuse only matching specializations" {
+    const caller =
+        \\fn view(comptime T: type, items: []align(8) T, comptime a: usize) error{Empty}![]align(if (a == 0) @alignOf(T) else a) T {
+        \\    return items;
+        \\}
+        \\export fn start() usize {
+        \\    var x: [2]u32 align(8) = .{ 3, 5 };
+        \\    const a = view(u32, &x, 0) catch unreachable;
+        \\    const b = view(u32, &x, 0) catch unreachable;
+        \\    const c = view(u32, &x, alignment) catch unreachable;
+        \\    return a[0] + b[1] + @typeInfo(@TypeOf(c)).pointer.attrs.@"align".?;
+        \\}
+    ;
+    const source = "const alignment: usize = 8;\n" ++ caller;
+    try checkLowerings(source, 2, 0);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 16);
+    try tests.checkSource(&s, "const alignment: usize = 2;\n" ++ caller, "start", 10);
+}
+
 test "a repeated computed result alignment reuses its graph but pays both branch charges" {
     const source =
         \\const A = enum(u6) {
@@ -6956,9 +6977,11 @@ test "a frozen namespace aggregate charges the caller once for its graph" {
         \\    const x = add(19);
         \\    break :blk .{ .x = x, .y = add(add(x)) };
         \\};
-        \\export fn start() u8 { return data.x + data.y; }
+        \\inline fn second() u8 { return data.y; }
+        \\export fn start() u8 { return data.x + second(); }
     ;
-    try checkLowerings(source, 1, 0);
+    // The inline call spends one branch, but reuses the frozen initializer.
+    try checkLowerings(source, 1, 1);
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 42);

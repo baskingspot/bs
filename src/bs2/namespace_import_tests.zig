@@ -5,6 +5,50 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a forwarded factory result points to the caller's optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Match = struct { n: u8 };
+        \\fn use(map: *lib.Map(?Match)) !u8 {
+        \\    var value: ?Match = null;
+        \\    var result = try map.find();
+        \\    result.value_ptr = &value;
+        \\    result.value_ptr.* = null;
+        \\    result.value_ptr.* = .{ .n = 42 };
+        \\    return value.?.n;
+        \\}
+        \\const Mode = union(enum) { given: u8, search: lib.Map(?Match) };
+        \\fn run(mode: *Mode) !u8 {
+        \\    switch (mode.*) {
+        \\        .given => |v| return v,
+        \\        .search => |*map| return use(map),
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var mode: Mode = .{ .search = .empty };
+        \\    return run(&mode) catch 0;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Map(comptime V: type) type { return Impl(u8, V, 41); }
+        \\fn Impl(comptime K: type, comptime V: type, comptime n: u8) type {
+        \\    return struct {
+        \\        pub const empty: @This() = .{};
+        \\        size: K = n,
+        \\        pub const Result = struct { value_ptr: *V, found: bool };
+        \\        pub fn find(self: *@This()) error{Bad}!Result {
+        \\            if (self.size == 0) return error.Bad;
+        \\            return .{ .value_ptr = undefined, .found = true };
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a global initialized from an imported member reads the defining file's literal" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

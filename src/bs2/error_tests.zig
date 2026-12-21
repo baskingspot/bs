@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sentinel slice catch can continue or call a noreturn handler" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop(_: anyerror) noreturn { unreachable; }
+        \\fn read(n: u8) error{Skip, Fail}![:0]const u8 {
+        \\    if (n == 0) return error.Skip;
+        \\    if (n == 1) return "*";
+        \\    return error.Fail;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    var i = n;
+        \\    while (true) : (i += 1) {
+        \\        const src = read(i) catch |err| switch (err) {
+        \\            error.Skip => continue,
+        \\            else => stop(err),
+        \\        };
+        \\        return src[0];
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(0); }
+    , "start", 42);
+}
+
 test "an embedded tagged union preserves its active anyerror identity" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -6354,6 +6378,24 @@ test "narrowing try shares the scalar helper and remaps its single inferred fail
         \\}
     , "start", 43);
     try testing.expect(s.committed.?.units.contains("root.zig:read"));
+}
+
+test "narrowing try shares a void helper with one inferred failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: u8) !void { if (n == 0) return error.Zero; }
+        \\fn run(n: u8) error{Other, Zero}!void {
+        \\    try check(n);
+        \\    try check(n - 1);
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != error.Zero) return 0;
+        \\    run(2) catch return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expect(s.committed.?.units.contains("root.zig:check"));
 }
 
 test "recursive return and try forward a record, null and distinct ranked failures" {
