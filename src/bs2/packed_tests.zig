@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested packed method compares a sibling constant across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Outer = struct {
+        \\    const Flags = packed struct {
+        \\        a: bool, b: bool,
+        \\        fn differs(value: Flags) bool { return value != initial; }
+        \\        const initial: Flags = .{ .a = true, .b =
+    ;
+    const tail =
+        \\        };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    return if (Outer.Flags.differs(.{ .a = true, .b = false })) 7 else 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ " false" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ " true" ++ tail, "start", 7);
+}
+
 test "a method on a try payload resolves its comptime packed parameter in the outer namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

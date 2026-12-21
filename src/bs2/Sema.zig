@@ -22473,7 +22473,12 @@ pub const NamedParams = struct {
 
     pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, pointer_param, callback, field }) anyerror!?(if (role == .value) *const Program.Record else Program.Element) {
         const s = params.sema;
-        if (role == .value) if (try params.capturedSignature(ref)) |ty| return if (ty == .record) ty.record else null;
+        if (role == .value) {
+            if (try params.capturedSignature(ref)) |ty| return if (ty == .record) ty.record else null;
+            // A nested packed self type belongs to its parent. Leave it to
+            // packedDefinition rather than looking for a file declaration.
+            if (params.enclosing) |e| if (isPacked(&params.file.program, e.owner.toRef()) and try params.nestedSelf(ref) != null) return null;
+        }
         if (role == .callback) if (ref.toIndex()) |i| {
             const tag = params.file.program.tag(i);
             if (tag == .call or tag == .field_call) {
