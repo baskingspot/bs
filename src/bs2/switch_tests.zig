@@ -157,6 +157,95 @@ test "destructured tagged field switch keeps the enum peer across captures" {
     , "start", 42);
 }
 
+test "a returned switch runs statements before the implicit void break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(n: *u8) error{Full}!void {
+        \\    if (n.* == 255) return error.Full;
+        \\    n.* += 1;
+        \\}
+        \\fn choose(n: *u8, x: u8) error{Full}!void {
+        \\    return switch (x) {
+        \\        0 => {
+        \\            try bump(n);
+        \\            if (n.* < 42) try bump(n);
+        \\        },
+        \\        else => bump(n),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    choose(&n, 0) catch return 1;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "a returned union switch uses its capture before the implicit void break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { kind: union(enum) { add: u8, skip } };
+        \\fn bump(n: *u8, by: u8) error{Full}!void {
+        \\    if (n.* > 255 - by) return error.Full;
+        \\    n.* += by;
+        \\}
+        \\fn choose(n: *u8, r: R) error{Full}!void {
+        \\    return switch (r.kind) {
+        \\        .add => |v| {
+        \\            try bump(n, v);
+        \\            try bump(n, 1);
+        \\        },
+        \\        .skip => bump(n, 0),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    choose(&n, .{ .kind = .{ .add = 1 } }) catch return 1;
+        \\    choose(&n, .{ .kind = .{ .add = 230 } }) catch return n;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "a switch joins a tag name with a literal string" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const K = enum { tiny, longer, other };
+        \\fn size(k: K) u8 {
+        \\    const str = switch (k) {
+        \\        .tiny, .longer => @tagName(k),
+        \\        .other => "ok",
+        \\    };
+        \\    return @intCast(str.len);
+        \\}
+        \\export fn start() u8 { return size(.tiny) * 10 + size(.other); }
+    , "start", 42);
+}
+
+test "a switch of fallible noreturn calls preserves distinct errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first() !noreturn { return error.Zed; }
+        \\fn second() !noreturn { return error.Alpha; }
+        \\fn stop() noreturn { unreachable; }
+        \\fn pick(n: u8) u8 {
+        \\    _ = switch (n) {
+        \\        0 => first(),
+        \\        1 => second(),
+        \\        else => stop(),
+        \\    } catch |err| return if (err == error.Zed) 12 else 30;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(0) != 12) return 0;
+        \\    return 12 + pick(1);
+        \\}
+    , "start", 42);
+}
+
 test "returned switch arms propagate try on void calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -177,6 +266,122 @@ test "returned switch arms propagate try on void calls" {
         \\    choose(1) catch return 42;
         \\    return 3;
         \\}
+    , "start", 42);
+}
+
+test "union switch forwards an existing record through an error union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { value: u8, none };
+        \\const R = struct { u: U, n: u8 };
+        \\fn convert(r: R) !R {
+        \\    return switch (r.u) {
+        \\        .value => |n| .{ .u = .none, .n = n },
+        \\        else => r,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = convert(.{ .u = .{ .value = 40 }, .n = 7 }) catch return 0;
+        \\    const b = convert(.{ .u = .none, .n = 2 }) catch return 0;
+        \\    return a.n + b.n;
+        \\}
+    , "start", 42);
+}
+
+test "nested store through a record pointer checks the child union tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { data: Data, end };
+        \\const Data = struct { child: *U, n: u8 };
+        \\fn update(d: *Data) void { d.child.data.n = 42; }
+        \\export fn start() u8 {
+        \\    var end: U = .end;
+        \\    var u = U{ .data = .{ .child = &end, .n = 3 } };
+        \\    var d = Data{ .child = &u, .n = 9 };
+        \\    update(&d);
+        \\    return u.data.n;
+        \\}
+        \\export fn bad() u8 {
+        \\    var end: U = .end;
+        \\    var d = Data{ .child = &end, .n = 9 };
+        \\    update(&d);
+        \\    return d.n;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
+test "destructure tagged tuple fields into a pointer and a constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Size = union(enum) { one, named: []const u8 };
+        \\const Item = struct { size: Size, flag: bool };
+        \\fn result(name: []const u8) struct { Size, bool } {
+        \\    return .{ .{ .named = name }, true };
+        \\}
+        \\fn set(item: *Item) void {
+        \\    item.size, item.flag = result("abc");
+        \\}
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    set(&item);
+        \\    const size, _ = result("abcdefghij");
+        \\    if (!item.flag) return 1;
+        \\    const old = item.size.named.len;
+        \\    item.size = switch (size) {
+        \\        .one => .one,
+        \\        .named => |name| .{ .named = name },
+        \\    };
+        \\    return @intCast(29 + old + item.size.named.len);
+        \\}
+    , "start", 42);
+}
+
+test "a switch reloads the union pointer after reassignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { next, value: u8 };
+        \\fn walk(first: *U, last: *U) u8 {
+        \\    var p = first;
+        \\    while (true) switch (p.*) {
+        \\        .next => p = last,
+        \\        .value => |*v| { v.* += 1; return v.*; },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var tail = U{ .value = 41 };
+        \\    var head: U = .next;
+        \\    return walk(&head, &tail);
+        \\}
+    , "start", 42);
+}
+
+test "inline switch return prongs skip first assignments on continuing paths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = struct { kind: Kind, const Kind = enum { a, b, c }; };
+        \\inline fn token(c: u8) !?Token {
+        \\    var kind: Token.Kind = undefined;
+        \\    switch (c) {
+        \\        '*' => kind = .a,
+        \\        'a'...'z' => return null,
+        \\        ',' => kind = .b,
+        \\        else => return error.Bad,
+        \\    }
+        \\    return Token{ .kind = kind };
+        \\}
+        \\fn check(c: u8) u8 {
+        \\    const t = token(c) catch return 1;
+        \\    const v = t orelse return 3;
+        \\    return if (v.kind == .b) 30 else 8;
+        \\}
+        \\export fn start() u8 { return check(',') + check('*') + check('a') + check('?'); }
     , "start", 42);
 }
 
@@ -10387,6 +10592,30 @@ test "redispatch checks whether a bool was initialized on the selected path" {
     ;
     try tests.checkSource(&s, source, "start", 42);
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
+test "a conditional label break in a union switch skips only the matching tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, other };
+        \\fn read(u: *const U) u8 {
+        \\    ignore: {
+        \\        switch (u.*) {
+        \\            .n => |n| if (n == 5) { break :ignore; },
+        \\            else => {},
+        \\        }
+        \\        return 1;
+        \\    }
+        \\    return 40;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = U{ .n = 5 };
+        \\    var b = U{ .n = 6 };
+        \\    var c: U = .other;
+        \\    return read(&a) + read(&b) + read(&c);
+        \\}
+    , "start", 42);
 }
 
 test "a switch supplying a union argument preserves the payload unwrap" {

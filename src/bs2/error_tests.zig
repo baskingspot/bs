@@ -2714,6 +2714,74 @@ test "inferred optional frames distinguish identical declaration indices across 
     try tests.checkFiles(&s, &files, "start", 33);
 }
 
+test "orelse return guards a slice field initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { name: []const u8 };
+        \\fn get(ok: bool) ?[]const u8 {
+        \\    if (ok) return "abc";
+        \\    return null;
+        \\}
+        \\fn read(ok: bool) !Entry {
+        \\    return Entry{ .name = get(ok) orelse return error.Missing };
+        \\}
+        \\export fn start() u8 {
+        \\    const e = read(true) catch return 1;
+        \\    _ = read(false) catch return @intCast(39 + e.name.len);
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "try stores a generic fallible optional record pointer in a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Mode = enum { some, none, fail };
+        \\fn pick(item: *Item, comptime mode: Mode) !?*Item {
+        \\    if (mode == .fail) return error.Bad;
+        \\    if (mode == .none) return null;
+        \\    return item;
+        \\}
+        \\const Box = struct { ptr: ?*Item };
+        \\fn read() !u8 {
+        \\    var item = Item{ .n = 10 };
+        \\    var box = Box{ .ptr = null };
+        \\    box.ptr = try pick(&item, .some);
+        \\    if (box.ptr == null) return 2;
+        \\    box.ptr = try pick(&item, .none);
+        \\    if (box.ptr != null) return 4;
+        \\    box.ptr = try pick(&item, .fail);
+        \\    return 5;
+        \\}
+        \\export fn start() u8 { return read() catch 42; }
+    , "start", 42);
+}
+
+test "expanded optional slice poll compares try with null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(i: u8, fail: bool) error{Bad}!?[]const u8 {
+        \\    if (i < 2) return "";
+        \\    if (fail) return error.Bad;
+        \\    return null;
+        \\}
+        \\inline fn count(fail: bool) error{Bad}!u8 {
+        \\    var i: u8 = 0;
+        \\    while ((try next(i, fail)) != null) i += 1;
+        \\    return i;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = count(false) catch return 1;
+        \\    _ = count(true) catch return 40 + n;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "expanded optional enum poll distinguishes exhaustion from failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6700,6 +6768,28 @@ test "a catch return in the while condition exits before the body's switch" {
         \\    const b = find(2) catch return 2;
         \\    const c = find(3) catch 17;
         \\    return a + b + c;
+        \\}
+    , "start", 42);
+}
+
+test "recursive try preserves a pointer result and distinct inferred errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn walk(p: *const Item, n: u8) !*const Item {
+        \\    if (n >= 3) return try walk(p, n - 3);
+        \\    if (n == 1) return error.Z;
+        \\    if (n == 2) return error.A;
+        \\    return p;
+        \\}
+        \\fn read(p: *const Item, n: u8) u8 {
+        \\    const found = walk(p, n) catch |e| return if (e == error.Z) 1 else 2;
+        \\    return found.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const item: Item = .{ .n = 21 };
+        \\    return read(&item, 6) + read(&item, 7) + 10 * read(&item, 8);
         \\}
     , "start", 42);
 }
@@ -15961,6 +16051,23 @@ test "generic bare error results preserve the declared set when forwarded" {
     ;
     try tests.checkSource(&s, head ++ ", Lost" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
+}
+
+test "an inline return bypasses a branching trap path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\inline fn pick(x: u8) u8 {
+        \\    if (x != 0) return x + 2;
+        \\    if (x == 1) unreachable;
+        \\    unreachable;
+        \\}
+        \\noinline fn run(x: u8) u8 { return pick(x); }
+        \\export fn start() u8 { return run(40); }
+        \\export fn bad() u8 { return run(0); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
 }
 
 test "an inline return bypasses stores on the trapping edge" {

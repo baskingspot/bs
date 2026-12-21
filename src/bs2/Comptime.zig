@@ -730,6 +730,7 @@ pub const RecordOutput = struct {
             }
             const pairs = ty == .array and ty.array.elem == .wide_integer and ty.array.elem.wide_integer.ty.isWordPair();
             const width: ir.Width = if (pairs) .qword else if (ty == .array) switch (ty.array.elem) {
+                .optional_record_address => .qword,
                 .packed_record => |elem| if (elem.layout.size == 0) continue else ir.Width.forBits(@intCast(elem.layout.size * 8)) orelse return error.UnsupportedBody,
                 else => (try ty.array.scalar()).storage(),
             } else try ty.storage();
@@ -743,6 +744,8 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, try undefinedWord(mem, address, offset, width));
                     continue;
                 };
+                // Null needs no relocation. Never serialize an interpreter address.
+                if (ty == .array and ty.array.elem == .optional_record_address and bits != 0) return error.UnsupportedBody;
                 try out.words.append(arena, .scalar(offset, width, bits));
             }
         }
@@ -805,6 +808,7 @@ pub const Outputs = struct {
 pub const Initializer = struct {
     ty: ?*const Program.Record,
     local: bool,
+    argument: bool = false,
     named_storage: bool = false,
     static_slices: bool = false,
     factory_receiver: ?Inst.Ref = null,
@@ -1010,6 +1014,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         return err;
     };
     const run = try execute(a, &graph, parent, wrapper, requirement);
+    graph.record_argument = request == .record and request.record.argument;
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
 

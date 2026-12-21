@@ -10,6 +10,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a for pointer capture initializes a union field" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Size = union(enum) { one, named: []const u8 };
+        \\const Item = struct { size: Size };
+        \\fn set(items: []Item) void {
+        \\    for (items) |*item| {
+        \\        item.size = .{ .named = "abc" };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [2]Item = undefined;
+        \\    set(&items);
+        \\    return @intCast(36 + items[0].size.named.len + items[1].size.named.len);
+        \\}
+    , "start", 42);
+}
+
+test "a sibling result forwards a slice of tagged unions" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Content = union(enum) { text: []const u8, node: *Node };
+        \\const Node = struct {
+        \\    children: []Content,
+        \\    const Iterator = struct { items: []Content, i: usize };
+        \\    fn iterator(self: Node) Iterator {
+        \\        return .{ .items = self.children, .i = 7 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var items: [35]Content = undefined;
+        \\    const node = Node{ .children = &items };
+        \\    const it = node.iterator();
+        \\    return @intCast(it.i + it.items.len);
+        \\}
+    , "start", 42);
+}
+
 test "concatenating mutable record arrays snapshots their slice descriptors" {
     var s: Session = .init(gpa);
     defer s.deinit();

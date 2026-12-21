@@ -410,6 +410,126 @@ test "runtime calls can pass undefined record pointers without reading them" {
     , "start", 42);
 }
 
+test "generic pointer parameters expose the original pointer slots as bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const x: []u8 = @ptrCast(a);
+        \\    const y: []u8 = @ptrCast(b);
+        \\    for (x, y) |*left, *right| {
+        \\        const tmp = left.*;
+        \\        left.* = right.*;
+        \\        right.* = tmp;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var a: u8 = 2;
+        \\    var b: u8 = 40;
+        \\    var data = [_]*u8{ &a, &b };
+        \\    swap(*u8, &data[0], &data[1]);
+        \\    return data[0].* + data[1].* * 2;
+        \\}
+    , "start", 44);
+}
+
+test "a factory returns the writable slot of a const record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn slot(self: *@This()) *T { return &self.items[0]; }
+        \\        fn set(self: *@This(), item: T) void { self.slot().* = item; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]*const Item{&.{ .value = 5 }};
+        \\    var list = List(*const Item){ .items = &data };
+        \\    list.set(&.{ .value = 42 });
+        \\    return data[0].value;
+        \\}
+    , "start", 42);
+}
+
+test "an anytype slice preserves its named pointer child during reflection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn count(xs: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(xs)).pointer;
+        \\    return @intCast(@sizeOf(info.child) + xs.len);
+        \\}
+        \\fn read(xs: []const *const Item) u8 { return count(xs); }
+        \\export fn start() u8 { return read(&.{ &.{ .n = 4 }, &.{ .n = 7 } }); }
+    , "start", 10);
+}
+
+test "external bytes recover the stride of records with mutable pointers and packed flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Flags = packed struct { a: u8 };
+        \\const Row = struct { item: *Item, flags: Flags };
+        \\fn rows(bytes: []u8) []Row { return @ptrCast(@alignCast(bytes)); }
+        \\export fn start() u8 {
+        \\    var storage: [32]u8 align(8) = undefined;
+        \\    const view = rows(&storage);
+        \\    return @intCast(view.len);
+        \\}
+    , "start", 2);
+}
+
+test "external storage can be reused for a record with a slice then a link" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: []const u8 };
+        \\const Node = struct { next: ?*Node };
+        \\fn clear(node: *Node) void { node.next = null; }
+        \\fn reuse(p: *Item) void { clear(@ptrCast(p)); }
+        \\fn Pool(comptime T: type) type {
+        \\    return struct {
+        \\        const Ptr = *align(8) T;
+        \\        fn put(bytes: *align(8) [16]u8) u8 {
+        \\            const p: Ptr = @ptrCast(bytes);
+        \\            p.* = .{ .name = "*" };
+        \\            const result = p.name[0];
+        \\            reuse(p);
+        \\            return result;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [16]u8 align(8) = undefined;
+        \\    const result = Pool(Item).put(&bytes);
+        \\    return if (bytes[0] == 0) result else 1;
+        \\}
+    , "start", 42);
+}
+
+test "a for capture forwards a record pointer without dropping const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const item = "const Item = struct { n: u8 };";
+    const body =
+        \\fn sum(items: []const *const Item) u8 {
+        \\    var total: u8 = 0;
+        \\    for (items) |p| total += get(p);
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    return sum(&.{ &.{ .n = 13 }, &.{ .n = 29 } });
+        \\}
+    ;
+    try tests.checkSource(&s, item ++ "fn get(p: *const Item) u8 { return p.n; }" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(item ++ "fn get(p: *Item) u8 { return p.n; }" ++ body, "start"));
+}
+
 test "a dereferenced record pointer argument retains const and can forward a local address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -2749,7 +2749,7 @@ pub const Record = struct {
                 .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
             .tag => if (use == .read_only) return false,
-            .packed_record => if (!moving) return false,
+            .packed_record => if (use == .read_only) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
             .optional_single => |ptr| {
                 if (use != .many or ptr.nested or ptr.child != .scalar or ptr.passing.isVolatile()) return false;
@@ -9923,6 +9923,8 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .pointer and !ptr.many)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
+                if (arg_type.type_arg == .single_pointer and !ptr.many and !param.optional)
+                    return sig.setElement(index, .{ .address = try arg_type.type_arg.single_pointer.addressElement() });
                 if (arg_type.type_arg == .address_array and !ptr.many and !param.optional)
                     return sig.addressArrayParameter(index, p, arg_type.type_arg.address_array, if (ptr.writable) .writable else .read_only);
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional) {
@@ -10462,7 +10464,7 @@ pub const Signature = struct {
             const passing: pointer.Passing = .forSingle(ptr.writable, false);
             var single = if (ptr.child == .named) blk: {
                 const i = ptr.child.named;
-                if (spec.wrapper == .optional) break :blk Result.Single.init(try p.optionalChild(i.toRef(), resolver), passing);
+                if (spec.wrapper == .optional or spec.optional_payload) break :blk Result.Single.init(try p.optionalChild(i.toRef(), resolver), passing);
                 if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk Result.Single.init(.{ .record = record }, passing);
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
@@ -10492,14 +10494,13 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 single.alignment = try resolver.resultAlignment(decl, inst, sig.instance);
             }
-            sig.result = switch (spec.wrapper) {
-                .optional => if (single.child == .record or single.child == .incomplete)
-                    .{ .optional_single = .{ .child = single.child, .passing = passing, .alignment = single.alignment, .nested = false } }
-                else
-                    return error.UnsupportedSignature,
-                .fallible => .{ .error_single = .{ .payload = single, .errors = set } },
-                .plain => .{ .single = single },
-            };
+            if (spec.wrapper == .optional or spec.optional_payload) {
+                if (single.child != .record and single.child != .incomplete) return error.UnsupportedSignature;
+                const opt: Result.OptionalSingle = .{ .child = single.child, .passing = passing, .alignment = single.alignment, .nested = false };
+                sig.result = if (spec.optional_payload) .{ .error_optional_single = .{ .payload = opt, .errors = set } } else .{ .optional_single = opt };
+            } else {
+                sig.result = if (spec.wrapper == .fallible) .{ .error_single = .{ .payload = single, .errors = set } } else .{ .single = single };
+            }
             return;
         }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.result == .parameter and spec.wrapper == .fallible) {

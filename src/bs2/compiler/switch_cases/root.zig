@@ -663,7 +663,7 @@ pub const Loop = struct {
     }
 };
 
-pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record: ?Loop, catch_label: Inst.Index, catch_loop: Loop, break_value: struct { target: Inst.Index, outer: ?Inst.Index = null }, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, inferred, initializer, return_expression, return_void, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record: ?Loop, catch_label: Inst.Index, catch_loop: Loop, break_value: struct { target: Inst.Index, outer: ?Inst.Index = null }, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -1369,7 +1369,7 @@ const Reader = struct {
         }
         // In `return switch`, a break supplies the enclosing return's value.
         // An explicit return owns its statements and cleanups instead.
-        if (r.mode == .return_expression or r.mode == .inferred or r.mode == .initializer) {
+        if (r.mode == .return_expression or r.mode == .return_void or r.mode == .inferred or r.mode == .initializer) {
             const last = r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])];
             reader.mode = if (last == .@"break") .expression else .returns;
         }
@@ -1410,7 +1410,7 @@ const Reader = struct {
             };
             // Lower the whole scope on the selected edge so that a binding's
             // initializer or a statement call runs before the break operand.
-            if (r.mode == .inferred or r.mode == .return_expression) {
+            if (r.mode == .inferred or r.mode == .return_expression or r.mode == .return_void) {
                 // A terminal switch or if can bypass the implicit void break.
                 // AstGen may coerce that break to the function's return type.
                 var value = try reader.result(nested, .@"break");
@@ -1497,6 +1497,10 @@ const Reader = struct {
                 };
             }
         }
+        // Sema lowers the statements preceding the return coercion, including
+        // effects which are not dependencies of the implicit void operand.
+        if (r.mode == .return_void and source == .void_value and body.len > 2 and body[body.len - 2].toRef() == value)
+            return .init(body, value, index);
         // AstGen appends a void break even when every branch exits. Only
         // a typed result adds a coercion. Sema proves no fallthrough.
         const suffix: usize = if (value == .void_value) 2 else 3;
@@ -1587,6 +1591,7 @@ const Reader = struct {
             .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!exits) return error.UnsupportedExpression,
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,
+            .tag_name => if (i.toRef() != source) return error.UnsupportedExpression,
             .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
                 if ((tag == .splat or tag == .bool_br_and or tag == .bool_br_or) and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .vector_type) {

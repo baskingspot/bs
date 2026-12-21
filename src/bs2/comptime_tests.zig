@@ -11,6 +11,17 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime record argument freezes a computed optional string" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { name: ?[]const u8 = null, flag: bool = true };
+        \\fn get() []const u8 { return "*xyz"; }
+        \\fn parse(comptime options: Options) u8 { return options.name.?[0]; }
+        \\export fn start() u8 { return parse(.{ .name = get() }); }
+    , "start", 42);
+}
+
 test "a conditional type can select a generic function or void" {
     var s = Session.init(gpa);
     defer s.deinit();

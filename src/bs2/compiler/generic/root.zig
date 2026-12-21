@@ -642,7 +642,8 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
             return .{ .params = args, .result = .{ .ref = ref }, .wrapper = .fallible, .error_set = set, .optional_payload = false };
     }
     const result = try typeExpr(zir, body, ref, params);
-    if (optional and result != .slice and result != .parameter and result != .ref) return error.UnsupportedSignature;
+    const named_pointer = result == .pointer and result.pointer.child == .named and !result.pointer.many;
+    if (optional and result != .slice and result != .parameter and result != .ref and !named_pointer) return error.UnsupportedSignature;
     return .{ .params = args, .result = result, .wrapper = .fallible, .error_set = set, .optional_payload = optional };
 }
 

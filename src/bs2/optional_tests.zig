@@ -20,6 +20,24 @@ test "an indirect call returns a present or absent optional usize" {
     , "start", 42);
 }
 
+test "an optional field accepts a record literal borrowing a caller slice" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Text = struct { bytes: []const u8, n: u8 = 39 };
+        \\const Box = struct { value: ?Text = null };
+        \\fn set(box: *Box, bytes: []const u8) void {
+        \\    box.value = Text{ .bytes = bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box = .{};
+        \\    set(&box, "abc");
+        \\    const v = box.value orelse return 1;
+        \\    return @intCast(v.n + v.bytes.len);
+        \\}
+    , "start", 42);
+}
+
 test "an anytype argument keeps both the presence and high word of an optional integer" {
     var s: Session = .init(gpa);
     defer s.deinit();

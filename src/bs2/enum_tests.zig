@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "guarded enum breaks share one initializer before a fallback return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { a = 3, b = 7 };
+        \\fn bump(n: *u8) u8 {
+        \\    n.* += 1;
+        \\    return n.*;
+        \\}
+        \\fn pick(n: *u8) u8 {
+        \\    const k: Kind = blk: {
+        \\        const x = bump(n);
+        \\        if (x == 1) { break :blk .a; }
+        \\        if (x == 2) { break :blk .b; }
+        \\        return 29;
+        \\    };
+        \\    return @backingInt(k);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    if (pick(&n) != 3 or pick(&n) != 7) return 1;
+        \\    const z = pick(&n);
+        \\    return z + n + 10;
+        \\}
+    , "start", 42);
+}
+
 test "a method returns a directly declared anonymous enum" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -5320,6 +5347,19 @@ test "enumFromInt uses tag values rather than field indices" {
     try testing.expectError(error.InvalidEnumTag, s.begin("const E = enum(u8){ a, _ };" ++ lookup, "start"));
     try testing.expectEqualStrings("no field with value '@fromBackingInt(5)' in enum 'root.E'", s.diagnostic.?.reason.lowering);
     try tests.checkSource(&s, "const E = enum(u8){ ok = 5, _ };" ++ lookup, "start", 2);
+}
+
+test "tagName reads builtin platform enum values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const b = @import("builtin");
+        \\export fn start() u8 {
+        \\    const backend = @tagName(b.zig_backend);
+        \\    if (backend.len != 13 or backend[7] != 'x') return 1;
+        \\    return @tagName(b.target.os.tag)[0];
+        \\}
+    , "start", 108);
 }
 
 test "user enum members do not shadow builtin and signedness comparison paths" {

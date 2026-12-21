@@ -255,6 +255,37 @@ test "a field declaration literal uses its option factory during initialization 
     }, "start", 55);
 }
 
+test "a frozen factory field retains null record pointers and the next field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("slots.zig");
+        \\const Pair = struct {
+        \\    a: lib.Make(.{}),
+        \\    tag: u8,
+        \\    const instance: Pair = .{ .a = .init, .tag = 3 };
+        \\};
+        \\export fn start() u8 {
+        \\    const p = Pair.instance;
+        \\    if (p.a.items[2] != null) return 1;
+        \\    return p.a.value + p.tag;
+        \\}
+        },
+        .{ .path = "slots.zig", .bytes =
+        \\const Config = struct { count: u8 = 3 };
+        \\pub fn Make(comptime config: Config) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub const init: Self = .{};
+        \\        items: [config.count]?*Self = @splat(null),
+        \\        value: u8 = 39,
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a file alias follows edits to a qualified string slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
