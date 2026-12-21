@@ -51180,7 +51180,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     if (child.layout.size != 0) try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .record = child });
                     continue;
                 }
-                if (child.kind == .tuple and !s.locals.contains(init_field.operand)) {
+                if (child.kind == .tuple and !s.locals.contains(s.recordSource(init_field.operand))) {
                     const i = init_field.operand.toIndex() orelse return error.TypeMismatch;
                     if (p.tag(i) == .loop or p.tag(i) == .block) {
                         try ForField.init(s, init_field, try s.fieldPtr(ptr, offset + field.offset), child, depth + 1);
@@ -53173,6 +53173,21 @@ fn pointerMemberSlot(s: *Sema, record: RecordValue, member: Program.Record.Field
 }
 
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
+    if (!member.fixed and (member.ty == .slice or terminated)) {
+        const slice: @FieldType(Program.Record.FieldType, "slice") = if (terminated)
+            .{ .elem = .byte, .writable = member.ty.sentinel_slice.passing.isMutableSlice(), .optional = member.ty.sentinel_slice.optional }
+        else
+            member.ty.slice;
+        return .{ .descriptor = .{
+            .ptr = try s.fieldPtr(record.ptr, member.offset),
+            .child = try Descriptor.fieldSlice(slice, terminated),
+            .alignment = record.ty.layout.fieldPointer(record.ty.kind, record.field_alignment, member.offset, 8, member.alignment),
+            .writable = record.writable(base),
+            .ownership = .field,
+            .local_storage = record.borrow == .none or record.local_projection or record.borrows_local,
+        } };
+    }
     if (member.ty == .optional_record) return .{ .optional_record_storage = .{
         .ty = member.ty.optional_record,
         .borrows_local = member.ty.optional_record.publishesBorrow(),
@@ -53364,20 +53379,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             .alignment = member.alignment,
         } };
         const terminated = member.ty == .sentinel_slice and member.ty.sentinel_slice.end == .zero_byte;
-        if (!member.fixed and (member.ty == .slice or terminated)) {
-            const slice: @FieldType(Program.Record.FieldType, "slice") = if (terminated)
-                .{ .elem = .byte, .writable = member.ty.sentinel_slice.passing.isMutableSlice(), .optional = member.ty.sentinel_slice.optional }
-            else
-                member.ty.slice;
-            return .{ .descriptor = .{
-                .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
-                .child = try Descriptor.fieldSlice(slice, terminated),
-                .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, 8, member.alignment),
-                .writable = obj.record.writable(base),
-                .ownership = .field,
-                .local_storage = obj.record.borrow == .none or obj.record.local_projection or obj.record.borrows_local,
-            } };
-        }
+        if (!member.fixed and (member.ty == .slice or terminated)) return s.memberAddress(obj.record, member, base);
         if (!member.fixed and member.ty == .packed_record) {
             const child = try s.packedChild(member.ty.packed_record);
             const natural = (Program.Scalar{ .integer = child.carrier }).layout().alignment;
@@ -55285,7 +55287,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, fields.len);
         if (op == .elem_ptr_node) {
             const field = fields[index];
-            if (field.ty == .record) return s.memberAddress(base.record, field, lhs);
+            if (field.ty == .record or field.ty == .slice) return s.memberAddress(base.record, field, lhs);
             if (field.ty != .tag) return error.TypeMismatch;
             const r = base.record;
             return .{ .enum_slot = .{
@@ -69716,7 +69718,8 @@ const ForInputs = struct {
                     item.value = .{ .tuple_storage = slots };
                 },
                 .record => |record| {
-                    if (record.ty.kind != .tuple or record.borrow == .none) return notIndexable(s, node, elem.iterable, iterable);
+                    const direct_address = base == elem.iterable and record.writer == base;
+                    if (record.ty.kind != .tuple or (record.borrow == .none and !direct_address)) return notIndexable(s, node, elem.iterable, iterable);
                     if (!f.unroll or !elem.by_ref) return error.UnsupportedBody;
                     const fields = record.ty.fields;
                     const values = try s.arena.alloc(Local, fields.len);
@@ -99017,6 +99020,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (std.mem.eql(u8, name, "len")) {
+        if (obj == .record and obj.record.ty.kind == .tuple) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.record.ty.fields.len, usize_type)));
         if (obj == .tuple_ref) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple_ref.len, usize_type)));
         if (obj == .enum_array) return .typed(.{ .integer = usize_type }, obj.enum_array.storage.len);
         if (obj == .union_array) return .{ .integer = .typed(usize_type, obj.union_array.len) };

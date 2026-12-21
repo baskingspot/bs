@@ -14188,19 +14188,40 @@ test "inline pointer captures update distinct reified tuple fields" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn Box(comptime T: type) type { return struct { x: T }; }
-        \\fn Pair() type {
+        \\fn Pair(comptime T: type) type {
         \\    var types: [2]type = undefined;
-        \\    types[0] = Box(u8);
-        \\    types[1] = Box(u8);
+        \\    types[0] = Box(T);
+        \\    types[1] = Box(T);
         \\    return @Tuple(&types);
         \\}
+        \\fn Result(comptime T: type) type { return struct { pair: Pair(T) }; }
         \\fn fill(p: anytype) void { inline for (p, 0..) |*v, i| v.x = 20 + i; }
         \\export fn start() u8 {
-        \\    var p: Pair() = undefined;
+        \\    var p: Pair(u8) = undefined;
         \\    fill(&p);
-        \\    return p[0].x + p[1].x;
+        \\    const r = Result(u8){ .pair = p };
+        \\    return p[0].x + r.pair[p.len - 1].x;
         \\}
     , "start", 41);
+}
+
+test "inline pointer captures write nested slices into a local tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slices() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = [][]const u8;
+        \\    types[1] = [][]const u8;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn empty() [][]const u8 { return &.{}; }
+        \\export fn start() u8 {
+        \\    var q: Slices() = undefined;
+        \\    inline for (&q) |*slot| slot.* = empty();
+        \\    return @intCast(42 + q[0].len + q[1].len);
+        \\}
+    , "start", 42);
 }
 
 test "comptime type arrays preserve reified struct identity" {
