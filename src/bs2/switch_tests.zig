@@ -26,6 +26,34 @@ test "comptime slice length switch dispatches single, grouped and fallback arms"
     , "start", 42);
 }
 
+test "a guarded switch break preserves state and continues after the switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { a, b };
+        \\fn read(n: u8) u8 {
+        \\    var state: State = .a;
+        \\    var j: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        sw: switch (state) {
+        \\            .a => {
+        \\                if (i == 1) {
+        \\                    state = .b;
+        \\                    break :sw;
+        \\                }
+        \\                j += 10;
+        \\            },
+        \\            .b => j += 20,
+        \\        }
+        \\        j += 4;
+        \\    }
+        \\    return j;
+        \\}
+        \\export fn start() u8 { return read(3); }
+    , "start", 42);
+}
+
 test "a switch initializer can skip the enclosing label and its writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

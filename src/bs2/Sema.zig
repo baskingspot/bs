@@ -73987,6 +73987,11 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         _ = try s.valueBody(target_label.?, inner, body, result.?, depth + 1);
         return true;
     }
+    if (dest == block and p.tag(block) == .switch_block and statements != null and result != null) {
+        const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+        if (p.tree.fullSwitch(node)) |sw| if (sw.label_token != null and try p.result(body) == .void_value)
+            return s.labeledBody(block, inner, body, result.?, depth, null);
+    }
     const terminated = if (result) |ty| try s.lowerStatements(inner, body, ty, depth + 1) else try s.wrapStatements(inner, body, depth + 1);
     if (terminated) return true;
     if (try p.breakTarget(last) != block) return error.UnsupportedBody;
@@ -74161,9 +74166,14 @@ fn loopValueExit(s: *const Sema) ?Inst.Index {
     return if (loop.value != null) loop.targets.exit else null;
 }
 
-fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, exit: ?union(enum) { record: CatchLabel.RecordExit, errors }) !bool {
+const LabelExit = union(enum) { record: CatchLabel.RecordExit, errors };
+
+fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, exit: ?LabelExit) !bool {
+    return s.labeledBody(block, statements, s.file.program.blockBody(block), result, depth, exit);
+}
+
+fn labeledBody(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, exit: ?LabelExit) !bool {
     const p = &s.file.program;
-    const body = p.blockBody(block);
     if (body.len == 0) return error.UnsupportedBody;
     const outer = s.variables.count();
     defer s.variables.shrinkRetainingCapacity(outer);
