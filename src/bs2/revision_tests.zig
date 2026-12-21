@@ -714,6 +714,67 @@ test "library closure rejects a string specialization moving into or out of the 
     }
 }
 
+test "library closure survives adding and removing a private import before std" {
+    const direct = "export fn start() u8 { return @import(\"std\").read(); }";
+    const indirect = "export fn start() u8 { return @import(\"a.zig\").mark(); }";
+    const mark = "pub fn mark() u8 { return @import(\"std\").read() +% 10; }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { ?[:0]const u8, u8, bool }{
+        .{ null, 1, false },
+        .{ mark, 11, true },
+        .{ null, 1, true },
+        .{ "const E = error{Earlier};" ++ mark, 12, false },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        var inputs = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = indirect },
+            .{ .path = "a.zig", .bytes = step[0] orelse "" },
+            .{ .path = "std:std.zig", .bytes = "pub fn read() u8 { return @import(\"leaf.zig\").code(); }" },
+            .{ .path = "std:leaf.zig", .bytes = "pub fn code() u8 { return @intCast(@intFromError(error.Alpha)); }" },
+        };
+        if (step[0] == null) inputs[1] = .{ .path = "root.zig", .bytes = direct };
+        try checkDiskImage(&s, saved, inputs[@intFromBool(step[0] == null)..], step[1]);
+        try testing.expectEqual(step[2], s.committed.?.cached != null);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure reuses the tail when a private specialization stops owning a string" {
+    const lib =
+        \\pub fn extra(comptime text: []const u8) u8 { return byte(text); }
+        \\pub fn shared(comptime text: []const u8) u8 { return Table.base() + byte(text); }
+        \\const Table = struct { fn base() u8 { return @import("leaf.zig").n; } };
+        \\fn byte(s: []const u8) u8 { return s[0]; }
+    ;
+    const head = "export fn start() u8 { return @import(\"std\").shared(\"b\")";
+    const with = head ++ " + @import(\"a.zig\").mark(); }";
+    const without = head ++ "; }";
+    const mark = "pub fn mark() u8 { return @import(\"std\").extra(\"a\"); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]bool{ true, false }) |imported| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        var inputs: std.ArrayList(Session.Source) = .empty;
+        const a = pool.allocator();
+        try inputs.append(a, .{ .path = "root.zig", .bytes = if (imported) with else without });
+        if (imported) try inputs.append(a, .{ .path = "a.zig", .bytes = mark });
+        try inputs.append(a, .{ .path = "std:std.zig", .bytes = lib });
+        try inputs.append(a, .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 1;" });
+        try checkDiskImage(&s, saved, inputs.items, if (imported) 196 else 99);
+        if (imported) {
+            saved = try s.saveDeclarations(a, 4096);
+        } else {
+            try testing.expect(s.committed.?.cached != null);
+            try testing.expectEqual(2, s.committed.?.cached.?.group.image.atoms.len);
+        }
+    }
+}
+
 test "library closure rebinds private imports and checks the remaining sources" {
     const lib =
         \\pub fn render(comptime s: []const u8) u8 { return s[0] + other(); }

@@ -245,7 +245,7 @@ const Snapshot = struct {
     }
 
     const Work = union(enum) {
-        function: struct { decl: Files.Decl, quota: u32 = 0 },
+        function: struct { decl: Files.Decl, quota: u32 = 0, deferred: bool = false },
         test_root: struct { decl: Files.Decl, name: []const u8 },
     };
     const Queue = struct {
@@ -264,6 +264,8 @@ const Snapshot = struct {
         applications_first: bool = false,
         cursor: usize = 0,
         frontier: usize = 0,
+        private_caller: bool = false,
+        deferred_cursor: usize = 0,
         specializing: bool = false,
         specialization: usize = 0,
         split: usize = 0,
@@ -601,7 +603,7 @@ const Snapshot = struct {
                 pending.quota = @max(pending.quota, quota);
                 return;
             }
-            slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota } };
+            slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota, .deferred = q.private_caller and specialized(decl) } };
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
@@ -857,23 +859,27 @@ const Snapshot = struct {
             const root = &s.files.by_path.values()[0].program;
             // A hit bypasses demandPanic, unlike entry selection above.
             if (root.decls.get("panic")) |decl| if (decl.is_pub) return null;
-            h.add(s.files.observed);
+            h.addBytes(s.files.by_path.keys()[0]);
+            // File slots are local to discovery. Keep library inputs and their
+            // visits in order, interleaving only observable application errors.
             for (s.files.by_path.values()[0..s.files.observed], 0..) |file, index| {
-                // A private import may be replaced in place. The tail has
-                // no application callbacks and still checks error numbering,
-                // library sources and the exact sequence of file slots.
-                h.addBytes(if (tail and index != 0 and library(file.path) == null) "" else file.path);
-                if (library(file.path) != null) {
+                if (library(file.path) != null or std.mem.eql(u8, file.path, import_path.builtin)) {
+                    h.add(@as(u8, 1));
+                    h.addBytes(file.path);
                     h.addBytes(file.program.tree.source);
+                    h.add(index < q.seen_files.items.len and q.seen_files.items[index]);
                 } else {
                     // Error numbers follow first occurrence in discovery order.
                     // Library bytes already fix their names. Hash each application's
                     // ordered names in place without touching the live table.
                     var codes: error_flow.Codes = .empty;
                     Files.addErrorCodes(&codes, scratch, file) catch return null;
+                    if (codes.names.count() == 0) continue;
+                    h.add(@as(u8, 2));
                     h.addListOfBytes(codes.names.keys());
                 }
             }
+            h.add(@as(u8, 0));
             // Private file functions cannot be observed by the library. Keep
             // exported names and methods that can satisfy a guarded callback.
             for (s.units.keys(), s.units.values()) |name, *unit| {
@@ -897,6 +903,7 @@ const Snapshot = struct {
                     continue;
                 };
                 h.addBytes(&input);
+                if (!tail) h.add(f.deferred);
                 // The key above covers one-method local scopes. Keep at most
                 // one direct application callback; other demands veto replay.
                 if (q.guarded_callback == null) for (f.decl.instance) |arg| {
@@ -908,16 +915,41 @@ const Snapshot = struct {
                 };
                 h.add(f.quota);
             }
-            h.addBytes(std.mem.sliceAsBytes(q.seen_files.items));
-            h.add(q.seen_nested.count());
+            // A full hit can still execute an application callback. Keep its
+            // complete namespace context until we have checked that body.
+            if (!tail and q.guarded_callback != null) {
+                h.addListOfBytes(s.files.by_path.keys()[0..s.files.observed]);
+                h.addBytes(std.mem.sliceAsBytes(q.seen_files.items));
+            }
+            // Hash membership, not the bucket order of a map keyed by file slot.
+            const Visit = struct {
+                path: []const u8,
+                container: u32,
+
+                const Self = @This();
+
+                fn before(_: void, a: Self, b: Self) bool {
+                    return switch (std.mem.order(u8, a.path, b.path)) {
+                        .lt => true,
+                        .gt => false,
+                        .eq => a.container < b.container,
+                    };
+                }
+            };
+            const visits = scratch.alloc(Visit, q.seen_nested.count()) catch return null;
             var nested = q.seen_nested.keyIterator();
-            while (nested.next()) |key| {
-                h.add(key[0]);
-                h.add(@backingInt(key[1]));
+            for (visits) |*visit| {
+                const key = nested.next().?;
+                visit.* = .{ .path = s.files.by_path.keys()[key[0]], .container = @backingInt(key[1]) };
+            }
+            std.mem.sortUnstable(Visit, visits, {}, Visit.before);
+            h.add(visits.len);
+            for (visits) |visit| {
+                h.addBytes(visit.path);
+                h.add(visit.container);
             }
             // The application relinks its own strings. The library observes
             // their values only through the pool lookups recorded below.
-            const cells = scratch.dupe(Data, s.data.values()) catch return null;
             var literals = q.literals.iterator();
             while (literals.next()) |literal| {
                 const loc = literal.value_ptr;
@@ -927,14 +959,21 @@ const Snapshot = struct {
                 }
                 loc.used = false;
                 loc.fallback = null;
-                const cell = &cells[s.data.getIndex(loc.symbol).?];
-                if (cell.pointers.len != 0) continue; // Keep the whole descriptor table.
-                assert(loc.offset == 0);
-                assert(cell.bytes.len == literal.key_ptr.len + 1);
-                cell.bytes = "\x00";
+            }
+            var cells: std.ArrayList(Data) = .empty;
+            cells.ensureTotalCapacity(scratch, s.data.count()) catch return null;
+            for (s.data.values()) |cell| {
+                // Only standalone pool owners can move. Keep descriptor tables,
+                // unpooled constants and their index-derived names byte for byte.
+                if (cell.pointers.len == 0 and cell.bytes.len != 0 and cell.bytes[cell.bytes.len - 1] == 0) {
+                    if (q.literals.get(cell.bytes[0 .. cell.bytes.len - 1])) |loc| {
+                        if (loc.offset == 0 and std.mem.eql(u8, loc.symbol, cell.name)) continue;
+                    }
+                }
+                cells.appendAssumeCapacity(cell);
             }
             var data: Io.Writer.Allocating = .init(scratch);
-            atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = cells }) catch return null;
+            atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = cells.items }) catch return null;
             h.addBytes(data.written());
             return .{ .id = if (keyed) h.peekBin() else LibraryClosure.Boundary.unavailable, .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
         }
@@ -962,6 +1001,7 @@ const Snapshot = struct {
                     // Call order belongs to the application. Give discovery
                     // and emission the same library order on warm and cold builds.
                     q.work.sortUnstable(SymbolOrder{ .keys = q.work.keys() });
+                    q.private_caller = false;
                     q.applications_first = false;
                     q.frontier = q.cursor;
                     q.cursor = 0;
@@ -973,11 +1013,21 @@ const Snapshot = struct {
                     while (q.cursor < q.work.count()) {
                         const i = q.cursor;
                         q.cursor += 1;
+                        if (q.work.values()[i].function.deferred) continue;
                         const d = q.work.values()[i].function.decl;
                         if (specialized(d) or (i >= q.frontier and import_path.stdRelative(d.file.path) == null)) {
                             q.specialization += 1;
                             return i;
                         }
+                    }
+                    // Drain the root and startup specializations before private
+                    // imports can change which caller first demands a dependency.
+                    while (q.deferred_cursor < q.frontier) {
+                        const i = q.deferred_cursor;
+                        q.deferred_cursor += 1;
+                        if (!q.work.values()[i].function.deferred) continue;
+                        q.specialization += 1;
+                        return i;
                     }
                     q.specializing = false;
                     q.split = q.cursor;
@@ -1382,6 +1432,7 @@ const Snapshot = struct {
                 inline else => |item| item.decl,
             };
             const file = caller.file;
+            queue.private_caller = queue.applications_first and file != s.files.by_path.values()[0] and library(file.path) == null;
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
