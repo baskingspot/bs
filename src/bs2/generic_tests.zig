@@ -8875,6 +8875,69 @@ test "nested comptime calls read array length without capturing tuple storage" {
     , "start", 2);
 }
 
+test "comptime record slices keep distinct type fields across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Field = struct { name: [:0]const u8, ty: type };
+        \\const fields: []const Field = &.{
+        \\    .{ .name = "small", .ty = u8 },
+        \\    .{ .name = "big", .ty =
+    ;
+    const suffix =
+        \\ }, };
+        \\fn size(comptime fs: []const Field) u8 {
+        \\    return @sizeOf(fs[0].ty) * 10 + @sizeOf(fs[1].ty);
+        \\}
+        \\export fn start() u8 { return size(fields); }
+    ;
+    try tests.checkSource(&s, prefix ++ " u32" ++ suffix, "start", 14);
+    try tests.checkSource(&s, prefix ++ " u16" ++ suffix, "start", 12);
+}
+
+test "comptime record slices check the nominal element even when empty" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { T: type };
+        \\const Other = struct { T: type };
+        \\fn count(comptime rows: []const Row) u8 { return @intCast(rows.len); }
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return count(&.{.{ .T = u8 }}) + count(&.{}); }
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++
+        \\const wrong: []const Other = &.{};
+        \\export fn start() u8 { return count(wrong); }
+    , "start"));
+}
+
+test "comptime record slices resolve defaults and type operands in their own files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const schema = @import("schema.zig");
+        \\const rows: []const schema.Row = &.{
+        \\    .{ .T = []const schema.Code },
+        \\    .{ .T = u64, .mode = .other, .weight = 7 },
+        \\};
+        \\export fn start() u8 { return schema.read(rows); }
+        },
+        .{ .path = "schema.zig", .bytes =
+        \\pub const Code = enum(u4) { a, b };
+        \\pub const Row = struct {
+        \\    T: type, mode: Mode = .first, weight: u8 = 3,
+        \\    pub const Mode = enum { first, other };
+        \\};
+        \\pub fn read(comptime rows: []const Row) u8 {
+        \\    if (rows[0].mode != .first or rows[1].mode != .other) return 0;
+        \\    return @sizeOf(rows[0].T) + rows[0].weight + rows[1].weight;
+        \\}
+        },
+    }, "start", 26);
+}
+
 test "comptime record arrays capture strings and enum tags but reject runtime fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
