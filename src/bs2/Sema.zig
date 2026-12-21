@@ -23553,6 +23553,8 @@ pub const NamedParams = struct {
                     .file => {
                         if (try params.packedElement(array.elem_type)) |packed_elem| break :blk packed_elem;
                         if (try params.fileRecord(array.elem_type, .value)) |record| break :blk .{ .record = record };
+                        if (try query.unionDefinitionPath(.decl(name), &walk.reached)) |def|
+                            break :blk try params.unionElementType(def.file, def.extended().?);
                     },
                     .sibling => if (try params.siblingFieldRecord(f, name)) |record| break :blk .{ .record = record },
                     .missing => {},

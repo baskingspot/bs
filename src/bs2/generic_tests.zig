@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory array field uses the imported tagged union's stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "item.zig", .bytes =
+        \\pub const Tag = enum { a, b };
+        \\pub const Item = union(Tag) { a: u32, b: u8 };
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn Buffer(comptime n: usize) type {
+        \\    return struct {
+        \\        items: [n]Item = undefined,
+        \\        count: u8 = undefined,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: Buffer(5) = undefined;
+        \\    buf.count = 3;
+        \\    return @intCast(@sizeOf(Buffer(5)) + buf.count - buf.items.len);
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a generic local callback takes a pointer to its own specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
