@@ -11,6 +11,22 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime record arrays preserve overlapping string views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type) type { return struct { text: []const T }; }
+        \\fn make(comptime input: []const u8) [2]Row(u8) {
+        \\    return .{ .{ .text = input[2..4] }, .{ .text = input[1..] } };
+        \\}
+        \\fn read(rows: []const Row(u8)) u8 {
+        \\    if (rows[0].text.ptr != rows[1].text.ptr + 1) return 1;
+        \\    return rows[0].text[1];
+        \\}
+        \\export fn start() u8 { return read(&comptime make("abc*e")); }
+    , "start", 42);
+}
+
 test "a comptime call preserves rectangular array result strides" {
     var s = Session.init(gpa);
     defer s.deinit();

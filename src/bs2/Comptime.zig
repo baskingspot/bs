@@ -200,9 +200,10 @@ const FrozenStorage = struct {
         }
         // A const view can refer to mutable storage. Only anonymous string
         // inputs belong to this result, never stack slots or named globals.
-        const input = g.strings.get(ptr) orelse return error.UnsupportedBody;
-        if (len > input.len or (sentinel and (len == input.len or input[len] != 0))) return error.OutOfBounds;
-        const target = try f.offsets.getOrPut(g.arena, ptr);
+        const input, const start = try g.stringInput(ptr);
+        const view = input[start..];
+        if (len > view.len or (sentinel and (len == view.len or view[len] != 0))) return error.OutOfBounds;
+        const target = try f.offsets.getOrPut(g.arena, ptr - start);
         if (!target.found_existing) {
             if (input.len > max_values - f.bytes.items.len) return error.NoSpaceLeft;
             target.value_ptr.* = @intCast(f.bytes.items.len);
@@ -210,9 +211,9 @@ const FrozenStorage = struct {
         }
         try f.slots.append(g.arena, .{
             .offset = offset,
-            .target = .{ .interior = target.value_ptr.* },
+            .target = .{ .interior = target.value_ptr.* + @as(u32, @intCast(start)) },
             // Only a complete literal can be pooled by its visible bytes.
-            .string_descriptor = len + 1 == input.len and input[len] == 0,
+            .string_descriptor = start == 0 and len + 1 == input.len and input[len] == 0,
         });
         std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
     }
@@ -1428,17 +1429,22 @@ const Graph = struct {
         return .{ .bytes = bytes, .alignment = 8, .slots = slots };
     }
 
-    // Only immutable inputs survive evaluation. Preserve the backing
-    // string even for an empty suffix at its terminator.
-    fn freezeString(g: *const Graph, arena: Allocator, ptr: u64, len: usize) !Program.Argument.String {
+    fn stringInput(g: *const Graph, ptr: u64) !struct { []const u8, usize } {
+        if (g.strings.get(ptr)) |bytes| return .{ bytes, 0 };
         var it = g.strings.iterator();
         while (it.next()) |entry| {
             const offset = ptr -% entry.key_ptr.*;
-            const bytes = entry.value_ptr.*;
-            if (offset >= bytes.len or len >= bytes.len - offset) continue;
-            return .{ .base = try arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len };
+            if (offset < entry.value_ptr.len) return .{ entry.value_ptr.*, offset };
         }
         return error.UnsupportedBody;
+    }
+
+    // Only immutable inputs survive evaluation. Preserve the backing
+    // string even for an empty suffix at its terminator.
+    fn freezeString(g: *const Graph, arena: Allocator, ptr: u64, len: usize) !Program.Argument.String {
+        const bytes, const offset = try g.stringInput(ptr);
+        if (len >= bytes.len - offset) return error.UnsupportedBody;
+        return .{ .base = try arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len };
     }
 
     // A constructor may return a subslice. Relocate the original allocation,
