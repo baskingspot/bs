@@ -103659,6 +103659,9 @@ fn switchFloat(s: *Sema, sw: switch_cases.Switch) ?Inst.Ref {
 }
 
 fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
+    // An optional initializer supplies its payload as the scalar hint. The
+    // enclosing consumer must see null before coercing the selected arm.
+    if (scalar != null and slice == null and s.armOperand(ref) == .null_value) return .null_value;
     if (scalar) |ty| if (ty == .integer and ty.integer.bits() > 64) {
         errdefer s.expressionFailure(s.file, s.baseline, ref);
         return .{ .wide = try s.wideValue(s.armOperand(ref), depth, ty.integer) };

@@ -54,6 +54,18 @@ test "an optional record pointer field borrows the unwrapped payload or null" {
     }, "start", 42);
 }
 
+test "conditional optional scalar field preserves null and widens the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(opts: struct { group: ?u32 = null }) u32 { return opts.group orelse 7; }
+        \\fn choose(comptime enabled: bool, n: u29) u32 {
+        \\    return read(.{ .group = if (comptime enabled) n else null });
+        \\}
+        \\export fn start() u32 { return choose(false, 5) + choose(true, 9); }
+    , "start", 16);
+}
+
 test "a tuple snapshots an optional sentinel slice beside a pointer to its owner" {
     var s = Session.init(gpa);
     defer s.deinit();
