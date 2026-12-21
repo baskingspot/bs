@@ -19786,14 +19786,18 @@ test "diagnostic attachment cannot leave a helper local in the caller" {
 test "diagnostic attachment ends with a private receiver's last use" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const head =
+    const helper =
         \\const Info = struct { source: ?*Source, n: u8 };
         \\const Source = struct { info: ?*Info, count: usize };
         \\fn attach(src: *Source, info: *Info) void { info.source = src; src.info = info; }
         \\fn run(src: *Source) u8 { var info = Info{ .source = null, .n = 42 }; attach(src, &info); return src.info.?.n; }
-        \\export fn start() usize { var src = Source{ .info = null, .count = 1 }; const n = run(&src); return n + finish(&src); }
+        \\export fn start() usize { var src =
+    ;
+    const consume =
+        \\; const n = run(&src); return n + finish(&src); }
         \\fn finish(src: *Source) usize {
     ;
+    const head = helper ++ "Source{ .info = null, .count = 1 }" ++ consume;
     try tests.checkSource(&s, head ++ "_ = src; return 0; }", "start", 42);
     const sibling = head ++ "return src.count; }";
     try s.begin(sibling, "start");
@@ -19803,6 +19807,7 @@ test "diagnostic attachment ends with a private receiver's last use" {
     inline for (.{
         "return src.info.?.n; }",
         "return read(src); } fn read(src: *Source) usize { return @intFromPtr(src.info); }",
+        "return identity(src).info.?.n; } fn identity(src: *Source) *Source { return src; }",
         "_ = src; var other = Source{ .info = null, .count = 0 }; _ = run(&other); return other.info.?.n; }",
     }) |edit| {
         const bad = head ++ edit;
@@ -19814,6 +19819,10 @@ test "diagnostic attachment ends with a private receiver's last use" {
         try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
     }
     try tests.checkSource(&s, sibling, "start", 43);
+    const constructed = helper ++ "init()" ++ consume;
+    const init = " } fn init() Source { return .{ .info = null, .count = 5 }; }";
+    try tests.checkSource(&s, constructed ++ "return src.count;" ++ init, "start", 47);
+    try testing.expectError(error.UnsupportedBody, s.begin(constructed ++ "return src.info.?.n;" ++ init, "start"));
 }
 
 test "captured links check nominal identity, const and publication through a neighbour" {
