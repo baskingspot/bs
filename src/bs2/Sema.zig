@@ -54743,7 +54743,7 @@ fn validateDestructure(s: *Sema, inst: Inst.Index, depth: u32) !Local {
             .tuple => |tuple| tuple.values.len,
             .record => |r| if (r.ty.kind == .tuple) r.ty.fields.len else return error.TypeMismatch,
             .sequence => |seq| if (seq.array and !seq.array_ptr and seq.elem == .scalar) try seq.fixedLen(s) else return error.TypeMismatch,
-            .int_vector, .byte_vector => vectorLen(base),
+            .int_vector, .byte_vector, .selected_lanes, .float_vector, .bool_lanes => vectorLen(base),
             else => {
                 const ty = try s.projectionOperand(check.operand, base) orelse return error.TypeMismatch;
                 break :fail try scratch.print("type '{s}' cannot be destructured", .{try s.typeSpelling(ty)});
@@ -54767,7 +54767,7 @@ fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldSt
             .tuple => base.tuple.values[index],
             .record => |r| try s.recordField(r, r.ty.fields[index], .none, field.rhs),
             .sequence => |seq| try s.elementValue(seq, try s.coerce(.{ .literal = @intCast(index) }, usize_type), field.rhs),
-            .int_vector, .byte_vector => .typed(.{ .integer = vectorInt(base) }, try s.vectorLane(base, @intCast(index))),
+            .int_vector, .byte_vector, .selected_lanes, .float_vector, .bool_lanes => .typed(s.vectorElement(base).scalar, try s.vectorLane(base, @intCast(index))),
             else => unreachable,
         };
         if (!destructurable(value) and value != .record and value != .packed_value and value != .incomplete_pointer) return error.UnsupportedBody;

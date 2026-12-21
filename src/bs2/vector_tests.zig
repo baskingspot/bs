@@ -11,6 +11,18 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "destructure preserves float vector lanes across discards" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: @Vector(4, f32)) u8 {
+        \\    _, const a, _, const b = v;
+        \\    return @intFromFloat(a * 10 + b);
+        \\}
+        \\export fn start() u8 { return read(.{ 1, 2.5, 3, 4 }); }
+    , "start", 29);
+}
+
 test "generic pointer to an optional vector pointer preserves both children" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
