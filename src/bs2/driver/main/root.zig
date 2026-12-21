@@ -857,8 +857,30 @@ const SyntaxStore = struct {
     // The process arena outlives the session, including any failed updates.
     remaining: usize = 64 << 20,
 
+    // A previous watch carries no module identity. Only offer names that
+    // map back to that exact path in today's graph. With shared directories
+    // a wrong guess simply goes unused.
+    fn candidateName(r: *Revision, prefix: []const u8, input: []const u8) !?[]const u8 {
+        if (!std.mem.endsWith(u8, input, ".zig")) return null;
+        if (std.mem.cutPrefix(u8, input, prefix)) |relative| {
+            if (std.mem.find(u8, relative, "..") != null) return null;
+            const name = try r.arena.print("std:{s}", .{relative});
+            return name;
+        }
+        for (r.graph.roots.items, r.graph.modules.keys(), 0..) |root, id, i| {
+            if (i == 0) continue;
+            const dir = root[0 .. root.len - Dir.path.basename(root).len];
+            if (dir.len == 0) continue;
+            const relative = std.mem.cutPrefix(u8, input, dir) orelse continue;
+            if (std.mem.find(u8, relative, "..") != null) return null;
+            const name = try r.arena.print("mod:{s}:{s}", .{ id, relative });
+            return name;
+        }
+        return null;
+    }
+
     // The old watch list predicts paths only. Read a bounded window of
-    // regular files under today's std, without reserving real syntax slots.
+    // regular files without reserving real syntax slots.
     fn prefetch(store: *SyntaxStore, r: *Revision, current: []const u8, used: Session.SyntaxCache.Slots, batch: *Session.Candidates) !void {
         var paths = std.mem.splitScalar(u8, r.previous_inputs, 0);
         while (paths.next()) |p| {
@@ -869,8 +891,7 @@ const SyntaxStore = struct {
         var budget: usize = 1 << 20;
         for (0..batch.items.len) |_| {
             const input = (paths.next() orelse break)[1..];
-            const relative = std.mem.cutPrefix(u8, input, prefix) orelse continue;
-            if (!std.mem.endsWith(u8, relative, ".zig") or std.mem.find(u8, relative, "..") != null) continue;
+            const name = try candidateName(r, prefix, input) orelse continue;
             const stat = Dir.cwd().statFile(store.io, input, .{ .follow_symlinks = false }) catch continue;
             if (stat.kind != .file or stat.size >= budget) continue;
             const n: usize = @intCast(stat.size);
@@ -879,7 +900,6 @@ const SyntaxStore = struct {
             const source = Dir.cwd().readFile(store.io, input, buf) catch continue;
             if (source.len != n) continue;
             buf[n] = 0;
-            const name = try r.arena.print("std:{s}", .{relative});
             const item = &batch.items[batch.len];
             item.path = name;
             if (slots.take(name, n)) |slot| {

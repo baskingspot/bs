@@ -2588,6 +2588,51 @@ test "disk replay guards named dependencies but ignores edits in sibling modules
     }
 }
 
+test "prefetched named imports still claim unused files before the next demand" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var modules: paths.Modules = .empty;
+    var deps: paths.Deps = .empty;
+    try deps.put(a, "a", "left");
+    try deps.put(a, "b", "right");
+    try modules.put(a, "app", .{ .root = "main.zig", .directory = "/app", .deps = deps });
+    try modules.put(a, "left", .{ .root = "mod:left:a.zig", .directory = "/src", .deps = .empty });
+    try modules.put(a, "right", .{ .root = "mod:right:b.zig", .directory = "/src", .deps = .empty });
+    const root = "export fn start() u8 { return @import(\"std\").n + @import(\"a\").n + @import(\"b\").n + @import(\"a\").m; }";
+    const left = "const unused = @import(\"shared.zig\"); pub const n = 11; pub const m = @import(\"more.zig\").m;";
+    const right = "const first = @import(\"extra.zig\"); const unused = @import(\"shared.zig\"); pub const n = 14;";
+    for ([_]bool{ false, true }) |changed| for ([_]bool{ false, true }) |prefetch| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        _ = try s.request("main.zig", "start");
+        s.setModules(modules);
+        s.restoreDeclarations(&.{});
+        try testing.expectEqualStrings("std:std.zig", (try s.supplyAndGenerate(root)).?);
+        var batch: Session.Candidates = .{ .len = 2 };
+        batch.items[0] = .{ .path = "mod:right:b.zig", .input = .{ .bytes = right } };
+        batch.items[1] = .{ .path = "mod:left:a.zig", .input = .{ .bytes = left } };
+        if (prefetch) s.candidates = &batch;
+        var next = try s.supplyAndGenerate("pub const n = 17;");
+        if (!prefetch) {
+            try testing.expectEqualStrings("mod:left:a.zig", next.?);
+            next = try s.supplyAndGenerate(left);
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(prefetch)), batch.consumed);
+        try testing.expectEqualStrings("mod:right:b.zig", next.?);
+        if (changed) {
+            // The real read no longer imports either file. The rejected
+            // candidate's first claim must not block left's later import.
+            try testing.expectEqualStrings("mod:left:more.zig", (try s.supplyAndGenerate("pub const n = 14;")).?);
+            try testing.expect(try s.supplyAndGenerate("const x = @import(\"extra.zig\"); pub const m = 1;") == null);
+            gpa.free(try s.finish());
+            continue;
+        }
+        try testing.expectError(error.ModuleConflict, s.supplyAndGenerate(right));
+        try testing.expectEqualStrings("file exists in modules 'left' and 'right'", s.diagnostic.?.reason.lowering);
+    };
+}
+
 test "file ownership follows imported modules even when the importer is reused" {
     const root = "export fn answer() u8 { return @import(\"a\").pick() + @import(\"b\").pick(); }";
     const lib = "pub fn pick() u8 { return 12; }";

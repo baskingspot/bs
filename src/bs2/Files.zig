@@ -45,7 +45,7 @@ reads_output_mode: bool = false,
 observations: Observations = .{},
 observed: usize,
 /// Module index, or null for the implicit std module.
-owners: std.StringHashMapUnmanaged(?usize),
+owners: std.array_hash_map.String(?usize),
 parsed: usize,
 root_module: []const u8,
 /// Borrowed only during discovery.
@@ -1624,7 +1624,7 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             if (import_path.isMain(path)) files.observations.root = true;
             if (import_path.isZon(path)) return error.ExpectedNamespace;
             const index = files.by_path.getIndex(path) orelse missing: {
-                if (files.candidates) |c| if (import_path.stdRelative(path) != null and
+                if (files.candidates) |c| if ((import_path.stdRelative(path) != null or import_path.named(path) != null) and
                     files.missing == null and !files.embeds.contains(path) and c.batch.take(files, path))
                     break :missing files.observed - 1;
                 files.missing = .{ .path = path, .kind = .source };
@@ -2016,7 +2016,7 @@ pub fn enqueue(files: *Files, arena: Allocator, path: []const u8) !void {
 /// actual demand order, including on a failed supply or cancellation.
 pub const Candidates = struct {
     pub const Item = struct { path: []const u8, input: Input };
-    items: [16]Item = undefined,
+    items: [32]Item = undefined,
     len: usize = 0,
     consumed: usize = 0,
 
@@ -2033,13 +2033,13 @@ pub const Candidates = struct {
     }
 };
 
-/// A lazy std import can join the observed prefix without unwinding the
+/// A lazy library import can join the observed prefix without unwinding the
 /// caller. Leave diagnostics and any additional ZON demands to observe.
 fn supplyLibrary(files: *Files, path: []const u8, input: Input) !void {
     const gpa = files.candidates.?.gpa;
     assert(files.overlap == null);
     assert(files.observed == files.by_path.count());
-    assert(import_path.stdRelative(path) != null);
+    assert(import_path.stdRelative(path) != null or import_path.named(path) != null);
     assert(!files.by_path.contains(path));
     var failure: ?Diagnostic = null;
     defer if (failure) |d| d.deinit(gpa);
@@ -2048,7 +2048,15 @@ fn supplyLibrary(files: *Files, path: []const u8, input: Input) !void {
     if (failure != null) return error.Lowering;
     for (file.imports.values()) |dep| if (import_path.isZon(dep)) return error.MissingFile;
     for (file.named.values()) |dep| if (import_path.isZon(dep)) return error.MissingFile;
-    try files.by_path.putNoClobber(files.candidates.?.arena, file.path, file);
+    const arena = files.candidates.?.arena;
+    try files.by_path.ensureUnusedCapacity(arena, 1);
+    // Named modules claim even unused imports. Without ZON or overlap
+    // following these imports claims ownership but enqueues no files.
+    // A failed candidate's real read may have different imports.
+    const claimed = files.owners.count();
+    errdefer files.owners.shrinkRetainingCapacity(claimed);
+    try files.followImports(gpa, arena, file, .{ .first = &failure });
+    files.by_path.putAssumeCapacityNoClobber(file.path, file);
     files.observed += 1;
     files.parsed += 1;
 }
