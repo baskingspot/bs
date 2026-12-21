@@ -3140,6 +3140,41 @@ test "guarded tuple break precedes an exhaustive conditional in a loop" {
     , "start", 17);
 }
 
+test "tuple break forwards a catch switch that exits the loop or returns an error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(i: u8) error{End,Bad}!struct { u8, u8 } {
+        \\    if (i == 2) return error.End;
+        \\    if (i == 3) return error.Bad;
+        \\    return .{ i + 2, 1 };
+        \\}
+        \\fn run(start_at: u8, limit: ?u8) error{End,Bad}!u8 {
+        \\    var i = start_at;
+        \\    var total: u8 = 0;
+        \\    outer: while (true) {
+        \\        const a: u8, const n = pair: {
+        \\            if (i == 0) break :pair try read(i);
+        \\            if (limit) |end| {
+        \\                if (i < end) break :pair try read(i) else break :outer;
+        \\            } else {
+        \\                break :pair read(i) catch |e| switch (e) {
+        \\                    error.End => break :outer,
+        \\                    else => return e,
+        \\                };
+        \\            }
+        \\        };
+        \\        total += a;
+        \\        i += n;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    return (run(0, null) catch 0) + (run(0, 1) catch 0) + (run(3, null) catch 10);
+        \\}
+    , "start", 17);
+}
+
 test "loop destructures update existing variables across iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

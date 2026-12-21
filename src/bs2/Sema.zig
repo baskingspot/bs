@@ -67209,7 +67209,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, destination: SwitchDestination, attempt: *Attempt };
+const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, destination: SwitchDestination, tuple, attempt: *Attempt };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
@@ -67346,7 +67346,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         // A value binding evaluates the whole success expression in its
         // arm. The other paths below forward just the original payload.
-        if (use == .destination) {
+        if (use == .destination or use == .tuple) {
             if (success.operand_is_ref) return error.UnsupportedBody;
         } else if (!binds or success.operand_is_ref) {
             if (success.operand_is_ref and body.len == 2 and (p.tag(body[0]) == .deref or p.tag(body[0]) == .ref_deref) and payload == body[0].toRef()) {
@@ -67415,7 +67415,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         // The handler's error and the prong capture have different types.
         // Keep the original status available when both occur in one arm.
-        if (binding or use == .statement or use == .discard or use == .returned or use == .inplace) {
+        if (binding or use == .statement or use == .discard or use == .returned or use == .inplace or use == .tuple) {
             const captured: Local = .{ .captured_error = .{ .names = codes, .ref = status } };
             try s.locals.put(s.arena, ref, captured);
             if (sw.payload_capture_placeholder.unwrap()) |slot| try s.locals.put(s.arena, slot.toRef(), captured);
@@ -67440,6 +67440,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             .slice => unreachable,
             .inplace => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .returns,
             .attempt => .error_statement,
+            .tuple => .{ .catch_record = if (s.loop_continue) |l| l.targets else null },
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
             .binding => blk: {
                 if (!binding) break :blk .returns;
@@ -67637,7 +67638,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             recovers = recovers or yieldsValue(p, case.arm);
             escapes = escapes or breaksLabel(p, case.arm);
         }
-        if (binding and !value_binding and recovers) return error.UnsupportedBody;
+        if (((binding and !value_binding) or use == .tuple) and recovers) return error.UnsupportedBody;
         if (use == .inplace and (escapes or recovers)) return s.catchBinding(block, &call, status, cases, result, handler, depth);
         if (escapes and use == .binding) {
             if (use.binding) |tail| if (tail.scope.tuple) |tuple| {
@@ -73192,6 +73193,25 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     if (s.tuple_label) |label| if (p.tag(last) == .@"break" and try p.breakTarget(last) == label.target.?) {
         const arm = statements orelse &.{target};
         if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") return error.UnsupportedBody;
+        // A fused catch forwards the destination pointers into its success
+        // arm. The handlers must leave before any projection is evaluated.
+        if (p.data(last).@"break".operand.toIndex()) |owner| {
+            if (arm.len != 1 or p.tag(owner) != .switch_block_err_union or body.len < 3 or body[body.len - 3] != owner) return error.UnsupportedBody;
+            const restore = body[body.len - 2];
+            if (p.tag(restore) != .extended or p.data(restore).extended.opcode != .restore_err_ret_index) return error.UnsupportedBody;
+            const expr = p.tree.nodeData(arm[0]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
+            if (p.tree.nodeTag(expr) != .@"catch") return error.UnsupportedBody;
+            const success = p.zir.getSwitchBlock(owner).non_err_case.?.body;
+            if (success.len < 2 or p.tag(success[0]) != .validate_destructure or try p.voidTarget(success[success.len - 1]) != owner) return error.UnsupportedBody;
+            const check = p.zir.extraData(Inst.ValidateDestructure, p.data(success[0]).pl_node.payload_index).data;
+            if (check.operand != owner.toRef() or check.expect_len != label.nodes.len) return error.UnsupportedBody;
+            const fields = try s.arena.alloc(Destructure.FieldStore, label.nodes.len);
+            if (try Destructure.stores(&p.zir, p.tree, label.nodes, success[1..], check.operand, fields) != success.len - 2) return error.UnsupportedBody;
+            for (fields, label.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
+            if (try s.capturedCatch(expr, owner.toRef(), result orelse return error.UnsupportedBody, depth, .tuple)) return true;
+            try s.storeTupleArm(.{ .fields = fields, .validation = success[0] }, label.peers, depth);
+            return false;
+        }
         const stores = try s.tupleArmStores(label.target.?, label.nodes, body, false);
         for (stores.fields, label.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
         const base = s.deferred.items.len;
