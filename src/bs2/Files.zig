@@ -1515,13 +1515,13 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     if (kind != .alias and rest + 1 == fields.len) {
                         // A factory may follow a re-exported import, but its
                         // final index must belong to the defining file.
-                        if (kind == .factory) return error.ExpectedNamespace;
-                        if (kind == .call) if (try fileAlias(p, i, found, &fields)) |alias| {
+                        if (kind == .call or kind == .factory) if (try fileAlias(p, i, found, &fields)) |alias| {
                             start = alias.start;
                             rest = fields.len - alias.fields.len;
                             origin.* = Origin.path(.{ .file = file, .node = found.src_node }, origins[rest..]);
                             continue :aliases;
                         };
+                        if (kind == .factory) return error.ExpectedNamespace;
                         if (kind == .call) return .{ .file = file, .index = index, .member = .{
                             .owner = i,
                             .parent = if (parent == .main_struct_inst) null else parent,

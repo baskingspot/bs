@@ -58592,7 +58592,9 @@ const PointerLayout = struct {
             const qualified = p.tag(call) == .field_call;
             if (!qualified and p.tag(call) != .call) break :alias;
             const argc = if (qualified) p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len else 0;
-            if (!qualified or argc == 2) {
+            // A contextual literal selects a value specialization, not a type argument.
+            const literal = argc == 1 and p.tag((try names.setCall(&p.zir, call)).argument[0]) == .decl_literal;
+            if (!qualified or argc == 2 or literal) {
                 const record = try s.factoryRecordAt(file, alias_index, reached) orelse return error.UnsupportedSignature;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;

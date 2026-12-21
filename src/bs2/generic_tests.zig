@@ -23144,6 +23144,40 @@ test "an anytype argument resolves a borrowed record with a factory field" {
     }, "start", 42);
 }
 
+test "record field uses a re-exported factory with an enum argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const items = @import("lib.zig");
+        \\const Ball = items.core.Item(.round);
+        \\const Box = struct { item: Ball };
+        \\export fn start() u8 {
+        \\    var box = Box{ .item = Ball.make(41) };
+        \\    box.item.size += 1;
+        \\    return box.item.size;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const core = struct { pub const Item = @import("items.zig").Item; };
+        },
+        .{ .path = "items.zig", .bytes =
+        \\pub const Shape = enum { round, square };
+        \\pub fn Item(comptime shape: Shape) type {
+        \\    return struct {
+        \\        size: u8,
+        \\        pub fn make(size: u8) @This() { return .{ .size = if (shape == .round) size else 0 }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes =
+        \\pub const core = struct { const Item = @import("items.zig").Item; };
+    ;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "static method reads a re-exported factory type and optional slice defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
