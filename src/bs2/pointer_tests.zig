@@ -22755,6 +22755,25 @@ test "a large record keeps a late stack pointer separate from a published field"
     testing.allocator.free(try s.compile(head ++ "last" ++ tail, "start"));
 }
 
+test "generic call forwards a factory slice field outside its declaring scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { b: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct { const Slice = []T; items: Slice, capacity: usize };
+        \\}
+        \\fn first(items: anytype) u8 { return items[0].b; }
+        \\fn read(list: anytype) u8 { return first(@field(list, "items")); }
+        \\const Box = struct { list: List(Item) };
+        \\fn via(box: Box) u8 { return read(box.list); }
+        \\export fn start() u8 {
+        \\    var buf = [1]Item{.{ .b = 42 }};
+        \\    return via(.{ .list = .{ .items = &buf, .capacity = 1 } });
+        \\}
+    , "start", 42);
+}
+
 test "mutable tagged union slice from a factory field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -55810,7 +55810,14 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
         const ns = s.capturedElementStruct(arg, key) orelse continue;
         return .{ .record = try s.resolveValueRecord(ns) };
     };
-    const ns = s.incomplete_types.get(key) orelse return error.UnsupportedSignature;
+    const ns = s.incomplete_types.get(key) orelse blk: {
+        // A generic sibling can receive a factory field without inheriting
+        // the factory's bindings. Only a capture-free declaration stands alone.
+        const owner = s.instructionOwner(key) orelse return error.UnsupportedSignature;
+        if (key.extended.opcode != .struct_decl or namespace.captures(&owner.file.program.zir, owner.index).len != 0)
+            return error.UnsupportedSignature;
+        break :blk Files.Namespace.init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
+    };
     if (key.extended.opcode != .struct_decl) return error.UnsupportedSignature;
     return .{ .record = try s.resolveValueRecord(ns) };
 }
