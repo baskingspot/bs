@@ -775,21 +775,27 @@ pub fn closedCallWord(ctx: *Comptime, parent: *Sema, value: ir.Value, binding: *
     probe.values.items[0].kind.call.start = 0;
     try probe.bindings.append(parent.arena, binding.*);
     probe.bindings.items[0].call_ref = 0;
-    return ctx.probePrefix(parent, &probe, 0, null);
+    return ctx.runPrefix(parent, &probe, 0, .word);
 }
 
 pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
-    return ctx.probePrefix(s, s, result, null);
+    return ctx.runPrefix(s, s, result, .word);
 }
 
 pub fn prefixBytes(ctx: *Comptime, s: *Sema, ptr: ir.Ref, size: usize) anyerror![]const u8 {
     if (size > max_values) return error.NoSpaceLeft;
     const bytes = try s.symbols.alloc(u8, size);
-    _ = try ctx.probePrefix(s, s, ptr, bytes);
+    _ = try ctx.runPrefix(s, s, ptr, .{ .bytes = bytes });
     return bytes;
 }
 
-fn probePrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, bytes: ?[]u8) anyerror!u64 {
+pub fn finishType(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!void {
+    _ = try ctx.runPrefix(s, s, result, .finish_type);
+}
+
+const Prefix = union(enum) { word, bytes: []u8, finish_type };
+
+fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Prefix) anyerror!u64 {
     var values = s.values.items;
     if (values.len > max_values) return error.BudgetExceeded;
     if (!closedPrefix(s)) return error.RuntimeArgument;
@@ -818,6 +824,14 @@ fn probePrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, bytes: ?
     // queued queries and branch charges; both runs spend lowering fuel.
     var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
     graph.mem.seals = &graph.seals;
+    // A folded constructor has no later runtime execution. Commit its
+    // dependencies and quota once, including work after the last probe.
+    if (mode == .finish_type) {
+        const wrapper = try graph.bind(s, body);
+        const run = try execute(a, &graph, parent, wrapper, null);
+        try parent.visit(graph.reached.items);
+        return run.bits;
+    }
     const branches = ctx.budget.branches;
     const checked = ctx.checked_namespaces;
     ctx.checked_namespaces = try checked.clone(ctx.scratch);
@@ -839,7 +853,7 @@ fn probePrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, bytes: ?
     const wrapper = try graph.bind(s, body);
     const run = try execute(a, &graph, parent, wrapper, null);
     // The pointer belongs to this execution. Copy before the arena is released.
-    if (bytes) |out| try readInto(&graph.mem, run.bits, out);
+    if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
     // Keep the active quota on failure for the diagnostic.
     ctx.budget.restore(branches);
     return run.bits;

@@ -13612,6 +13612,28 @@ test "slice reflection preserves the specialized record child" {
     , "start", 4);
 }
 
+test "a type factory counts filtered elements for an array dimension" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Width(comptime items: []const u8) type {
+        \\    var n: usize = 0;
+        \\    for (items) |item| {
+        \\        if (item == 0) continue;
+        \\        n += 1;
+        \\    }
+        \\    return [n]u8;
+        \\}
+        \\fn Box(comptime items: []const u8) type {
+        \\    return struct { bytes: Width(items) };
+        \\}
+        \\fn size(x: u8) u8 {
+        \\    return x + @sizeOf(Box(&.{ 1, 0, 2 }));
+        \\}
+        \\export fn start() u8 { return size(40); }
+    , "start", 42);
+}
+
 test "comptime type arrays preserve reified struct identity" {
     var s = Session.init(gpa);
     defer s.deinit();

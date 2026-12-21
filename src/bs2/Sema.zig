@@ -12446,7 +12446,7 @@ const LayoutQuery = struct {
             const s = q.sema;
             const value = try s.expression(ref, depth, usize_type);
             if (s.knownInt(value)) |known| break :blk known;
-            if ((s.outer == null and s.inline_comptime_start == null) or s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
+            if ((!s.type_result and s.outer == null and s.inline_comptime_start == null) or s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
             break :blk try s.evaluation.prefixWord(s, try s.coerce(value, usize_type));
         };
         return std.math.cast(u64, n) orelse error.Overflow;
@@ -25324,7 +25324,19 @@ pub const NamedParams = struct {
     pub fn computedField(params: *NamedParams, call: Program.generic.Call) anyerror!Program.Record.FieldType {
         const factory = params.enclosing.?.factory.?;
         if (factory.origin == .local) return error.UnsupportedSignature;
-        const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
+        // The field's only inputs are factory captures. Keep the requesting
+        // function's runtime parameters and open control flow out of its IR.
+        const s = params.sema;
+        const result = blk: {
+            var frame = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
+            frame.inline_depth = s.inline_depth;
+            frame.resumeAnalysis(s);
+            defer s.resumeAnalysis(&frame);
+            params.sema = &frame;
+            defer params.sema = s;
+            errdefer s.childFailure(&frame);
+            break :blk try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
+        };
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .inline_array_type) return .{ .array = result.inline_array_type };
         if (result != .type_value) return error.TypeMismatch;
@@ -91946,6 +91958,20 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;
+    s.resumeAnalysis(from);
+    s.values = from.values;
+    // If an expansion is abandoned, its index must not outlive its IR.
+    s.word_outputs = from.word_outputs;
+    from.word_outputs = null;
+    s.arguments = from.arguments;
+    s.blocks = from.blocks;
+    s.failures = from.failures;
+    s.instruction_sites = from.instruction_sites;
+    s.error_returns = from.error_returns;
+    s.bindings = from.bindings;
+}
+
+fn resumeAnalysis(s: *Sema, from: *Sema) void {
     s.file_structs = from.file_structs;
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;
@@ -91958,16 +91984,6 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
     s.field_types = from.field_types;
     s.vector_projections = from.vector_projections;
     s.enum_offsets = from.enum_offsets;
-    s.values = from.values;
-    // If an expansion is abandoned, its index must not outlive its IR.
-    s.word_outputs = from.word_outputs;
-    from.word_outputs = null;
-    s.arguments = from.arguments;
-    s.blocks = from.blocks;
-    s.failures = from.failures;
-    s.instruction_sites = from.instruction_sites;
-    s.error_returns = from.error_returns;
-    s.bindings = from.bindings;
     s.queries = from.queries;
     s.imports = from.imports;
     s.scalars = from.scalars;
@@ -93284,7 +93300,16 @@ fn checkFoldValues(child: *const Sema, parent: *const Sema, body_start: usize, t
 }
 
 fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
-    try child.checkFold(parent, body_start);
+    if (child.type_result and parent.blocks.items.len == 0 and child.blocks.items.len != 0) {
+        // Replay only immutable arguments, never the caller's effects.
+        for (child.values.items[0..parent.values.items.len]) |v| if (v.kind != .constant and v.kind != .data) return error.RuntimeArgument;
+        try child.evaluation.finishType(child, try child.coerce(.{ .literal = 0 }, byte));
+        child.blocks.clearRetainingCapacity();
+        child.arguments.shrinkRetainingCapacity(parent.arguments.items.len);
+        child.failures.shrinkRetainingCapacity(parent.failures.items.len);
+        child.instruction_sites.shrinkRetainingCapacity(parent.instruction_sites.items.len);
+        child.error_returns.shrinkRetainingCapacity(parent.error_returns.items.len);
+    } else try child.checkFold(parent, body_start);
     try child.discardFold(parent);
 }
 
