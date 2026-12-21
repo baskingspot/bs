@@ -63640,6 +63640,9 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
         break :blk payload;
     } else if (p.tag(i) == .optional_payload_safe_ptr or p.tag(i) == .optional_payload_unsafe_ptr) blk: {
         const operand = p.data(i).un_node.operand;
+        if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) {
+            if (try s.optionalAggregateBorrow(source, p.tag(i) == .optional_payload_safe_ptr)) |payload| break :blk payload;
+        };
         const dest = s.locals.get(referenceBase(p, operand)) orelse try s.localAt(operand, 0) orelse return null;
         if (dest == .optional_record_storage) {
             const storage = dest.optional_record_storage;

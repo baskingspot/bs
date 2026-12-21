@@ -14823,6 +14823,25 @@ test "a fallible group launch compiles with or without deferred cancellation" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "field writes through optional pointer captures and checked projections update the owner" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = struct { output: []const u8 = "" };
+        \\const S = struct { preview: ?V = null };
+        \\fn clear(s: *S) void { if (s.preview) |*v| { v.output = ""; } }
+        \\export fn start() usize {
+        \\    var empty: S = .{};
+        \\    clear(&empty);
+        \\    var s: S = .{ .preview = .{ .output = "abc" } };
+        \\    clear(&s);
+        \\    const n = s.preview.?.output.len;
+        \\    s.preview.?.output = "abcd";
+        \\    return n * 10 + s.preview.?.output.len;
+        \\}
+    , "start", 4);
+}
+
 test "reflected tuple pointers resolve an imported file struct without a declaring member" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
