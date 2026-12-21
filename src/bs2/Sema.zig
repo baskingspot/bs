@@ -97061,6 +97061,10 @@ fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Pro
         }
         field.value = switch (value) {
             .factory => |e| .{ .factory_type = try s.freezeFactoryScope(e) orelse return error.UnsupportedSignature },
+            .boolean => |ref| switch (s.values.items[ref].kind) {
+                .constant => |bits| .{ .boolean = bits != 0 },
+                else => return error.RuntimeArgument,
+            },
             .sequence => |seq| blk: {
                 if (seq.sentinel != null) return error.UnsupportedSignature;
                 break :blk .{ .bytes = try s.symbols.dupe(u8, try s.knownBytes(seq)) };
@@ -100235,9 +100239,17 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         const ref = input orelse blk: {
             const body = field.default_body orelse return error.MissingMember;
-            if (field.ty != .type_type or p != &s.file.program or scope != null) return error.UnsupportedDeclaration;
+            if (field.ty != .type_type or scope != null) return error.UnsupportedDeclaration;
             const ty = try p.result(body);
             try Files.checkAlias(p, body[0 .. body.len - 1], ty);
+            if (p != &s.file.program) {
+                var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+                const file = s.files.by_path.get(p.file_path).?;
+                const named = try s.nominalType(file, ty, &walk) orelse return error.UnsupportedDeclaration;
+                try s.visit(walk.reached.items);
+                value.* = .{ .nominal_type = named };
+                continue;
+            }
             break :blk ty;
         };
         if (scope) |e| {
@@ -100264,6 +100276,12 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         if (ref == .undef) {
             value.* = .undefined_value;
+            continue;
+        }
+        if (field.ty == .bool_type) {
+            const word = try s.boolValue(ref, depth + 1);
+            if (s.values.items[word].kind != .constant) return error.RuntimeArgument;
+            value.* = .{ .boolean = word };
             continue;
         }
         if (field.ty.toIndex()) |idx| if (p.tag(idx) == .optional_type) {

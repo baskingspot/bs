@@ -553,6 +553,32 @@ test "a factory alias calls a nested imported type across edits" {
     try tests.checkFiles(&s, &files, "start", 29);
 }
 
+test "an imported factory captures booleans and resolves its type default in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Inner = struct { const Item = u64; };
+        \\export fn start() u8 {
+        \\    const b: lib.Box(.{ .first = false, .second = true }) = .{ .n = 40 };
+        \\    return b.get() + lib.size(.{ .first = true, .second = false });
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Inner = struct { const Item = struct { n: u16 }; };
+        \\pub const Config = struct { first: bool, second: bool, Item: type = Inner.Item };
+        \\pub fn size(c: Config) u8 { return @intCast(@sizeOf(c.Item)); }
+        \\pub fn Box(c: Config) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub fn get(self: @This()) u8 { return if (c.second and !c.first) self.n else 1; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a container re-exports an imported factory specialization and its constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
