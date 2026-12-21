@@ -6894,6 +6894,44 @@ test "a constant receiver spends its own branches but its method charges the cal
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "for (0..1000) |_| {}" ++ tail, "start"));
 }
 
+test "a computed result alignment charges one temporary graph" {
+    const source =
+        \\const A = enum(u6) {
+        \\    word = 2, pair = 3, _,
+        \\    fn bytes(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const layout = blk: { break :blk .{ .unit = A.word, .width = @sizeOf(T) }; };
+        \\        fn get(buf: []align(4) u8) []align(layout.unit.bytes()) u8 { return buf; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [3]u8 align(4) = @splat(42);
+        \\    return View(u32).get(&a)[0];
+        \\}
+    ;
+    try checkLowerings(source, 1, 2);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "a frozen namespace aggregate charges the caller once for its graph" {
+    const source =
+        \\fn add(x: u8) u8 { return x + 1; }
+        \\const data = blk: {
+        \\    const x = add(19);
+        \\    break :blk .{ .x = x, .y = add(add(x)) };
+        \\};
+        \\export fn start() u8 { return data.x + data.y; }
+    ;
+    try checkLowerings(source, 1, 0);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "namespace aggregate initializers have their own branch quota" {
     var s = Session.init(gpa);
     defer s.deinit();

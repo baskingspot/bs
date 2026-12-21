@@ -8,6 +8,124 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous return records capture the nested argument type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\fn wrap(comptime T: type, v: T) struct { data: T, end: usize } {
+        \\    return .{ .data = v, .end = 2 };
+        \\}
+        \\export fn start() usize {
+        \\    const r = wrap(Row, .{ .n = 40 });
+        \\    return r.data.n + r.end;
+        \\}
+    , "start", 42);
+}
+
+test "runtime methods on a borrowed type can exceed the default comptime graph budget" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: u32,
+        \\        fn bump(self: @This(), x: u32) u32 { return self.n + x + @sizeOf(T); }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    const E = enum(u8) { a };
+        \\    const b = Box(E){ .n = 1 };
+    ++ tests.repeat("n = b.bump(n);\n", 1025) ++ "return n; }";
+    try s.begin(source, "start");
+}
+
+test "a generic pointer and its local record share identity in either layout order" {
+    inline for (.{ true, false }) |box_first| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const box = "var box: Box(Node) = undefined;\n";
+        const value = "const ent: Node = .{ .tok = 42, .next = null };\n";
+        const source =
+            \\const Ast = struct { const Token = u32; };
+            \\fn Box(comptime T: type) type { return struct { value: *T }; }
+            \\export fn start() u8 {
+            \\    const Node = struct { tok: Ast.Token, next: ?*@This() };
+        ++ (if (box_first) box ++ value else value ++ box) ++
+            \\    var head: Node = undefined;
+            \\    box = Box(Node){ .value = &head };
+            \\    box.value.* = ent;
+            \\    return @intCast(box.value.tok);
+            \\}
+        ;
+        try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
+test "returned slice method borrows a record capturing a local enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = struct {
+        \\            n: u8,
+        \\            fn items(self: Slice) u8 { return self.n + @sizeOf(T); }
+        \\        };
+        \\        n: u8,
+        \\        fn slice(self: @This()) Slice { return .{ .n = self.n }; }
+        \\    };
+        \\}
+        \\fn Map(comptime K: type) type {
+        \\    return struct {
+        \\        const Data = struct { key: K };
+        \\        const DataList = List(Data);
+        \\        entries: DataList,
+        \\        fn count(self: @This()) u8 {
+        \\            const slice = self.entries.slice();
+        \\            return slice.items();
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u16) { a };
+        \\    const m = Map(E){ .entries = .{ .n = 40 } };
+        \\    return m.count();
+        \\}
+    , "start", 42);
+}
+
+test "a returned member method borrows the factory's captured record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum(u32) { one, _ };
+        \\const Value = struct { index: u32 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = struct {
+        \\            len: usize,
+        \\            fn count(self: Slice) usize { return self.len + @sizeOf(T); }
+        \\        };
+        \\        len: usize,
+        \\        fn slice(self: @This()) Slice { return .{ .len = self.len }; }
+        \\    };
+        \\}
+        \\fn Map(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Entry = struct { key: K, value: V };
+        \\        entries: List(Entry),
+        \\        fn size(self: @This()) usize { const s = self.entries.slice(); return s.count(); }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const m: Map(Key, Value) = .{ .entries = .{ .len = 34 } };
+        \\    return m.size();
+        \\}
+    , "start", 42);
+}
+
 test "generic runtime parameter accepts an optional qualified record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

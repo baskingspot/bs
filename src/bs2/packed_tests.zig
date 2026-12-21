@@ -31,6 +31,129 @@ test "packed factory Self result feeds another method through a type parameter" 
     , "start", 1);
 }
 
+test "packed Self crosses value and pointer methods on both sides of a word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Set(comptime bits: u16) type {
+        \\    return packed struct(Mask) {
+        \\        const Self = @This();
+        \\        const Mask = @Int(.unsigned, bits);
+        \\        mask: Mask,
+        \\        const full: Self = .{ .mask = ~@as(Mask, 0) };
+        \\        fn count(self: Self) usize { return @popCount(self.mask); }
+        \\        fn clear(self: *Self) void { self.mask = 0; }
+        \\        fn cleared(self: Self) Self {
+        \\            var copy = self;
+        \\            copy.clear();
+        \\            return copy;
+        \\        }
+        \\    };
+        \\}
+        \\fn check(comptime T: type) usize {
+        \\    const full = T.full;
+        \\    if (full.cleared().count() != 0) return 0;
+        \\    return full.count();
+        \\}
+        \\export fn start() u8 { return @intCast(check(Set(64)) + check(Set(127))); }
+    , "start", 191);
+}
+
+const methods_pair =
+    \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+    \\    const Word = [2]Elem;
+    \\    return packed struct(u0) {
+    \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
+    \\    };
+    \\}
+    \\fn Pair(comptime T: type) type { return extern struct { methods: Methods(@This(), T) = .{}, x: T, y: T }; }
+    \\const P = Pair(u8);
+    \\
+;
+
+const reflected_address =
+    \\fn loop(comptime S: type, p: *S) u8 {
+    \\    switch (@typeInfo(S)) {
+    \\        .@"struct" => |info| {
+    \\            inline for (info.field_types, info.field_names) |T, name| {
+    \\                switch (@typeInfo(T)) {
+    \\                    .@"struct" => return use(T, &@field(p, name)),
+    \\                    else => {},
+    \\                }
+    \\            }
+    \\        },
+    \\        else => {},
+    \\    }
+    \\    return 0;
+    \\}
+    \\export fn start() u8 { var p = P{ .x = 1, .y = 42 }; return loop(P, &p); }
+    \\
+;
+
+test "a reflected empty packed field has a specialized address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, methods_pair ++ reflected_address ++
+        \\fn use(comptime T: type, p: *T) u8 { _ = p; return 42; }
+    , "start", 42);
+    try tests.checkSource(&s, methods_pair ++ reflected_address ++
+        \\fn use(comptime T: type, p: *T) u8 { const n: u0 = @bitCast(p.*); return @as(u8, n) + 42; }
+    , "start", 42);
+    try tests.checkSource(&s, methods_pair ++ reflected_address ++
+        \\fn use(comptime T: type, p: *T) u8 { p.* = @bitCast(@byteSwap(@as(u0, @bitCast(p.*)))); return 42; }
+    , "start", 42);
+}
+
+test "a reflected field and its namespace share opaque function captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, reflected_address ++
+        \\fn Scale(comptime T: type) fn (anytype) T {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => return (struct { pub fn scale(v: anytype) T { return @intCast(v); } }).scale,
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const word = Scale(Elem);
+        \\    const flag = Elem != void;
+        \\    const other = Scale(u16);
+        \\    return packed struct(u0) {
+        \\        const Self = @This();
+        \\        comptime { if (@FieldType(Owner, "methods") != Self) @compileError("wrong"); }
+        \\        pub fn size() usize { return @sizeOf(Owner) + word(1) + @intFromBool(flag) + other(1); }
+        \\    };
+        \\}
+        \\fn Pair(comptime T: type) type { return extern struct { methods: Methods(@This(), T) = .{}, x: T, y: T }; }
+        \\const P = Pair(u8);
+        \\fn use(comptime T: type, p: *T) u8 { p.* = @bitCast(@byteSwap(@as(u0, @bitCast(p.*)))); return 42; }
+    , "start", 42);
+}
+
+test "a comptime enum constructor captures a reflected field factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, methods_pair ++
+        \\const A = enum { one, pub fn fromByteUnits(n: usize) A { if (n != 1) unreachable; return .one; } };
+        \\fn add(comptime a: A) u8 { return if (a == .one) 43 else 0; }
+        \\fn loop(comptime S: type) u8 {
+        \\    switch (@typeInfo(S)) {
+        \\        .@"struct" => |info| {
+        \\            inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\                switch (@typeInfo(T)) {
+        \\                    .@"struct" => return add(.fromByteUnits(attr.@"align" orelse @alignOf(T))),
+        \\                    else => {},
+        \\                }
+        \\            }
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return loop(P); }
+    , "start", 43);
+}
+
 test "repeated slice signatures share closed field factories" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -108,6 +231,19 @@ test "a fallible generic slice result accepts a packed child" {
     try tests.checkSource(&s, high, "start", 5);
 }
 
+test "a slice cast resolves a qualified packed element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Parent = struct { const Bits = packed struct(u32) { lo: u16, hi: u16 }; };
+        \\fn read(words: []const u32) u16 {
+        \\    const vals: []const Parent.Bits = @ptrCast(words);
+        \\    return vals[1].hi;
+        \\}
+        \\export fn start() u16 { return read(&.{ 5, 0x002a0007 }); }
+    , "start", 42);
+}
+
 test "mutable local packed struct in a loop keeps its conditional initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -167,6 +303,27 @@ test "comptime packed parameter supplies bits to a local variable" {
     , "start", 3702);
 }
 
+test "computed slice results and empty literals share the packed field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flag = packed struct(u8) { x: bool, n: u7 };
+        \\const Row = struct { flag: Flag };
+        \\fn FieldType(comptime field: []const u8) type { return @FieldType(Row, field); }
+        \\fn items(comptime field: []const u8, buf: []u8) []FieldType(field) {
+        \\    const F = FieldType(field);
+        \\    if (buf.len == 0) return &[_]F{};
+        \\    const p: [*]F = @ptrCast(buf.ptr);
+        \\    return p[0..buf.len];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 2, 84 };
+        \\    const flags = items("flag", &buf);
+        \\    return flags[1].n + @as(u8, @intCast(items("flag", buf[0..0]).len));
+        \\}
+    , "start", 42);
+}
+
 test "memset writes whole packed values through a factory's slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -212,13 +369,21 @@ test "a factory checks the bit width of a specialized packed argument" {
         \\        x: @Int(.unsigned, bits),
         \\        const Self = @This();
         \\        pub fn init() Self { return .{ .x = 2 }; }
+        \\        pub fn read(self: Self) u8 { return self.x; }
+        \\        pub fn box(self: Self) Box { return @unionInit(Box, "b", self); }
         \\    };
         \\}
         \\const A = Cell(4);
         \\const B = Cell(2);
+        \\const Box = union(enum) { b: B, a: A };
         \\const Kind = enum { many, small };
         \\const Span = union(Kind) { many: []A, small: u8 };
         \\fn make(n: u8) Span { return .{ .small = n }; }
+        \\fn zero(comptime T: type) T {
+        \\    var v: T = undefined;
+        \\    v.x = 0;
+        \\    return v;
+        \\}
         \\fn Buffer(comptime T: type) type {
         \\    comptime if (@bitSizeOf(T) >= 8) @compileError("too wide");
         \\    return struct {
@@ -231,13 +396,37 @@ test "a factory checks the bit width of a specialized packed argument" {
         \\            return @as(U, @bitCast(x));
         \\        }
         \\        pub fn read(x: ?T) u8 { if (x) |v| return v.x; return 1; }
-        \\        pub fn initial() u8 { return bits(T.init()); }
+        \\        pub fn elementBits(buf: []T) u8 {
+        \\            @memset(buf, T.init());
+        \\            if (buf.len != 0) {
+        \\                var cells: [2]T = @splat(T.init());
+        \\                cells[0] = buf[0];
+        \\                return cells[0].x;
+        \\            }
+        \\            const U = @typeInfo(@TypeOf(buf)).pointer.child;
+        \\            return @bitSizeOf(U);
+        \\        }
+        \\        fn get() T {
+        \\            const U = @typeInfo(T).@"struct".backing_integer.?;
+        \\            return @as(T, @bitCast(@as(U, 2)));
+        \\        }
+        \\        pub fn initial() u8 {
+        \\            if (T.init().read() != 2) return 0;
+        \\            if (T.read(T.init()) != 2) return 0;
+        \\            if (T.init().box().b.x != 2) return 0;
+        \\            var cells: [2]T = @splat(zero(T));
+        \\            cells[1] = get();
+        \\            return bits(cells[0]) + bits(cells[1]);
+        \\        }
         \\    };
         \\}
         \\export fn start() u8 {
         \\    if (Buffer(A).read(.{ .x = 13 }) + Buffer(B).read(null) != 14) return 0;
         \\    if (Buffer(A).bits(.{ .x = 10 }) + Buffer(B).bits(.{ .x = 3 }) != 13) return 0;
+        \\    const v: B = .{ .x = 1 };
+        \\    if (v.box().b.x != 1) return 0;
         \\    if (Buffer(B).initial() != 2) return 0;
+        \\    if (Buffer(B).elementBits(&.{}) != 2) return 0;
         \\    return make(Buffer(A).width() * 10 + Buffer(B).width()).small;
         \\}
     , "start", 42);
@@ -347,6 +536,7 @@ test "packed field widths switch on the factory's captured enum" {
         \\const Mode = enum { small, large, invalid };
         \\fn Box(comptime mode: Mode) type {
         \\    return packed struct {
+        \\        pub const kind: Mode = mode;
         \\        const bits: usize = switch (mode) {
         \\            .small => 2,
         \\            .large => 8,
@@ -383,6 +573,7 @@ test "packed field widths switch on the factory's captured enum" {
         \\    const a: A = .{ .x = 2 };
         \\    const b: B = .{ .x = 40 };
         \\    const pair = [_]B{ b, .{ .x = 2 } };
+        \\    if (A.kind != .small or B.kind != .large) return 0;
         \\    if (B.first(&pair).x + pair[1].x != 42) return 0;
         \\    if (selected(true) + selected(false) != 42) return 0;
         \\    if (A.maximum().x != 3 or B.maximum().x != 255) return 0;
@@ -1918,6 +2109,24 @@ test "a packed field supplies the constructor namespace through a pointer" {
     ;
     try tests.checkSource(&s, source ++ "fn set(arg: ?*Box" ++ body, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn set(arg: ?*const Box" ++ body, "start"));
+}
+
+test "packed child stores retain the namespace that checks the backing size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Flags = packed struct {
+        \\    const Bits = u7;
+        \\    len: Bits, ok: bool,
+        \\    comptime { if (@bitSizeOf(Flags) != expected) @compileError("size"); }
+        \\};
+        \\const Packet = struct { flags: Flags };
+        \\fn set(p: *Packet, n: u8) u8 { p.flags = @bitCast(n); return @bitCast(p.flags); }
+        \\export fn start() u8 { var p: Packet = undefined; return set(&p, 42); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const expected = 8;", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "const expected = 7;", "start"));
 }
 
 test "nested packed self name in a comptime check and method signature" {

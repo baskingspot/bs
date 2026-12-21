@@ -702,6 +702,8 @@ pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.In
                     if (target.start == .decl and !p.decls.contains(target.start.decl)) return error.UnsupportedSignature;
                     return .{ .record_pointer = .{ .target = try target.clone(arena), .writable = ptr.passing == .writable } };
                 };
+                if (namespace.container(&p.zir, decl)) |child| if (p.data(child).extended.opcode == .union_decl)
+                    return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
                 const child = try p.opaqueDecl(decl) orelse try p.recordDecl(decl);
                 return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
             }
@@ -2711,6 +2713,10 @@ pub const Record = struct {
             .tag => if (use == .read_only) return false,
             .packed_record => if (!moving) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
+            .optional_many => {
+                if (use != .relocate) return false;
+                found = true;
+            },
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,
                 .cast => if (!ptr.optional or ptr.writable) return false,
@@ -4441,6 +4447,9 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
     };
     const ref = if (p.comptimeBody(record.ty)) |body| try p.scalarBody(body) else record.ty;
     if (ref.toIndex()) |ty| {
+        // The array already resolved its tuple declaration in its lexical
+        // scope. Reopening it without that scope loses named field types.
+        if (elem == .record and elem.record.kind == .tuple and ty == elem.record.inst and std.mem.eql(u8, p.file_path, elem.record.file)) return record.fields;
         if (elem == .record and default_owner == elem.record.inst) {
             if (names.isThis(&p.zir, ref)) return record.fields;
             if (elem.record.factory) |fac| if (try fac.isSelf(p, ref)) return record.fields;
@@ -7095,6 +7104,10 @@ pub const Factory = struct {
         if (optional_ptr or (body.len == 5 and field.ty == body[3].toRef() and p.tag(body[3]) == .ptr_type)) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
             if (ptr.passing == .read_only or ptr.passing == .writable) {
+                if (!optional_ptr and ptr.elem == body[2].toRef() and p.tag(body[2]) == .field_ptr_load) {
+                    try Files.checkAlias(p, body[0..3], ptr.elem);
+                    return p.namedPointerField(arena, f.owner, ptr);
+                }
                 const target = if (optional_ptr) f else f.parent;
                 if (target) |t| if (try f.forwardsCall(t, p, body[0..3], ptr.elem))
                     return .{ .record_pointer = .{
@@ -7474,6 +7487,12 @@ pub const Factory = struct {
         return p.tag(i) == .extended and p.data(i).extended.opcode == .this;
     }
 
+    fn packedCarrier(f: *const Factory, p: *const Program) bool {
+        if (p.data(f.owner).extended.opcode != .struct_decl or p.zir.getStructDecl(f.owner).layout != .@"packed") return false;
+        // A wide single-field wrapper passes by address, not in one word.
+        return f.record == null or f.record.?.layout.size <= 8;
+    }
+
     pub fn selfType(f: *Factory, arena: Allocator, p: *const Program, operand: Inst.Ref, resolver: anytype) !?*const Record {
         if (!try f.isSelf(p, operand)) return null;
         // makeRecord handles single-carrier wrappers. Multiple fields need
@@ -7754,7 +7773,17 @@ pub const Factory = struct {
             };
             const x = try a.capture(p, @intCast(i));
             const y = try b.capture(p, @intCast(i));
-            if (x == .fixed or y == .fixed) return error.UnsupportedCapture;
+            if (x == .fixed or y == .fixed) {
+                // A local call may return an opaque function. Its result is
+                // fixed by the same declaration and identical type inputs.
+                if (a.origin != .file or b.origin != .file or a.origin.file != b.origin.file or
+                    a.parent != null or b.parent != null or !std.mem.eql(Inst.Index, a.params, b.params)) return error.UnsupportedCapture;
+                for (a.params, a.args, b.args) |param, lhs, rhs| {
+                    if (lhs == .fixed and rhs == .fixed and p.tag(param) == .call) continue;
+                    if (lhs == .fixed or !lhs.sameCapture(rhs)) return error.UnsupportedCapture;
+                }
+                return true;
+            }
             if (!x.sameCapture(y)) return false;
         }
         return true;
@@ -10150,6 +10179,12 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and spec.result == .parameter and sig.instance[spec.result.parameter] == .record_type) {
+            if (try resolver.packedArgumentDecl(sig.instance[spec.result.parameter])) |d| {
+                sig.result = try resolver.capturedPackedResult(d);
+                return;
+            }
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and spec.result == .parameter and sig.instance[spec.result.parameter] == .inline_struct) {
             const arg = sig.instance[spec.result.parameter];
             sig.result = if (arg.packedDeclaration())
@@ -11604,16 +11639,18 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     if (ptr.passing.isSlice()) {
         // Only the private parameter ABI carries a separate presence word.
         if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
-        const elem: Element = if (ptr.elem.toIndex()) |index| blk: {
+        const elem: Element = if (ptr.elem.toIndex() != null) blk: {
             if (parameter == null) {
                 if (try pointer.decode(&p.zir, ptr.elem)) |inner| break :blk try Element.sliceType(inner);
+                const child_type = try p.typeOperand(ptr.elem);
+                const index = child_type.toIndex() orelse return error.UnsupportedSignature;
                 if (@TypeOf(resolver) == @TypeOf(null) or !p.namedSignatureType(index)) return error.UnsupportedSignature;
                 if (ptr.passing == .mutable_slice) {
-                    if (try p.resultRecord(ptr.elem, resolver, null)) |record| break :blk .{ .record = record };
-                    break :blk try resolver.mutableSliceElement(ptr.elem);
+                    if (try p.resultRecord(child_type, resolver, null)) |record| break :blk .{ .record = record };
+                    break :blk try resolver.mutableSliceElement(child_type);
                 }
                 if (ptr.passing != .slice) return error.UnsupportedSignature;
-                const ty = try resolver.signatureType(ptr.elem);
+                const ty = try resolver.signatureType(child_type);
                 if (ty != .enum_type) return error.UnsupportedSignature;
                 _ = try ty.enum_type.runtimeTag();
                 break :blk .{ .enumeration = ty.enum_type };
@@ -11819,9 +11856,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const i = info.ret_ty_body[0];
         if (!c_abi) if (try p.volatileSlice(i)) |slice| return .{ .slice = slice };
         if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (context) |c| {
-            // Match the representation of by-value Self parameters on chained calls.
-            if (c.factory.record == null and p.data(c.factory.owner).extended.opcode == .struct_decl and
-                p.zir.getStructDecl(c.factory.owner).layout == .@"packed" and try c.factory.isSelf(p, i.toRef()))
+            if (c.factory.packedCarrier(p) and try c.factory.isSelf(p, i.toRef()))
                 return resolver.capturedPackedResult(.{ .file = resolver.file, .inst = c.factory.owner, .packed_scope = &resolver.enclosing.? });
         };
         if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
@@ -11841,7 +11876,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 break :blk try f.capture(p, slot);
             };
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, false);
-            if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg.packedDeclaration()) return resolver.capturedPackedResult(arg.inline_struct.declared);
+            if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.packedArgumentDecl(arg)) |d|
+                return resolver.capturedPackedResult(d);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi and arg == .type_arg) if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };
@@ -13221,10 +13257,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             continue;
         }
         const self = if (context) |c| blk: {
-            // A packed value needs its specialized carrier. Keep an existing
-            // record representation when the caller already materialized one.
+            if (passing == .value and c.factory.packedCarrier(p)) break :blk null;
             if (p.data(c.factory.owner).extended.opcode == .struct_decl and p.zir.getStructDecl(c.factory.owner).layout == .@"packed") {
-                if (passing == .value and c.factory.record == null) break :blk null;
                 if (@TypeOf(resolver) != @TypeOf(null) and passing == .slice and try c.factory.isSelf(p, ref)) {
                     nested = try resolver.namedSliceParameter(index, ref);
                     break :blk null;

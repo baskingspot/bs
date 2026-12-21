@@ -79,8 +79,10 @@ pub const Budget = struct {
         return saved;
     }
 
+    pub const max_lowerings = 8192;
+
     pub fn loweringLimit(b: *const Budget) u32 {
-        return std.math.clamp(b.branches.quota, initial_limit, 8192);
+        return std.math.clamp(b.branches.quota, initial_limit, max_lowerings);
     }
 
     /// Grant only the increase, once, even across speculative quota restores.

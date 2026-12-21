@@ -7,6 +7,30 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an integer break preserves the value before the arm's final store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn choose(flag: bool, out: *u8) u8 {{
+        \\    const v{s} = if (flag) {s} else blk: {{
+        \\        out.* = 4;
+        \\        const n = out.* + 2;
+        \\        out.* = 34;
+        \\        break :blk n;
+        \\    }};
+        \\    return v{s};
+        \\}}
+        \\export fn start() u8 {{
+        \\    var n: u8 = 1;
+        \\    const x = choose(true, &n) + n;
+        \\    const y = choose(false, &n);
+        \\    return x + y + n;
+        \\}}
+    ;
+    try tests.checkSource(&s, comptime std.fmt.comptimePrint(source, .{ "", "1", "" }), "start", 42);
+    try tests.checkSource(&s, comptime std.fmt.comptimePrint(source, .{ ": ?u8", "null", " orelse 1" }), "start", 42);
+}
+
 test "catch continue initializes a mutable record on success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

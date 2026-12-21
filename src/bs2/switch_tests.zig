@@ -8,6 +8,68 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested ordinary union initializer overrides the default field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = struct { token: u32, extra: union { none: void, offset: usize } = .{ .none = {} } };
+        \\fn read(off: u32) usize {
+        \\    const e: E = .{ .token = 2, .extra = .{ .offset = off } };
+        \\    return e.token + e.extra.offset;
+        \\}
+        \\export fn start() usize { return read(40); }
+    , "start", 42);
+}
+
+test "a union switch can continue before binding a mutable payload copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { x: u8 };
+        \\const U = union(enum) { skip, data: Data };
+        \\fn get(n: usize) U {
+        \\    if (n == 1) return .skip;
+        \\    return .{ .data = .{ .x = @intCast(n) } };
+        \\}
+        \\export fn start() u8 {
+        \\    var sum: u8 = 38;
+        \\    for (0..3) |i| {
+        \\        var v = switch (get(i)) { .skip => continue, .data => |d| d };
+        \\        v.x += 1;
+        \\        sum += v.x;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
+test "union prongs share a pointer to the same named record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = struct { n: u8 };
+        \\const U = union(enum) { a: *V, b: *V, c: void };
+        \\fn read(v: U) u8 { return switch (v) { .a, .b => |p| p.n, .c => 0 }; }
+        \\export fn start() u8 { var x = V{ .n = 21 }; return read(.{ .a = &x }) + read(.{ .b = &x }); }
+    , "start", 42);
+}
+
+test "method returns a sibling union with a nested explicit tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    const Tag = enum(u8) { a = 5, b = 33 };
+        \\    const U = union(Tag) { a: u8, b: u8 };
+        \\    fn make(b: bool) U {
+        \\        if (b) return .{ .b = 42 };
+        \\        return .{ .a = 1 };
+        \\    }
+        \\};
+        \\export fn start() u8 { return switch (S.make(true)) { .a => 0, .b => |n| n }; }
+    , "start", 42);
+}
+
 test "try initializes a returned union record with a slice on success only" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -45,6 +107,50 @@ test "a union slice payload can have packed elements" {
         \\fn read(u: U) u8 { return switch (u) { .data => |data| count(data), .empty => 42 }; }
         \\fn make() U { return .empty; }
         \\export fn start() u8 { return read(make()); }
+    , "start", 42);
+}
+
+test "a wide integer arm determines union storage even when a slice is active" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = struct {
+        \\    ty: []const u8,
+        \\    payload: Payload,
+        \\    const Payload = union(enum) { tag: []const u8, integer: i130 };
+        \\};
+        \\export fn start() u8 {
+        \\    const v: Value = .{ .ty = "pkg.Item", .payload = .{ .tag = "green" } };
+        \\    return v.payload.tag[0];
+        \\}
+    , "start", 'g');
+}
+
+test "a wide integer arm can be captured when switching on union storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { wide: i130, n: u8 };
+        \\fn read(u: *const U) u8 {
+        \\    switch (u.*) {
+        \\        .wide => |x| return if (x == 0) 2 else 3,
+        \\        .n => |n| return n,
+        \\    }
+        \\}
+        \\export fn start() u8 { const u: U = .{ .n = 42 }; return read(&u); }
+    , "start", 42);
+}
+
+test "a wide integer variant participates in union slice layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { wide: i130, n: u8 };
+        \\fn read(xs: []const U) u8 {
+        \\    for (xs) |x| switch (x) { .n => |n| return n, else => {} };
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read(&.{.{ .n = 42 }}); }
     , "start", 42);
 }
 
@@ -1154,6 +1260,28 @@ test "a runtime switch initializes a qualified union with an explicit tag" {
         \\export fn start() u8 {
         \\    if (read(.small, 0) != 1 or read(.large, 0) != 6) return 0;
         \\    return read(.number, 39);
+        \\}
+    , "start", 42);
+}
+
+test "inline union initialization recovers each variant's parent pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\const Base = struct { tag: Tag };
+        \\const A = struct { base: Base, n: u8 };
+        \\const B = struct { n: u8, base: Base };
+        \\const U = union(Tag) { a: *A, b: *B };
+        \\fn unwrap(base: *Base) U {
+        \\    return switch (base.tag) {
+        \\        inline else => |tag| @unionInit(U, @tagName(tag), @alignCast(@fieldParentPtr("base", base))),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = A{ .base = .{ .tag = .a }, .n = 17 };
+        \\    var b = B{ .base = .{ .tag = .b }, .n = 25 };
+        \\    return unwrap(&a.base).a.n + unwrap(&b.base).b.n;
         \\}
     , "start", 42);
 }

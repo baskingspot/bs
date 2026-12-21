@@ -532,6 +532,17 @@ test "external relocation preserves nested record slices and tagged payloads" {
     try tests.checkSource(&s, source ++ "const Entry = Item;", "start", 29);
     try tests.checkSource(&s, source ++ "const Entry = struct { item: Item, value: Value };", "start", 28);
     try tests.checkSource(&s, source ++ "const Entry = struct { item: Item, value: ?*const Value, range: ?Child };", "start", 28);
+    try tests.checkSource(&s, source ++
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Metadata = packed struct { bits: u8 };
+        \\        metadata: ?[*]Metadata = null,
+        \\        size: T,
+        \\    };
+        \\}
+        \\const Counts = Table(usize);
+        \\const Entry = struct { text: []u8, table: Counts, a: usize, b: usize };
+    , "start", 28);
     try testing.expectError(error.TypeMismatch, s.begin(source ++
         \\const Mutable = union(enum) { n: usize, bytes: []const u8, data: *u8 };
         \\const Entry = struct { item: Item, value: Mutable };

@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional self link in a record with a qualified field type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ast = struct { const Token = u32; };
+        \\const Node = struct { tok: Ast.Token, next: ?*@This() };
+        \\fn last(first: *Node) u8 {
+        \\    const Box = struct { value: *Node };
+        \\    const box = Box{ .value = first };
+        \\    var e = box.value;
+        \\    while (e.next) |n| e = n;
+        \\    e.next = box.value;
+        \\    return @intCast(e.tok);
+        \\}
+        \\export fn start() u8 {
+        \\    var tail = Node{ .tok = 42, .next = null };
+        \\    var head = Node{ .tok = 1, .next = &tail };
+        \\    const result = last(&head);
+        \\    if (tail.next != &head) return 0;
+        \\    return result;
+        \\}
+    , "start", 42);
+}
+
+test "a slice cast in a conditional block takes an optional result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(xs: []const u32, ok: bool) u32 {
+        \\    const ys: ?[]const u32 = if (ok) b: {
+        \\        const t = xs[1..];
+        \\        break :b @ptrCast(t);
+        \\    } else null;
+        \\    return (ys orelse return 3)[0];
+        \\}
+        \\export fn start() u32 { return read(&.{7, 39}, true) + read(&.{8, 9}, false); }
+    , "start", 42);
+}
+
 test "forward a captured optional array result through a factory method" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -148,6 +187,22 @@ test "pointer capture of an optional record field through a receiver" {
         \\    return p.bump();
         \\}
     , "start", 42);
+}
+
+test "an inactive optional record with a slice contributes to imported union storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("data.zig").make(.{ .code = 42 }).reason.code; }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\const Info = struct { name: []const u8 };
+        \\const Reason = union(enum) { note: ?Info, code: u8 };
+        \\const D = struct { reason: Reason };
+        \\pub fn make(reason: Reason) D { return .{ .reason = reason }; }
+        },
+    }, "start", 42);
 }
 
 test "optional parameter resolves an imported float alias" {
@@ -6108,6 +6163,46 @@ test "null initializer lays out a sibling record payload" {
         \\    return h.version;
         \\}
     , "start", 3);
+}
+
+test "a pointer stores a record parameter in a nested optional field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Position = struct { n: u8 };
+        \\const Item = struct { name: []const u8, pos: Position };
+        \\const Unit = struct { first: ?Item };
+        \\fn write(unit: *Unit, site: Item) void {
+        \\    if (unit.first == null) unit.first = site;
+        \\}
+        \\export fn start() u8 {
+        \\    var u: Unit = .{ .first = null };
+        \\    write(&u, .{ .name = "!", .pos = .{ .n = 9 } });
+        \\    write(&u, .{ .name = "?", .pos = .{ .n = 1 } });
+        \\    const first = u.first.?;
+        \\    return first.name[0] + first.pos.n;
+        \\}
+    , "start", 42);
+}
+
+test "an optional field read through a pointer snapshots nested records and slice descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Position = struct { n: u8 };
+        \\const Item = struct { name: []const u8, pos: Position };
+        \\const Unit = struct { first: ?Item };
+        \\fn read(unit: *const Unit) u8 {
+        \\    var d = unit.first.?;
+        \\    d.pos.n += 1;
+        \\    return d.pos.n + d.name[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const u: Unit = .{ .first = .{ .name = "!", .pos = .{ .n = 8 } } };
+        \\    const result = read(&u);
+        \\    return if (read(&u) == result) result else 0;
+        \\}
+    , "start", 42);
 }
 
 test "nested optional record field owns its payload" {

@@ -11,6 +11,38 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline payload points to a local value of its enclosing union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = struct {
+        \\    ty: []const u8,
+        \\    payload: Payload,
+        \\    const Payload = union(enum) {
+        \\        tag: []const u8,
+        \\        variant: struct { name: []const u8, value: *const Payload },
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const tag: Value.Payload = .{ .tag = "green" };
+        \\    const v: Value = .{ .ty = "pkg.Item", .payload = .{ .variant = .{ .name = "color", .value = &tag } } };
+        \\    return v.payload.variant.value.tag[0];
+        \\}
+    , "start", 'g');
+}
+
+test "FieldType preserves an anonymous tagged union parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Path = struct {
+        \\    start: union(enum) { decl: []const u8, file: []const u8 },
+        \\    fn init(value: @FieldType(Path, "start")) Path { return .{ .start = value }; }
+        \\};
+        \\export fn start() usize { const p = Path.init(.{ .decl = "abc" }); return p.start.decl.len; }
+    , "start", 3);
+}
+
 test "local method parameter selects a nested record from a captured factory" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -26,6 +58,42 @@ test "local method parameter selects a nested record from a captured factory" {
         \\    return R.read(.{ .x = 298 });
         \\}
     , "start", 42);
+}
+
+test "an imported field alias computes a factory argument in its own file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Holder = struct { b: lib.B };
+        \\export fn start() u8 { return @sizeOf(Holder); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const constants = struct { pub const n = 42; };
+        \\pub const B = Buf(constants.n);
+        \\fn Buf(comptime n: usize) type { return struct { bytes: [n]u8 = undefined }; }
+        },
+    }, "start", 42);
+}
+
+test "a tagged union can carry an imported factory's nested record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Enabled = struct { pub const active = if (true) lib.f.Lib else {}; };
+        \\const U = union(enum) { a: lib.f.Lib.Options, b: Enabled.active.Options };
+        \\fn get(u: U) u8 { return u.b.x; }
+        \\export fn start() u8 { return get(.{ .b = .{ .x = 42 } }); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const f = @import(\"f.zig\");" },
+        .{ .path = "f.zig", .bytes =
+        \\pub const Lib = Make(u8);
+        \\fn Make(comptime T: type) type { return struct { pub const Options = struct { x: u8 }; y: T }; }
+        },
+    }, "start", 42);
 }
 
 test "a file-level tagged union method recurses with a by-value receiver" {
@@ -663,6 +731,36 @@ test "conditional field literal resolves in the imported nested factory" {
         \\}
         },
     }, "start", 42);
+}
+
+test "a factory pointer field writes through to the borrowed slice descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum { byte, word };
+        \\fn List(comptime T: type) type { return Aligned(T, null); }
+        \\fn Aligned(comptime T: type, comptime a: ?A) type {
+        \\    if (a) |_| unreachable;
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = []T;
+        \\        const empty: @This() = .{ .items = &.{} };
+        \\    };
+        \\}
+        \\const Code = struct { const Index = enum(u32) { _ }; };
+        \\const S = struct {
+        \\    list: *List(Code.Index),
+        \\    fn trim(self: *S) void { self.list.items.len = 2; }
+        \\};
+        \\export fn start() usize {
+        \\    var bytes: [3]Code.Index = undefined;
+        \\    var list: List(Code.Index) = .empty;
+        \\    list.items = &bytes;
+        \\    var s: S = .{ .list = &list };
+        \\    s.trim();
+        \\    return list.items.len + 40;
+        \\}
+    , "start", 42);
 }
 
 test "a pointer field preserves a forwarded factory's enum argument" {
@@ -8121,8 +8219,7 @@ test "computed slice result takes its record child from a type argument" {
 test "reified many pointer casts bytes with record stride" {
     var session = Session.init(gpa);
     defer session.deinit();
-    const head =
-        \\const Row = extern struct { a: u8, b: u8 };
+    const body =
         \\fn rows(comptime T: type, data: []const u8) []const T {
         \\    const P = @Pointer(.many, @typeInfo([]const u8).pointer.attrs, T, null);
         \\    return @as(P, @ptrCast(data))[0..@divExact(data.len, @sizeOf(T))];
@@ -8130,8 +8227,12 @@ test "reified many pointer casts bytes with record stride" {
         \\fn read() u8 { return rows(Row, "abcd")[1].a; }
     ;
     inline for (.{ "", "comptime " }) |mode| {
-        try tests.checkSource(&session, head ++ "export fn start() u8 { return " ++ mode ++ "read(); }", "start", 'c');
+        try tests.checkSource(&session, "const Row = extern struct { a: u8, b: u8 };" ++ body ++ "export fn start() u8 { return " ++ mode ++ "read(); }", "start", 'c');
     }
+    try tests.checkSource(&session,
+        \\fn Pair(comptime T: type) type { return extern struct { a: T, b: T }; }
+        \\const Row = Pair(u8);
+    ++ body ++ "export fn start() u8 { return read(); }", "start", 'c');
 }
 
 test "computed slice results preserve row pointer attributes and caller borrows" {
@@ -9747,6 +9848,24 @@ test "an undefined ordinary union in a record leaves its siblings readable" {
     ;
     try tests.checkSource(&session, head ++ " Data{ .a = 12 } }); }", "start", 42);
     try tests.checkSource(&session, head ++ " undefined }); }", "start", 42);
+}
+
+test "assignment to an ordinary union field replaces its safety tag and payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Data = union { n: u32, wide: u64 };
+        \\const Inst = struct { data: Data };
+        \\export fn start() u32 {
+        \\    var result: Inst = undefined;
+        \\    const wide = Data{ .wide = 17 };
+        \\    result.data = wide;
+        \\    const first = result.data.wide;
+        \\    const small = Data{ .n = 25 };
+        \\    result.data = small;
+        \\    return @as(u32, @intCast(first)) + result.data.n;
+        \\}
+    , "start", 42);
 }
 
 test "ordinary union assignment replaces the active field and preserves earlier reads" {
@@ -12432,6 +12551,26 @@ test "unionInit gives a struct literal the selected payload type" {
     , "start", 'z');
 }
 
+test "unionInit returns a record containing a writable subslice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const View = union(enum) { range: struct { buf: []u8, n: usize }, empty };
+        \\fn view(b: []
+    ;
+    const tail =
+        \\u8) View { return @unionInit(View, "range", .{ .buf = b[1..], .n = b.len - 1 }); }
+        \\export fn start() u8 {
+        \\    var b = [_]u8{ 3, 40, 1 };
+        \\    const v = view(&b);
+        \\    v.range.buf[0] += 2;
+        \\    return b[1];
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "unionInit resolves slice payloads across runtime and comptime calls" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -14788,6 +14927,27 @@ test "atomic packed array element keeps its declared type" {
         \\}
         },
     }, "start", 42);
+}
+
+test "nested enum method returns a qualified sibling enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Declaration = struct {
+        \\        const Info = struct { const Kind = enum { a, b }; };
+        \\        const Flags = struct {
+        \\            const Id = enum { one, two,
+        \\                fn kind(id: Id) Declaration.Info.Kind { return if (id == .one) .a else .b; }
+        \\            };
+        \\        };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const id: Outer.Declaration.Flags.Id = .two;
+        \\    return if (id.kind() == .b) 42 else 0;
+        \\}
+    , "start", 42);
 }
 
 test "nested enum method returns a pointer to its enclosing record" {

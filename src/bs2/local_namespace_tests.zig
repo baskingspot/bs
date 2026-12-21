@@ -5,6 +5,29 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested named union method calls itself with a value receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Wrapper = struct {
+        \\    const U = union(enum) {
+        \\        n: u8, other: bool,
+        \\        fn add(self: U, total: *u8, n: u8) void {
+        \\            if (n == 0) return;
+        \\            switch (self) { .n => |x| total.* += x, else => {} }
+        \\            self.add(total, n - 1);
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var total: u8 = 0;
+        \\    const u: Wrapper.U = .{ .n = 14 };
+        \\    u.add(&total, 3);
+        \\    return total;
+        \\}
+    , "start", 42);
+}
+
 test "sibling alias forwards a record type and a fixed null to a list factory" {
     var s = Session.init(gpa);
     defer s.deinit();

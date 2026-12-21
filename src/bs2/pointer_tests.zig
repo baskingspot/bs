@@ -22,6 +22,34 @@ test "generic functions take opaque context pointers" {
     , "start", 42);
 }
 
+test "a factory field points through two namespace selectors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const lib = struct { pub const io = struct { pub const Item = struct { x: u8 }; }; };
+        \\fn Holder(comptime T: type) type { return struct { item: *lib.io.Item, n: T }; }
+        \\fn wrap(p: *lib.io.Item) !Holder(u8) { return .{ .item = p, .n = 42 }; }
+        \\export fn start() u8 { var i = lib.io.Item{ .x = 2 }; const h = wrap(&i) catch return 1; return h.item.x + h.n - 2; }
+    , "start", 42);
+}
+
+test "a returned record forwards a qualified pointer parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const lib = struct { pub const Item = struct { x: u8 }; };
+        \\const Holder = struct { item: *lib.Item = undefined, n: u8 };
+        \\fn wrap(p: *lib.Item) !Holder { return .{ .item = p, .n = 42 }; }
+        \\
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 { var i = lib.Item{ .x = 2 }; const h = wrap(&i) catch return 1; return h.item.x + h.n - 2; }
+    , "start", 42);
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 { var i = lib.Item{ .x = 2 }; var h = wrap(&i) catch return 1; h.n -= 2; return h.item.x + h.n; }
+    , "start", 42);
+}
+
 test "a method stores a borrowed pointer to a qualified record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -32,6 +60,16 @@ test "a method stores a borrowed pointer to a qualified record" {
         \\    fn set(self: *R, p: *Ns.T) void { self.p = p; }
         \\};
         \\export fn start() u8 { var t = Ns.T{ .x = 42 }; var r = R{}; r.set(&t); return r.p.x; }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\const C = struct { x: u8 };
+        \\const R = struct {
+        \\    p: *C = undefined, field: u32 = 0,
+        \\    fn set(self: *R, p: *C) void { self.p = p; }
+        \\};
+        \\fn read(c: *C) u8 { return c.x; }
+        \\fn get(f: *u32) u8 { const self: *R = @alignCast(@fieldParentPtr("field", f)); return read(self.p); }
+        \\export fn start() u8 { var c = C{ .x = 42 }; var r = R{}; r.set(&c); return get(&r.field); }
     , "start", 42);
 }
 
@@ -10572,6 +10610,26 @@ test "a factory pointer field borrows a projected address in a generic argument"
     testing.allocator.free(try s.finish());
     files[0].bytes = source ++ "\nconst Owner = extern struct { pad: u8, cell: cells.Cell(i8) };";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "nested writes follow a factory pointer field" {
+    const head =
+        \\fn Cell(comptime T: type) type { return extern struct { value: T }; }
+        \\const Scope = struct { pad: usize, cell: *
+    ;
+    const tail =
+        \\Cell(u8) };
+        \\export fn start() usize {
+        \\    var cell: Cell(u8) = .{ .value = 4 };
+        \\    var scope: Scope = .{ .pad = 40, .cell = &cell };
+        \\    scope.cell.value = 2;
+        \\    return scope.pad + cell.value;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
 }
 
 test "factory pointer loads and stores check specialization and const" {

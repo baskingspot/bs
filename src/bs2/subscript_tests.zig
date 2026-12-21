@@ -10,6 +10,69 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tuple array initializer resolves a record alias in the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @This();
+        \\n: u8,
+        \\inline fn read(comptime a: anytype) u8 { return a[0][1].n + @as(u8, @intCast(a[0][0].len)); }
+        \\const answer = blk: {
+        \\    break :blk read([_]struct { []const u8, V }{ .{ "xy", .{ .n = 40 } } });
+        \\};
+        \\export fn start() u8 { return answer; }
+    , "start", 42);
+}
+
+test "comptime tuple rows retain both optional payload and presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @This();
+        \\n: ?u8,
+        \\inline fn read(comptime a: anytype) u8 { return (a[0][1].n orelse 0) + (a[1][1].n orelse 2); }
+        \\const answer = blk: {
+        \\    break :blk read([_]struct { []const u8, V }{ .{ "xy", .{ .n = 40 } }, .{ "x", .{ .n = null } } });
+        \\};
+        \\export fn start() u8 { return answer; }
+    , "start", 42);
+}
+
+test "a typed mutable local copies the current record capture on every iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\export fn start() u32 {
+        \\    const items = [_]Item{ .{ .n = 10 }, .{ .n = 30 } };
+        \\    var sum: u32 = 0;
+        \\    for (items) |first| {
+        \\        var prev: Item = first;
+        \\        prev.n += 1;
+        \\        sum += prev.n;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
+test "switch joins null and a slice of a qualified enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\const Parent = struct { const Code = enum(u32) { a, b, _ }; };
+        \\fn pick(xs: []const Parent.Code, n: usize) ?[]const Self.Parent.Code {
+        \\    const slice: ?[]const Self.Parent.Code = switch (n) { 0 => null, else => xs };
+        \\    return slice;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(&.{.a}, 0) != null) return 7;
+        \\    return @intCast((pick(&.{.a, .b}, 2) orelse return 0).len);
+        \\}
+    , "start", 2);
+}
+
 test "return a mutable slice of ordinary union storage from a many pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

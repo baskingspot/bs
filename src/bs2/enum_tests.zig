@@ -9,6 +9,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an enum member constant counts the declared names of @This()" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) {
+        \\    a, b = 41, none = 255, _,
+        \\    const count = @typeInfo(@This()).@"enum".field_names.len - 1;
+        \\    fn add(n: usize) usize { return n + count; }
+        \\};
+        \\export fn start() usize { return E.add(40); }
+    , "start", 42);
+}
+
+test "a nonexhaustive enum counts its own declared fields in a constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ref = enum(u32) {
+        \\    a, b, c, none = 99, _,
+        \\    const count = @typeInfo(@This()).@"enum".field_names.len - 1;
+        \\    fn index(r: Ref) usize { return @backingInt(r) - count; }
+        \\};
+        \\export fn start() usize {
+        \\    const r: Ref = @fromBackingInt(45);
+        \\    return r.index();
+        \\}
+    , "start", 42);
+}
+
+test "an imported tagged union retains a sibling enum payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn get(u: lib.Choice) u8 { return @intFromEnum(u.specified); }
+        \\export fn start() u8 { return get(.{ .specified = .yes }); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Tag = enum { ignore, specified };
+        \\pub const Mode = enum(u8) { yes = 42 };
+        \\pub const Choice = union(Tag) { ignore, specified: Mode };
+        },
+    }, "start", 42);
+}
+
+test "an explicit union tag can be reified by a file initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Items = struct { pub const a = 9; const skip = 10; pub const b = 41; };
+        \\const Tag = make(Items);
+        \\const U = union(Tag) { a: void, b: u8 };
+        \\fn make(comptime T: type) type { return @Enum(u1, .exhaustive, @typeInfo(T).@"struct".decl_names, &.{0, 1}); }
+        \\fn get(u: U) u8 { return u.b + @intFromEnum(u); }
+        \\export fn start() u8 { return get(.{ .b = 41 }); }
+    , "start", 42);
+}
+
 test "returned record contains a union with a conditional enum payload" {
     var s = Session.init(gpa);
     defer s.deinit();

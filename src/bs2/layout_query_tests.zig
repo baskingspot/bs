@@ -5,6 +5,20 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling array literal sets the field dimension without its sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Code = struct {
+        \\    const names = [_][]const u8{ "abc", "de", "f" };
+        \\    const digits = [_:0]u8{ 1, 2 };
+        \\    data: [names.len + digits.len]u8,
+        \\};
+        \\export fn start() usize { const c: Code = undefined; return @sizeOf(@TypeOf(c)); }
+    ;
+    try tests.checkSource(&s, source, "start", 5);
+}
+
 test "named record alignment in a sibling method follows qualified fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

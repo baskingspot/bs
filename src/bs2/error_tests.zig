@@ -30,6 +30,26 @@ test "explicit error set wraps a factory result with a captured argument" {
     , "start", 42);
 }
 
+test "a conditional value block updates the chosen arm's outer index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        "const v = xs[i]; i += 1; break :a v;",
+        "defer i += 1; break :a xs[i];",
+    }) |body| {
+        try tests.checkSource(&s,
+            \\fn next(xs: []const u8, take: bool) u8 {
+            \\    var i: usize = 0;
+            \\    const value: u8 = if (take) a: {
+        ++ body ++
+            \\    } else 1;
+            \\    return value + xs[i];
+            \\}
+            \\export fn start() u8 { return next(" !", true) - next(" !", false); }
+        , "start", 32);
+    }
+}
+
 test "a bare error and fallible slice retain the slice payload type" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4709,6 +4729,20 @@ test "conditional try joins an array payload with undefined" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[1].bytes = "pub const Fd = enum(i16) { closed = -11, open = 53 };";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+}
+
+test "try into a bare error checks the inferred exits of an inline call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const read = "inline fn read(n: u8) !void { if (n == 0) return error.Lost; }\n";
+    try tests.checkSource(&s, read ++
+        \\fn run(n: u8) error{Abort, Lost} { try read(n); return error.Abort; }
+        \\export fn start() u8 { if (run(0) != error.Lost or run(1) != error.Abort) return 1; return 42; }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(read ++
+        \\fn run(n: u8) error{Abort} { try read(n); return error.Abort; }
+        \\export fn start() u8 { return @intFromBool(run(0) == error.Abort); }
+    , "start"));
 }
 
 test "try into a bare error remaps failures and unwinds before returning" {

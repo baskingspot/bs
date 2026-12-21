@@ -9,6 +9,69 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "an imported block constructs a method receiver in its own file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const cells = @import("cell.zig");
+        \\export fn start() u8 { return cells.list.get(); }
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\const Cell = struct {
+        \\    n: u8,
+        \\    pub fn get(self: Cell) u8 { return self.n; }
+        \\};
+        \\fn init(n: u8) Cell { return .{ .n = n }; }
+        \\pub const list = blk: {
+        \\    @setEvalBranchQuota(3000);
+        \\    break :blk init(42);
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "an imported inline union payload has its own method scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Packet = @import("lib.zig").Packet;
+        \\fn get(p: *const Packet) u8 { return p.data.x.read(); }
+        \\export fn start() u8 {
+        \\    var p: Packet = undefined;
+        \\    p.data = .{ .x = .{ .n = .yes } };
+        \\    return get(&p);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Packet = struct {
+        \\    pub const Kind = enum(u8) { no, yes };
+        \\    pub const Data = union {
+        \\        x: struct { n: Kind, pub fn read(self: @This()) u8 { return if (self.n == .yes) 42 else 0; } },
+        \\        y: u16,
+        \\    };
+        \\    data: Data,
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "an imported tagged union can name a file as its payload type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("data.zig").value(.{ .code = 42 }); }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const Reason = union(enum) { note: @import("note.zig"), code: u8 };
+        \\pub fn value(r: Reason) u8 { return r.code; }
+        },
+        .{ .path = "note.zig", .bytes = "n: usize," },
+    }, "start", 42);
+}
+
 test "factory callbacks distinguish anonymous namespaces with the same method name" {
     var s = Session.init(gpa);
     defer s.deinit();
