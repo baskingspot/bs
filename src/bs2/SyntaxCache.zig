@@ -30,7 +30,8 @@ pub const Slots = struct {
             slots.generated = true;
             return .{ .index = slots.used.capacity(), .limit = 64 << 20 };
         }
-        if (size < 8192 or size > 1 << 20 or import_path.stdRelative(name) == null) return null;
+        if (size < 8192 or size > 1 << 20) return null;
+        if (import_path.stdRelative(name) == null and import_path.named(name) == null) return null;
         const large = size >= 96 << 10;
         const count: usize = if (large) 32 else 256;
         const base: usize = if (large) 256 else 0;
@@ -297,11 +298,12 @@ test "syntax slots are exclusive and bounded across collisions" {
     try expect(slots.take("mod:b:data.zig", (1 << 20) + 1) == null);
     var seen: std.bit_set.Static(288) = .empty;
     for ([_]usize{ 8192, 1 << 20 }, [_]usize{ 256, 32 }) |size, count| {
-        for (0..count) |_| {
-            const slot = slots.take("std:a", size).?;
+        for (0..count) |i| {
+            const slot = slots.take(if (i == 0) "mod:a:lib.zig" else "std:a", size).?;
             try expect(!seen.isSet(slot.index));
             seen.set(slot.index);
         }
         try expect(slots.take("std:a", size) == null);
+        try expect(slots.take("mod:b:lib.zig", size) == null);
     }
 }
