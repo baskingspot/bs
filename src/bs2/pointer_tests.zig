@@ -14847,6 +14847,32 @@ test "reflected argument tuples pass a mutable record pointer and an optional re
     , "start", 30);
 }
 
+test "optional factory field retains the inferred error set of the reflected function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Future(T: type) type { return struct { handle: ?*anyopaque, result: T }; }
+        \\const S = struct {
+        \\    thread: ?Future(E!void) = null,
+        \\    fn set(self: *S) !void { self.thread = try create(); }
+        \\    fn check(self: *S) u8 {
+        \\        if (self.thread) |_| return 12;
+        \\        return 4;
+        \\    }
+        \\};
+        \\fn task() !void { return error.Bad; }
+        \\const E = @typeInfo(@typeInfo(@TypeOf(task)).@"fn".return_type.?).error_union.error_set;
+        \\fn create() !Future(@typeInfo(@TypeOf(task)).@"fn".return_type.?) {
+        \\    return .{ .handle = null, .result = error.Bad };
+        \\}
+        \\export fn start() usize {
+        \\    var s: S = .{};
+        \\    s.set() catch return 90;
+        \\    return s.check();
+        \\}
+    , "start", 12);
+}
+
 test "optional factory fields test presence through plain and specialized receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

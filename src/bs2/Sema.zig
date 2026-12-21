@@ -60471,7 +60471,7 @@ const PointerLayout = struct {
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
             if (field == null) {
                 const bin = p.storeOperands(i);
-                if (try p.reflectedInferredSet(bin.lhs, scope)) {
+                if (try p.reflectedInferredSet(bin.lhs, scope) != null) {
                     const payload = try storage(s, file, scope, bin.rhs, null, depth + 1, reached);
                     return (try Layout.errorUnion(payload, Program.ErrorSet.layout)).layout;
                 }
@@ -62494,9 +62494,14 @@ const PointerLayout = struct {
         if (body.len >= 2 and file.program.tag(body[body.len - 2]) == .error_union_type) {
             const union_type = body[body.len - 2];
             if (try Program.generic.operand(file.program.zir, i, body[body.len - 1]) != union_type.toRef()) return error.UnsupportedSignature;
-            const result = try errorStorage(s, file, scope, union_type, 0, reached);
-            if (result.child != .void_type) return error.UnsupportedSignature;
-            const args = try Program.Argument.clone(arena, &.{.{ .explicit_error_void = result.set }});
+            const bin = file.program.storeOperands(union_type);
+            if (bin.rhs != .void_type) return error.UnsupportedSignature;
+            const arg: Program.Argument = if (try file.program.reflectedInferredSet(bin.lhs, scope)) |source| blk: {
+                const decl = try arena.create(Files.Decl);
+                decl.* = file.declaration(source.index);
+                break :blk .{ .inferred_error_void = .{ .file = file, .func = source.func, .decl = decl } };
+            } else .{ .explicit_error_void = (try errorStorage(s, file, scope, union_type, 0, reached)).set };
+            const args = try Program.Argument.clone(arena, &.{arg});
             factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
         } else {
             const args = try arena.alloc(Program.Argument, 1);
