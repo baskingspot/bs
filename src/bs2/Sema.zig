@@ -50641,10 +50641,16 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     }
     const i = operand.toIndex() orelse return error.TypeMismatch;
     const source = s.recordSource(operand);
-    if (tagged.bare and p.tag(i) == .switch_block) {
-        const ty = try s.bareUnion(s.files.by_path.get(tagged.file).?, tagged.inst);
+    if (p.tag(i) == .switch_block and !s.locals.contains(source)) {
+        const file = s.files.by_path.get(tagged.file).?;
+        const ty = if (tagged.bare) try s.bareUnion(file, tagged.inst) else blk: {
+            if (tagged.factory != null or tagged.safety_only or tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedUnionType;
+            break :blk try s.namedUnion(file, tagged.inst);
+        };
+        const slot = try s.unionSlot(ty, try s.fieldPtr(ptr, offset));
+        try slot.checkTagged(tagged);
         const input = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
-        try s.unionSwitchInto(try s.unionSlot(ty, try s.fieldPtr(ptr, offset)), i, depth, input);
+        try s.unionSwitchInto(slot, i, depth, input);
         return false;
     }
     // AstGen pushes the field's result type into both literals.

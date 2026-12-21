@@ -8591,3 +8591,23 @@ test "switch returns resolve tag literals in optional union fields" {
         \\}
     , "start", 42);
 }
+
+test "a switch initializes a tagged union field from tag literals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = union(enum) { front, back, index: u8 };
+        \\const Report = struct { kind: Kind, value: u8 };
+        \\fn run(n: u8) u8 {
+        \\    const r: Report = .{
+        \\        .kind = switch (n) { 10 => .front, 11 => .back, else => unreachable },
+        \\        .value = n,
+        \\    };
+        \\    return switch (r.kind) { .front => r.value, .back => r.value + 21, else => 0 };
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(10) != 10) return 1;
+        \\    return run(11) + 10;
+        \\}
+    , "start", 42);
+}
