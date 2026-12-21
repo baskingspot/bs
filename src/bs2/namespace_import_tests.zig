@@ -797,6 +797,11 @@ test "nested methods read lexical constants across edits" {
     const alias = head ++ "@This().base; const base = ";
     try tests.checkSource(&s, alias ++ "5" ++ tail, "start", 35);
     try tests.checkSource(&s, alias ++ "6" ++ tail, "start", 42);
+    // Move the unchanged method between siblings with the same member names.
+    const before = "const Before = struct { const factor = 2; const Inner = struct {}; };";
+    const after = "const After = struct { const factor = 8; const Inner = struct {}; };";
+    try tests.checkSource(&s, before ++ head ++ "4" ++ tail ++ after, "start", 28);
+    try tests.checkSource(&s, after ++ head ++ "3" ++ tail ++ before, "start", 21);
     try testing.expectError(error.Lowering, s.begin("const factor = 9; " ++ head ++ "3" ++ tail, "start"));
     try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.MissingMember, s.begin(head ++ "3" ++ method ++ "@This().factor" ++ end, "start"));

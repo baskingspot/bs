@@ -210,12 +210,24 @@ pub fn lexicalScope(zir: *const Zir, roots: *const names.Declarations, owner: In
     return null;
 }
 
+fn beforeOwner(owner: Inst.Index, decl: Inst.Index) bool {
+    return @backingInt(decl) < @backingInt(owner);
+}
+
+/// AstGen reserves a declaration before lowering its body and finishes it
+/// before reserving the next sibling. Only the preceding declaration can
+/// contain owner. Verify the candidate: fields can fall between siblings.
+fn candidate(decls: []const Inst.Index, owner: Inst.Index) []const Inst.Index {
+    const end = std.sort.partitionPoint(Inst.Index, decls, owner, beforeOwner);
+    return decls[end -| 1..end];
+}
+
 /// Return the path below parent, including owner, in the caller's stack.
 /// An exhausted stack cannot prove a path. Only direct declarations are
 /// stable symbol components; anonymous fields and arms inherit scope too.
 pub fn ancestry(zir: *const Zir, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index, comptime kind: enum { named, lexical }) ?[]const Inst.Index {
     if (stack.len == 0) return null;
-    for (zir.typeDecls(parent)) |idx| {
+    for (candidate(zir.typeDecls(parent), owner)) |idx| {
         const decl = zir.getDeclaration(idx);
         const children: [2]?Inst.Index = if (container(zir, decl)) |child|
             .{ child, null }
@@ -298,7 +310,7 @@ pub fn payloadOwner(zir: *const Zir, decls: []const Inst.Index, record: Inst.Ind
 }
 
 pub fn declaringName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index) ?Zir.NullTerminatedString {
-    for (decls) |index| {
+    for (candidate(decls, owner)) |index| {
         const decl = zir.getDeclaration(index);
         if (container(zir, decl) == owner) return decl.name;
     }
@@ -309,7 +321,7 @@ pub fn declaringName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Ind
 /// even when there is no unconditional symbol path to that type.
 pub fn lexicalName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index) ?Zir.NullTerminatedString {
     if (declaringName(zir, decls, owner)) |name| return name;
-    for (decls) |idx| {
+    for (candidate(decls, owner)) |idx| {
         const decl = zir.getDeclaration(idx);
         const arms = conditionalOwners(zir, decl) orelse continue;
         if (arms[0] == owner or arms[1] == owner) return decl.name;
