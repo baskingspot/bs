@@ -12345,6 +12345,73 @@ test "inline peer forwards a tuple to an array parameter" {
     try testing.expectError(error.OutOfRange, s.compile(source ++ "32768}); }", "start"));
 }
 
+test "a projected factory alias retains its integer capture in a constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cells(comptime n: comptime_int) type {
+        \\    return struct { pub const count = n + 1; };
+        \\}
+        \\fn Line(comptime n: comptime_int) type {
+        \\    return struct { const Items = Cells(n); };
+        \\}
+        \\fn Page(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        const Row = Line(n);
+        \\        const Items = Row.Items;
+        \\        const width = Items.count + 2;
+        \\        pub fn size() usize {
+        \\            var buf: [width]u8 = undefined;
+        \\            return (&buf).len;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize { return Page(4).size() + Page(9).size(); }
+    , "start", 19);
+}
+
+test "a fallible array result retains the specialized length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn row(comptime n: usize, fail: bool) error{Empty}![n]u8 {
+        \\    if (fail) return error.Empty;
+        \\    return @splat(42);
+        \\}
+        \\export fn start() u8 {
+        \\    const bytes = row(5, false) catch return 1;
+        \\    _ = row(3, true) catch return bytes[4];
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "inline equality forwards a multiword error union peer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn sample(fail: bool) error{Absent}!u193 {
+        \\    if (fail) return error.Absent;
+        \\    return 0x1000000000000000000000000000000000000000000000007;
+        \\}
+        \\inline fn equal(a: anytype, b: anytype) !void {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) !void {
+        \\    if (try a != try b) return error.Mismatch;
+        \\}
+        \\test "same" { try equal(sample(false), 0x1000000000000000000000000000000000000000000000007); }
+        \\test "high bit differs" { try equal(sample(false), 7); }
+        \\test "failure" { try equal(sample(true), 7); }
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x01");
+}
+
 test "inline equality forwards peer types to a type info switch" {
     var session: Session = .init(gpa);
     defer session.deinit();

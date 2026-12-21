@@ -9890,8 +9890,12 @@ pub const Signature = struct {
                 break :blk try resolver.resultDimension(decl, root, sig.instance);
             } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
             if (array.mode == .value) {
-                if (spec.wrapper != .plain) return error.UnsupportedSignature;
-                sig.result = .{ .array = try arrayResult(sig.instance, p, array, len, resolver, decl) };
+                const payload = try arrayResult(sig.instance, p, array, len, resolver, decl);
+                sig.result = switch (spec.wrapper) {
+                    .plain => .{ .array = payload },
+                    .fallible => .{ .error_array = .{ .payload = payload, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },
+                    .optional => return error.UnsupportedSignature,
+                };
             } else {
                 const ty = try fixedArrayLen(sig.instance, p, array, len, resolver);
                 var ptr = Result.arrayPointer(ty, array.mode);

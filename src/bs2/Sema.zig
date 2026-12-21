@@ -6173,7 +6173,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 return s.resolve(.decl(target.fields[last]), try s.containerMethodScope(owner.file.path, owner.index), reached, origin, null);
             }
             if (target.fields.len == 1) if (try namespace.siblingDecl(&p.zir, walk.container, target)) |index| {
-                if (try s.siblingFactoryScope(s.file, walk.container.?, walk.factory(s.file), p.zir.getDeclaration(index), reached)) |e| {
+                if (try s.siblingTypeScope(s.file, walk.container.?, walk.factory(s.file), p.zir.getDeclaration(index), reached)) |e| {
                     origin.* = .empty;
                     return s.resolve(.decl(target.fields[0]), .{ .factory = &e }, reached, origin, null);
                 }
@@ -15740,6 +15740,10 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
             name = try p.declName(ref);
             continue;
         }
+        if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+            const scope = try s.siblingTypeScope(file, walk.container.?, outer, decl, &walk.reached) orelse return null;
+            return .{ .file = scope.factory_file.?, .factory = scope.factory.?.* };
+        };
         // Resolve the argument in the enclosing specialization, before crossing
         // into the imported factory's namespace. Only its member is demanded.
         if (ref.toIndex()) |i| if (p.tag(i) == .field_call) {
@@ -17516,7 +17520,7 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 var walk: ScalarWalk = .specialization(s.file, factory);
                 // A sibling factory can supply an aggregate, not just a scalar.
                 // Borrowed captures must stay in the current evaluation.
-                if (!borrowsScope(factory)) if (try s.siblingFactoryScope(s.file, e.container(), factory, p.zir.getDeclaration(member), &walk.reached)) |scope| {
+                if (!borrowsScope(factory)) if (try s.siblingTypeScope(s.file, e.container(), factory, p.zir.getDeclaration(member), &walk.reached)) |scope| {
                     try s.visit(walk.reached.items);
                     const local = try s.loadLocalMember(i, field.lhs, .{ .factory = &scope }, path.fields[0]);
                     return local;
@@ -59243,8 +59247,8 @@ const PointerLayout = struct {
                 const body = alias.value_body orelse break :factory_alias;
                 const call = (try p.result(body)).toIndex() orelse break :factory_alias;
                 const output = if (field) |f| &f.sibling_factory else null;
-                if (p.tag(call) == .call) {
-                    const e = try s.siblingFactoryScope(file, scope.?, factory, alias, reached) orelse break :factory_alias;
+                const resolved = if (p.tag(call) == .field_call and factory != null) null else try s.siblingTypeScope(file, scope.?, factory, alias, reached);
+                if (resolved) |e| {
                     const owner = s.files.by_path.getIndex(e.factory_file.?.path).?;
                     return siblingLayout(s, .init(owner, e.owner, null), e, output, reached);
                 }
@@ -62211,6 +62215,25 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record
     return s.callInitializer(s.file.declaration(found.file));
 }
 
+fn siblingTypeScope(s: *Sema, file: *const Files.File, container: names.Container, enclosing: ?*const Program.Factory, alias: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?Program.Enclosing {
+    if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
+    const p = &file.program;
+    const body = alias.value_body orelse return null;
+    if (body.len != 3 or p.tag(body[0]) != .decl_ref or p.tag(body[1]) != .field_ptr_load)
+        return s.siblingFactoryScope(file, container, enclosing, alias, reached);
+
+    // Resolve Parent.Child in the specialization that declared Child.
+    var parts: [names.max_fields][]const u8 = undefined;
+    const path = try SetWalk.path(p, body[0..2], try p.result(body), &parts);
+    if (path.fields.len != 1) return null;
+    const index = try namespace.siblingDecl(&p.zir, container, path) orelse return null;
+    const parent = try s.siblingFactoryScope(file, container, enclosing, p.zir.getDeclaration(index), reached) orelse return null;
+    try p.checkDecl(alias);
+    const owner = parent.factory_file.?;
+    const member = try factoryMemberDecl(file, owner, parent.factory.?, path.fields[0]);
+    return s.siblingFactoryScope(owner, parent.container(), parent.factory, member, reached);
+}
+
 fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Container, enclosing: ?*const Program.Factory, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?Program.Enclosing {
     const p = &source.program;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
@@ -62227,13 +62250,19 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
             return if (result == .factory) result.factory.* else null;
         }
     }
-    if (body.len != 4 or p.tag(body[2]) != .call) return null;
-    const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
-    if (try names.lookup(&p.zir, &p.decls, container, call.name) != .file) return null;
+    if (body.len < 4) return null;
+    const call = Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], try p.result(body)) catch return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const qualified = p.tag(call.inst) == .field_call;
+    const path: names.Path = if (qualified) blk: {
+        const c = names.setCall(&p.zir, call.inst) catch return null;
+        break :blk try names.read(&p.zir, c.callee, c.field, &fields);
+    } else .decl(call.name);
+    if (path.start != .decl or try names.lookup(&p.zir, &p.decls, container, path.start.decl) != .file) return null;
     // Leave a value constructor's dependencies and diagnostics to siblingReceiver.
     var probe: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
-    const target = s.files.bind(.factory, s.arena, source, .decl(call.name), &probe, &origin) catch |err| switch (err) {
+    const target = s.files.bind(.factory, s.arena, source, path, &probe, &origin) catch |err| switch (err) {
         error.MissingFile, error.OutOfMemory => return err,
         else => return null,
     };
@@ -62242,6 +62271,11 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     if (wrapper.decl.linkage != .normal) return null;
     const info = callee.zir.getFnInfo((try callee.result(wrapper.decl.value_body.?)).toIndex().?);
     if (info.ret_ty_ref != .type_type) return null;
+    if (qualified) {
+        if (info.total_params_len != 1) return null;
+        const param = info.param_body[0];
+        if (callee.tag(param) != .param_comptime or try callee.parameterType(param) != .comptime_int_type) return null;
+    }
     try reached.appendSlice(s.arena, probe.items);
     try p.checkDecl(decl);
     const args = try PointerLayout.mixedArguments(s, source, container, decl.src_node, call, wrapper, null, outer, reached);
@@ -76546,11 +76580,15 @@ fn indirectErrorArgument(s: *Sema, arg: Inst.Ref, dest: Program.Result, depth: u
             .value = try s.failureCode(input, set, .implicit),
             .result_ptr = try s.stackSpace(dest.indirectLayout().?),
         } };
-        const pair = try s.wideOperand(input, dest.error_wide.payload.integer);
+        const int = dest.error_wide.payload.integer;
+        const ptr = if (int.isWordPair())
+            (try s.stackWide(try s.wideOperand(input, int))).ptr
+        else
+            try s.wordPointer(.{ .integer = int }, input);
         return .{ .fallible = .{
             .ty = dest,
             .value = try s.coerce(.{ .literal = 0 }, byte),
-            .result_ptr = (try s.stackWide(pair)).ptr,
+            .result_ptr = ptr,
         } };
     } else try s.errorUnionArgument(arg, dest.error_scalar.payload, depth, ordinary);
     if (value == .union_success) {
@@ -89557,7 +89595,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         } };
                         if (eu.payload.* != .type_value) return error.UnsupportedSignature;
                         if (eu.payload.type_value.is(.void_type)) break :blk .{ .error_void = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature };
-                        if (eu.payload.type_value.wordPair()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = closedSet(eu.set.explicit) } };
+                        if (eu.payload.type_value.wordPair() orelse eu.payload.type_value.indirectInt()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = closedSet(eu.set.explicit) } };
                         break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));
                     },
                     else => return error.UnsupportedSignature,

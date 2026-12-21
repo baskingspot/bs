@@ -9,6 +9,40 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a sibling factory takes a named integer and exports another specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\const Sheet = struct {
+        \\    const width = 7;
+        \\    const Line = rows.Row(width);
+        \\    const Item = Line.Item;
+        \\    fn size() usize { return Item.size(); }
+        \\    const Page = struct {
+        \\        line: Line,
+        \\        item: Item,
+        \\        fn make() Page { return undefined; }
+        \\    };
+        \\};
+        \\export fn start() usize {
+        \\    const page = Sheet.Page.make();
+        \\    return @sizeOf(@TypeOf(page)) + Sheet.size();
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\fn Cell(comptime n: comptime_int) type {
+        \\    return struct { bytes: [n]u8, pub fn size() usize { return n; } };
+        \\}
+        \\pub fn Row(comptime n: comptime_int) type {
+        \\    return struct { pub const Item = Cell(n); cell: Item };
+        \\}
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 21);
+}
+
 test "typed empty record defaults preserve borrows through optional output pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
