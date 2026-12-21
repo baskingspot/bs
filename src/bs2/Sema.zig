@@ -64108,8 +64108,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             if (!intermediate) if (try CallbackSlot.signature(s, tagged, index)) |sig| {
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + tagged.payloadOffset(), .record = target.record, .ty = .layout_only, .optional_callback = sig };
             };
-            const payload = try tagged.payload(index);
-            if (payload != .scalar and payload != .optional_single) return error.UnsupportedUnionType;
+            const payload = if (intermediate) try s.variantType(tagged, index) else try tagged.payload(index);
+            if (payload != .scalar and payload != .optional_single and !(intermediate and payload == .record)) return error.UnsupportedUnionType;
             if (tagged.tag_offset) |pos| _ = try s.checkActive(target.ptr, target.offset + pos, index, null);
             target.offset += tagged.payloadOffset();
             target.ty = payload;
@@ -64173,7 +64173,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 if (resolved == .record or resolved == .slice or optionalSentinelBytes(resolved))
                     return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = resolved };
             }
-            if (f.ty != .tag and f.ty != .slice and f.ty != .record_slice and f.ty != .record and f.ty != .tagged and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
+            if (f.ty != .tag and f.ty != .slice and f.ty != .record_slice and f.ty != .record and f.ty != .tagged and f.ty != .optional and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
         }
         const projected = try FieldTarget.member(s, .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = f.ty }, index, intermediate);
         return projected;

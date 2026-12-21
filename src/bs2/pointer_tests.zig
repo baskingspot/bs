@@ -10,6 +10,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested stores through a tagged field check the active record before writing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Point = struct { x: u8 };
+        \\const Box = struct { point: Point, flag: ?bool };
+        \\const State = struct { item: union(enum) { a: Point, b: Box }, point: Point, flag: ?bool };
+        \\fn change(s: *State) void {
+        \\    s.item.b.point = s.point;
+        \\    s.item.b.flag = s.flag;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .item = .{ .b = .{ .point = .{ .x = 9 }, .flag = null } }, .point = .{ .x = 42 }, .flag = false };
+        \\    change(&s);
+        \\    if (s.item.b.flag orelse true) return 1;
+        \\    return s.item.b.point.x;
+        \\}
+        \\export fn bad() u8 {
+        \\    var s: State = .{ .item = .{ .a = .{ .x = 9 } }, .point = .{ .x = 42 }, .flag = false };
+        \\    change(&s);
+        \\    return 1;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
 test "factory array pointer parameter has a captured float child" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
