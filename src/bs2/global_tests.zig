@@ -1301,6 +1301,29 @@ test "a method loads an imported global through its sibling alias across edits" 
     }
 }
 
+test "a qualified enum global selects a tag and accepts an optional fallback across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api = "pub const Level = enum(u8) { normal = 5, special = 37, other = 9 }; pub const flag = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("level.zig");
+        \\var level: lib.Level = if (lib.flag) .special else .other;
+        \\fn set(n: ?lib.Level) void { level = n orelse level; }
+        \\export fn start() u8 {
+        \\    set(null);
+        \\    const old = @backingInt(level);
+        \\    set(.normal);
+        \\    return old + @backingInt(level);
+        \\}
+        },
+        .{ .path = "level.zig", .bytes = api ++ "true;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "false;";
+    try tests.checkFiles(&s, &files, "start", 14);
+}
+
 test "inferred enum globals keep their tag type and writable storage across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

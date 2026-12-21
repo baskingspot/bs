@@ -553,6 +553,27 @@ test "a factory alias calls a nested imported type across edits" {
     try tests.checkFiles(&s, &files, "start", 29);
 }
 
+test "a factory query and default select the same sibling record in each specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Thing = struct { n: u8, pub const init: Thing = .{ .n = 37 }; };
+        \\const Config = struct { flag: bool, Item: type = Thing };
+        \\fn Box(c: Config) type {
+        \\    return struct {
+        \\        x: @TypeOf(initial) = initial,
+        \\        const initial = if (c.flag) c.Item.init else Inner{};
+        \\        const Inner = struct { m: u8 = 5 };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const b: Box(.{ .flag = true }) = .{};
+        \\    const a: Box(.{ .flag = false }) = .{};
+        \\    return b.x.n + a.x.m;
+        \\}
+    , "start", 42);
+}
+
 test "an imported factory captures booleans and resolves its type default in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

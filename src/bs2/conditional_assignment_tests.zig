@@ -7,6 +7,25 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record field pointer joined with null still aliases the original field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\const Box = struct { pad: u64, child: R };
+        \\var saved: ?*R = null;
+        \\fn use(off: bool) u8 {
+        \\    var box: Box = .{ .pad = 5, .child = .{ .n = 2 } };
+        \\    const p: *R = &box.child;
+        \\    saved = if (off) null else p;
+        \\    defer saved = null;
+        \\    if (saved) |q| q.n = 40;
+        \\    return box.child.n;
+        \\}
+        \\export fn start() u8 { return use(false) + use(true); }
+    , "start", 42);
+}
+
 test "an unreachable tuple arm contributes no fields to the inner label join" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

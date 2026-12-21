@@ -13078,7 +13078,7 @@ const LayoutQuery = struct {
         return .{ .record = try params.fileRecord(ref, .value) orelse return error.UnsupportedSignature };
     }
 
-    pub fn staticContainer(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !?Program.Element {
+    pub fn staticContainer(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index, comptime use: enum { global, element }) !?Program.Element {
         const p = &q.file.program;
         const i = ref.toIndex() orelse return null;
         const target = if (owner == null and p.tag(i) == .decl_val) p.unalias(ref, null) catch ref else ref;
@@ -13088,9 +13088,13 @@ const LayoutQuery = struct {
             const path = try names.read(&p.zir, ref, null, &fields);
             const scope: ?names.Container = if (owner) |container| .{ .owner = container, .scope = .checked } else null;
             var origin: Files.Origin = .empty;
-            const ns = try s.files.bindScoped(.alias, s.arena, q.file, scope, path, &q.scalar.?.walk.reached, &origin) orelse return error.UnsupportedSignature;
+            const alias = try s.files.bindScoped(.reflection, s.arena, q.file, scope, path, &q.scalar.?.walk.reached, &origin);
+            if (alias != .ns) return error.UnsupportedSignature;
+            const ns = alias.ns;
             var query = q;
             query.file = s.files.by_path.values()[ns.file];
+            if (use == .global and owner == null and query.file.program.data(ns.container).extended.opcode == .enum_decl)
+                return .{ .enumeration = try s.fileEnum(query.file, ns.container, ns.name) };
             if (namespace.structIndex(&query.file.program.zir, ns.container.toRef()) == null) return error.UnsupportedSignature;
             return .{ .record = try query.file.program.recordType(ns.container) orelse try query.globalRecord(ns.container, ns.name) };
         }
@@ -13136,6 +13140,18 @@ const LayoutQuery = struct {
         const index = def.extended() orelse return error.UnsupportedDeclaration;
         if (def.file.program.data(index).extended.opcode != .enum_decl) return error.UnsupportedDeclaration;
         const e = try s.fileEnum(def.file, index, def.enum_name);
+        return q.enumStorage(e, member, operand, alignment);
+    }
+
+    pub fn declaredEnum(q: LayoutQuery, e: *const Enum, decl: Program.Decl) !Program.Global {
+        const p = &q.file.program;
+        var depth: u32 = 0;
+        const ref = try q.sema.selectedOperand(q.file, try p.scalarBody(decl.value_body.?), q.scalar.?.walk, &depth, decl.src_node);
+        return q.enumStorage(e, try literalName(p, ref), ref, try p.declAlignment(decl));
+    }
+
+    fn enumStorage(q: LayoutQuery, e: *const Enum, member: []const u8, operand: Inst.Ref, alignment: ?std.mem.Alignment) !Program.Global {
+        const s = q.sema;
         const tag = try e.runtimeTag();
         const value = e.fields.get(member) orelse return error.MissingMember;
         const bits = (try s.constant(value, tag)).kind.constant;
@@ -14139,7 +14155,7 @@ const LayoutQuery = struct {
                     return .{ .elem = .{ .record = record }, .len = len, .sentinel = null };
             };
             if (source.decl.kind == .@"var" and ty.sentinel == .none) {
-                if (try q.staticContainer(ty.elem_type, null)) |elem| return .{ .elem = elem, .len = len, .sentinel = null };
+                if (try q.staticContainer(ty.elem_type, null, .element)) |elem| return .{ .elem = elem, .len = len, .sentinel = null };
                 if (ty.elem_type.toIndex()) |i| if ((p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) and
                     try p.result(source.decl.value_body.?) == .undef)
                     return .{ .elem = try q.globalMany(ty.elem_type, null), .len = len, .sentinel = null };
@@ -14156,7 +14172,7 @@ const LayoutQuery = struct {
             // An empty constant still needs the imported record's identity
             // and alignment, even though it has no fields to encode.
             if (err != error.UnsupportedSignature or len != 0 or ty.sentinel != .none or q.scalar == null) return err;
-            break :blk try q.staticContainer(ty.elem_type, null) orelse return err;
+            break :blk try q.staticContainer(ty.elem_type, null, .element) orelse return err;
         };
         return .{ .elem = elem, .len = len, .sentinel = try q.sentinel(ty, 0) };
     }
@@ -16147,7 +16163,9 @@ pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: 
 
 // Follow an untyped sibling constant through its selected branch. A named
 // record's annotation suffices for @TypeOf; only a value use needs its bytes.
-fn qualifiedRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst.Index, walk: *ScalarWalk) !?Files.ScalarDecl {
+const RecordConstant = union(enum) { named: Files.ScalarDecl, empty: *const Program.Record };
+
+fn qualifiedRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst.Index, walk: *ScalarWalk) !?RecordConstant {
     const container = walk.container;
     defer walk.container = container;
     const p = &file.program;
@@ -16157,13 +16175,34 @@ fn qualifiedRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst
         const bound = try s.bindConstant(file, .decl(try p.declName(ref)), walk, null);
         if (bound.owner != walk.owner() or bound.decl.type_body != null or bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return null;
         ref = try s.selectedInitializer(bound, walk, &depth);
+        if (ref.toIndex()) |literal| if (p.tag(literal) == .struct_init_empty) {
+            const ty = try p.typeOperand(p.data(literal).un_node.operand);
+            const record = try p.siblingRecord(bound.owner orelse return null, ty) orelse return null;
+            return .{ .empty = record };
+        };
     };
     if (p.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
     var fields: [names.max_fields][]const u8 = undefined;
-    const path = names.readLexical(&p.zir, ref, null, &fields) catch return null;
-    const bound = try s.bindConstant(file, path, walk, null);
+    const bound = if (names.readLexical(&p.zir, ref, null, &fields)) |path|
+        try s.bindConstant(file, path, walk, null)
+    else |_| blk: {
+        const factory = walk.factory(file) orelse return null;
+        const field = p.zir.extraData(Inst.Field, p.data(ref.toIndex().?).pl_node.payload_index).data;
+        const lhs, const first = try factoryProjectionBase(p, field, &fields);
+        const ptr = lhs.toIndex() orelse return null;
+        if (p.tag(ptr) != .ref) return null;
+        const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
+        const slot = Program.generic.captureSlot(p.zir, base) orelse return null;
+        const arg = try factory.capture(p, slot);
+        if (arg != .options or first == fields.len) return null;
+        const owner = try s.capturedTypeOwner(file, arg, fields[first..], &walk.reached);
+        if (owner.factory != null) return null;
+        const name = fileContainerName(owner.file, owner.index) catch return null;
+        try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(owner.file.path).?, owner.index, name));
+        break :blk try nominalDeclaration(file, owner, p.zir.nullTerminatedString(field.field_name_start));
+    };
     if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return null;
-    return bound;
+    return .{ .named = bound };
 }
 
 // Select in the declaration's namespace, whether the consumer needs one
@@ -16991,7 +17030,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     }
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     var selectors: [names.max_fields - 1][]const u8 = undefined;
-    const lhs, var first = try factoryProjectionBase(p, field, &selectors);
+    const lhs, const first = try factoryProjectionBase(p, field, &selectors);
     const member_name = p.zir.nullTerminatedString(field.field_name_start);
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
         const alias = p.data(ptr).str_tok.get(p.zir);
@@ -17047,24 +17086,17 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
-            var arg = try outer.capture(p, slot);
+            const arg = try outer.capture(p, slot);
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (arg == .options) {
-                const option = if (first == selectors.len) name else selectors[first];
+            if (arg == .options and first == selectors.len) {
                 const value = for (arg.options.fields) |item| {
-                    if (std.mem.eql(u8, item.name, option)) break item.value;
+                    if (std.mem.eql(u8, item.name, name)) break item.value;
                 } else return error.MissingMember;
-                if (first == selectors.len) return switch (value) {
+                return switch (value) {
                     .boolean => |v| .{ .boolean = v },
                     .literal => |v| if (v == .small) .{ .integer = .{ .number = v.small, .ty = null } } else error.UnsupportedCapture,
                     .integer => |v| .{ .integer = .{ .number = v.number, .ty = v.ty } },
                     else => error.UnsupportedCapture,
-                };
-                first += 1;
-                arg = switch (value) {
-                    .declared => |d| .{ .inline_struct = .{ .declared = d } },
-                    .factory_type => |e| .{ .factory_type = e },
-                    else => return error.TypeMismatch,
                 };
             }
             const member = try s.capturedTypeMember(file, arg, selectors[first..], name, &walk.reached);
@@ -17108,6 +17140,18 @@ fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, 
 }
 
 fn capturedTypeOwner(s: *Sema, file: *const Files.File, arg: Program.Argument, selectors: []const []const u8, reached: *std.ArrayList(Files.Namespace)) !NominalType {
+    if (arg == .options and selectors.len != 0) {
+        for (arg.options.fields) |item| {
+            if (!std.mem.eql(u8, item.name, selectors[0])) continue;
+            const ty: Program.Argument = switch (item.value) {
+                .declared => |d| .{ .inline_struct = .{ .declared = d } },
+                .factory_type => |e| .{ .factory_type = e },
+                else => return error.TypeMismatch,
+            };
+            return s.capturedTypeOwner(file, ty, selectors[1..], reached);
+        }
+        return error.MissingMember;
+    }
     var owner: NominalType = switch (arg) {
         .inline_struct => |fields| blk: {
             const d = fields.declaration() orelse return error.UnsupportedCapture;
@@ -26251,7 +26295,12 @@ pub const NamedParams = struct {
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
         const body = params.file.program.blockBody(field.ty.toIndex().?);
-        if (try params.sema.qualifiedRecordConstant(params.file, body, &walk)) |bound| record: {
+        if (try params.sema.qualifiedRecordConstant(params.file, body, &walk)) |source| record: {
+            if (source == .empty) {
+                try params.sema.visit(walk.reached.items);
+                return .{ .record = source.empty };
+            }
+            const bound = source.named;
             const annotation = bound.decl.type_body orelse break :record;
             const ref = try bound.file.program.scalarBody(annotation);
             if (bound.file.program.tag(ref.toIndex() orelse break :record) != .decl_val) break :record;
@@ -26642,6 +26691,18 @@ pub const NamedParams = struct {
         return params.sema.unionSliceElement(try params.sema.namedUnion(file, inst));
     }
 
+    // Tagged storage counts a slice descriptor as a possible pointer. Only
+    // accept that case when each embedded record proves it holds byte views.
+    fn byteViewPayload(record: *const Program.Record) bool {
+        if (record.readOnlyBytes()) return true;
+        for (record.fields) |field| switch (field.ty) {
+            .scalar => {},
+            .record => |child| if (!byteViewPayload(child)) return false,
+            else => return false,
+        };
+        return true;
+    }
+
     pub fn reifiedUnionField(params: *NamedParams, schema: *const Program.UnionInfo.Frozen) anyerror!Program.Record.FieldType {
         if (schema.comptime_payload) return error.UnsupportedSignature;
         var borrowed = false;
@@ -26650,8 +26711,8 @@ pub const NamedParams = struct {
             if (owner == .declared) {
                 const record = try params.declaredRecord(owner.declared);
                 if (record.publishesBorrow()) {
-                    if (record.hasBorrow(.writable) or record.hasBorrow(.record_address) or record.hasBorrow(.context) or
-                        record.hasBorrow(.scalar_pointer) or record.hasBorrow(.table)) return error.UnsupportedSignature;
+                    if (record.hasBorrow(.writable) or record.hasBorrow(.context) or record.hasBorrow(.table)) return error.UnsupportedSignature;
+                    if ((record.hasBorrow(.record_address) or record.hasBorrow(.scalar_pointer)) and !byteViewPayload(record)) return error.UnsupportedSignature;
                     borrowed = true;
                 }
                 continue;
@@ -55781,8 +55842,16 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     _ = try p.scalarBody(body);
                     break :factory try s.factoryLiteral(p, scope.*, p.zir.nullTerminatedString(access.field_name_start), depth + 1);
                 } orelse blk: {
-                    const bound = try s.qualifiedRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
-                    break :blk try s.recordConstant(bound, &walk) orelse return error.TypeMismatch;
+                    const source = try s.qualifiedRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
+                    if (source == .empty) {
+                        try s.visit(walk.reached.items);
+                        if (!field.ty.record.sameType(source.empty)) return error.TypeMismatch;
+                        if (overridden) continue;
+                        if (try s.initRecord(ptr, offset + field.offset, source.empty, &.{}, null, depth + 1)) borrows_local = true;
+                        initialized += 1;
+                        continue;
+                    }
+                    break :blk try s.recordConstant(source.named, &walk) orelse return error.TypeMismatch;
                 };
                 if (value != .record or !field.ty.record.sameType(value.record.ty)) return error.TypeMismatch;
                 if (overridden) continue;
@@ -64043,7 +64112,9 @@ const PointerLayout = struct {
         }
         const arena = if (mode == .global or decl.layout == .@"extern") s.evaluation.symbols else s.symbols;
         const fields = try arena.alloc(Program.Record.Field, layout.fields.len);
+        var observe_source = layout.factory != null;
         for (layout.fields, fields, 0..) |f, *field, i| {
+            if (f.raw.fixed) observe_source = true;
             // A factory's dimensions alone cannot describe borrows in a copy.
             var ty = f.value;
             var factory_pointer_writable: ?bool = null;
@@ -64258,7 +64329,7 @@ const PointerLayout = struct {
                 .empty_slice_default = empty_slice_default,
                 .factory_pointer_writable = factory_pointer_writable,
                 .ty = ty,
-                .fixed = false,
+                .fixed = f.raw.fixed,
             };
         }
         // Reflection can materialize a file declaration before a named use.
@@ -64275,7 +64346,7 @@ const PointerLayout = struct {
             .factory = layout.factory,
             .capture_free = layout.factory == null and decl.captures.len == 0,
             // Match the anonymous record built for the factory's methods.
-            .literal = if (layout.factory != null) p.tree.getNodeSource(decl.src_node) else "",
+            .literal = if (observe_source) p.tree.getNodeSource(decl.src_node) else "",
             .fields = fields,
             .layout = layout.layout,
             .baseline = decl.fields_baseline_src_node,
@@ -67427,8 +67498,13 @@ const PointerLayout = struct {
                 };
             };
             f.ty = try fieldType(&q, f.*, depth);
-            if (f.fixed) return error.UnsupportedDeclaration;
             field.* = .{ .raw = f };
+            if (f.fixed) {
+                if (order != .auto) return error.UnsupportedDeclaration;
+                field.value = try p.fixedByteView(f.*) orelse return error.UnsupportedDeclaration;
+                layout.* = .{ .size = 0, .alignment = 1 };
+                continue;
+            }
             if (factory) |fac| if (try fac.memberSlice(p, f.type_body, q)) |slice| {
                 if (f.align_body != null or f.default_body != null or order != .auto) return error.UnsupportedSignature;
                 field.value = .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
@@ -111722,7 +111798,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     // A borrowed record peers with null as an address. The record value
     // join below would snapshot the pointee and lose its identity.
     if (else_ref == .null_value and (arm_value == .incomplete_pointer or (arm_value == .record and arm_value.record.borrow != .none))) {
-        if (arm_value == .incomplete_pointer and (arm_value.incomplete_pointer.captured != null or arm_value.incomplete_pointer.union_slot != null)) return error.UnsupportedExpression;
+        if (arm_value == .incomplete_pointer) {
+            const ptr = &arm_value.incomplete_pointer;
+            if (ptr.captured != null or ptr.union_slot != null) return error.UnsupportedExpression;
+            // As in RecordPointerPeers, the joined address keeps its lifetime
+            // but cannot name a writer shared by both arms.
+            ptr.base = null;
+        }
         const address = try OptionalSingle.fromLocal(arm_value);
         arm_value = .{ .optional_single = address };
     }
@@ -112267,7 +112349,7 @@ fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer: Local, second: 
     const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     try second.bind(s);
-    const right = if (enumeration) |e| Operand.typed(e.tag, try s.enumFieldValue(e, second.ref, depth)) else try s.expression(if (arg_type == null) s.armOperand(second.ref) else second.ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
+    const right = if (enumeration) |e| Operand.typed(e.tag, try s.enumFieldValue(e, s.armOperand(second.ref), depth)) else try s.expression(if (arg_type == null) s.armOperand(second.ref) else second.ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
     const ty = try commonType(left, right) orelse {
         const p = &s.file.program;
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);

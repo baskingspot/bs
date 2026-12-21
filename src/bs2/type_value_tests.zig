@@ -11,18 +11,50 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a qualified variant with an optional union reserves no space for fixed bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rpc = union(enum) {
+        \\    response: Response,
+        \\    pub const ID = union(enum) { number: i32, text: []const u8 };
+        \\    pub const Response = struct {
+        \\        comptime version: []const u8 = "2.0",
+        \\        id: ?ID,
+        \\        result: union(enum) { yes: u8, no },
+        \\    };
+        \\};
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: T,
+        \\        response: Rpc.Response,
+        \\        pub fn get(x: T) error{Bad}!@This() { return .{ .request = x }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (@sizeOf(Rpc.Response) != 40) return 2;
+        \\    const m = Message(u8).get(42) catch return 1;
+        \\    return m.request;
+        \\}
+    , "start", 42);
+}
+
 test "a reified payload can carry an immutable slice through a fallible return" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const Row = struct { value: []const u8 };
+        \\const Row = struct {
+        \\    value: []const u8,
+        \\    language: Language,
+        \\    pub const Language = union(enum) { zig, other: []const u8 };
+        \\};
         \\fn Message(comptime T: type) type {
         \\    return union(enum) {
         \\        request: Request,
         \\        none,
         \\        pub const Request = struct { n: T };
         \\        pub fn get() error{Bad}!@This() {
-        \\            return .{ .request = .{ .n = .{ .row = .{ .value = "*" } } } };
+        \\            return .{ .request = .{ .n = .{ .row = .{ .value = "*", .language = .zig } } } };
         \\        }
         \\    };
         \\}
@@ -46,6 +78,7 @@ test "a reified payload lays out optional file and sibling slice aliases" {
         \\const Uri = []const u8;
         \\const Row = struct {
         \\    uri: ?Uri = null,
+        \\    source: Uri,
         \\    engine: EngineKind,
         \\    pub const EngineKind = []const u8;
         \\};
@@ -56,7 +89,7 @@ test "a reified payload lays out optional file and sibling slice aliases" {
         \\    return @Union(.auto, enum { row, other }, &.{"row", "other"}, &fields, &@splat(.{}));
         \\}
         \\export fn start() u8 { return @sizeOf(make()); }
-    , "start", 40);
+    , "start", 56);
 }
 
 test "a reified factory field reads its payload from the declaring file" {

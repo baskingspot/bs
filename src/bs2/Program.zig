@@ -1657,6 +1657,14 @@ pub fn emptyReference(p: *const Program, body: []const Inst.Index) !bool {
         p.tag(body[1]) == .struct_init_empty_ref_result and try p.result(body) == body[1].toRef();
 }
 
+pub fn fixedByteView(p: *const Program, f: aggregate.Field) !?Record.FieldType {
+    const body = f.default_body orelse return null;
+    if (!f.fixed or f.align_body != null or body.len != 2 or p.tag(body[0]) != .str) return null;
+    const view = (p.sliceField(f.type_body, f.ty) catch null) orelse return null;
+    if (view != .slice or view.slice.writable or !view.slice.elem.same(.byte) or try p.result(body) != body[0].toRef()) return null;
+    return view;
+}
+
 pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
@@ -1722,11 +1730,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (f.fixed and (f.default_body == null or f.align_body != null)) return null;
         // A literal byte slice needs no runtime descriptor or factory capture.
         if (f.fixed and f.default_body.?.len == 2 and p.tag(f.default_body.?[0]) == .str) {
-            const body = f.default_body.?;
-            const view = (p.sliceField(f.type_body, f.ty) catch null) orelse return null;
-            if (view != .slice or view.slice.writable or !view.slice.elem.same(.byte) or try p.result(body) != body[0].toRef()) return null;
+            const view = try p.fixedByteView(f) orelse return null;
             observe_source = true;
-            field.* = .{ .name = f.name, .ty = view, .offset = undefined, .default_body = body, .fixed = true, .empty_slice_default = false };
+            field.* = .{ .name = f.name, .ty = view, .offset = undefined, .default_body = f.default_body, .fixed = true, .empty_slice_default = false };
             layout.* = .{ .size = 0, .alignment = 1 };
             continue;
         }
@@ -4179,9 +4185,10 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         break :blk body[0].toRef();
     };
     const resolved: ?Element = if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and decl.type_body != null)
-        try resolver.staticContainer(ty, owner)
+        try resolver.staticContainer(ty, owner, .global)
     else
         null;
+    if (@TypeOf(resolver) != @TypeOf(null)) if (resolved) |elem| if (elem == .enumeration) return resolver.declaredEnum(elem.enumeration, decl);
     if (resolved) |elem| if (elem == .union_storage) {
         return .{ .ty = elem, .storage = .direct, .operand = try p.scalarBody(body), .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
     };
