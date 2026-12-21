@@ -52143,6 +52143,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden and (info.value == .slice or try s.constArrayField(file, record.inst, info.raw.ty) != null)) continue;
             const owner = &file.program;
             const body = field.default_body orelse return error.UnsupportedBody;
+            // A null function pointer needs no callback signature or target.
+            if (info.callback_alias) |cb| if (cb.optional and body.len == 1 and try owner.result(body) == .null_value) {
+                if (overridden) continue;
+                const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = zero } } });
+                initialized += 1;
+                continue;
+            };
             // Resolve the element only at construction. A signature can name
             // a slice of the record currently being laid out.
             if (try owner.emptyReference(body)) if (try info.recordSlice(s, record)) |ty| {

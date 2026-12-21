@@ -123,6 +123,17 @@ test "conditional optional scalar field preserves null and widens the payload" {
     , "start", 16);
 }
 
+test "a null callback field default preserves an explicit override" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Hooks = struct { run: ?*const fn (u8) u8 = null, n: u8 = 17 };
+        \\fn plus(n: u8) u8 { return n + 8; }
+        \\fn read(h: Hooks) u8 { return if (h.run) |f| f(h.n) else h.n; }
+        \\export fn start() u8 { return read(.{}) + read(.{ .run = plus }); }
+    , "start", 42);
+}
+
 test "a tuple snapshots an optional sentinel slice beside a pointer to its owner" {
     var s = Session.init(gpa);
     defer s.deinit();
