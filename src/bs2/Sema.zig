@@ -27421,7 +27421,7 @@ fn reifiedSlice(s: *Sema, operand: Inst.Ref) !?InlineArray {
 fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
     const p = &s.file.program;
     if (try s.reifiedBlock(operand, .{ .scalar = .{ .integer = tag } })) |result| return result.vector.words.values;
-    if (try s.reifiedSlice(operand)) |a| {
+    if (try s.reifiedSlice(operand) orelse s.inlineArrayOperand(operand)) |a| {
         if (a.slots != .scalars) return error.TypeMismatch;
         const items = a.slots.scalars;
         if (items.lane != .integer or items.lane.integer != tag) return error.TypeMismatch;
@@ -56801,7 +56801,7 @@ fn foldingLocals(s: *const Sema) bool {
 }
 
 fn runtimeValue(s: *Sema, ref: ir.Ref) !ir.Ref {
-    if (s.foldingLocals() or (s.borrows_comptime_record and s.runtime_depth == 0)) return ref;
+    if (s.foldingLocals() or ((s.borrows_comptime_record or s.type_result) and s.runtime_depth == 0)) return ref;
     const value = s.values.items[ref];
     return if (value.kind == .constant) s.add(.{ .width = value.width, .kind = .{ .copy = ref } }) else ref;
 }

@@ -2704,6 +2704,31 @@ test "@Enum preserves site identity and reads only the selected const elements a
     try tests.checkSource(&s, prefix ++ "const values: [3]u8 = .{undefined, 1, 42};" ++ suffix, "start", 42);
 }
 
+test "@Enum consumes computed lengths and whole mutable tag arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: u8, b: u8, c: u8, d: u8 };
+        \\fn Backing(comptime max: comptime_int) type { return if (max == 3) u2 else u8; }
+        \\const Tag = blk: {
+        \\    var count: usize = 0;
+        \\    for (@typeInfo(S).@"struct".field_types) |T| { count += @sizeOf(T); }
+        \\    const Int = Backing(count - 1);
+        \\    var names: [count][]const u8 = undefined;
+        \\    var values: [count]Int = undefined;
+        \\    var i: usize = 0;
+        \\    for (@typeInfo(S).@"struct".field_names) |name| {
+        \\        names[i] = name;
+        \\        values[i] = count - 1 - i;
+        \\        i += 1;
+        \\    }
+        \\    break :blk @Enum(Int, .exhaustive, &names, &values);
+        \\};
+        \\fn read(comptime tag: Tag) u8 { return @intFromEnum(tag); }
+        \\export fn start() u8 { return read(.b); }
+    , "start", 2);
+}
+
 test "@Enum reflects mode, empty namespace and signed tags and admits nonexhaustive holes" {
     var s = Session.init(gpa);
     defer s.deinit();
