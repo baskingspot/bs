@@ -12799,12 +12799,13 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     // every field of the record just to reflect its slice type.
     if (pointer.decode(&p.zir, ref) catch null) |view| if (view.passing == .slice or view.passing == .mutable_slice) {
         if (try s.nominalType(def.file, try p.typeOperand(view.elem), walk)) |t| {
-            if (t.structDeclaration()) |d| if (d.schema().captures.len == 0) {
+            const record = if (t.structDeclaration()) |d| d.schema().captures.len == 0 else false;
+            if (record or t.isTaggedUnion()) {
                 const child: Program.TypeValue = .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } };
                 const local = try s.arena.create(Local);
                 local.* = pointerTypeValue(try .init(child, .slice, .{ .is_const = view.passing == .slice, .is_volatile = false, .allow_zero = false }, null));
                 return .{ .resolved = local };
-            };
+            }
         }
         walk.reached.shrinkRetainingCapacity(mark);
     };
@@ -27362,6 +27363,12 @@ pub const NamedParams = struct {
         return params.incompleteType(.init(file, u.owner, null));
     }
 
+    fn nominalUnionPointee(params: *NamedParams, t: NominalType) !?Program.Element {
+        if (t.factory != null or !t.isTaggedUnion()) return null;
+        const elem = try params.incompleteType(.init(params.sema.files.by_path.getIndex(t.file.path).?, t.index, null));
+        return elem;
+    }
+
     pub fn resultAlignment(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!std.mem.Alignment {
         const p = &params.file.program;
         const ptr = p.data(index).ptr_type;
@@ -27812,9 +27819,7 @@ pub const NamedParams = struct {
                     const writable = t.pointer_mutable orelse return null;
                     if (t.factory != null or t.alignment != null) return null;
                     const child: NominalType = .{ .file = t.file, .index = t.index };
-                    if (!child.isTaggedUnion()) return null;
-                    const file = params.sema.files.by_path.getIndex(t.file.path).?;
-                    const elem = try params.incompleteType(.init(file, t.index, null));
+                    const elem = try params.nominalUnionPointee(child) orelse return null;
                     return .{ .single = .init(elem, .forSingle(writable, false)) };
                 },
                 .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .reflected_pointer = ptr } else return null,
@@ -36562,7 +36567,12 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 };
                 if (ty.elem.toIndex() != null and ty.passing == .writable) {
                     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-                    const elem = try params.pointerIdentity(try p.typeOperand(ty.elem));
+                    const child = try p.typeOperand(ty.elem);
+                    const elem = params.pointerIdentity(child) catch |err| reflected: {
+                        if (err != error.ExpectedName) return err;
+                        const t = s.nominalIdentity(try s.typeBinding(child)) orelse return err;
+                        break :reflected try params.nominalUnionPointee(t) orelse return err;
+                    };
                     if (elem == .incomplete and elem.incomplete != null) {
                         const addr = try s.recordAddress(cast.operand, elem, true, false, null, depth);
                         return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = elem.incomplete, .writable = true, .local = addr.local, .base = addr.base } };
@@ -44852,10 +44862,7 @@ const PointerCast = struct {
         const generic: ?Program.Element = if (child) |binding| switch (binding) {
             .struct_type => |fields| .{ .record = try params.runtimeStruct(fields) },
             .union_type => |u| try params.unionPointee(u),
-            .nominal_type => |t| if (t.factory == null and t.isTaggedUnion())
-                try params.incompleteType(.init(s.files.by_path.getIndex(t.file.path).?, t.index, null))
-            else
-                null,
+            .nominal_type => |t| try params.nominalUnionPointee(t),
             else => if (recordIdentity(binding)) |r| .{ .record = r } else null,
         } else null;
         const qualified = q.file.program.tag(i) == .field_ptr_load;
@@ -92979,8 +92986,9 @@ const ArgumentBinding = struct {
                     const elem = try named.unionElementType(u.file, u.owner);
                     break :blk .{ .inline_union = .{ .file = u.file, .index = u.owner, .storage = elem.union_storage } };
                 }
-                if (ty != .inline_struct) break :blk ty;
-                const t = anonymousRecordDecl(ty.inline_struct) orelse break :blk ty;
+                if (ty != .inline_struct or ty.inline_struct != .declared) break :blk ty;
+                const t = ty.inline_struct.declared;
+                if (t.schema().layout == .@"packed" or t.schema().captures.len != 0) break :blk ty;
                 const elem = try named.capturedStruct(t.file, t.inst);
                 break :blk .{ .inline_struct = .{ .record = .{ .file = t.file, .ty = elem.record } } };
             }

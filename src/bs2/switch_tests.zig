@@ -11181,6 +11181,30 @@ test "a pointer capture of a union field preserves the receiver's constness" {
     try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
 }
 
+test "mutual recursion passes a union snapshot and returns a fallible tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) { n: u8, skip };
+        \\const Result = union(enum) { value: u8, empty };
+        \\fn parse(input: Input, depth: u8) error{Invalid}!Result {
+        \\    if (depth == 0) return switch (input) {
+        \\        .n => |n| .{ .value = n },
+        \\        .skip => error.Invalid,
+        \\    };
+        \\    return try descend(input, depth - 1);
+        \\}
+        \\fn descend(input: Input, depth: u8) error{Invalid}!Result {
+        \\    return try parse(input, depth);
+        \\}
+        \\export fn start() u8 {
+        \\    const r = parse(.{ .n = 37 }, 2) catch return 1;
+        \\    _ = parse(.skip, 3) catch return r.value + 5;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "a recursive method propagates errors across a by-value union call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

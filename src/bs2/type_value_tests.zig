@@ -2510,6 +2510,31 @@ test "aligned bytes cast to a union child reflected from a pointer field" {
     , "start", 42);
 }
 
+test "an explicit pointer child annotation accepts the matching reflected result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, next: *U };
+        \\const Row = struct { p: *U };
+        \\fn make(comptime T: type, bytes: [*]align(8) u8) error{Bad}!*T {
+        \\    const item: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return item;
+        \\}
+        \\fn read(comptime P: type, bytes: [*]align(8) u8) !u8 {
+        \\    const info = @typeInfo(P).pointer;
+        \\    const x: *info.child = try make(info.child, bytes);
+        \\    x.* = .{ .n = 42 };
+        \\    return x.n;
+        \\}
+        \\fn run(comptime T: type) u8 {
+        \\    var bytes: [32]u8 align(8) = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| return read(F, &bytes) catch 1;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return run(Row); }
+    , "start", 42);
+}
+
 test "generic pointer result evaluates alignment with the union argument" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -17501,14 +17526,14 @@ test "an optional field reflects its named union child" {
     , "start", 42);
 }
 
-test "reflected optional slices retain their tagged union child and constness" {
+test "reflected slices and optional slices retain their tagged union child and constness" {
     var s = Session.init(gpa);
     defer s.deinit();
     const body =
         \\const Item = union(enum) { n: u8, skip };
         \\fn width(comptime T: type) u8 {
         \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
-        \\        const Slice = @typeInfo(Field).optional.child;
+        \\        const Slice = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
         \\        const ptr = @typeInfo(Slice).pointer;
         \\        if (ptr.child != Item) return 1;
         \\        return if (ptr.attrs.@"const") 17 else 42;
@@ -17519,6 +17544,8 @@ test "reflected optional slices retain their tagged union child and constness" {
     ;
     try tests.checkSource(&s, "const Row = struct { items: ?[]Item };\n" ++ body, "start", 42);
     try tests.checkSource(&s, "const Row = struct { items: ?[]const Item };\n" ++ body, "start", 17);
+    try tests.checkSource(&s, "const Row = struct { items: []Item };\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Row = struct { items: []const Item };\n" ++ body, "start", 17);
 }
 
 test "a method passes a slice of a sibling tagged union as a type argument" {
@@ -17536,5 +17563,29 @@ test "a method passes a slice of a sibling tagged union as a type argument" {
         \\    return 42;
         \\}
         \\export fn start() u8 { return Params.check(); }
+    , "start", 42);
+}
+
+test "a fallible slice result uses the reflected named record layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: []const u8 };
+        \\const Row = struct { items: []Item };
+        \\fn view(comptime T: type, bytes: [*]align(8) u8) error{Failed}![]T {
+        \\    const p: [*]T = @ptrCast(bytes);
+        \\    return p[0..2];
+        \\}
+        \\fn count(comptime T: type, data: [*]align(8) u8) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        const xs = view(@typeInfo(Field).pointer.child, data) catch return 1;
+        \\        return @intCast(xs.len + 40);
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [32]u8 align(8) = undefined;
+        \\    return count(Row, &data);
+        \\}
     , "start", 42);
 }
