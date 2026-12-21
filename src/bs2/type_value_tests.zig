@@ -51,6 +51,45 @@ test "record fields and nested options share factory capture names across edits"
     try tests.checkSource(&s, valid ++ "Cell(5), Cell(2)" ++ tail, "start", 105);
 }
 
+test "nested union field addresses retain the enclosing factory's array length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const boxes =
+        \\fn Box(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        prefix: u32,
+        \\        choice: union {
+        \\            small: struct { x: [n]u8 },
+        \\            large: struct { y: [n]u8 },
+        \\        },
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const Item = @import("boxes.zig").Item;
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    @memset(@as(*[@sizeOf(Item)]u8, @ptrCast(&item)), 0);
+        \\    switch (item) {
+        \\        inline else => |*p| {
+        \\            const ptr = &p.choice.small;
+        \\            ptr.x[1] = 40;
+        \\            return @intCast(ptr.x[1] + ptr.x.len);
+        \\        },
+        \\    }
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "boxes.zig", .bytes = boxes ++ "pub const Item = union(enum) { a: Box(2), b: Box(4) };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = boxes ++ "pub const Item = union(enum) { a: Box(4), b: Box(2) };";
+    try tests.checkFiles(&s, &files, "start", 44);
+    files[1].bytes = boxes ++ "pub const Item = union(enum) { a: Box(4), b: Box(1) };";
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
+}
+
 test "tagged union payloads preserve captured records through nested factory aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

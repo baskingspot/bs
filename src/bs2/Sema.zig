@@ -1323,6 +1323,7 @@ const UnionSlot = struct {
     ty: *const UnionType,
     storage: Layout.Union,
     ptr: ir.Ref,
+    outer_factory: ?*const Program.Factory = null,
     tagged: ?*const Program.Record.Tagged = null,
     alignment: ?std.mem.Alignment = null,
     writable: bool = false,
@@ -1412,6 +1413,22 @@ const UnionSlot = struct {
     }
 
     fn activeType(slot: UnionSlot, s: *Sema, name: []const u8) !Program.Record.FieldType {
+        if (slot.outer_factory) |outer| {
+            // The anonymous payload captures through the union. Rebuild the
+            // same parent chain used to lay out this field, not a file type.
+            const file = slot.ty.file;
+            const child = namespace.structIndex(&file.program.zir, slot.ty.fields.get(name).?) orelse return error.UnsupportedUnionType;
+            const nested = try s.symbols.create(Program.Factory);
+            nested.* = .init(outer.origin, slot.ty.owner, &.{}, &.{});
+            nested.parent = outer;
+            const arm = try s.symbols.create(Program.Factory);
+            arm.* = .init(outer.origin, child, &.{}, &.{});
+            arm.parent = nested;
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, child, null);
+            const fields = try PointerLayout.factoryFields(s, ns, arm, null);
+            try s.visit(fields.reached);
+            return .{ .record = try fields.materialize(s, ns, .value) };
+        }
         if (try slot.ty.factoryPayload(s, slot.ty.fields.getIndex(name).?)) |record| return .{ .record = record };
         return s.unionMemberType(slot.ty, name);
     }
@@ -57237,7 +57254,7 @@ const PointerLayout = struct {
             return .{ .slice = .{ .elem = .byte, .writable = bytes.passing.isMutableSlice(), .alignment = bytes.alignment } };
         }
     };
-    const TaggedUnion = struct { file: *const Files.File, owner: Inst.Index, storage: Layout.Union };
+    const TaggedUnion = struct { file: *const Files.File, owner: Inst.Index, storage: Layout.Union, specialized: bool = false };
     const Specialization = struct {
         ns: Files.Namespace,
         layout: PointerLayout,
@@ -57468,10 +57485,10 @@ const PointerLayout = struct {
             return record;
         }
 
-        fn unionStorage(f: *Field, s: *Sema, file: *const Files.File, owner: Inst.Index, shape: Layout.Union) !void {
+        fn unionStorage(f: *Field, s: *Sema, info: TaggedUnion) !void {
             // Borrow the original slot even when the field has no value codec.
             const u = try s.arena.create(TaggedUnion);
-            u.* = .{ .file = file, .owner = owner, .storage = shape };
+            u.* = info;
             f.tagged_union = u;
         }
 
@@ -58250,7 +58267,7 @@ const PointerLayout = struct {
                 var nested: Program.Factory = .init(outer.origin, inst, &.{}, &.{});
                 nested.parent = outer;
                 const shape = try specializedUnion(s, file, &nested, "", reached, false);
-                if (field) |f| try f.unionStorage(s, file, inst, shape);
+                if (field) |f| try f.unionStorage(s, .{ .file = file, .owner = inst, .storage = shape, .specialized = true });
                 return shape.layout;
             };
             return unionField(s, file, inst, null, field, depth, reached);
@@ -58680,7 +58697,7 @@ const PointerLayout = struct {
         const tagged = try taggedStorage(s, file, owner, "", null, depth, reached);
         const layout = try optionalStorage(tagged.shape.layout, field);
         if (field) |f| {
-            try f.unionStorage(s, file, owner, tagged.shape);
+            try f.unionStorage(s, .{ .file = file, .owner = owner, .storage = tagged.shape });
             f.value.optional_storage.has_slice = true;
             if (tagged.read_only_bytes) f.value.optional_storage.view = .read_only_bytes;
         }
@@ -58752,7 +58769,7 @@ const PointerLayout = struct {
             try s.unionStorage(try s.namedUnion(file, owner))
         else
             (try taggedStorage(s, file, owner, name orelse "", if (field) |f| &f.value else null, depth, reached)).shape;
-        if (field) |f| try f.unionStorage(s, file, owner, shape);
+        if (field) |f| try f.unionStorage(s, .{ .file = file, .owner = owner, .storage = shape });
         return shape.layout;
     }
 
@@ -60356,7 +60373,7 @@ const PointerLayout = struct {
             if (isPacked(p, member.ref)) return externPacked(s, member.file, i, walk, field, depth);
             if (p.data(i).extended.opcode == .union_decl and p.zir.getUnionDecl(i).kind == .@"extern") {
                 const shape = try s.unionStorage(try s.namedUnion(member.file, i));
-                if (field) |f| try f.unionStorage(s, member.file, i, shape);
+                if (field) |f| try f.unionStorage(s, .{ .file = member.file, .owner = i, .storage = shape });
                 return shape.layout;
             }
             if (p.data(i).extended.opcode != .struct_decl or p.zir.getStructDecl(i).layout != .@"extern") return error.UnsupportedUnionType;
@@ -99642,6 +99659,7 @@ fn recordUnionSlot(s: *Sema, record: RecordValue, field: Program.Record.Field, m
     return .{
         .ty = try s.namedUnion(u.file, u.owner),
         .storage = u.storage,
+        .outer_factory = if (u.specialized) record.ty.factory else null,
         .ptr = try s.fieldPtr(record.ptr, field.offset),
         .writable = record.writable(base),
         .alignment = record.ty.layout.fieldPointer(record.ty.kind, record.field_alignment, field.offset, u.storage.layout.alignment, null),
