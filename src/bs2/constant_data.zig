@@ -192,7 +192,10 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                 initializer.decl = files.by_path.get(current.global.ty.record.file).?.declaration(index);
                 initializer.global.owner = null;
             },
-            .member => {},
+            .member => |index| {
+                initializer.decl.file = files.by_path.get(current.global.ty.record.file).?;
+                initializer.decl.decl = initializer.decl.file.program.zir.getDeclaration(index);
+            },
         };
         var data = try storage(arena, scratch, files, initializer, symbol, kind, &addresses, tables);
         data.is_tls = current.decl.decl.is_threadlocal;
@@ -318,11 +321,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     }
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
-    var decl = cell.decl;
-    if (global.initializer) |source| if (source == .member) {
-        decl.decl = p.zir.getDeclaration(source.member);
-    };
-    const writer: GlobalWriter = .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
+    const writer: GlobalWriter = .{ .files = files, .decl = cell.decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
     if (record.factory != null) {
         const i = global.operand.toIndex() orelse return error.UnsupportedDeclaration;
         const call = try names.setCall(&p.zir, i);

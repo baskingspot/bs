@@ -12083,6 +12083,29 @@ const LayoutQuery = struct {
         return params.scopedPointerIdentity(ref, if (owner) |i| .{ .owner = i, .scope = .file } else null);
     }
 
+    pub fn recordSingleton(q: LayoutQuery, record: *const Program.Record, name: []const u8) !Program.Global {
+        const s = q.sema;
+        const file = s.files.by_path.get(record.file).?;
+        const p = &file.program;
+        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(record.inst), name) orelse return error.MissingMember;
+        const source = p.zir.getDeclaration(index);
+        if (file != q.file and !source.is_pub) return error.PrivateFunction;
+        try p.checkDecl(source);
+        if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
+        if (!p.selfInitializer(source)) {
+            const ref = try p.scalarBody(source.type_body orelse return error.TypeMismatch);
+            if (!names.isThis(&p.zir, ref)) {
+                var origin: Files.Origin = .empty;
+                const scope: names.Container = .{ .owner = record.inst, .scope = .file };
+                const ty = try s.files.memberType(s.arena, file, scope, .decl(try p.declName(ref)), &q.scalar.?.walk.reached, &origin);
+                if (ty.file != file or ty.ref != record.inst.toRef()) return error.TypeMismatch;
+            }
+        }
+        const decl: Files.Decl = .init(file, source, name);
+        const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = q.scalar.?.walk, .baseline = source.src_node, .owner = &decl } };
+        return p.recordGlobal(record, source.value_body orelse return error.UnsupportedDeclaration, .{ .member = index }, record.inst, false, query);
+    }
+
     pub fn importedSingleton(q: LayoutQuery, name: []const u8, owner: Inst.Index, field: []const u8) !Program.Global {
         const s = q.sema;
         var origin: Files.Origin = .empty;

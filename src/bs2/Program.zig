@@ -4060,6 +4060,14 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     }
     // A container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
+    if (@TypeOf(resolver) != @TypeOf(null) and resolved != null and record.inst != .main_struct_inst and
+        body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .decl_literal)
+    {
+        const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+        var cell = try resolver.recordSingleton(record, p.zir.nullTerminatedString(field.field_name_start));
+        cell.alignment = try p.declAlignment(decl);
+        return cell;
+    }
     var initializer: ?Global.Initializer = null;
     const init = if (record.inst == (owner orelse .main_struct_inst) and body.len == 2 and operand == body[0].toRef()) blk: {
         const name = switch (p.tag(body[0])) {

@@ -35,6 +35,25 @@ test "a type selector distinguishes a function alias from a namespace" {
     , "start", 37);
 }
 
+test "a nested global copies an imported record member initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct {
+        \\    var g: lib.Value = .init;
+        \\    fn get() u32 { g.x += 2; return g.x; }
+        \\};
+        \\export fn start() u32 { return State.get(); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Value = extern struct { x: u32, pub const init: Value = .{ .x = 29 }; };
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 31);
+}
+
 test "constant array with an imported element type" {
     var s = Session.init(gpa);
     defer s.deinit();
