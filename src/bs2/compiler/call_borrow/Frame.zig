@@ -1951,6 +1951,7 @@ const Scan = struct {
     known_slots: borrow.Inputs,
     guarded: bool = false,
     changed: bool = false,
+    row: Row = .{},
     progress: bool = false,
     memory_version: usize = 0,
     requires: ?Guard = null,
@@ -1960,6 +1961,28 @@ const Scan = struct {
     children: Set = .empty,
     contexts: Set = .empty,
     copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
+
+    // One destination crossed with every source of a single effect. For
+    // symbolic destinations these stores only expose effects and repeat
+    // escape marks. Record what every matched slot already covers.
+    const Row = struct {
+        any_second: bool = true,
+        any_third: bool = true,
+        links: u8 = 0xff,
+
+        fn covers(r: Row, prev: Address, to: Address) bool {
+            // Preserve every lookup, including the precise field bits in
+            // the first max_paths slots and the zero-length tail class.
+            if (to.base >= outside or to.via != .deeper or (prev.links == 0) != (to.links == 0)) return false;
+            if (prev.second.fieldBit() != to.second.fieldBit() or prev.third.fieldBit() != to.third.fieldBit()) return false;
+            if (to.links & ~r.links != 0) return false;
+            var key = to;
+            key.links = prev.links;
+            if (r.any_second) key.second = prev.second;
+            if (r.any_third) key.third = prev.third;
+            return key.eql(prev);
+        }
+    };
 
     const Allocation = struct {
         size: u32 = 0,
@@ -2278,6 +2301,9 @@ const Scan = struct {
         };
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            s.row.links &= old.to.links;
+            if (old.to.second != .any) s.row.any_second = false;
+            if (old.to.third != .any) s.row.any_third = false;
             if (old.line != e.line) old.line = Step.no_line;
             s.widenOffset(&old.from.relative, from.relative);
             s.widenOffset(&old.to.relative, to.relative);
@@ -2711,49 +2737,63 @@ const Scan = struct {
                                         continue;
                                     }
                                     try s.resolve(&s.outputs, e.to, args, choice);
-                                    for (s.outputs.items) |to| for (s.inputs.items) |from| {
-                                        // Substitution must preserve the shared base even
-                                        // when the caller supplies the backing alternatives.
-                                        if (e.interior and (to.base >= local) != (from.base >= local)) continue;
-                                        // Keep local table writes for later loads. Only the
-                                        // fallback alternative has no surviving reader.
-                                        if (private and to.base == outside and from.base >= local) continue;
-                                        // The shadow and the external writer are two
-                                        // views of one receiver. Advancing its buffer
-                                        // in place cannot publish it to a second one.
-                                        if (from.base >= local and to.base < local and s.allocations[from.allocation()].scoped_buffer and e.advancesInPlace()) continue;
-                                        // A temporary loan through external storage loses its
-                                        // stack identity on reload. Clearing the original slot
-                                        // cannot revoke a copy saved by an expanded helper.
-                                        if (c.expanded_end != 0 and e.address_store and e.from.first == .direct and e.from.via != .direct and
-                                            e.to.via == .direct and from.base == outside and to.base <= outside)
-                                        {
-                                            s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
+                                    // Only reuse a row that left all effects stable.
+                                    // A new slot can change subsequent lookups.
+                                    var previous: ?*const Address = null;
+                                    for (s.outputs.items) |*dest| {
+                                        const to = dest.*;
+                                        if (previous) |p| if (s.row.covers(p.*, to)) continue;
+                                        const changed = s.changed;
+                                        s.changed = false;
+                                        s.row = .{};
+                                        defer {
+                                            previous = if (!s.changed and s.inputs.items.len >= 8) dest else null;
+                                            s.changed = s.changed or changed;
                                         }
-                                        s.current.refinement = if (e.address_store) .none else .in_place;
-                                        s.current.variant = e.variant;
-                                        defer s.current.variant = null;
-                                        defer s.current.refinement = .none;
-                                        if (e.interior) s.current.refinement = .interior;
-                                        if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
-                                        if (nodes[target].allocator_wrapper) |slot| {
-                                            if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
+                                        for (s.inputs.items) |from| {
+                                            // Substitution must preserve the shared base even
+                                            // when the caller supplies the backing alternatives.
+                                            if (e.interior and (to.base >= local) != (from.base >= local)) continue;
+                                            // Keep local table writes for later loads. Only the
+                                            // fallback alternative has no surviving reader.
+                                            if (private and to.base == outside and from.base >= local) continue;
+                                            // The shadow and the external writer are two
+                                            // views of one receiver. Advancing its buffer
+                                            // in place cannot publish it to a second one.
+                                            if (from.base >= local and to.base < local and s.allocations[from.allocation()].scoped_buffer and e.advancesInPlace()) continue;
+                                            // A temporary loan through external storage loses its
+                                            // stack identity on reload. Clearing the original slot
+                                            // cannot revoke a copy saved by an expanded helper.
+                                            if (c.expanded_end != 0 and e.address_store and e.from.first == .direct and e.from.via != .direct and
+                                                e.to.via == .direct and from.base == outside and to.base <= outside)
+                                            {
+                                                s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
+                                            }
+                                            s.current.refinement = if (e.address_store) .none else .in_place;
+                                            s.current.variant = e.variant;
+                                            defer s.current.variant = null;
+                                            defer s.current.refinement = .none;
+                                            if (e.interior) s.current.refinement = .interior;
+                                            if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;
+                                            if (nodes[target].allocator_wrapper) |slot| {
+                                                if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
+                                            }
+                                            if (nodes[target].allocator_factory != .none and e.to.offset == Offset.from(8) and e.from.base == outside and to.base >= local and to.offset == Offset.from(8))
+                                                s.current.refinement = .allocator_table;
+                                            if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
+                                                var writer = from;
+                                                writer.scoped_writer = true;
+                                                try s.store(to, writer);
+                                            } else if (to.base == result) try s.add(step.dst, from) else {
+                                                const escaped = s.summary.guarded_escape;
+                                                try s.store(to, from);
+                                                // Keep a witness only for a direct store in this callee.
+                                                // Its line is relative to the declaration on replay.
+                                                if (!escaped and s.summary.guarded_escape and c.binding != null and e.line != Step.no_line)
+                                                    s.summary.retaining_store = .{ .binding = c.binding.?, .line = e.line };
+                                            }
                                         }
-                                        if (nodes[target].allocator_factory != .none and e.to.offset == Offset.from(8) and e.from.base == outside and to.base >= local and to.offset == Offset.from(8))
-                                            s.current.refinement = .allocator_table;
-                                        if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
-                                            var writer = from;
-                                            writer.scoped_writer = true;
-                                            try s.store(to, writer);
-                                        } else if (to.base == result) try s.add(step.dst, from) else {
-                                            const escaped = s.summary.guarded_escape;
-                                            try s.store(to, from);
-                                            // Keep a witness only for a direct store in this callee.
-                                            // Its line is relative to the declaration on replay.
-                                            if (!escaped and s.summary.guarded_escape and c.binding != null and e.line != Step.no_line)
-                                                s.summary.retaining_store = .{ .binding = c.binding.?, .line = e.line };
-                                        }
-                                    };
+                                    }
                                 }
                             }
                         }
@@ -2860,6 +2900,122 @@ const Scan = struct {
         return first;
     }
 };
+
+test "a covered destination leaves every source effect unchanged on replay" {
+    const testing = std.testing;
+    const prev: Address = .{ .base = 0, .via = .deeper, .first = .zero, .second = .from(64), .third = .from(72), .links = 1 };
+    // An extra write can widen every slot or leave one precise. Put that
+    // exception first and last so checking just one source cannot pass.
+    for ([_]?usize{ null, 0, 7 }) |precise| {
+        for ([_]Offset{ .zero, .from(64), .from(80) }) |second| for ([_]u8{ 0, 1, 2, 4 }) |links| {
+            var summary: Summary = .empty;
+            defer summary.effects.deinit(testing.allocator);
+            var scan: Scan = .{
+                .arena = testing.allocator,
+                .scratch = testing.allocator,
+                .values = &.{},
+                .memory = &.{},
+                .allocations = &.{},
+                .summary = &summary,
+                .known_slots = .empty,
+                .current = .{ .op = .call, .src = 0, .dst = 0 },
+            };
+            var sources: [8]Address = undefined;
+            for (&sources, 0..) |*from, i| {
+                from.* = .{ .base = @intCast(i + 1) };
+                try scan.store(prev, from.*);
+                if (precise == i) continue;
+                var wider = prev;
+                wider.second = .from(88);
+                wider.links = 3;
+                try scan.store(wider, from.*);
+            }
+            scan.changed = false;
+            scan.row = .{};
+            for (sources) |from| try scan.store(prev, from);
+            try testing.expect(!scan.changed);
+            var next = prev;
+            next.second = second;
+            next.links = links;
+            const covered = scan.row.covers(prev, next);
+            for (sources) |from| try scan.store(next, from);
+            try testing.expectEqual(!scan.changed, covered);
+        };
+    }
+}
+
+test "guarded destination rows agree with one callee effect per destination" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const guard: Guard = .{ .slot = 0, .offset = 8, .value = 1 };
+    const body: Frame = .{
+        .count = 9,
+        .args = &.{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .steps = &.{.{ .op = .call, .src = 0, .dst = 8 }},
+        .calls = &.{.{
+            .binding = 4,
+            .shape = null,
+            .receiver_method = false,
+            .start = 0,
+            .len = 8,
+            .requires = guard,
+            .known = null,
+            .guarded = true,
+            .scoped_link = false,
+            .stderr = .none,
+            .expanded_end = 0,
+            .allocator = null,
+            .allocator_param = null,
+        }},
+    };
+    const node: Node = .init(&body, &.{&.{0}});
+    const effect: Effect = .{ .to = .{ .base = 0 }, .from = .{ .base = 1 }, .address_store = true, .variant = 3, .line = 9 };
+    var sources: [8]Address = @splat(.{ .base = 1 });
+    for (&sources, 0..) |*p, i| p.base += @intCast(i);
+    sources[2] = .{ .base = local };
+    sources[3] = .{ .base = outside };
+    sources[4] = .{ .base = 1, .via = .any };
+    sources[5] = .{ .base = 1, .via = .zero };
+    var destinations: [7]Address = @splat(.{ .base = 0, .via = .deeper, .first = .zero, .second = .from(64), .third = .from(72), .links = 1 });
+    destinations[0].links = 2;
+    destinations[1].third = .from(80);
+    destinations[1].links = 3;
+    destinations[3].third = .from(88);
+    destinations[3].links = 2;
+    destinations[4].links = 4;
+    destinations[5].second = .zero;
+    destinations[6].links = 0;
+
+    var summaries: [2]Summary = @splat(.empty);
+    var allocations: [2][1]Scan.Allocation = @splat(.{.{}});
+    for (&summaries, &allocations, 0..) |*summary, *allocation, i| {
+        var values: [9]Set = @splat(.empty);
+        try values[1].appendSlice(a, &sources);
+        var memory = [_]Memory{.empty};
+        var scan: Scan = .{ .arena = a, .scratch = a, .values = &values, .memory = &memory, .allocations = allocation, .summary = summary, .known_slots = .empty };
+        scan.known_slots.set(0);
+        var callee: Summary = .empty;
+        if (i == 0) {
+            // Each effect resolves to one row, so none can be skipped.
+            for (destinations, 0..) |dest, j| {
+                var single = effect;
+                single.to.base = if (j == 0) 0 else @intCast(j + 1);
+                try values[single.to.base].append(a, dest);
+                try callee.effects.append(a, single);
+            }
+        } else {
+            try values[0].appendSlice(a, &destinations);
+            try callee.effects.append(a, effect);
+        }
+        try scan.run(node, &.{node}, &.{callee});
+        try testing.expect(scan.changed);
+        try testing.expectEqual(9, summary.retaining_store.?.line);
+    }
+    try testing.expectEqualDeep(summaries[0], summaries[1]);
+    try testing.expectEqualDeep(allocations[0], allocations[1]);
+}
 
 // Only roots read the second pass. If none reaches a caller whose targets
 // changed, their entire callee closure is identical, including recursive
