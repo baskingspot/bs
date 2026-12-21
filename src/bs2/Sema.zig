@@ -26001,9 +26001,12 @@ pub const NamedParams = struct {
             return scalarSliceElement(ty) orelse error.UnsupportedSignature;
         }
         const owner = def.extended().?;
-        if (def.file.program.zir.getUnionDecl(owner).kind != .auto) return error.UnsupportedSignature;
         try s.visit(reached.items);
-        return s.ordinaryUnionElement(try s.namedUnion(def.file, owner));
+        return switch (def.file.program.zir.getUnionDecl(owner).kind) {
+            .auto => s.ordinaryUnionElement(try s.namedUnion(def.file, owner)),
+            .tagged_enum, .tagged_explicit, .tagged_enum_explicit => params.unionElementType(def.file, owner),
+            else => error.UnsupportedSignature,
+        };
     }
 
     pub fn capturedSliceElement(params: *NamedParams, slot: u16) !Program.Element {

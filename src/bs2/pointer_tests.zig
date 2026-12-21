@@ -22755,6 +22755,31 @@ test "a large record keeps a late stack pointer separate from a published field"
     testing.allocator.free(try s.compile(head ++ "last" ++ tail, "start"));
 }
 
+test "mutable tagged union slice from a factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn Buffer(comptime n: usize) type {
+        \\    return struct { items: [n]Item = undefined, count: u8 = undefined };
+        \\}
+        \\fn writeRead(items: []Item) usize {
+        \\    items[items.len - 1] = .{ .b = 40 };
+        \\    return items[4].b;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: Buffer(5) = undefined;
+        \\    buf.count = 2;
+        \\    return @intCast(writeRead(&buf.items) + buf.count);
+        \\}
+    };
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Tag = enum { a, b };
+        \\pub const Item = union(Tag) { a: u32, b: u8 };
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
 test "a callback recovering a first field can publish different receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
