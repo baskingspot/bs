@@ -150,6 +150,15 @@ const Unit = struct {
         return u.dependencies[0..u.relocations.len];
     }
 
+    // A different call can trigger the whole-frame check. Prefer the call
+    // that may have published a stack address when it has a source site.
+    fn escapeSite(u: *const Unit, frame: call_borrow.Frame.Summary, fallback: Location) Location {
+        const call = frame.guarded_call orelse return fallback;
+        const binding = u.frame.?.calls[call].binding orelse return fallback;
+        const dep = &u.bindings()[binding];
+        return dep.check_expanded orelse dep.check_retention orelse fallback;
+    }
+
     pub fn queries(u: *const Unit) []const Sema.Dependency {
         return u.dependencies[u.relocations.len..];
     }
@@ -2317,16 +2326,19 @@ const Snapshot = struct {
                         (!dep.require_control or callee.retention.unused_inputs.isSet(1) or (callee.retention.linux_body == .recvmsg and s.borrowsDescriptor(callee))) and
                         s.excludesDestinations(r, callee.retention.unused_inputs, dep.require_unused)) continue;
                 };
-                if (!dep.require_view and !dep.require_control) {
+                const check_frame = !dep.require_view and !dep.require_control;
+                var failure = site;
+                if (check_frame) {
                     if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                     if (frames.?[index].consumes(u.retention.check_expanded != null)) continue;
+                    failure = u.escapeSite(frames.?[index], site);
                 }
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
                 if (live.?.contains(name)) {
-                    if (!dep.require_view and !dep.require_control) return s.rejectFrame(session, name, site, frames.?[index]);
+                    if (check_frame) return s.rejectFrame(session, name, failure, frames.?[index]);
                     return s.rejectRetention(session, name, site);
                 }
-                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
+                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, failure);
             }
         }
         if (outputs) try s.checkOutputs(session);
@@ -2431,14 +2443,7 @@ const Snapshot = struct {
                 _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, candidate);
                 continue;
             }
-            // The first unresolved loan can be a cleanup on an early return.
-            // Prefer the call that actually published a stack address.
-            const site = origin: {
-                const call = frame.guarded_call orelse break :origin candidate;
-                const binding = u.frame.?.calls[call].binding orelse break :origin candidate;
-                const dep = u.bindings()[binding];
-                break :origin dep.check_expanded orelse dep.check_retention orelse candidate;
-            };
+            const site = u.escapeSite(frame, candidate);
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             if (live.?.contains(name)) return s.rejectFrame(session, name, site, frames.?[i]);
             _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);

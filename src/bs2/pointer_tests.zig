@@ -35,6 +35,42 @@ test "a dereferenced record pointer argument retains const and local borrows" {
     try testing.expectError(error.UnsupportedBody, s.begin(item ++ escape ++ local ++ "export fn start() u8 { return leak().n; }", "start"));
 }
 
+test "a used handle reports the earlier call that published the receiver's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct {
+        \\    link: *Link,
+        \\    bytes: []u8,
+        \\    fn get(r: *Reader, a: Handle) error{Empty}![]u8 {
+        \\        if (@intFromPtr(a.ptr) == 0) return error.Empty;
+        \\        if (r.bytes.len == 0) return error.Empty;
+        \\        return r.bytes;
+        \\    }
+        \\};
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Link = struct { n: usize };
+        \\fn open(r: *Reader) *Reader {
+    ;
+    const tail =
+        \\ return r; }
+        \\var n: usize = 0;
+        \\var saved: []u8 = undefined;
+        \\fn read() !usize {
+        \\    var bytes = [_]u8{42};
+        \\    var link = Link{ .n = 0 };
+        \\    var r = Reader{ .bytes = &bytes, .link = &link };
+        \\    const input = open(&r);
+        \\    const body = try input.get(.{ .ptr = &n });
+        \\    return body[0];
+        \\}
+        \\export fn start() usize { return read() catch 0; }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " saved = r.bytes;" ++ tail, "start"));
+    try testing.expectEqual(19, s.diagnostic.?.location.line);
+}
+
 test "a local record stores a returned pointer to an optional slice pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
