@@ -8,6 +8,53 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred error union returns a direct record factory payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Item(comptime T: type) type { return struct { id: T }; }
+        \\fn parse(n: u8) !Item(u8) {
+        \\    if (n == 0) return error.Empty;
+        \\    return .{ .id = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const it = parse(42) catch return 1;
+        \\    _ = parse(0) catch return it.id;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "record factory uses sibling record and enum defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Meta = struct { code: u8 = 38 };
+        \\const Kind = enum { first, second };
+        \\fn Item(comptime T: type) type {
+        \\    return struct { id: T, meta: Meta = Meta{}, kind: Kind = .second };
+        \\}
+        \\export fn start() u8 {
+        \\    const it = Item(u8){ .id = 4 };
+        \\    if (it.kind != .second) return 1;
+        \\    return it.meta.code + it.id;
+        \\}
+    , "start", 42);
+}
+
+test "slice parameter with a direct record factory element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Item(comptime T: type) type { return struct { id: T }; }
+        \\fn second(items: []const Item(u16)) u8 { return @truncate(items[1].id); }
+        \\export fn start() u8 {
+        \\    const items = [_]Item(u16){ .{ .id = 7 }, .{ .id = 298 } };
+        \\    return second(&items);
+        \\}
+    , "start", 42);
+}
+
 test "anytype row slices retain their byte length through a reflected view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

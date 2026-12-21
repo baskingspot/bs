@@ -1865,8 +1865,14 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (!f.fixed and body.len == 3 and p.tag(body[1]) == .struct_init_empty) {
                 // In `child: B = B{}`, AstGen reads the same capture slot
                 // with distinct closure_get instructions in the two bodies.
-                const slot = generic.captureSlot(p.zir, f.ty.toIndex() orelse return null) orelse return null;
-                if (p.data(body[1]).un_node.operand != body[0].toRef() or generic.captureSlot(p.zir, body[0]) != slot) return null;
+                if (p.data(body[1]).un_node.operand != body[0].toRef()) return null;
+                const child = f.ty.toIndex() orelse return null;
+                if (p.tag(child) == .decl_val and p.tag(body[0]) == .decl_val) {
+                    if (!std.mem.eql(u8, try p.declName(f.ty), try p.declName(body[0].toRef()))) return null;
+                } else {
+                    const slot = generic.captureSlot(p.zir, child) orelse return null;
+                    if (generic.captureSlot(p.zir, body[0]) != slot) return null;
+                }
             }
         };
         if ((ty == .optional_record or ty == .empty_error_record or ty == .vector) and f.default_body != null) observe_source = true;
@@ -1878,6 +1884,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
+        } else if (context != null and f.default_body != null and ty == .tag) {
+            const body = f.default_body.?;
+            if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
+            observe_source = true;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
@@ -10691,6 +10701,15 @@ fn computedRecord(decl: Decl, call: generic.Call, instance: []const Argument, re
     return if (payload == .record) payload.record else error.UnsupportedSignature;
 }
 
+fn factoryRecordExpr(p: *const Program, decl: Decl, expr: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?*const Record {
+    if (expr.len < 3) return null;
+    const last = expr[expr.len - 1];
+    if (last.toRef() != ref or (p.tag(last) != .call and p.tag(last) != .field_call)) return null;
+    const call = try generic.factoryCall(p.zir, expr, ref);
+    const record = try computedRecord(decl, call, &.{}, resolver);
+    return record;
+}
+
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -10790,14 +10809,10 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
         levels[count] = ptr.passing;
         count += 1;
     }
-    if (count == 0 or prefix.len < 3) return null;
-    const last = prefix[prefix.len - 1];
-    if (p.tag(last) != .call and p.tag(last) != .field_call) return null;
-    const call = try generic.factoryCall(p.zir, prefix, last.toRef());
-    const ty = try resolver.computedResult(decl, call, &.{});
-    if (ty != .record) return error.UnsupportedSignature;
-    if (count == 1) return .{ .single = .init(.{ .record = ty.record }, levels[0]) };
-    var slot = Result.Single.init(.{ .record_address = ty.record }, levels[0]);
+    if (count == 0) return null;
+    const record = try p.factoryRecordExpr(decl, prefix, prefix[prefix.len - 1].toRef(), resolver) orelse return null;
+    if (count == 1) return .{ .single = .init(.{ .record = record }, levels[0]) };
+    var slot = Result.Single.init(.{ .record_address = record }, levels[0]);
     slot.inner_const = levels[1] == .read_only;
     return .{ .single = slot };
 }
@@ -11485,6 +11500,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             }
             if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
         }
+    }
+    if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and decl.linkage == .normal and info.inferred_error_set and !info.ret_ty_is_generic and body.len >= 4) {
+        if (try p.factoryRecordExpr(decl, body[0 .. body.len - 1], try p.result(body), resolver)) |record|
+            return .{ .error_record = .{ .payload = record, .errors = null } };
     }
     const plain = if (info.inferred_error_set) null else try p.privateScalar(result_ref);
     return if (plain) |scalar| blk: {
@@ -12453,6 +12472,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         else if ((passing.isSlice() or (passing.isSingle() and decl.linkage == .normal)) and p.countType(ref) != null)
             .{ .scalar = .{ .integer = p.countType(ref).? } }
         else if ((ref.toIndex() != null and (passing == .slice or passing == .mutable_slice)) or p.namedMany(passing, ref)) blk: {
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and passing.isSlice() and param_body.len >= 2)
+                if (try p.factoryRecordExpr(decl, param_body[0 .. param_body.len - 2], ref, resolver)) |record| break :blk .{ .record = record };
             if (passing.isSlice()) if (try p.factorySliceInteger(ref, resolver)) |integer_elem| break :blk integer_elem;
             if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
             if (@TypeOf(resolver) != @TypeOf(null) and passing == .mutable_slice and decl.linkage == .normal)
