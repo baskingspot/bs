@@ -6271,6 +6271,9 @@ pub const Argument = union(enum) {
                 // Local scopes and coerced slots belong to the original
                 // analysis. Rebind them rather than replaying stale types.
                 if (arg.function.local != null or arg.function.view != null) return error.UnsupportedSignature;
+                if (arg.function.factory_args) |bindings| for (bindings) |binding| {
+                    if (binding == .inline_enum) return error.UnsupportedSignature;
+                };
                 const key = try arena.create(Callback);
                 key.* = .{
                     .file = try arena.dupe(u8, arg.function.file),
@@ -8429,6 +8432,10 @@ pub const Signature = struct {
                     !got.elem.same(.{ .scalar = .{ .integer = expected.child } })) return error.TypeMismatch;
                 continue;
             }
+            if (ty == .parameter and sig.instance[ty.parameter] == .inline_enum) {
+                const got = resolved.enums[i] orelse return error.TypeMismatch;
+                if (!got.sameType(sig.instance[ty.parameter].inline_enum)) return error.TypeMismatch;
+            }
             if (actual.error_params.isSet(i) or actual.passing[i] != .value or actual.aggregate_info[i].record != null or
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
@@ -8442,6 +8449,12 @@ pub const Signature = struct {
         if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
             const bin = p.storeOperands(i);
             const expected: Result = expected: {
+                for (proto.outer, 0..) |param, slot| if (bin.rhs == param.toRef() and sig.instance[slot] == .inline_enum) {
+                    const ty = resolved.result_enum orelse return error.TypeMismatch;
+                    if (!ty.sameType(sig.instance[slot].inline_enum)) return error.TypeMismatch;
+                    break :expected try Result.errorScalar(.{ .integer = try ty.runtimeTag() }, try p.errorSet(bin.lhs, resolver));
+                };
+                if (resolved.result_enum != null) return error.UnsupportedSignature;
                 if (bin.rhs == .void_type) {
                     for (proto.outer, 0..) |param, slot| if (bin.lhs == param.toRef()) {
                         break :expected .{ .error_void = try resolver.parameterSet(slot, sig.instance[slot]) };
@@ -8463,6 +8476,7 @@ pub const Signature = struct {
             if (!expected.same(actual.result)) return error.TypeMismatch;
             return;
         };
+        if (resolved.result_enum != null) return error.UnsupportedSignature;
         if (try p.callbackRecord(info.ret_ty_ref, resolver, null)) |record| {
             if (actual.result != .record or !actual.result.record.sameType(record)) return error.TypeMismatch;
             return;
@@ -11083,6 +11097,13 @@ fn capturedTaggedResult(u: @FieldType(Argument, "inline_union"), resolver: anyty
 fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Signature, "wrapper"), resolver: anytype, context: ?Context) !?Result {
     const optional = wrapper == .optional;
     const i = ref.toIndex() orelse return null;
+    if (wrapper == .fallible and @TypeOf(resolver) != @TypeOf(null)) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
+        const arg = try c.factory.capture(p, slot);
+        if (arg == .inline_enum) {
+            const enum_result = try resolver.enumResult(arg.inline_enum, false);
+            return enum_result;
+        }
+    };
     if (optional) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
         const arg = try c.factory.capture(p, slot);
         if (try capturedOptionalResult(arg, resolver)) |ty| return ty;

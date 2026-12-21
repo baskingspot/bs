@@ -6138,16 +6138,7 @@ fn callbackAlias(s: *Sema, file: *const Files.File, index: usize, call: ?Program
     const sig = try Program.Signature.init(s.arena, args.len, undefined, args);
     var named: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
     const actual = try s.namedDeclSignature(method);
-    if (actual.result_enum != null) return error.UnsupportedSignature;
-    const proto = spec.result.prototype;
-    try sig.checkCallback(p, proto, &actual, &named, method);
-    if (borrowsEnum(args)) {
-        const info = p.zir.getFnInfo(proto.func);
-        for (info.param_body[0..actual.signature.count], 0..) |param, i| {
-            const ty = try proto.parameter(p.zir, param);
-            if (ty == .parameter and args[ty.parameter] == .inline_enum and actual.enums[i] != args[ty.parameter].inline_enum) return error.TypeMismatch;
-        }
-    }
+    try sig.checkCallback(p, spec.result.prototype, &actual, &named, method);
     return method;
 }
 
@@ -57846,7 +57837,7 @@ fn borrowFieldLocal(s: *Sema, dest: *RecordValue, direct: bool, rhs: Inst.Ref) !
     if (!direct or s.in_loop or s.evaluation.depth != 0 or
         s.values.items[dest.ptr].kind != .parameter or !s.namedRecordLocal(rhs)) return error.UnsupportedBody;
     switch (s.body_result orelse return error.UnsupportedBody) {
-        .plain_void, .scalar => {},
+        .plain_void, .error_void, .scalar => {},
         else => return error.UnsupportedBody,
     }
 }
@@ -91332,7 +91323,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // A callback keeps its specialization. A type computation needs its
     // arguments after expansion only if it returns a method namespace.
     if (kind == .function) {
-        instance = try s.symbols.dupe(Program.Argument, instance);
+        instance = try Program.Argument.forCall(s.symbols, instance);
         sig.instance = instance;
     }
     if (kind == .type_value and slots == 0) factory_call: {
@@ -91585,7 +91576,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
             if (instance.len != 0) {
-                if (instance[0] != .type_arg) return error.UnsupportedSignature;
+                if (instance[0] != .type_arg and instance[0] != .inline_enum) return error.UnsupportedSignature;
                 for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
             }
             const key = try s.symbols.create(Program.Argument.Callback);
@@ -91598,7 +91589,6 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 return err;
             };
             const callback_sig = try s.namedDeclSignature(source);
-            if (callback_sig.result_enum != null) return error.UnsupportedSignature;
             try sig.checkCallback(callee, spec.?.result.prototype, &callback_sig, &named, source);
             return .{ .function = key };
         }

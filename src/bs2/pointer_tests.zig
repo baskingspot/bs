@@ -9622,6 +9622,30 @@ test "a caller record field can point at a named record during the call" {
     try tests.checkSource(&s, direct ++ body, "start", 42);
 }
 
+test "fallible void helper lends a named record through an optional caller field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Cell = struct { n: u32 };
+        \\const Holder = struct { ptr: ?*Cell = null };
+    ;
+    const body =
+        \\    var cell: Cell = .{ .n = 9 };
+        \\    h.ptr = &cell;
+    ;
+    try tests.checkSource(&s, types ++ "fn run(h: *Holder) !void {" ++ body ++
+        \\    if (h.ptr) |p| p.n += 33;
+        \\    if (cell.n != 42) return error.Bad;
+        \\}
+        \\export fn start() u32 { var h: Holder = .{}; run(&h) catch return 1; return 42; }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "fn run(h: *Holder) !*Cell {" ++ body ++
+        \\    return h.ptr.?;
+        \\}
+        \\export fn start() u32 { var h: Holder = .{}; return (run(&h) catch return 1).n; }
+    , "start"));
+}
+
 test "record pointer field aliases preserve pointee access across calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

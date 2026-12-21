@@ -24728,3 +24728,30 @@ test "factory method returns an optional generated record with an inline enum an
         \\}
     , "start", 43);
 }
+
+test "a returned function carries its captured enum through a fallible result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Bad = error{Empty};
+        \\const Other = enum { a, b, c };
+        \\fn reader(comptime T: type) fn ([]const u8) Bad!T {
+        \\    return struct {
+        \\        fn read(input: []const u8) Bad!
+    ;
+    const tail =
+        \\ {
+        \\            if (input.len == 0) return error.Empty;
+        \\            return .b;
+        \\        }
+        \\    }.read;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { a, b, c };
+        \\    const tag = reader(E)("b") catch return 2;
+        \\    return if (tag == E.b) 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "T" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
