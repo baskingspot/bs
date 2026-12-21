@@ -8434,6 +8434,13 @@ pub const Signature = struct {
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
             // A union and a usize share a carrier, not a source type.
             if (try resolver.checkCallbackUnion(sig, ty, resolved.unions[i], actual.passing[i])) continue;
+            if (ty == .parameter and sig.instance[ty.parameter].packedDeclaration()) {
+                const expected = sig.instance[ty.parameter].inline_struct.declared;
+                const got = resolved.records[i] orelse return error.TypeMismatch;
+                if (actual.passing[i] != .value or got.* != .record or got.record.specialization != null or
+                    got.record.def.file != expected.file or got.record.def.ref != expected.inst.toRef()) return error.TypeMismatch;
+                continue;
+            }
             if (ty == .parameter and sig.instance[ty.parameter] == .type_arg and sig.instance[ty.parameter].type_arg == .single_pointer) {
                 const expected = try sig.instance[ty.parameter].type_arg.single_pointer.address();
                 const got = actual.parameter(i);

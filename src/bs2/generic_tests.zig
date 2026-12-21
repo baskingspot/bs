@@ -21210,6 +21210,34 @@ test "generic slices preserve packed element identity and mutability" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "generic callbacks compare packed value declarations rather than carriers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\const Other = packed struct { x: u8, y: u8 };
+        \\fn apply(comptime T: type, items: []T, ctx: anytype, comptime less: fn (@TypeOf(ctx), T, T) bool) void {
+        \\    if (less(ctx, items[0], items[1])) items[1].x += 3;
+        \\}
+        \\fn cmp(_: bool, lhs: Slot, rhs:
+    ;
+    const tail =
+        \\) bool { return lhs.x < rhs.x; }
+        \\const Format = struct { slots: [2]Slot };
+        \\fn read(format: *const Format) u8 {
+        \\    var slots = format.slots;
+        \\    apply(Slot, &slots, false, cmp);
+        \\    return slots[1].x + format.slots[1].x;
+        \\}
+        \\export fn start() u8 {
+        \\    const f: Format = .{ .slots = .{ .{ .x = 3, .y = 4 }, .{ .x = 9, .y = 6 } } };
+        \\    return read(&f);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Slot" ++ tail, "start", 21);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "a direct tuple call reflects many pointers in a fallible record capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
