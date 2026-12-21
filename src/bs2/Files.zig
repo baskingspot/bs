@@ -776,15 +776,20 @@ pub fn predicate(files: *Files, scratch: Allocator, p: *const Program, operand: 
     };
 }
 
-fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Selector) anyerror!bool {
-    // Binding either operand can select another alias. Charge every nested
-    // predicate to the outer selection, including both sides of a cycle.
-    const previous = files.active_selector;
-    const budget = previous orelse selector;
-    files.active_selector = budget;
-    defer files.active_selector = previous;
+// Binding a switch or condition can select another alias. Charge every
+// nested predicate to the outer selection, including both sides of a cycle.
+fn enterSelector(files: *Files, selector: *Selector) !*Selector {
+    const budget = files.active_selector orelse selector;
     if (budget.remaining == 0) return error.NameTooDeep;
     budget.remaining -= 1;
+    files.active_selector = budget;
+    return budget;
+}
+
+fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Selector) anyerror!bool {
+    const previous = files.active_selector;
+    const budget = try files.enterSelector(selector);
+    defer files.active_selector = previous;
     const ref = try p.unalias(operand, null);
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
@@ -906,11 +911,28 @@ fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Se
     return files.condition(callee, try callee.scalarBody(guard.yes), budget);
 }
 
+pub fn switchArm(files: *Files, scratch: Allocator, p: *const Program, i: Inst.Index, reached: *std.ArrayList(Namespace)) anyerror![]const Inst.Index {
+    return p.targetArm(files.platform(), i) catch |err| {
+        if (err != error.UnsupportedExpression) return err;
+        const operand = p.zir.getSwitchBlock(i).main_operand;
+        const subject = operand.toIndex() orelse return err;
+        if (p.tag(subject) != .decl_val and p.tag(subject) != .field_ptr_load) return err;
+        var selector: Selector = .{ .scratch = scratch, .reached = reached };
+        const previous = files.active_selector;
+        const budget = try files.enterSelector(&selector);
+        defer files.active_selector = previous;
+        // A rejected platform query need not denote a source declaration.
+        const bound = files.predicateDecl(.scalar, p, operand, budget) catch |failure| switch (failure) {
+            error.MissingMember, error.UnsupportedImport, error.ExpectedNamespace => return err,
+            else => return failure,
+        };
+        if (bound.index == null) return err;
+        return try p.constantEnumArm(scratch, files.platform(), i, &bound.file.program, bound.decl) orelse err;
+    };
+}
+
 fn selectedArm(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) anyerror![]const Inst.Index {
-    if (p.tag(i) == .switch_block) {
-        if (try p.targetEnumArm(budget.scratch, files.platform(), i)) |arm| return arm;
-        return p.targetArm(files.platform(), i);
-    }
+    if (p.tag(i) == .switch_block) return files.switchArm(budget.scratch, p, i, budget.reached);
     const branch = try p.conditional(i);
     try p.checkSelector(p.blockBody(i), branch.condition.toIndex() orelse i);
     const arm = if (try files.condition(p, branch.condition, budget)) branch.yes else branch.no;

@@ -11,6 +11,7 @@ const cleanups = @import("cleanups");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
+const enum_tags = @import("enum_tags");
 const error_flow = @import("error_flow");
 const error_sets = @import("error_sets");
 const expression_site = @import("expression_site");
@@ -13789,28 +13790,37 @@ pub fn targetTypeCall(p: *const Program, platform: backend.Platform, body: []con
     return error.ExpressionTooDeep;
 }
 
-// A target switch can initialize a named enum which in turn selects a type.
-// Keep that intermediate value in its own enum domain, not the builtin's.
-pub fn targetEnumArm(p: *const Program, arena: Allocator, platform: backend.Platform, i: Inst.Index) !?[]const Inst.Index {
+// Resolve the tag in the constant's file and the prongs in the switch's file.
+pub fn constantEnumArm(p: *const Program, arena: Allocator, platform: backend.Platform, i: Inst.Index, source: *const Program, decl: Decl) !?[]const Inst.Index {
     const block = p.zir.getSwitchBlock(i);
-    const subject = block.main_operand.toIndex() orelse return null;
-    if (p.tag(subject) != .decl_val) return null;
-    const decl = p.decls.get(try p.declName(block.main_operand)) orelse return null;
     const ty = decl.type_body orelse return null;
     const init = decl.value_body orelse return null;
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.linksection_body != null or ty.len != 2 or try p.result(ty) != ty[0].toRef()) return null;
-    const inner = (try p.result(init)).toIndex() orelse return null;
-    if (p.tag(inner) != .switch_block) return null;
-    try p.checkAttributes(decl);
-    const owner = try p.enumDecl(ty[0].toRef());
-    var e = try enum_decl.read(&p.zir, owner.inst);
-    if (e.has_checks or e.tag_body != null or block.has_continue or switch_cases.hasCapture(block)) return error.UnsupportedExpression;
-    while (e.fields.next()) |item| if (item.value_body != null) return error.UnsupportedExpression;
-    const body = try p.selectedSwitch(init, platform);
-    if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return error.UnsupportedExpression;
-    const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
-    const member = p.zir.nullTerminatedString(field.field_name_start);
-    const selected = try p.selectCapturedEnum(arena, block, p, owner.inst, member) orelse return error.UnsupportedExpression;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.linksection_body != null or ty.len != 2 or try source.result(ty) != ty[0].toRef()) return null;
+    const inner = (try source.result(init)).toIndex() orelse return null;
+    if (source.tag(inner) != .switch_block and source.tag(inner) != .decl_literal) return null;
+    try source.checkAttributes(decl);
+    const owner = try source.enumDecl(ty[0].toRef());
+    var e = try enum_decl.read(&source.zir, owner.inst);
+    if (e.has_checks or block.has_continue or switch_cases.hasCapture(block)) return error.UnsupportedExpression;
+    if (e.tag_body) |tag_body| {
+        const backing = source.typeValue(try enum_decl.result(&source.zir, tag_body));
+        var tags = enum_tags.Assignment.init(try backing.integer(), @intCast(e.fields.names.len));
+        const values = try arena.alloc(Int.Literal, e.fields.names.len);
+        for (values) |*value| {
+            const item = e.fields.next().?;
+            value.* = try tags.assign(if (item.value_body) |v| try source.integer(try enum_decl.result(&source.zir, v)) else null);
+        }
+        if (try tags.finish(arena, values, e.nonexhaustive)) |problem| return switch (problem) {
+            .overflow => error.OutOfRange,
+            .duplicate => error.DuplicateEnumTag,
+            .no_holes => error.InvalidEnumTag,
+        };
+    }
+    const body = try source.selectedSwitch(init, platform);
+    if (body.len != 2 or source.tag(body[0]) != .decl_literal or try source.result(body) != body[0].toRef()) return error.UnsupportedExpression;
+    const field = source.zir.extraData(Inst.Field, source.data(body[0]).pl_node.payload_index).data;
+    const member = source.zir.nullTerminatedString(field.field_name_start);
+    const selected = try p.selectCapturedEnum(arena, block, source, owner.inst, member) orelse return error.UnsupportedExpression;
     return selected.body;
 }
 

@@ -2566,6 +2566,33 @@ test "reflected declaration addresses specialize factories with fixed byte array
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "300 } });", "start"));
 }
 
+test "reflected type switch follows an imported enum constant across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const options = @import("options.zig");
+        \\pub const Float = switch (options.precision) { .single => f32, .double => f64 };
+        \\fn visit(comptime T: type) void { _ = &@field(T, "Float"); }
+        \\export fn start() u8 { visit(@This()); return @sizeOf(Float); }
+    ;
+    const options =
+        \\pub const Precision = enum(u1) { single = 1, double = 0 };
+        \\pub const precision: Precision =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "options.zig", .bytes = options ++ " .double;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = options ++ " .single;";
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[1].bytes =
+        \\pub const Precision = enum(u1) { single = 0, double = 0 };
+        \\pub const precision: Precision = .single;
+    ;
+    try testing.expectError(error.DuplicateEnumTag, s.beginFiles(&files, "start"));
+}
+
 test "reflected declaration addresses discover tests in a re-exported tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

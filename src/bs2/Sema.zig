@@ -16271,12 +16271,16 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
             return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline);
         },
         .switch_block => {
-            const operand = try p.unalias(p.zir.getSwitchBlock(i).main_operand, null);
+            const subject = p.zir.getSwitchBlock(i).main_operand;
+            const operand = p.unalias(subject, null) catch |err| switch (err) {
+                error.UnsupportedExpression => subject,
+                else => return err,
+            };
             const body = if (literalType(p, operand)) |ty| blk: {
                 const selected = try typeArm(p, i, ty);
                 if (selected.capture != .none) return error.UnsupportedExpression;
                 break :blk selected.body;
-            } else try p.targetArm(s.files.platform(), i);
+            } else try s.files.switchArm(s.arena, p, i, &walk.reached);
             return s.scalarExpr(file, try p.scalarBody(body), walk, depth + 1, baseline);
         },
         .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of => {
