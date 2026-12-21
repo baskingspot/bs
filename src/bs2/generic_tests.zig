@@ -35,8 +35,11 @@ test "computed error payload captures a nullable type in a factory field" {
         \\    if (U) |V| { if (V != u16) @compileError("bad payload"); }
         \\    return struct { x: T, y: if (U) |V| ?V else void, index: ?usize = null, name: ?[:0]const u8 = null };
         \\}
-        \\fn parse(comptime T: type, x: T) !Result(T, null) { return .{ .x = x, .y = {} }; }
-        \\fn verb(comptime T: type, comptime V: type, x: T) !Result(T, V) { return .{ .x = x, .y = 19 }; }
+        \\fn parse(comptime T: type, x: T) !Result(T, null) { return inner(T, null, x); }
+        \\fn verb(comptime T: type, comptime V: type, x: T) !Result(T, V) { return inner(T, V, x); }
+        \\fn inner(comptime T: type, comptime V: ?type, x: T) !Result(T, V) {
+        \\    return Result(T, V){ .x = x, .y = if (V != null) 19 else {} };
+        \\}
         \\export fn start() u8 {
         \\    const a = parse(u8, 13) catch unreachable;
         \\    const b = verb(u8, u16, 5) catch unreachable;

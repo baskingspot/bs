@@ -79605,6 +79605,14 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         }
     }
     const ty = try s.typeBinding(arg);
+    if (ty == .namespace_ref) {
+        if (ty.namespace_ref == ref) return error.TypeMismatch;
+        return s.typeArgument(call, ty.namespace_ref, use, saved, depth + 1);
+    }
+    return s.boundTypeArgument(ty, use, saved);
+}
+
+fn boundTypeArgument(s: *Sema, ty: Local, use: TypeUse, saved: **const Local) !Program.Argument {
     if (ty == .optional_array_type) {
         const spec = try (LayoutQuery{ .sema = s, .file = s.file }).arraySpec(ty.optional_array_type);
         if (spec.elem != .scalar or spec.sentinel != null) return error.UnsupportedSignature;
@@ -79624,7 +79632,6 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
         }
     }
     return switch (ty) {
-        .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, use, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
         .type_value => |value| if (value == .optional_schema) s.inlineTypeArgument(ty, saved) else .{ .type_arg = value },
@@ -86451,13 +86458,20 @@ const ArgumentBinding = struct {
         const arg = op.ref;
         const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
         if (param.optional and param.isTypeArgument()) {
-            if (op.value) |v| {
-                if (v.* == .null_value) return .{ .singleton = .null };
-            } else {
+            const local = if (op.value) |v| v.* else blk: {
                 const ref = try Program.generic.castTarget(p.zir, arg);
                 if (ref == .null_value) return .{ .singleton = .null };
-                if (try s.findLocal(ref)) |v| if (v == .null_value) return .{ .singleton = .null };
-            }
+                break :blk try s.findLocal(ref);
+            };
+            if (local) |v| switch (v) {
+                .null_value => return .{ .singleton = .null },
+                // The callee wraps the type again when it binds its ?type parameter.
+                .optional_present => |payload| {
+                    const bound = try s.boundTypeArgument(payload.*, .ordinary, &named.inline_locals[index]);
+                    return bound;
+                },
+                else => {},
+            };
         }
         if (!param.optional) if (try named.enumOf(param.ty, instance)) |e| {
             if (e.tag.isWordPair()) {
