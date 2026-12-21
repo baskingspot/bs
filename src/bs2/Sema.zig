@@ -15686,7 +15686,9 @@ fn fieldCountOperand(p: *const Program, i: Inst.Index, comptime kind: []const u8
         const step = ref.toIndex() orelse return null;
         if (p.tag(step) != (if (n == 0) Inst.Tag.field_ptr_load else Inst.Tag.field_ptr)) return null;
         const field = p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data;
-        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), name)) return null;
+        const actual = p.zir.nullTerminatedString(field.field_name_start);
+        if (!std.mem.eql(u8, actual, name) and
+            !(n == 1 and std.mem.eql(u8, kind, "enum") and std.mem.eql(u8, actual, "field_values"))) return null;
         if (n == 2) return Program.generic.typeInfoOperand(p.zir, field);
         ref = field.lhs;
     }

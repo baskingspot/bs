@@ -9,6 +9,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a packed container constant counts reflected enum values, not tag range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = packed struct {
+        \\    base: Base,
+        \\    const Base = enum(u3) { a, b, c = 7 };
+        \\    const count = @typeInfo(Base).@"enum".field_values.len * 2 - 1;
+        \\};
+        \\export fn start() u8 { return State.count; }
+    , "start", 5);
+}
+
 test "a comptime parameter resolves a named enum built in a declaration block" {
     var s = Session.init(gpa);
     defer s.deinit();
