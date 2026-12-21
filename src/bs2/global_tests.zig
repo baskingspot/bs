@@ -2571,6 +2571,23 @@ test "nested functions check the whole address space before runtime and comptime
     }
 }
 
+test "an optional global resolves the selected record alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { value: u32 };
+        \\const B = struct { other: u8 };
+        \\const Selected = switch (@sizeOf(usize)) { 8 => A, else => B };
+        \\var saved: ?Selected = null;
+        \\fn save(a: A) void { saved = a; }
+        \\export fn start() u32 {
+        \\    if (saved != null) return 1;
+        \\    save(.{ .value = 42 });
+        \\    return saved.?.value;
+        \\}
+    , "start", 42);
+}
+
 test "a sibling method assigns an undefined factory global with a pointer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

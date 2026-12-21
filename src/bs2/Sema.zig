@@ -11974,11 +11974,15 @@ const LayoutQuery = struct {
         return p.recordGlobal(record, body, .{ .file = index }, owner, false, query);
     }
 
-    pub fn globalPayload(q: LayoutQuery, name: []const u8, owner: ?Inst.Index) !Inst.Ref {
+    pub fn globalPayload(q: LayoutQuery, name: []const u8, owner: ?Inst.Index) !Program.Element {
         const scope: ?names.Container = if (owner) |i| .{ .owner = i, .scope = .file } else null;
         var origin: Files.Origin = .empty;
-        const member = try q.sema.files.memberType(q.sema.arena, q.file, scope, .decl(name), &q.scalar.?.walk.reached, &origin);
-        return member.ref;
+        const reached = &q.scalar.?.walk.reached;
+        const member = try q.sema.files.memberType(q.sema.arena, q.file, scope, .decl(name), reached, &origin);
+        const i = member.ref.toIndex() orelse return .{ .scalar = .{ .integer = try Program.intType(member.ref) } };
+        const p = &member.file.program;
+        if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+        return .{ .record = try q.sema.globalMemberRecord(member, i, reached) };
     }
 
     pub fn namedAlignment(q: LayoutQuery, ref: Inst.Ref) !std.mem.Alignment {
@@ -50111,14 +50115,17 @@ pub fn globalTargetRecord(s: *Sema, file: *const Files.File, scope: ?names.Conta
     const i = ty.ref.toIndex() orelse return error.TypeMismatch;
     const p = &ty.file.program;
     if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.TypeMismatch;
-    const ns = ty.container(s.files, i);
-    const record = try p.recordType(i) orelse blk: {
-        const layout = try PointerLayout.resolve(s, ns, 0);
-        try reached.appendSlice(s.arena, layout.reached);
-        break :blk try layout.materialize(s, ns, .global);
-    };
+    const record = try s.globalMemberRecord(ty, i, &reached);
     try s.visit(reached.items);
     return record;
+}
+
+fn globalMemberRecord(s: *Sema, ty: Files.MemberType, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+    if (try ty.file.program.recordType(i)) |record| return record;
+    const ns = ty.container(s.files, i);
+    const layout = try PointerLayout.resolve(s, ns, 0);
+    try reached.appendSlice(s.arena, layout.reached);
+    return layout.materialize(s, ns, .global);
 }
 
 // A named table keeps its declaring symbol across aliases. Resolve callbacks

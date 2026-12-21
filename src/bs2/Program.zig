@@ -3927,19 +3927,16 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 };
                 return .{ .ty = elem, .storage = .{ .pointer = .{ .passing = ptr.passing, .optional = true, .alignment = if (aligned) |a| a.alignment else null } }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
             }
-            var payload = child;
-            if (child.toIndex() == null) {
+            const payload: Element = if (child.toIndex() == null) scalar: {
                 if (annotation.len != 2) return error.UnsupportedDeclaration;
-            } else {
+                break :scalar .{ .scalar = .{ .integer = try intType(child) } };
+            } else named: {
                 if (annotation.len != 3 or child != annotation[0].toRef() or p.tag(annotation[0]) != .decl_val) return error.UnsupportedDeclaration;
-                if (@TypeOf(resolver) != @TypeOf(null)) payload = try resolver.globalPayload(try p.declName(child), owner);
-            }
-            if (payload.toIndex() == null) {
-                return .{ .ty = .{ .scalar = .{ .integer = try intType(payload) } }, .storage = .optional_integer, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
-            }
-            const record = try p.storageRecord(child, owner);
-            if (record.layout.size == 0) return error.UnsupportedSignature;
-            return .{ .ty = .{ .record = record }, .storage = .optional_record, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+                if (@TypeOf(resolver) != @TypeOf(null)) break :named try resolver.globalPayload(try p.declName(child), owner);
+                break :named .{ .record = try p.storageRecord(child, owner) };
+            };
+            if (payload == .record and payload.record.layout.size == 0) return error.UnsupportedSignature;
+            return .{ .ty = payload, .storage = if (payload == .record) .optional_record else .optional_integer, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
         }
         if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and declared == last.toRef() and
             (p.tag(last) == .field_ptr_load or p.tag(last) == .call or p.tag(last) == .field_call))
