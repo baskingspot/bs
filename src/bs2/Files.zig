@@ -188,10 +188,14 @@ pub fn factoryPointee(files: *Files, arena: Allocator, factory: *const Inst.Data
     return .{ .incomplete = id };
 }
 
-/// A lazy import may arrive after a caller has folded an error integer.
-/// Append names in observation order so existing codes never move.
 pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
     files.observations.error_codes = true;
+    return files.relocationCodes(arena);
+}
+
+/// Relocations retain names, so assigning offsets observes no integer in
+/// the body. Append lazy imports in order so earlier codes never move.
+pub fn relocationCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
     const codes = &files.codes;
     for (files.by_path.values()[files.coded_files..files.observed]) |file| {
         const p = &file.program;

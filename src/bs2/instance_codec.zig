@@ -7,6 +7,7 @@ const Writer = std.Io.Writer;
 const testing = std.testing;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
+const import_path = @import("import_path");
 const ir = @import("ir");
 const Memory = @import("memory").Memory;
 const pointer = @import("pointer_type");
@@ -21,13 +22,13 @@ const Sema = @import("Sema.zig");
 pub const max_bytes = 4096;
 
 /// Returns a view of buffer, or null for a cache miss (including no space).
-pub fn encode(buffer: []u8, args: []const Argument) ?[]const u8 {
+pub fn encode(buffer: []u8, args: []const Argument, files: *const Files) ?[]const u8 {
     var w = Writer.fixed(buffer[0..@min(buffer.len, max_bytes)]);
-    write(&w, args) catch return null;
+    write(&w, args, files) catch return null;
     return w.buffered();
 }
 
-fn write(w: *Writer, args: []const Argument) !void {
+fn write(w: *Writer, args: []const Argument, files: *const Files) !void {
     if (args.len > ir.max_arguments) return error.Unsupported;
     try w.writeByte(@intCast(args.len));
     var fields_left: usize = ir.max_arguments;
@@ -51,6 +52,11 @@ fn write(w: *Writer, args: []const Argument) !void {
                     .small => |int| try writeInt(w, int),
                     else => return error.Unsupported,
                 }
+            },
+            .record_type => |ty| try writeRecord(w, files, ty),
+            .inferred_record => |v| {
+                if (v.optional or v.alignment != null or v.passing != .value) return error.Unsupported;
+                try writeRecord(w, files, v.ty);
             },
             .inferred => |ty| try writeScalar(w, ty),
             .inferred_pointer => |ptr| try writePointer(w, ptr),
@@ -86,6 +92,30 @@ fn write(w: *Writer, args: []const Argument) !void {
             else => return error.Unsupported,
         }
     }
+}
+
+// Program indexes these layouts without a resolver. The replay prefix covers
+// the complete source, including aliases outside the struct declaration.
+fn namedRecord(files: *const Files, symbol: []const u8) !Argument.RecordType {
+    const path, const name = std.mem.cutScalarLast(u8, symbol, ':') orelse return error.Unsupported;
+    if (import_path.stdRelative(path) == null) return error.Unsupported;
+    const index = files.by_path.getIndex(path) orelse return error.Unsupported;
+    if (index >= files.observed) return error.Unsupported;
+    const file = files.by_path.values()[index];
+    const record = file.program.records.get(name) orelse return error.Unsupported;
+    if (record.factory != null or record.inst == .main_struct_inst or !std.mem.eql(u8, record.name, name)) return error.Unsupported;
+    const slot = file.program.decls.getIndex(name) orelse return error.Unsupported;
+    if (!std.mem.eql(u8, file.symbols[slot], symbol)) return error.Unsupported;
+    return .{ .record = record, .symbol = file.symbols[slot] };
+}
+
+fn writeRecord(w: *Writer, files: *const Files, ty: Argument.RecordType) !void {
+    if ((try namedRecord(files, ty.symbol)).record != ty.record) return error.Unsupported;
+    try writeBytes(w, ty.symbol);
+}
+
+fn readRecord(r: *Reader, files: *const Files) !Argument.RecordType {
+    return namedRecord(files, try r.take(try r.takeInt(u16, .little)));
 }
 
 fn writeBytes(w: *Writer, bytes: []const u8) !void {
@@ -137,18 +167,18 @@ fn makePointer(child: Int, mode: pointer.Passing, alignment: u8) !pointer.Info {
     return pointer.Info.fromPassing(child, mode, if (alignment == 255) null else @fromBackingInt(@intCast(alignment)));
 }
 
-/// All slices live in arena, including strings. Discard the attempt arena on
+/// Records borrow current files; other slices live in arena. Discard the attempt arena on
 /// failure. A malformed record is a miss; allocation failure propagates.
-pub fn decode(arena: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, InvalidRecord }![]const Argument {
+pub fn decode(arena: std.mem.Allocator, bytes: []const u8, files: *const Files) error{ OutOfMemory, InvalidRecord }![]const Argument {
     if (bytes.len > max_bytes) return error.InvalidRecord;
     var r = Reader.fixed(bytes);
-    return read(arena, &r) catch |err| switch (err) {
+    return read(arena, &r, files) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidRecord,
     };
 }
 
-fn read(arena: std.mem.Allocator, r: *Reader) ![]const Argument {
+fn read(arena: std.mem.Allocator, r: *Reader, files: *const Files) ![]const Argument {
     var args_left: usize = ir.max_arguments;
     var fields_left: usize = ir.max_arguments;
     var names_left: usize = 64;
@@ -171,6 +201,8 @@ fn read(arena: std.mem.Allocator, r: *Reader) ![]const Argument {
             .small => .{ .small = try integer(try r.takeInt(i32, .little)) },
             else => return error.InvalidRecord,
         } },
+        .record_type => .{ .record_type = try readRecord(r, files) },
+        .inferred_record => .{ .inferred_record = .{ .ty = try readRecord(r, files), .passing = .value, .optional = false } },
         .inferred => .{ .inferred = try readScalar(r) },
         .inferred_pointer => .{ .inferred_pointer = try readPointer(r) },
         .value_arg => .{ .value_arg = .{ .ty = try readScalar(r), .value = .{ .bits = try r.takeInt(u64, .little) } } },
@@ -255,10 +287,10 @@ test "instance codec owns sliced strings, error codes and tuple fields" {
         .{ .type_arg = .{ .small = try Int.init(.unsigned, 31) } },
     };
     var buf: [max_bytes]u8 = undefined;
-    const bytes = encode(&buf, &args).?;
-    for (0..bytes.len) |n| try testing.expectError(error.InvalidRecord, decode(arena.allocator(), bytes[0..n]));
-    try testing.expectError(error.InvalidRecord, decode(arena.allocator(), buf[0 .. bytes.len + 1]));
-    const got = try decode(arena.allocator(), bytes);
+    const bytes = encode(&buf, &args, &.empty).?;
+    for (0..bytes.len) |n| try testing.expectError(error.InvalidRecord, decode(arena.allocator(), bytes[0..n], &.empty));
+    try testing.expectError(error.InvalidRecord, decode(arena.allocator(), buf[0 .. bytes.len + 1], &.empty));
+    const got = try decode(arena.allocator(), bytes, &.empty);
     @memset(&buf, 0);
     try testing.expectEqualStrings("default", got[0].enum_arg);
     try testing.expectEqualDeep(args[1].string, got[1].string);
@@ -272,20 +304,20 @@ test "instance codec refuses program references and invalid or excessive records
     defer arena.deinit();
     const a = arena.allocator();
     var buf: [max_bytes]u8 = undefined;
-    try testing.expect(encode(&buf, &.{.{ .type_arg = .{ .ref = @fromBackingInt(5000) } }}) == null);
-    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .captured_error = .{ .members = &.{"E"}, .owners = &.{1} } }} }}) == null);
-    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .indirect = .{ .ref = .none } }} }}) == null);
-    try testing.expect(encode(buf[0..1], &.{.fixed}) == null);
-    try testing.expectError(error.InvalidRecord, decode(a, &.{ 1, 255 }));
+    try testing.expect(encode(&buf, &.{.{ .type_arg = .{ .ref = @fromBackingInt(5000) } }}, &.empty) == null);
+    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .captured_error = .{ .members = &.{"E"}, .owners = &.{1} } }} }}, &.empty) == null);
+    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .indirect = .{ .ref = .none } }} }}, &.empty) == null);
+    try testing.expect(encode(buf[0..1], &.{.fixed}, &.empty) == null);
+    try testing.expectError(error.InvalidRecord, decode(a, &.{ 1, 255 }, &.empty));
     const full: [ir.max_arguments]Argument = @splat(.fixed);
-    const valid = encode(&buf, &full).?;
-    try testing.expectEqual(full.len, (try decode(a, valid)).len);
+    const valid = encode(&buf, &full, &.empty).?;
+    try testing.expectEqual(full.len, (try decode(a, valid, &.empty)).len);
     buf[0] += 1;
     buf[valid.len] = buf[1];
-    try testing.expectError(error.InvalidRecord, decode(a, buf[0 .. valid.len + 1]));
-    const bytes = encode(&buf, &.{.{ .string = .whole("abc") }}).?;
+    try testing.expectError(error.InvalidRecord, decode(a, buf[0 .. valid.len + 1], &.empty));
+    const bytes = encode(&buf, &.{.{ .string = .whole("abc") }}, &.empty).?;
     buf[bytes.len - 2] = 4;
-    try testing.expectError(error.InvalidRecord, decode(a, bytes));
+    try testing.expectError(error.InvalidRecord, decode(a, bytes, &.empty));
 }
 
 test "instance codec reconstructs generic calls for fresh analysis" {
@@ -310,7 +342,7 @@ test "instance codec reconstructs generic calls for fresh analysis" {
     try testing.expectEqual(2, caller.bindings.items.len);
     for (caller.bindings.items, [_][]const u8{ "plus", "format" }, [_]u64{ 42, 28 }) |binding, name, expected| {
         var buf: [max_bytes]u8 = undefined;
-        const args = try decode(a, encode(&buf, binding.decl.instance).?);
+        const args = try decode(a, encode(&buf, binding.decl.instance, &files).?, &files);
         var decl = file.declaration(file.program.decls.getIndex(name).?);
         try decl.instantiate(a, args);
         try testing.expectEqualStrings(binding.decl.symbol, decl.symbol);

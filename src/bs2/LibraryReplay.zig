@@ -26,7 +26,7 @@ pub const Prefix = struct {
 
     pub fn key(p: *Prefix, scratch: Allocator, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
         if (import_path.stdRelative(decl.file.path) == null or files.is_test or files.embeds.count() != 0) return null;
-        const target = Locator.Target.capture(scratch, decl) orelse return null;
+        const target = Locator.Target.capture(scratch, files, decl) orelse return null;
         // The owner and its methods can read any earlier library file. A
         // library import cannot select an application module except via root.
         for (files.by_path.values()[p.count..files.observed]) |file| {
@@ -38,6 +38,16 @@ pub const Prefix = struct {
         var hash = p.hash;
         hash.addBytes(decl.file.path);
         hash.addBytes(decl.symbol);
+        // The same qualified method can be reached through a receiver or
+        // a namespace. Only the latter necessarily has a lookup parent.
+        hash.add(target.locator.root);
+        hash.add(target.locator.member != null);
+        if (target.locator.member) |m| {
+            hash.add(m.owner);
+            hash.add(m.slot);
+            hash.add(m.has_parent);
+            hash.add(m.has_file);
+        }
         hash.addBytes(target.arguments);
         hash.add(quota);
         return hash.peekBin();
@@ -53,7 +63,7 @@ pub const Saved = struct {
 const Visit = struct { file: []const u8, container: u32, name: ?[]const u8 };
 const Demand = struct { file: []const u8, symbol: []const u8, quota: u32, target: ?Locator.Target };
 const Reference = struct {
-    kind: enum { call, address, literal, aggregate },
+    kind: enum { call, address, literal, aggregate, error_name, error_base, error_strings },
     offset: u32,
     value: []const u8,
     table: ?*const Table = null,
@@ -88,7 +98,11 @@ pub const Transcript = struct {
         for (t.references) |r| {
             if (r.offset < end or r.offset > code_len or code_len - r.offset < 4) return null;
             end = @as(usize, r.offset) + 4;
-            if (r.kind != .literal and r.value.len == 0) return null;
+            switch (r.kind) {
+                .literal => {},
+                .error_base, .error_strings => if (r.value.len != 0) return null,
+                else => if (r.value.len == 0) return null,
+            }
             if ((r.kind == .aggregate) != (r.table != null)) return null;
             if (r.table != null and std.mem.findScalar(u8, r.value, 0) != null) return null;
         }
@@ -125,6 +139,7 @@ pub const Recorder = struct {
                 .call => if (b.decl.decl.linkage == .@"extern") return null,
                 .string => |str| if (str != .literal or b.dependency.target != null) return null,
                 .literal_aggregate => |table| if (table.public != null or b.dependency.is_tls) return null,
+                .error_name, .error_base, .error_strings => {},
                 else => return null,
             }
         }
@@ -172,7 +187,7 @@ pub const Recorder = struct {
             .file = decl.file.path,
             .symbol = decl.symbol,
             .quota = quota,
-            .target = Locator.Target.capture(r.arena, decl),
+            .target = Locator.Target.capture(r.arena, r.files, decl),
         }) catch {
             r.failed = true;
         };
@@ -187,10 +202,18 @@ pub const Recorder = struct {
                 .kind = switch (kind.*) {
                     .string => .literal,
                     .literal_aggregate => .aggregate,
+                    .error_name => .error_name,
+                    .error_base => .error_base,
+                    .error_strings => .error_strings,
                     else => if (rel.kind == .code_address) .address else .call,
                 },
                 .offset = @intCast(rel.offset),
-                .value = if (kind.* == .string) kind.string.literal else rel.target,
+                .value = switch (kind.*) {
+                    .string => |str| str.literal,
+                    .error_name => |name| name,
+                    .error_base, .error_strings => "",
+                    else => rel.target,
+                },
                 .table = if (kind.* == .literal_aggregate) &kind.literal_aggregate else null,
             };
         }

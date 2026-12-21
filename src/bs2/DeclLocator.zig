@@ -15,17 +15,17 @@ const Program = @import("Program.zig");
 const Self = @This();
 
 root: u32,
-member: ?struct { owner: u32, slot: u32 } = null,
+member: ?struct { owner: u32, slot: u32, has_parent: bool, has_file: bool } = null,
 
 fn save(decl: Files.Decl) ?Self {
     if (decl.decl.kind != .@"const") return null;
     const file = decl.file;
     const p = &file.program;
     const locator: Self = if (decl.enclosing) |e| blk: {
-        if (e.source != null or e.factory != null or e.factory_file != null or
+        if (e.source != null or e.factory != null or (e.factory_file != null and e.factory_file != file) or
             e.factory_parent != null or e.element_owner != null or e.local_record != null) return null;
         const path = after(e.prefix, file.path) orelse return null;
-        const name = std.mem.sliceTo(path, ':');
+        const name = path[0 .. std.mem.findAny(u8, path, ":.") orelse path.len];
         const root = p.decls.getIndex(name) orelse return null;
         if (@backingInt(e.owner) >= p.zir.instructions.len or namespace.containerIndex(&p.zir, e.owner.toRef()) == null) return null;
         const body = decl.decl.value_body orelse return null;
@@ -33,7 +33,12 @@ fn save(decl: Files.Decl) ?Self {
         const index = p.exitTarget(body[body.len - 1], .break_inline) catch return null;
         const members = p.zir.typeDecls(e.owner);
         const slot = std.sort.binarySearch(Inst.Index, members, index, order) orelse return null;
-        break :blk .{ .root = @intCast(root), .member = .{ .owner = @backingInt(e.owner), .slot = @intCast(slot) } };
+        break :blk .{ .root = @intCast(root), .member = .{
+            .owner = @backingInt(e.owner),
+            .slot = @intCast(slot),
+            .has_parent = e.parent != null,
+            .has_file = e.factory_file != null,
+        } };
     } else .{ .root = @intCast(p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return null) };
     const found = locator.base(file, decl.symbol, decl.instance.len) orelse return null;
     if (decl.enclosing) |e| {
@@ -50,17 +55,17 @@ pub const Target = struct {
     locator: Self,
     arguments: []const u8,
 
-    pub fn capture(arena: std.mem.Allocator, decl: Files.Decl) ?Target {
+    pub fn capture(arena: std.mem.Allocator, files: *const Files, decl: Files.Decl) ?Target {
         const locator = save(decl) orelse return null;
         if (decl.instance.len == 0) return .{ .locator = locator, .arguments = &.{} };
         var buffer: [instance_codec.max_bytes]u8 = undefined;
-        const bytes = instance_codec.encode(&buffer, decl.instance) orelse return null;
+        const bytes = instance_codec.encode(&buffer, decl.instance, files) orelse return null;
         return .{ .locator = locator, .arguments = arena.dupe(u8, bytes) catch return null };
     }
 
-    pub fn resolve(t: Target, arena: std.mem.Allocator, file: *const Files.File, symbol: []const u8) ?Files.Decl {
+    pub fn resolve(t: Target, arena: std.mem.Allocator, files: *const Files, file: *const Files.File, symbol: []const u8) ?Files.Decl {
         if (t.arguments.len == 0) return t.locator.base(file, symbol, 0);
-        const args = instance_codec.decode(arena, t.arguments) catch return null;
+        const args = instance_codec.decode(arena, t.arguments, files) catch return null;
         if (args.len == 0) return null;
         var result = t.locator.base(file, symbol, args.len) orelse return null;
         result.instantiate(arena, args) catch return null;
@@ -84,7 +89,12 @@ fn base(locator: Self, file: *const Files.File, key: []const u8, arity: usize) ?
     if (locator.root >= p.decls.count()) return null;
     var result = file.declaration(locator.root);
     if (locator.member) |m| {
-        const scope = enclosing(file, locator.root, @fromBackingInt(m.owner), symbol) orelse return null;
+        var scope = enclosing(file, locator.root, @fromBackingInt(m.owner), symbol) orelse return null;
+        // A receiver can carry a qualified type name without a lookup parent.
+        // Preserve that distinction even when the lexical parent is known.
+        if (m.has_parent and scope.parent == null) return null;
+        if (!m.has_parent) scope.parent = null;
+        if (m.has_file) scope.factory_file = file;
         const members = p.zir.typeDecls(scope.owner);
         if (m.slot >= members.len) return null;
         const method = namespace.method(&p.zir, members[m.slot]) orelse return null;
@@ -115,14 +125,21 @@ fn order(a: Inst.Index, b: Inst.Index) std.math.Order {
 fn enclosing(file: *const Files.File, root: usize, target: Inst.Index, symbol: []const u8) ?Program.Enclosing {
     const p = &file.program;
     var decl = p.decls.values()[root];
-    if (decl.linkage != .normal or std.mem.findScalar(u8, p.decls.keys()[root], ':') != null) return null;
-    var rest = after(symbol, file.symbols[root]) orelse return null;
+    if (decl.linkage != .normal) return null;
+    const prefix, _ = std.mem.cutScalarLast(u8, symbol, ':') orelse return null;
+    const path = after(prefix, file.path) orelse return null;
+    // Namespace lookups join names with ':', record names with '.'.
+    const separator: u8 = if (std.mem.findScalar(u8, path, ':') != null) ':' else '.';
+    var names = std.mem.splitScalar(u8, path, separator);
     var parent: ?Inst.Index = null;
     for (0..64) |_| {
+        const name = names.next() orelse return null;
+        if (std.mem.findScalar(u8, name, '.') != null or !std.mem.eql(u8, name, p.zir.nullTerminatedString(decl.name))) return null;
         const owner = namespace.container(&p.zir, decl) orelse return null;
         if (namespace.captures(&p.zir, owner).len != 0) return null;
+        if (owner == target and names.next() != null) return null;
         if (owner == target) return .{
-            .prefix = symbol[0 .. symbol.len - rest.len - 1],
+            .prefix = prefix,
             .source = null,
             .factory = null,
             .owner = owner,
@@ -133,9 +150,6 @@ fn enclosing(file: *const Files.File, root: usize, target: Inst.Index, symbol: [
         if (end == 0) return null;
         decl = p.zir.getDeclaration(members[end - 1]);
         if (decl.kind != .@"const") return null;
-        const name = p.zir.nullTerminatedString(decl.name);
-        if (std.mem.findScalar(u8, name, ':') != null) return null;
-        rest = after(rest, name) orelse return null;
         parent = owner;
     }
     return null;
@@ -197,15 +211,64 @@ test "DeclLocator rebinds file functions and nested methods across parses" {
     try testing.expect(bad.base(b, d.symbol, 0) == null);
     bad.root = 2;
     try testing.expect(bad.base(b, d.symbol, 0) == null);
-    d.enclosing.?.parent = null;
+    d.enclosing.?.parent = inner;
     try testing.expect(save(d) == null);
+    d.enclosing.?.parent = null;
+    try testing.expect(save(d).?.base(b, d.symbol, 0).?.enclosing.?.parent == null);
     d.enclosing.?.parent = outer;
+    d.enclosing.?.factory_file = a;
+    const bound = save(d).?.base(b, d.symbol, 0).?;
+    try testing.expect(bound.enclosing.?.factory_file == b);
+    try testing.expectEqual(outer, bound.enclosing.?.parent.?);
+    d.enclosing.?.factory_file = b;
+    try testing.expect(save(d) == null);
+    d.enclosing.?.factory_file = null;
     var factory: Program.Factory = .init(.{ .file = 1 }, inner, &.{}, &.{});
     d.enclosing.?.factory = &factory;
     try testing.expect(save(d) == null);
     d.enclosing.?.factory = null;
     d.enclosing.?.source = bytes;
     try testing.expect(save(d) == null);
+}
+
+test "DeclLocator checks each dotted receiver component against the defining container" {
+    const bytes =
+        \\const Header = struct {
+        \\    const Table = struct {
+        \\        const Entry = enum { a, fn find() u8 { return 7; } };
+        \\        const Alias = Entry;
+        \\    };
+        \\};
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var old: Files = .empty;
+    defer old.releaseExcept(testing.allocator, &.empty);
+    var fresh: Files = .empty;
+    defer fresh.releaseExcept(testing.allocator, &.empty);
+    const a = try parse(&old, arena.allocator(), bytes);
+    const b = try parse(&fresh, arena.allocator(), bytes);
+    const z = &a.program.zir;
+    const header = namespace.container(z, a.declaration(0).decl).?;
+    const table = namespace.container(z, z.getDeclaration(z.typeDecls(header)[0])).?;
+    const entry = namespace.container(z, z.getDeclaration(z.typeDecls(table)[0])).?;
+    const method = namespace.method(z, z.typeDecls(entry)[0]).?;
+    const prefix = "std:lib.zig:Header.Table.Entry";
+    var d: Files.Decl = .init(a, method.decl, prefix ++ ":find");
+    d.enclosing = .{ .source = null, .factory = null, .prefix = prefix, .owner = entry };
+    const saved = Target.capture(arena.allocator(), &old, d).?;
+    const copy = saved.resolve(arena.allocator(), &fresh, b, d.symbol).?;
+    try testing.expect(copy.file == b and copy.enclosing.?.parent == null);
+    try testing.expectEqualStrings(prefix, copy.enclosing.?.prefix);
+    try testing.expectEqualStrings("fn find() u8 { return 7; }", copy.source());
+    for ([_][]const u8{
+        "std:other.zig:Header.Table.Entry:find",
+        "std:lib.zig:Header.Entry:find",
+        "std:lib.zig:Header.Table.Alias:find",
+        "std:lib.zig:Header.Table.Entry.More:find",
+        "std:lib.zig:Header:Table.Entry:find",
+        "std:lib.zig:Header.Table.Entry.find",
+    }) |bad| try testing.expect(saved.resolve(arena.allocator(), &fresh, b, bad) == null);
 }
 
 test "DeclLocator misses non-functions, synthetic symbols and generic declarations" {
@@ -242,17 +305,17 @@ test "DeclLocator rejects mismatched instance keys and arities" {
     const file = try parse(&files, a, "fn n(comptime x: u8) u8 { return x; }");
     var d = file.declaration(0);
     try d.instantiate(a, &.{.{ .literal = 13 }});
-    var target = Target.capture(a, d).?;
-    const result = target.resolve(a, file, d.symbol).?;
+    var target = Target.capture(a, &files, d).?;
+    const result = target.resolve(a, &files, file, d.symbol).?;
     try testing.expectEqual(13, result.instance[0].literal);
     try testing.expect(result.symbol.ptr == d.symbol.ptr);
     var other = file.declaration(0);
     try other.instantiate(a, &.{.{ .literal = 23 }});
-    try testing.expect(target.resolve(a, file, other.symbol) == null);
-    try testing.expect(target.resolve(a, file, ":generic:99:short") == null);
+    try testing.expect(target.resolve(a, &files, file, other.symbol) == null);
+    try testing.expect(target.resolve(a, &files, file, ":generic:99:short") == null);
     var buf: [instance_codec.max_bytes]u8 = undefined;
-    target.arguments = instance_codec.encode(&buf, &.{ .{ .literal = 13 }, .fixed }).?;
-    try testing.expect(target.resolve(a, file, d.symbol) == null);
+    target.arguments = instance_codec.encode(&buf, &.{ .{ .literal = 13 }, .fixed }, &files).?;
+    try testing.expect(target.resolve(a, &files, file, d.symbol) == null);
 }
 
 test "DeclLocator does not infer a named owner from a captured factory result" {
@@ -273,6 +336,6 @@ test "DeclLocator does not infer a named owner from a captured factory result" {
     var d: Files.Decl = .init(file, method.decl, "std:lib.zig:Make:run");
     d.enclosing = .{ .source = null, .factory = null, .prefix = file.symbols[0], .owner = owner };
     try testing.expect(save(d) == null);
-    const forged: Self = .{ .root = 0, .member = .{ .owner = @backingInt(owner), .slot = 0 } };
+    const forged: Self = .{ .root = 0, .member = .{ .owner = @backingInt(owner), .slot = 0, .has_parent = false, .has_file = false } };
     try testing.expect(forged.base(file, d.symbol, 0) == null);
 }

@@ -96,6 +96,31 @@ test "library replay follows method calls and rebinds literals after application
     }, 111, 3);
 }
 
+test "library replay rebinds runtime errors but recomputes folded codes" {
+    const lib =
+        \\fn letter(e: anyerror) u8 { return @errorName(e)[0]; }
+        \\pub fn initial(x: bool) u8 {
+        \\    if (x) return letter(error.Alpha);
+        \\    return letter(error.Beta);
+        \\}
+        \\pub fn folded() u16 { return @intFromError(error.Alpha); }
+    ;
+    const root = "const std = @import(\"std\"); export fn start() u8 { return @as(u8, @intCast(std.folded())) + std.initial(";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "const E = error{Alpha,Beta};" ++ root ++ "true); }", 'A' + 1, 0 },
+        .{ "const E = error{Beta,Alpha};" ++ root ++ "true); }", 'A' + 2, 2 },
+        .{ "const E = error{Other,Beta,Alpha};" ++ root ++ "false); }", 'B' + 3, 2 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, step[1], step[2]);
+    }
+}
+
 test "library replay restores separate method instances and follows only demanded specializations" {
     const lib =
         \\const Box = struct {
@@ -120,6 +145,37 @@ test "library replay restores separate method instances and follows only demande
             .{ .path = "root.zig", .bytes = root },
             .{ .path = "std:std.zig", .bytes = lib },
         }, expected, reused);
+    }
+}
+
+test "library replay rebinds named record arguments and invalidates changed layouts" {
+    const lib =
+        \\const Item = struct { value: Word };
+        \\pub fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\fn read(item: anytype) u8 { return @intCast(item.value); }
+        \\pub fn run(n: u8) u8 { return width(Item) + read(Item{ .value = n }); }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
+        .{ "10", lib ++ "const Word = u16;", 12, 0 },
+        .{ "13", lib ++ "const Word = u16;", 15, 3 },
+        .{ "14", lib ++ "const Word = u32;", 18, 0 },
+    }) |step| {
+        const n, const library, const expected, const reused = step;
+        const root = try pool.allocator().printSentinel("export fn start() u8 {{ return @import(\"std\").run({s}); }}", .{n}, 0);
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = library },
+        }, expected, reused);
+    }
+    const app = "export fn start() u8 { return @import(\"std\").width(Item); }";
+    for ([_][:0]const u8{ app ++ "const Item = struct { value: u16 };", app ++ "const Item = struct { value: u32 };" }, [_]u8{ 2, 4 }) |root, expected| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = lib ++ "const Word = u32;" },
+        }, expected, 0);
     }
 }
 

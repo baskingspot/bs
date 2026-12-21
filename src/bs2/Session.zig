@@ -556,17 +556,32 @@ const Snapshot = struct {
                         target.* = current.function.decl;
                     } else {
                         const capture = d.target orelse return false;
-                        target.* = capture.resolve(q.scratch, file, d.symbol) orelse return false;
+                        target.* = capture.resolve(q.scratch, &s.files, file, d.symbol) orelse return false;
                     }
+                }
+                relocations = try a.alloc(TextReloc, trace.references.len);
+                for (trace.references, relocations) |r, *rel| {
+                    if (r.kind != .error_name) continue;
+                    const codes = try s.files.relocationCodes(a);
+                    rel.* = .data(error_flow.Codes.symbol, r.offset, codes.encode(r.value) catch return false, 0);
                 }
                 for (trace.visits) |v| try q.reach(s, s.files.by_path.getIndex(v.file).?, @fromBackingInt(v.container), v.name);
                 for (trace.demands, targets) |d, target| try q.demand(target, d.quota);
-                relocations = try a.alloc(TextReloc, trace.references.len);
                 for (trace.references, relocations, 0..) |r, *rel, i| {
-                    rel.* = .call(r.value, r.offset);
                     switch (r.kind) {
-                        .call => {},
-                        .address => rel.kind = .code_address,
+                        .call, .address => {
+                            rel.* = .call(r.value, r.offset);
+                            if (r.kind == .address) rel.kind = .code_address;
+                        },
+                        .error_name => q.needs_error_table = true,
+                        .error_base => {
+                            q.needs_error_table = true;
+                            rel.* = .data(error_flow.Codes.symbol, r.offset, 0, 0);
+                        },
+                        .error_strings => {
+                            q.needs_error_names = true;
+                            rel.* = .data(error_flow.Codes.names_symbol, r.offset, 0, 0);
+                        },
                         .aggregate => {
                             // Callback demands already ran in transcript order.
                             try q.table(s, r.value, r.table.?.*, &.{});
@@ -1251,7 +1266,7 @@ const Snapshot = struct {
                     .error_name => |name| {
                         queue.needs_error_table = true;
                         bindings[index].kind.error_name = try proofs.dupe(u8, name);
-                        relocations[index].target_offset = try (try s.files.errorCodes(a)).encode(name);
+                        relocations[index].target_offset = try (try s.files.relocationCodes(a)).encode(name);
                     },
                     .literal_aggregate => |literal| {
                         try queue.table(s, symbol, literal, sema.queries.items);
