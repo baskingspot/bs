@@ -812,11 +812,11 @@ const Variable = struct {
                 const dest = slot.ty.error_single.payload;
                 if (rhs.toIndex()) |i| if (p.tag(i) == .ptr_from_int) {
                     const address = try s.addressFromInt(i, alignmentBytes(dest.child, dest.alignment), 0, dest.allow_zero);
-                    if (s.mayBorrowLocal(address)) return error.UnsupportedBody;
+                    if (s.interpretedReturn() and s.mayBorrowLocal(address)) return error.UnsupportedBody;
                     return s.successWord(slot.payload_ptr, address, byte);
                 };
                 const ptr = try s.singleArgument(rhs, 0, dest);
-                if (ptr.local_storage) return error.UnsupportedBody;
+                if (s.interpretedReturn() and ptr.local_storage) return error.UnsupportedBody;
                 return s.successWord(slot.payload_ptr, ptr.ptr, byte);
             }
             const ty = slot.ty.error_scalar;
@@ -2319,8 +2319,6 @@ const Local = union(enum) {
         // A pointer result takes the lifetime of its inputs at the call site.
         if (value == .incomplete_pointer) value.incomplete_pointer.alignment = ty.alignment;
         if (value == .pointer and result.borrowsScalar()) value.pointer.local_storage = false;
-        if (value == .pointer and sig.instance.len != 0 and sig.instance[index] == .inferred_single and sig.instance[index].inferred_single.external)
-            value.pointer.local_storage = false;
         if (value == .scalar_ptr and result.borrowsScalar()) value.scalar_ptr.local_storage = false;
         return value;
     }
@@ -25090,7 +25088,7 @@ pub const NamedParams = struct {
             },
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
             .inferred_array => |a| .{ .type_value = if (a.mode == .value) .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } } else .{ .array_pointer = a } },
-            .inferred_single => |ptr| .{ .type_value = ptr.ty.typeValue() },
+            .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
@@ -87379,10 +87377,7 @@ const ArgumentBinding = struct {
             const ptr = value.pointer;
             // A runtime single passes just the address. The writer stays in the caller.
             op.inferred = .{ .single = ptr };
-            // Keep a distinct instance for a void callback's external storage.
-            const external = !ptr.local_storage and g.result == .ref and g.result.ref == .void_type and
-                s.body_result != null and !s.body_result.?.borrowsScalar();
-            return .{ .inferred_single = .{ .external = external, .ty = .{
+            return .{ .inferred_single = .{
                 .child = ptr.element(),
                 .writable = ptr.writable,
                 .inner_const = false,
@@ -87390,7 +87385,7 @@ const ArgumentBinding = struct {
                 .allow_zero = ptr.allow_zero,
                 .alignment = ptr.field_alignment,
                 .array_len = null,
-            } } };
+            } };
         }
         if (value == .incomplete_pointer) {
             const ptr = &value.incomplete_pointer;
@@ -87402,7 +87397,7 @@ const ArgumentBinding = struct {
                 op.inferred = .{ .erased = .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local } };
                 var one = Program.Result.Single.init(.{ .incomplete = null }, .forSingle(ptr.writable, false));
                 one.alignment = ptr.alignment;
-                return .{ .inferred_single = .{ .ty = one } };
+                return .{ .inferred_single = one };
             }
             if (ptr.union_slot == null and !ptr.optional and ptr.captured == null) {
                 if (try s.pointedUnion(ptr.*)) |u| {

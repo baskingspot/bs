@@ -6019,7 +6019,7 @@ pub const Argument = union(enum) {
     record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
-    inferred_single: struct { ty: Result.Single, external: bool = false },
+    inferred_single: Result.Single,
     inferred_packed_pointer: PackedPointer,
 
     // Only expanded calls need the wide payload. Keep it out of the
@@ -8491,7 +8491,7 @@ pub const Signature = struct {
                 continue;
             }
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_single) {
-                const expected = sig.instance[ty.type_of].inferred_single.ty;
+                const expected = sig.instance[ty.type_of].inferred_single;
                 if (expected.is_volatile or expected.allow_zero) return error.UnsupportedSignature;
                 try resolver.checkCallbackPointer(resolved, i, expected.child, expected.writable, expected.alignment);
                 continue;
@@ -9274,7 +9274,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_single) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            return sig.singleParameter(index, arg.inferred_single.ty);
+            return sig.singleParameter(index, arg.inferred_single);
         }
         if (arg == .inferred_packed_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
@@ -9621,7 +9621,7 @@ pub const Signature = struct {
                     break :blk sig.scalars[i];
                 }
                 if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
-                if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single.ty);
+                if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single);
                 if (source == .inferred_record and sig.passing[i].isSingle() and !param.optional) {
                     sig.passing[index] = sig.passing[i];
                     sig.alignments[index] = sig.alignments[i];

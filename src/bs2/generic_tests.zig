@@ -23637,6 +23637,27 @@ test "checked subslices feed inline integer loads and imported enum literals" {
     try tests.checkFiles(&session, &.{ wide, helper, order }, "start", 0x890a0b0c0d0e0f10);
 }
 
+test "generic single pointers share an instance across local and global storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var global: u8 = 30;
+        \\fn bump(p: anytype) void {
+        \\    var result: error{Missing}!*u8 = error.Missing;
+        \\    result = p;
+        \\    const q = result catch return;
+        \\    q.* += 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var local: u8 = 10;
+        \\    bump(&local);
+        \\    bump(&global);
+        \\    return local + global;
+        \\}
+    , "start", 42);
+    try testing.expectEqual(2, s.committed.?.units.count());
+}
+
 test "generic slices share an instance per element type across edits" {
     const params = "fn pick(comptime T: type, a: []const T, b: []const T) ";
     const guard = "{ if (a.len != b.len) return a[1]; ";

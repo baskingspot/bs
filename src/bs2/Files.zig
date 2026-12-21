@@ -469,10 +469,7 @@ pub const Decl = struct {
             .inferred_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .inferred_record, .record_pointer_type => |r| try name.writer.print("{s}R{s}{s}:{d}:{d}:{s}", .{ if (arg == .record_pointer_type) "T" else "", if (r.optional) "?" else "", @tagName(r.passing), if (r.alignment) |a| a.toByteUnits() else 0, r.ty.symbol.len, r.ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
-            .inferred_single => |ptr| {
-                if (ptr.external) try name.writer.writeByte('X');
-                try writeType(&name.writer, ptr.ty.typeValue());
-            },
+            .inferred_single => |ptr| try writeType(&name.writer, ptr.typeValue()),
             .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d}:{d}:{d};", .{ @backingInt(ptr.carrier), @intFromBool(ptr.in_host), ptr.offset, @backingInt(ptr.child), if (ptr.alignment) |a| a.toByteUnits() else 0 }),
         };
         d.symbol = try name.toOwnedSlice();
