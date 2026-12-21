@@ -1522,6 +1522,37 @@ test "array pointer type names preserve constness and sentinels" {
     , "start", 0);
 }
 
+test "a nested factory forwards a captured row with fixed arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { n: u32 };
+        \\const Schema = struct { items: lib.Wrap(Row) };
+        \\export fn start() u8 {
+        \\    var schema: Schema = .{ .items = .{} };
+        \\    schema.items.map.len += 2;
+        \\    return schema.items.map.len;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const tables = @import("tables.zig");
+        \\pub fn Wrap(comptime T: type) type { return struct { map: tables.Map(T) = .empty }; }
+        },
+        .{ .path = "tables.zig", .bytes =
+        \\pub fn Map(comptime V: type) type { return Custom([]const u8, V, true); }
+        \\fn Custom(comptime K: type, comptime V: type, comptime store: bool) type {
+        \\    return struct {
+        \\        pub const Entry = struct { key: K, value: V };
+        \\        len: u8,
+        \\        pub const empty: @This() = .{ .len = if (store) 40 else 0 };
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a forwarded factory scopes a sibling list over its captured entry" {
     var s: Session = .init(gpa);
     defer s.deinit();

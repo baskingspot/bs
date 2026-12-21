@@ -66891,6 +66891,7 @@ const PointerLayout = struct {
 
     const Destination = union(enum) {
         direct: ?*Field,
+        nested: struct { field: *Field, factory: *const Program.Factory },
         sibling: ?*?*const Field.SiblingFactory,
         local: **const Program.Record,
         member: struct {
@@ -66918,7 +66919,11 @@ const PointerLayout = struct {
     }
 
     fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
-        const destination = if (output == .direct) output.direct else null;
+        const destination = switch (output) {
+            .direct => output.direct,
+            .nested => output.nested.field,
+            else => null,
+        };
         const p = &file.program;
         const c = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
         if (output == .local and c.data.flags.args_len > 2) return null;
@@ -66928,6 +66933,12 @@ const PointerLayout = struct {
             const argument = (try names.setCall(&p.zir, i)).argument;
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
             const tag = if (ref.toIndex()) |idx| p.tag(idx) else null;
+            // The capture belongs to the enclosing specialization. Only the
+            // wrapper's fixed arguments should resolve in the wrapper's file.
+            if (output == .nested and argument.len == 2 and Program.generic.captureSlot(p.zir, argument[0]) != null) {
+                element = try output.nested.factory.capturedParameter(p, argument) orelse return null;
+                break :blk null;
+            }
             const named_pointer = tag == .ptr_type and (p.data(ref.toIndex().?).ptr_type.size == .one or
                 (argument.len >= 3 and p.tag(argument[0]) == .decl_val));
             if (destination != null and (tag == null or tag == .decl_val or tag == .field_ptr_load or named_pointer)) {
@@ -67018,7 +67029,7 @@ const PointerLayout = struct {
             if (element != null and element.? != .inline_struct) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             for (instance) |arg| if (arg == .inline_enum or (arg == .type_arg and arg.type_arg == .single_pointer)) {
-                if (output != .direct and output != .sibling) return error.UnsupportedSignature;
+                if (output != .direct and output != .nested and output != .sibling) return error.UnsupportedSignature;
                 if (output == .sibling and output.sibling != null) factory.field_scope = .{
                     .prefix = try s.arena.print(":field:{d}:{s}:{d}", .{ file.path.len, file.path, @backingInt(i) }),
                 };
@@ -67831,8 +67842,12 @@ const PointerLayout = struct {
                 field.value = .{ .record = record };
                 layout.* = record.layout;
             } else if (tag == .field_call or tag == .call) {
+                const output: Destination = if (factory) |outer|
+                    .{ .nested = .{ .field = field, .factory = outer } }
+                else
+                    .{ .direct = field };
                 const specialized = if (order != .auto) null else if (tag == .field_call)
-                    try specializedLayout(s, file, walk.container, decl.fields_baseline_src_node, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
+                    try specializedLayout(s, file, walk.container, decl.fields_baseline_src_node, f.type_body, f.ty.toIndex().?, output, &reached)
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
