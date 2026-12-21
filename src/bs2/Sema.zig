@@ -33373,7 +33373,14 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if ((operand == .tagged_field or operand == .union_slot) and switch_cases.hasCapture(block))
                 return s.unionExpression(i, operand, depth, .{ .scalar = expected });
             if (operand == .tagged_field) return s.taggedExpression(i, operand, depth, .{ .scalar = expected });
-            const key, var sw = try s.typedSwitch(i, depth, if (expected == null) .inferred else .initializer, operand);
+            // A break to the surrounding statement skips the initializer and its tail.
+            const exit = if (s.catch_label) |label| if (switch_cases.exitArm(p.zir, block, label.target) != null) label else null else null;
+            const mode: switch_cases.Mode = if (exit) |label| .{ .break_operand = label.target } else if (expected == null) .inferred else .initializer;
+            const key, var sw = try s.typedSwitch(i, depth, mode, operand);
+            if (exit) |label| {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (try label.splitSwitchExits(s, key, &sw, node, s.body_result orelse return error.UnsupportedBody, depth, .statement)) return error.UnsupportedBody;
+            }
             try s.switchReturns(i, key, &sw, depth, null);
             if (sw.fallback.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
             for (sw.cases) |case| if (case.arm.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);

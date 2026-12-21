@@ -26,6 +26,28 @@ test "comptime slice length switch dispatches single, grouped and fallback arms"
     , "start", 42);
 }
 
+test "a switch initializer can skip the enclosing label and its writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Axis = enum { top, bottom, none };
+        \\fn read(a: Axis, n: i16) u8 {
+        \\    var out: u8 = 2;
+        \\    adjust: {
+        \\        var y: f64 = switch (a) {
+        \\            .top => @floatFromInt(n),
+        \\            .bottom => @floatFromInt(n + 2),
+        \\            .none => break :adjust,
+        \\        };
+        \\        y *= -1.0;
+        \\        out = @intFromFloat(y);
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() u8 { return read(.top, -21) + read(.bottom, -21) + read(.none, -21); }
+    , "start", 42);
+}
+
 test "returning switch prong runs its stores before leaving an enum assignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
