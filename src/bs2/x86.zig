@@ -316,10 +316,15 @@ const Frame = struct {
         var counter: ?usize = null;
         var observes_registers = false;
         var start: usize = 0;
-        for (input.blocks) |block| {
-            // Only trust RAX within a block. A use in a successor will
-            // reserve a slot at the dominating definition.
+        for (input.blocks, 0..) |block, block_index| {
+            // A direct arm has only one predecessor. CMP leaves a tested
+            // call result in RAX on both edges, including the error path.
+            // An existing R10/R11 home still needs its cross-block spill:
+            // loads prefer that home, and recording the PC clobbers R10.
             f.rax = null;
+            if (incomingBranch(input, block_index)) |b| {
+                if (f.slots[b.lhs] == 0 and f.values[b.lhs].kind == .call) f.rax = b.lhs;
+            }
             f.temps = @splat(.{ .until = start });
             for (f.values[start..block.end], start..) |v, i| {
                 f.position = i;
@@ -339,7 +344,13 @@ const Frame = struct {
                     },
                     .va_arg, .va_arg_float => |cursor| try f.use(cursor, false),
                     .error_trace, .trace_save => {},
-                    .trace_push, .trace_restore => |ref| try f.use(ref, false),
+                    .trace_restore => |ref| try f.use(ref, false),
+                    .trace_push => |ref| {
+                        try f.use(ref, false);
+                        // Recording a PC preserves the status, not the push's zero result.
+                        if (f.rax != ref) f.rax = null;
+                        continue;
+                    },
                     .return_address => {
                         // CALL saved RIP just above the prologue's saved RBP.
                         f.slots[i] = 8;
@@ -677,29 +688,26 @@ const Emitter = struct {
 
     fn tracePush(e: *Emitter, ref: ir.Ref) !void {
         try e.load(ref);
-        const width = e.frame.values[ref].width;
-        if (width == .qword) {
-            try e.put(.mov_rcx_rax);
-            try e.put(.test_rcx_rcx);
-        } else {
-            if (width != .dword) try e.widen(width);
-            try e.put(.test_eax_eax);
-        }
-        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        // Ignore dirty ABI padding without disturbing the return register.
+        try e.put(switch (e.frame.values[ref].width) {
+            .byte => .{ .cmp_al = 0 },
+            .word => .{ .cmp_ax = 0 },
+            .dword => .test_eax_eax,
+            .qword => .{ .cmp_rax = 0 },
+        });
+        try e.put(.{ .je_rel8 = 0 });
         const success = e.bytes.items.len;
         // Count omitted frames too, but only store PCs inside the slice.
         try e.put(.{ .load_rcx_r15 = Trace.index });
         try e.put(.{ .inc_qword_r15 = Trace.index });
         try e.put(.{ .cmp_rcx_m64_r15 = Trace.len });
-        try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+        try e.put(.{ .jnc_rel8 = 0 });
         const full = e.bytes.items.len;
-        try e.memory(.{ .lea_rax_rip = 0 });
-        try e.put(.mov_r10_rax);
-        try e.put(.{ .load_rax_r15 = Trace.ptr });
-        try e.put(.store_r10_rax_rcx8);
-        try e.bind(success, e.bytes.items.len);
-        try e.bind(full, e.bytes.items.len);
-        try e.put(.{ .mov_eax = 0 });
+        try e.explicit(.{ .lea_rip = 10 });
+        try e.explicit(.{ .loadq = .{ .reg = 2, .address = .{ .base = 15, .displacement = Trace.ptr } } });
+        try e.put(.store_r10_rdx_rcx8);
+        e.bytes.items[success - 1] = @intCast(e.bytes.items.len - success);
+        e.bytes.items[full - 1] = @intCast(e.bytes.items.len - full);
     }
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
@@ -2540,7 +2548,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     } else if (n.bits < @backingInt(v.width)) try e.clearPadding(n.bits);
                 },
             }
-            if (slot != 0) {
+            if (slot != 0 and v.kind == .trace_push) {
+                // A used push has a stack home. Write zero without replacing
+                // the status or advertising the zero as forwarded in RAX.
+                try e.put(.{ .mov_arg = .{ .index = 3, .value = 0 } });
+                try e.memory(.{ .store_reg_rbp = .{ .reg = 1, .displacement = slot, .wide = true } });
+            } else if (slot != 0) {
                 try e.store(i);
                 e.spill_end = e.bytes.items.len;
                 e.spilled = @intCast(i);
@@ -2718,6 +2731,44 @@ test "native branches compare either operand in RAX or an immediate at its decla
             };
         };
     }
+}
+
+test "error trace keeps the call status in RAX even when the push result is used" {
+    const testing = std.testing;
+    const Probe = struct {
+        fn status(x: u64) callconv(.c) u64 {
+            return x;
+        }
+    };
+    const input: ir.Function = .{
+        .trace = .owner,
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .trace_push = 1 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 3, .rhs = 1 } } },
+        },
+        .arguments = &.{0},
+        .blocks = &.{
+            .{ .end = 3, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 1, .rhs = 2, .yes = 1, .no = 2 } } },
+            .{ .end = 5, .exit = .{ .ret = 4 } },
+            .{ .end = 5, .exit = .{ .ret = 1 } },
+        },
+        .result = .qword,
+    };
+    try input.validate();
+    var slots: [5]i32 = undefined;
+    var frame: Frame = .{ .values = input.values, .slots = &slots };
+    try frame.plan(input);
+    try testing.expectEqual(0, slots[1]);
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Probe.status));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    for ([_]u64{ 0, 1, 1 << 40, 0xfedcba9876543210 }) |status| try testing.expectEqual(status, run(status));
 }
 
 test "native error trace crosses a call, counts dropped PCs and preserves R15" {
