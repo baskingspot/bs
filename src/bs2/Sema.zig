@@ -4896,6 +4896,10 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
             .fixed => blk: {
                 if (s.caller.decl.kind == .@"var") return error.UnsupportedExpression;
+                if (p.tag(binding.param) == .embed_file) {
+                    const path = try s.stringArgument(p.data(binding.param).un_node.operand, 0);
+                    break :blk try s.inlineString(try s.embed(s.file, path, null));
+                }
                 // Rebuild a projected or switched @typeInfo(T) payload without
                 // retaining the enclosing call's reflection payload.
                 var name: ?[]const u8 = null;

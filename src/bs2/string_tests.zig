@@ -753,6 +753,25 @@ test "invalid embedFile paths blame the selected literal without requesting byte
     }
 }
 
+test "a local method captures embedded bytes across revisions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(data: []const u8) u8 { return data[1]; }
+        \\export fn start() u8 {
+        \\    const data = @embedFile("binary");
+        \\    const Test = struct {
+        \\        fn f() u8 { return read(data); }
+        \\    };
+        \\    return Test.f();
+        \\}
+    ;
+    for ([_][:0]const u8{ "Z*", "Z!" }) |bytes| {
+        const inputs = [_]Session.Source{ .{ .path = "root.zig", .bytes = body }, .{ .path = "binary", .bytes = bytes } };
+        try tests.checkFiles(&s, &inputs, "start", bytes[1]);
+    }
+}
+
 test "local embedFile rebinds the path when its source moves and checks specialized bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
