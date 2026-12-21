@@ -46981,14 +46981,14 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
             return .{ .record = try s.factoryLayout(value.factory) };
         }
         if (s.caller.enclosing == null) return err;
-        if (binding == .missing or try p.isThisAlias(binding.sibling) or s.caller.enclosing.?.factory != null) {
+        const owner = s.methodOwnerName() catch null;
+        if (binding == .missing or try p.isThisAlias(binding.sibling) or owner == null) {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             const resolved = try params.siblingResult(ref) orelse return err;
             if (resolved != .record) return err;
             return .{ .record = resolved.record };
         }
-        const owner = s.methodOwnerName() catch return err;
-        const path = try names.Path.init(.{ .decl = owner }, &.{name}).clone(s.arena);
+        const path = try names.Path.init(.{ .decl = owner.? }, &.{name}).clone(s.arena);
         if (try s.recordFromPath(path)) |record| return record.elem;
         const value = try s.memberTypeCall(s.file, s.caller.enclosing.?, p.zir.getDeclaration(binding.sibling)) orelse return err;
         if (value != .factory) return err;

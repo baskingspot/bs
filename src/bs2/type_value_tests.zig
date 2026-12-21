@@ -14900,6 +14900,23 @@ test "a nested record default resolves its tag annotation in the enclosing type"
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Wrong" ++ tail, "start"));
 }
 
+test "a nested method initializes a sibling record by its local name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    const Inner = struct {
+        \\        const Pair = struct { a: u8, b: u8 };
+        \\        fn read(n: u8) u8 {
+        \\            const p: Pair = .{ .a = n, .b = 2 };
+        \\            return p.a + p.b;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Box.Inner.read(40); }
+    , "start", 42);
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();
