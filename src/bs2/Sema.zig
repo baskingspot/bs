@@ -102722,7 +102722,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     };
     const arms = try s.arena.alloc(Arm, sw.cases.len);
     const pending = s.early_returns.items.len;
-    const guarded = s.inline_depth != 0 and (context == .scalar or context == .slice) and arms.len != 0;
+    const guarded = s.inline_depth != 0 and (context == .scalar or context == .slice or context == .variant) and arms.len != 0;
     // The flag and empty result must dominate even the first prong's try.
     var exits = false;
     const taken = if (guarded) try s.coerce(.{ .literal = 1 }, byte) else undefined;
@@ -102755,7 +102755,11 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (captured) |u| try u.bind(s, sw, case.arm) else try s.bindSwitchCapture(key, sw, case.arm);
         if (context == .variant) {
             try context.variant.write(s, case.arm.result, depth + 1);
-            arm.* = .{ .split = split, .yes = try s.endArm(context.variant.ptr) };
+            if (guarded and s.early_returns.items.len > pending) {
+                exits = true;
+                const status = try s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ active, empty }, s.variables);
+                arm.* = .{ .split = split, .yes = try s.endArm(status[0]), .exits = status };
+            } else arm.* = .{ .split = split, .yes = try s.endArm(context.variant.ptr) };
             try s.beginElse(split);
             continue;
         }
@@ -102941,7 +102945,13 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (context == .variant) {
         try context.variant.write(s, sw.fallback.result, depth + 1);
         var it = std.mem.reverseIterator(arms);
-        while (it.next()) |arm| _ = try s.merge(arm.split, arm.yes, try s.endArm(context.variant.ptr), .qword);
+        if (guarded and (exits or s.early_returns.items.len > pending)) {
+            // Every arm writes the same destination. Only the early return
+            // flag and result have to cross the switch join.
+            var status = try s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ active, empty }, s.variables);
+            while (it.next()) |arm| status = try s.mergePair(arm.split, arm.yes, try s.endArm(status[0]), arm.exits orelse .{ active, empty }, status);
+            try s.resumeGuardedReturn(status[0], status[1]);
+        } else while (it.next()) |arm| _ = try s.merge(arm.split, arm.yes, try s.endArm(context.variant.ptr), .qword);
         return .void_value;
     }
     if (union_peer) |ty| {

@@ -8752,6 +8752,34 @@ test "a switch initializes a tagged union field from a slice capture or a whole 
     , "start", 42);
 }
 
+test "an inline variant initializer joins failed try before leaving its switch arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct {
+        \\    kind: Kind,
+        \\    const Kind = union(enum) { none, text: []const u8, other };
+        \\};
+        \\fn tail(v: []const u8) ![]const u8 {
+        \\    if (v.len < 2) return error.Short;
+        \\    return v[1..];
+        \\}
+        \\inline fn read(e: Entry) !u8 {
+        \\    const copy = Entry{ .kind = switch (e.kind) {
+        \\        .text => |v| Entry.Kind{ .text = try tail(v) },
+        \\        .none, .other => e.kind,
+        \\    } };
+        \\    return switch (copy.kind) { .text => |v| v[0], .none => 1, .other => 2 };
+        \\}
+        \\fn probe(e: Entry) u8 { return read(e) catch 8; }
+        \\export fn start() u8 {
+        \\    if (probe(.{ .kind = .none }) != 1) return 3;
+        \\    if (probe(.{ .kind = .{ .text = "!" } }) != 8) return 4;
+        \\    return probe(.{ .kind = .{ .text = "?*" } });
+        \\}
+    , "start", 42);
+}
+
 test "a switch initializes a tagged union field from tag literals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
