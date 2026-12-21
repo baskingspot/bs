@@ -16,7 +16,12 @@ test "packed return applies defaults in both inferred if arms" {
         \\fn choose(n: u8) Flags {
         \\    return if (n == 0) .{ .active = true } else .{};
         \\}
+        \\fn encode(n: u7) Flags {
+        \\    return if (n != 0) .{ .active = true, .code = n } else .{};
+        \\}
         \\export fn start() u8 {
+        \\    if (@as(u8, @bitCast(encode(85))) != 171) return 1;
+        \\    if (@as(u8, @bitCast(encode(0))) != 42) return 2;
         \\    const a: u8 = @bitCast(choose(0));
         \\    const b: u8 = @bitCast(choose(1));
         \\    return if (a == 43) b else 0;
