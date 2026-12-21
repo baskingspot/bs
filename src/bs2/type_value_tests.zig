@@ -13750,6 +13750,36 @@ test "slice reflection preserves the specialized record child" {
     , "start", 4);
 }
 
+test "a computed factory field uses the reified record layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{T}, &@splat(.{}));
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct { tag: u8, row: Row(T) };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Box(u32)) + @sizeOf(Box(u8)); }
+    , "start", 10);
+}
+
+test "a computed tuple field holds a slice of slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Items(comptime T: type) type {
+        \\    var types: [1]type = undefined;
+        \\    types[0] = []const T;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct { tag: u8, items: Items(T) };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Box([]const u8)); }
+    , "start", 24);
+}
+
 test "a comptime parameter's nested method selects a field on each iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

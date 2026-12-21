@@ -25384,6 +25384,7 @@ pub const NamedParams = struct {
             break :blk try params.computedTypeAt(decl, call, &.{}, p.zir.getStructDecl(factory.owner).fields_baseline_src_node);
         };
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
+        if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
         if (result == .inline_array_type) return .{ .array = result.inline_array_type };
         if (result != .type_value) return error.TypeMismatch;
         if (result.type_value == .array) return result.type_value.array.asField();
@@ -81224,6 +81225,12 @@ fn pathSite(file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin
 
 const isTupleDecl = Program.isTupleDecl;
 
+fn reifiedSliceField(s: *Sema, ptr: pointer.Reflection) !Program.Record.FieldType {
+    if (ptr.child != .pointer or ptr.sentinel != null or ptr.attrs.allow_zero or ptr.child.pointer.attrs.is_volatile) return error.UnsupportedSignature;
+    const slice = try s.reflectedSliceType(ptr);
+    return .{ .slice = .{ .elem = slice.elem, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment } };
+}
+
 // A factory can outlive the loop that assembled its tuple. Freeze the fields
 // and key the capture by their types, not the shared @Tuple instruction.
 fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
@@ -81248,7 +81255,13 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                 }
                 return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
             },
-            .reified, .slice => return error.UnsupportedSignature,
+            .reified => return error.UnsupportedSignature,
+            .slice => |ptr| blk: {
+                const slice = try s.reifiedSliceField(ptr);
+                try name.writer.print("{s};", .{try s.functionSlotName(.{ .reflected_pointer = ptr })});
+                layout.* = .{ .size = 16, .alignment = 8 };
+                break :blk slice;
+            },
             .optional_record => |r| blk: {
                 const key = try s.recordTypeArgument(r) orelse return error.UnsupportedSignature;
                 try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
@@ -95961,7 +95974,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         };
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },
-            .reflected_pointer => |ptr| if (layout == .auto and ptr.size == .slice and ptr.child == .pointer and ptr.sentinel == null and !ptr.attrs.allow_zero) .{ .slice = ptr } else return error.UnsupportedSignature,
+            .reflected_pointer => |ptr| if (layout == .auto and ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
             .record_type => |t| if (layout == .auto) .{ .record = t.record } else return error.UnsupportedSignature,
             .nominal_type => |t| if (t.pointer_mutable == null and layout == .auto) .{ .record = try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature } else return error.UnsupportedSignature,
             .struct_type => |st| blk: {
@@ -95986,7 +95999,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 .{ .slice = .{ .elem = .byte, .writable = false } }
             else
                 .{ .scalar = try t.scalar() },
-            .slice => |ptr| .{ .slice = .{ .elem = (try s.reflectedSliceType(ptr)).elem, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment } },
+            .slice => |ptr| try s.reifiedSliceField(ptr),
             .record => |r| .{ .record = r },
             .type_fields => |a| .{ .type_fields = a },
         };
