@@ -38306,7 +38306,10 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     }
                     const info = try PointerLayout.recordMember(s, ty, index);
                     if (info.optional_child != null) {
-                        member.ty = if (obj.record.writable(field.lhs))
+                        // memberAddress charges a local projection for any borrowed payload.
+                        member.ty = if (obj.record.borrow == .none and obj.record.writer == field.lhs)
+                            .{ .optional_record = try info.optionalPayload(s, .local) }
+                        else if (obj.record.writable(field.lhs))
                             try info.optionalRecord(s)
                         else
                             .{ .optional_record = try info.optionalPayload(s, .alias) };
@@ -59290,23 +59293,23 @@ const PointerLayout = struct {
             return record;
         }
 
-        // By-value copies preserve the descriptors' qualifiers and lifetime.
-        // They do not grant access to an aliased optional slot.
-        fn optionalPayload(f: Field, s: *Sema, access: enum { alias, snapshot }) !*const Program.Record {
+        const PayloadAccess = enum { alias, snapshot, local };
+
+        fn optionalPayload(f: Field, s: *Sema, access: PayloadAccess) !*const Program.Record {
             const record = try f.optionalLayout(s);
-            try checkPayload(record, access == .snapshot);
+            try checkPayload(record, access);
             return record;
         }
 
-        fn checkPayload(record: *const Program.Record, snapshot: bool) !void {
+        fn checkPayload(record: *const Program.Record, access: PayloadAccess) !void {
             if (!record.publishesBorrow()) return;
-            const pointers = snapshot and !record.hasBorrow(.slice);
+            const pointers = access == .snapshot and !record.hasBorrow(.slice);
             for (record.fields) |field| switch (field.ty) {
                 .scalar, .packed_record => {},
                 .context => if (!pointers) return error.UnsupportedSignature,
                 .record_pointer => |ptr| if (!pointers or ptr.writable or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return error.UnsupportedSignature,
-                .record, .record_storage => |child| if (snapshot) try checkPayload(child, true) else return error.UnsupportedSignature,
-                .slice => |slice| if (!snapshot and (slice.writable or slice.elem != .scalar)) return error.UnsupportedSignature,
+                .record, .record_storage => |child| if (access != .alias) try checkPayload(child, access) else return error.UnsupportedSignature,
+                .slice => |slice| if (access == .alias and (slice.writable or slice.elem != .scalar)) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
         }

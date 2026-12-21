@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local optional field pointer capture updates the nested slice owner in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const List = struct { items: []u8, capacity: usize };
+        \\const Pen = struct { list: List };
+        \\const Options = struct { pen: ?Pen };
+        \\fn read(p: Pen, yes: bool) u8 {
+        \\    var opts = Options{ .pen = if (yes) p else null };
+        \\    if (opts.pen) |*pen| pen.list.capacity += 40;
+        \\    const result = opts.pen orelse return 0;
+        \\    return @intCast(result.list.capacity);
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 3, 35 };
+        \\    const p = Pen{ .list = .{ .items = &data, .capacity = 2 } };
+        \\    return read(p, true) + read(p, false);
+        \\}
+    , "start", 42);
+}
+
 test "optional field snapshots preserve nested writable slices and record identity" {
     var s = Session.init(gpa);
     defer s.deinit();
