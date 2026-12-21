@@ -5657,3 +5657,65 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
         try tests.checkSource(&s, source, "start", if (case[3]) 42 else error.ReachedUnreachable);
     }
 }
+
+test "a comptime-selected undefined fallback needs no runtime enum operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { item = 39, _ };
+        \\inline fn pick(comptime enabled: bool, node: E) u8 {
+        \\    const saved = if (enabled) node else undefined;
+        \\    if (enabled) return @intCast(@intFromEnum(saved));
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return pick(false, .item) + pick(true, .item); }
+    , "start", 42);
+}
+
+test "a selected union arm can leave its anonymous enum result undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { off, on: u8 };
+        \\inline fn pick(m: Mode) u8 {
+        \\    const e: enum { no, yes } = switch (m) {
+        \\        .off => undefined,
+        \\        .on => .yes,
+        \\    };
+        \\    if (m == .on) return if (e == .yes) 39 else 0;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return pick(.off) + pick(.{ .on = 1 }); }
+    , "start", 42);
+}
+
+test "an undefined enum default takes its storage from the tag type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a = 12, b = 30, _ };
+        \\const R = struct { tag: E = undefined };
+        \\fn run(e: E) u32 {
+        \\    var r: R = undefined;
+        \\    r = .{};
+        \\    r.tag = e;
+        \\    return @intFromEnum(r.tag);
+        \\}
+        \\export fn start() u8 { return @intCast(run(.a) + run(.b)); }
+    , "start", 42);
+}
+
+test "an enum method takes a sibling alias for a multiword integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const I = enum(u8) {
+        \\    byte,
+        \\    pub const Literal = i130;
+        \\    pub fn fits(t: I, value: Literal) bool {
+        \\        return t == .byte and value >= 0 and value < 256;
+        \\    }
+        \\};
+        \\export fn start() u8 { return if (I.byte.fits(42)) 42 else 0; }
+    , "start", 42);
+}

@@ -6912,6 +6912,19 @@ test "a constant receiver spends its own branches but its method charges the cal
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "for (0..1000) |_| {}" ++ tail, "start"));
 }
 
+test "runtime inline bodies release explicit comptime graphs without refunding branches" {
+    const source =
+        \\fn leaf() u8 { return 4; }
+        \\fn mid() u8 { return leaf(); }
+        \\inline fn add(n: u8) u8 { const a = comptime mid(); return n + a; }
+        \\export fn start() u8 { return add(38); }
+    ;
+    try checkLowerings(source, 1, 3);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "a computed result alignment charges one temporary graph" {
     const source =
         \\const A = enum(u6) {

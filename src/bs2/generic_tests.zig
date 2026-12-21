@@ -12205,7 +12205,12 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\}
         \\export fn start() usize { var state: State = undefined; return run(&state).len; }
     ;
-    inline for (.{ plain, types }) |schema| {
+    const errors =
+        \\const lib = @import("lib.zig");
+        \\const Detail = struct { text: []const u8, err: anyerror };
+        \\const Row = struct { detail: Detail, n: u32, err: anyerror };
+    ;
+    inline for (.{ plain, errors, types }) |schema| {
         files[0].bytes = schema ++ escape;
         testing.allocator.free(try s.compileFiles(&files, "start"));
         files[0].bytes = schema ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read ++ edited;
@@ -26685,5 +26690,51 @@ test "pointer parameter resolves a factory alias with a qualified dimension in i
         \\fn Box(comptime n: usize) type { return struct { x: [n]u8 }; }
         \\pub const Small = Box(Size.n);
         },
+    }, "start", 42);
+}
+
+test "factory array captures both length and record type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32, y: u32 };
+        \\fn Buffer(comptime T: type, comptime N: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: [N]T = undefined,
+        \\        count: usize,
+        \\        fn init(n: usize) Self { return .{ .count = n }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var buf = Buffer(Point, 3).init(2);
+        \\    buf.items[2] = .{ .x = 11, .y = 40 };
+        \\    return buf.count + buf.items[2].y;
+        \\}
+    , "start", 42);
+}
+
+test "factory Self result stores an imported optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: T,
+        \\        item: ?lib.Item,
+        \\        fn init(item: ?lib.Item) Self { return .{ .item = item, .data = 2 }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const full = Box(u32).init(.{ .n = 40 });
+        \\    const empty = Box(u32).init(null);
+        \\    if (empty.item != null) return 1;
+        \\    return full.item.?.n + empty.data;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Item = struct { n: u32 };" },
     }, "start", 42);
 }

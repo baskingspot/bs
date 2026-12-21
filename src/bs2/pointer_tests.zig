@@ -191,6 +191,28 @@ test "optional pointer in a signature record follows a qualified alias" {
     }, "start", 51);
 }
 
+test "local field forwards an optional mutable factory pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32 };
+        \\fn Box(comptime T: type, comptime N: usize) type {
+        \\    return struct { items: [N]T = undefined, x: u32 };
+        \\}
+        \\fn draw(point: ?*Box(Point, 3)) void {
+        \\    const Helper = struct { ptr: ?*Box(Point, 3) };
+        \\    const h = Helper{ .ptr = point };
+        \\    if (h.ptr) |p| p.x += 2;
+        \\}
+        \\export fn start() u32 {
+        \\    var p = Box(Point, 3){ .x = 40 };
+        \\    draw(null);
+        \\    draw(&p);
+        \\    return p.x;
+        \\}
+    , "start", 42);
+}
+
 test "anonymous signature field holds an optional mutable factory pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -10712,9 +10734,11 @@ test "nested writes follow a factory pointer field" {
         \\export fn start() usize {
         \\    var cell: Cell(u8) = .{ .value = 4 };
         \\    var scope: Scope = .{ .pad = 40, .cell = &cell };
-        \\    scope.cell.value = 2;
+        \\    scope.cell.value = 3;
+        \\    set(scope);
         \\    return scope.pad + cell.value;
         \\}
+        \\fn set(scope: Scope) void { scope.cell.value -= 1; }
     ;
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23308,5 +23332,21 @@ test "field assignment loads the current record pointer from a mutable local" {
         \\    return @intCast(a[i].x + l.y);
         \\}
         \\export fn start() u8 { return f(1); }
+    , "start", 42);
+}
+
+test "a byte pointer can relocate an error code alongside a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { err: anyerror, text: []const u8 };
+        \\fn run(p: [*]u8) u8 {
+        \\    const items: [*]R = @ptrCast(@alignCast(p));
+        \\    return if (items[0].err == error.A) items[0].text[0] else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = .{ .err = error.A, .text = "*" };
+        \\    return run(@ptrCast(&r));
+        \\}
     , "start", 42);
 }

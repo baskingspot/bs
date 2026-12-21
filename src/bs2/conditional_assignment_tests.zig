@@ -7,6 +7,25 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an undefined fallback keeps the incoming cursor at the join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn end(flag: bool, base: usize) usize {
+        \\    var cursor = base;
+        \\    const saved = if (flag) blk: {
+        \\        const old = cursor;
+        \\        cursor += 5;
+        \\        break :blk old;
+        \\    } else undefined;
+        \\    cursor += 1;
+        \\    if (flag) return cursor + saved;
+        \\    return cursor;
+        \\}
+        \\export fn start() u8 { return @intCast(end(true, 10) + end(false, 15)); }
+    , "start", 42);
+}
+
 test "a switch initializes the union field of a conditional record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3619,9 +3638,11 @@ test "borrow an inferred tuple constant after joining labeled breaks" {
 test "a later enum supplies the type of an earlier undefined tuple field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const E = enum(u32) { low = 3, high = 39, _ };
         \\fn make() error{Bad}!E { return .high; }
+    ;
+    const body =
         \\fn pick(x: u8, e: E) error{Bad}!u8 {
         \\    const value, const flag = pair: {
         \\        if (x == 0) break :pair .{ undefined, false };
@@ -3632,10 +3653,12 @@ test "a later enum supplies the type of an earlier undefined tuple field" {
         \\    if (flag != (x == 2)) return 1;
         \\    return @intCast(@intFromEnum(value));
         \\}
-        \\export fn start() u8 {
-        \\    return (pick(0, .low) catch 1) + (pick(1, .low) catch 1) + (pick(2, .low) catch 1);
-        \\}
-    , "start", 42);
+        \\fn run(x: u8) u8 { return pick(x, .low) catch 1; }
+        \\export fn start() u8 { return run(0) + run(1) + run(2); }
+    ;
+    inline for (.{ "", "inline " }) |prefix| {
+        try tests.checkSource(&s, head ++ "\n" ++ prefix ++ body, "start", 42);
+    }
 }
 
 test "a guarded tuple break joins its preceding assignment with the fallthrough" {
@@ -3813,8 +3836,7 @@ test "an indexed loop checks a scratch integer only on the path that reads it" {
 test "a nested guard after a capture prefix joins borrowed record pointers" {
     var s: Session = .init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
-        \\const R = struct { n: u8 };
+    const source =
         \\fn pick(x: ?u8, a: *const R, b: *const R) u8 {
         \\    var n: u8 = 1;
         \\    const ptr: *const R = blk: {
@@ -3832,10 +3854,54 @@ test "a nested guard after a capture prefix joins borrowed record pointers" {
         \\    };
         \\    return ptr.n + n;
         \\}
-        \\export fn start() u8 {
+        \\fn run(x: ?u8) u8 {
         \\    const a = R{ .n = 3 };
         \\    const b = R{ .n = 10 };
-        \\    return pick(null, &a, &b) + pick(0, &a, &b) + pick(1, &a, &b) + pick(18, &a, &b);
+        \\    return pick(x, &a, &b);
+        \\}
+        \\export fn start() u8 { return run(null) + run(0) + run(1) + run(18); }
+    ;
+    const head = "const R = struct { n: u8 }; ";
+    try tests.checkSource(&s, head ++ source, "start", 42);
+    try tests.checkSource(&s, head ++ "inline " ++ source, "start", 42);
+}
+
+test "a slice arm can fill and borrow an array after a side effect" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn use(x: *u32) void { x.* += 1; }
+        \\fn pick(flag: bool, x: u32) u32 {
+        \\    var buf: [2]u32 = undefined;
+        \\    var n = x;
+        \\    const items: []const u32 = if (flag) data: {
+        \\        use(&n);
+        \\        buf = .{ n, x };
+        \\        break :data &buf;
+        \\    } else &.{};
+        \\    if (items.len == 0) return n;
+        \\    return items[0] + items[1];
+        \\}
+        \\export fn start() u8 { return @intCast(pick(true, 19) + pick(false, 3)); }
+    , "start", 42);
+}
+
+test "an optional break value survives an assignment and deferred write" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: ?u8, p: *u8) u8 {
+        \\    const x: ?u8 = if (n) |v| blk: {
+        \\        p.* = 1;
+        \\        defer p.* = 2;
+        \\        p.* = 3;
+        \\        break :blk v;
+        \\    } else null;
+        \\    return (x orelse 0) + p.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    return run(40, &n);
         \\}
     , "start", 42);
 }

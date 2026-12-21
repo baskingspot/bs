@@ -275,6 +275,27 @@ test "union slice elements select a factory branch by bit width" {
     , "start", 42);
 }
 
+test "a union payload factory declared inside an explicitly tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Path = struct {
+        \\    const Tag = enum { value, other };
+        \\    const Node = union(Tag) {
+        \\        value: Data(u32),
+        \\        other: Data(u8),
+        \\        fn Data(comptime T: type) type { return struct { n: T }; }
+        \\    };
+        \\};
+        \\fn read(node: Path.Node) u8 {
+        \\    return switch (node) { .value => |v| @intCast(v.n), .other => |v| v.n };
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .value = .{ .n = 37 } }) + read(.{ .other = .{ .n = 5 } });
+        \\}
+    , "start", 42);
+}
+
 test "a union payload factory has slices of a file alias and its parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -849,6 +870,29 @@ test "inline try in a wide optional switch distinguishes failure from null" {
         \\    return call(1, true) + call(2, true);
         \\}
     , "start", 14);
+}
+
+test "returned switch prong computes locals between guarded record breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Color = struct { n: u32 };
+        \\fn sample(mode: u8, x: u32) Color {
+        \\    const other = Color{ .n = 0 };
+        \\    return switch (mode) {
+        \\        0 => blk: {
+        \\            const lo = Color{ .n = 10 };
+        \\            if (x <= 10) break :blk lo;
+        \\            const hi = Color{ .n = 20 };
+        \\            if (x >= 20) break :blk hi;
+        \\            const mid = Color{ .n = x };
+        \\            break :blk mid;
+        \\        },
+        \\        else => other,
+        \\    };
+        \\}
+        \\export fn start() u32 { return sample(0, 1).n + sample(0, 12).n + sample(0, 25).n; }
+    , "start", 42);
 }
 
 test "typed union switch joins a record literal, capture and call" {
@@ -9568,5 +9612,84 @@ test "both branches of a conditional prong break to the switch after local bindi
         \\    return v;
         \\}
         \\export fn start() u8 { return pick(0) + pick(1) + pick(29); }
+    , "start", 42);
+}
+
+test "a labeled switch value can return through an else if before its break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a = 3, b = 4, c = 30 };
+        \\fn pick(x: u8) error{Bad}!u8 {
+        \\    const value: E = switch (x) {
+        \\        0 => .a,
+        \\        else => name: {
+        \\            const y = x + 1;
+        \\            if (y == 2) { return error.Bad; } else if (y == 3) { return 4; }
+        \\            break :name E.c;
+        \\        },
+        \\    };
+        \\    return @intCast(@intFromEnum(value));
+        \\}
+        \\export fn start() u8 { return (pick(0) catch 0) + (pick(1) catch 5) + (pick(2) catch 0) + (pick(3) catch 0); }
+    , "start", 42);
+}
+
+test "union fields sharing an else prong evaluate try on their own edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a = 3, b = 4, c = 30, _ };
+        \\const U = union(enum) { a, b: E, c, d };
+        \\const R = struct { u: U };
+        \\fn get(x: u8) error{Bad}!E {
+        \\    if (x == 0) return error.Bad;
+        \\    if (x == 3) return .a;
+        \\    return .c;
+        \\}
+        \\inline fn inner(r: R, x: u8) error{Bad}!u8 {
+        \\    const value = switch (r.u) { .b => |b| b, else => try get(x) };
+        \\    return @intCast(@intFromEnum(value));
+        \\}
+        \\fn pick(u: U, x: u8) error{Bad}!u8 { return inner(.{ .u = u }, x); }
+        \\export fn start() u8 {
+        \\    return (pick(.a, 3) catch 0) + (pick(.{ .b = .b }, 0) catch 0) +
+        \\        (pick(.c, 30) catch 0) + (pick(.d, 0) catch 5);
+        \\}
+    , "start", 42);
+}
+
+test "replacing a slice in the active variant of an embedded union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { text: []const u8, other };
+        \\const R = struct { data: U };
+        \\fn replace(p: *const R, text: []const u8) u8 {
+        \\    var r = p.*;
+        \\    r.data.text = text;
+        \\    return r.data.text[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const r: R = .{ .data = .{ .text = "!" } };
+        \\    return replace(&r, "*");
+        \\}
+    , "start", 42);
+}
+
+test "a union expression prong continues the enclosing for without reading a payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { skip, take: u8 };
+        \\fn sum(items: []const U) u8 {
+        \\    var total: u8 = 0;
+        \\    for (items) |item| {
+        \\        const n = switch (item) { .skip => continue, .take => |x| x };
+        \\        total += n;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(&.{ .{ .take = 40 }, .skip, .{ .take = 2 } }); }
     , "start", 42);
 }

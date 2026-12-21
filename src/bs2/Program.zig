@@ -580,6 +580,12 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
     const ptr = try pointer.decode(&p.zir, child) orelse return null;
     if (ptr.passing != .read_only and ptr.passing != .writable) return null;
     var elem = try generic.castTarget(p.zir, ptr.elem);
+    if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.sema.file.program and f.default_body == null and body.len >= 4) {
+        if (elem.toIndex()) |idx| if (p.tag(idx) == .call and body[body.len - 4] == idx) {
+            const record = try resolver.generatedRecord(resolver.sema.caller.decl, idx, null, null);
+            return .{ .optional_single = .recordPointer(record, ptr.passing == .writable) };
+        };
+    }
     // Keep the extent for coercion and indexing. The field stores only an
     // address, so computing its layout never needs the array's stride.
     var len: ?u32 = null;
@@ -1662,7 +1668,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // A method may close over a typed or projected constant without the layout
         // needing its value. The field resolver checks actual uses below.
         if (query_fields and item == .instruction) switch (p.tag(item.instruction)) {
-            .field_ptr_load, .as_node, .int, .call, .field_call => continue,
+            .field_ptr_load, .as_node, .int, .call, .field_call, .param => continue,
             else => {},
         };
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
@@ -2647,7 +2653,7 @@ pub const Record = struct {
                 if ((access == .any or access == .slice) and t.has_slice) return true;
                 if ((access == .scalar_pointer or access == .record_address) and t.mayBorrowPointer()) return true;
             },
-            .record, .record_storage => |child| if (child.hasBorrow(access)) return true,
+            .record, .record_storage, .optional_record => |child| if (child.hasBorrow(access)) return true,
             .optional_records => |a| if (a.payload.hasBorrow(access)) return true,
             .array_storage => |a| if (a.copy == .byte_views and (access == .any or access == .slice or access == .descriptor)) return true,
             .optional_storage => |opt| if (opt.has_slice and (access == .any or access == .slice or access == .descriptor)) return true,
@@ -2707,6 +2713,7 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
+            .anyerror_value => if (use != .relocate) return false,
             .void_value => if (use != .many) return false,
             // An optional scalar moves with the record and carries no loan.
             .optional => if (use != .many and use != .relocate) return false,
@@ -7298,6 +7305,12 @@ pub const Factory = struct {
             }
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        if (@TypeOf(resolver) != @TypeOf(null) and body.len >= 4 and p.tag(body[body.len - 2]) == .optional_type and p.tag(body[body.len - 3]) == .field_ptr_load) {
+            const child = body[body.len - 3];
+            if (p.data(body[body.len - 2]).un_node.operand != child.toRef()) return error.UnsupportedSignature;
+            try p.checkSelector(body[0 .. body.len - 1], child);
+            if (try resolver.fileRecord(child.toRef(), .value)) |record| return .{ .optional_record = record };
+        }
         if (body.len == 5 and p.tag(body[3]) == .optional_type and p.tag(body[1]) == .field_ptr_load)
             return try p.optionalRecordPointer(arena, field, f.owner, resolver) orelse error.UnsupportedSignature;
         if ((body.len == 3 or body.len == 4) and p.tag(body[body.len - 2]) == .ptr_type) {
@@ -14755,6 +14768,7 @@ pub fn callbackPointerBody(p: *const Program, body: []const Inst.Index, ref: Ins
 
 pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !bool {
     const i = ref.toIndex() orelse return body.len == 1;
+    if (p.tag(i) == .int_type) return body.len == 2 and body[0] == i;
     if (p.tag(i) == .extended) {
         if (body.len == 2 and body[0] == i) return true;
         return switch (p.data(i).extended.opcode) {

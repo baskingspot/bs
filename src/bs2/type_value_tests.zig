@@ -16849,3 +16849,24 @@ test "an undefined by-value record can be passed but not read at comptime" {
         \\export fn start() u8 { return comptime read(undefined); }
     , "start"));
 }
+
+test "local field queries a parameter pointing to a specialized buffer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Point = struct { x: u32 };
+        \\fn Box(comptime T: type, comptime N: usize) type {
+        \\    return struct { items: [N]T = undefined, x: u32 };
+        \\}
+        \\fn draw(point: *Box(Point, 3)) void {
+        \\    const Helper = struct { ptr: @TypeOf(point) };
+        \\    const h = Helper{ .ptr = point };
+        \\    h.ptr.x += 2;
+        \\}
+        \\export fn start() u32 {
+        \\    var p = Box(Point, 3){ .x = 40 };
+        \\    draw(&p);
+        \\    return p.x;
+        \\}
+    , "start", 42);
+}

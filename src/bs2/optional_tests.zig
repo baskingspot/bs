@@ -9408,3 +9408,41 @@ test "comptime optional captures prune the other arm and respect outer bindings"
     , "start"));
     try testing.expectEqualStrings("capture 'v' shadows function parameter from outer scope", s.diagnostic.?.reason.lowering);
 }
+
+test "optional wide integer peers supply the type of a generic parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, n: T) u8 { return if (n == null) 42 else 0; }
+        \\const R = struct { n: ?i130 };
+        \\fn run(p: *const R) u8 {
+        \\    const r = p.*;
+        \\    return read(@TypeOf(r.n, r.n), r.n);
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
+        \\    @memset(bytes, 0);
+        \\    return run(&r);
+        \\}
+    , "start", 42);
+}
+
+test "an argument tuple preserves a nullable wide integer in expansion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 { return if (args[1] == null) 42 else 0; }
+        \\const R = struct { n: ?i130 };
+        \\fn run(p: *const R) u8 {
+        \\    const r = p.*;
+        \\    return read(.{ "n", r.n, r.n });
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
+        \\    @memset(bytes, 0);
+        \\    return run(&r);
+        \\}
+    , "start", 42);
+}
