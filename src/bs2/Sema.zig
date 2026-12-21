@@ -32702,16 +32702,20 @@ fn wideProduct(s: *Sema, lhs: Wide, rhs: Wide, tag: Inst.Tag, flag: ?*ir.Ref) !W
     }
     const lo = try s.wordOp(.mul_wrap, a.lo, b.lo);
     const top = try s.wordOp(.mul_high, a.lo, b.lo);
+    const a_short = s.knownInt(.typed(usize_type, a.hi)) == 0;
+    const b_short = s.knownInt(.typed(usize_type, b.hi)) == 0;
+    var hi = top;
     if (tag == .mulwrap) {
-        const cross = try s.wordOp(.add_wrap, try s.wordOp(.mul_wrap, a.lo, b.hi), try s.wordOp(.mul_wrap, a.hi, b.lo));
-        return s.maskPair(a.ty, lo, try s.wordOp(.add_wrap, top, cross));
+        if (!b_short) hi = try s.wordOp(.add_wrap, hi, try s.wordOp(.mul_wrap, a.lo, b.hi));
+        if (!a_short) hi = try s.wordOp(.add_wrap, hi, try s.wordOp(.mul_wrap, a.hi, b.lo));
+        return s.maskPair(a.ty, lo, hi);
     }
     // The high-high term starts at bit 128. Saturate it so a nonzero
     // term cannot wrap to zero. All remaining lost bits are carry flags.
-    var lost = try s.wordOp(.mul_sat, a.hi, b.hi);
-    var hi = top;
-    for ([_]ir.Ref{ a.lo, a.hi }, [_]ir.Ref{ b.hi, b.lo }) |x, y| {
-        const cross, const high = try integer_ir.wordWithFlag(s.emitter(), .mul_wrap, .unsigned, x, y);
+    var lost = if (a_short) a.hi else if (b_short) b.hi else try s.wordOp(.mul_sat, a.hi, b.hi);
+    for ([_]ir.Ref{ a.lo, b.lo }, [_]ir.Ref{ b.hi, a.hi }, [_]bool{ b_short, a_short }) |low, upper, zero| {
+        if (zero) continue;
+        const cross, const high = try integer_ir.wordWithFlag(s.emitter(), .mul_wrap, .unsigned, low, upper);
         const sum, const carry = try integer_ir.wordWithFlag(s.emitter(), .add_wrap, .unsigned, hi, cross);
         hi = sum;
         lost = try s.wordOp(.bit_or, lost, try s.wordOp(.bit_or, high, carry));

@@ -2119,6 +2119,45 @@ test "indirect arithmetic widens either operand before reading the words" {
     , "start", 42);
 }
 
+test "widening products use both halves of one unsigned multiply" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\noinline fn probe(a: u64, b: u64) u64 {
+        \\    const p = @as(u128, a) * b;
+        \\    return @truncate(p ^ (p >> 64));
+        \\}
+        \\export fn main() u64 { return probe(3, 5); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const code = (try job.run()).code;
+        try testing.expectEqual(1, std.mem.count(u8, code.bytes, "\x48\xf7\xe1")); // mul rcx
+        return;
+    }
+    return error.MissingProbe;
+}
+
+test "widening products retain cross terms and check the logical high word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(a: u64, b: u128) u8 {
+        \\    const p = @mulWithOverflow(b, a);
+        \\    if (p[0] != (1 << 65) + 6 or p[1] != 1) return 1;
+        \\    if (@as(u128, a) *% b != p[0]) return 2;
+        \\    if (b *| a != (1 << 128) - 1) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(2, (1 << 127) + (1 << 64) + 3); }
+    , "start", 42);
+    const prefix = "fn f(x: u64, y: u64) u8 { return @truncate(@as(u65, x) * y); } export fn start() u8 { return f((1 << 64) - 1, ";
+    try tests.checkSource(&s, prefix ++ "2); }", "start", 254);
+    try tests.checkSource(&s, prefix ++ "3); }", "start", error.Overflow);
+}
+
 test "widening products cross the pair and indirect integer boundaries" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2130,6 +2169,7 @@ test "widening products cross the pair and indirect integer boundaries" {
         \\    if (product(i128, -(1 << 127), -1) != 1 << 127) return 2;
         \\    if (product(i129, -(1 << 128), 3) != -(3 << 128)) return 3;
         \\    if (product(u1025, (1 << 1024) + 7, (1 << 1024) - 7) != (1 << 2048) - 49) return 4;
+        \\    if (product(u64, (1 << 64) - 1, (1 << 64) - 1) != (1 << 128) - (1 << 65) + 1) return 5;
         \\    return 42;
         \\}
     ;

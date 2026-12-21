@@ -2499,7 +2499,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
                 .bit_count => |c| try e.bitCount(c),
                 .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
-                .binary => try e.binary(i, guard),
+                .binary => |b| {
+                    // A full-width unsigned MUL leaves the upper word in RDX.
+                    // Only a MOV can spill the preceding low word in this block.
+                    const reuse = b.op == .mul_high and v.width == .qword and i > start and blk: {
+                        const prev = input.values[i - 1];
+                        if (prev.kind != .binary or prev.width != .qword) break :blk false;
+                        const low = prev.kind.binary;
+                        break :blk low.op == .mul_wrap and low.bits == 0 and low.lhs == b.lhs and low.rhs == b.rhs;
+                    };
+                    if (reuse) try e.put(.mov_rax_rdx) else try e.binary(i, guard);
+                },
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
                 .copy => |ref| {
