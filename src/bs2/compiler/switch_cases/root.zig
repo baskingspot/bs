@@ -573,6 +573,9 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                     const last = steps.len - 2;
                     const wrapper = zir.instructions.get(@backingInt(steps[last]));
                     if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[last - 1].toRef() or steps[last].toRef() != label) return error.UnsupportedExpression;
+                } else if (steps.len == 3 and first.tag == .ptr_type) {
+                    const wrapper = zir.instructions.get(@backingInt(steps[1]));
+                    if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[0].toRef() or steps[1].toRef() != label) return error.UnsupportedExpression;
                 } else if (steps.len == 2 and (first.tag == .ptr_type or (first.tag == .extended and first.data.extended.opcode == .closure_get))) {
                     if (steps[0].toRef() != label) return error.UnsupportedExpression;
                 } else if (first.tag == .decl_val and steps.len >= 3) {
@@ -1176,6 +1179,11 @@ const Reader = struct {
             }
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and (tag == .switch_block or tag == .switch_block_ref))) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
+                .as_node => {
+                    // A returned catch coerces the empty arm to the enclosing result.
+                    const cast = r.zir.extraData(Inst.As, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
+                    if (r.mode != .error_statement or cast.operand != .void_value or tags[@backingInt(cast.dest_type.toIndex() orelse return error.UnsupportedBody)] != .ret_type) return error.UnsupportedBody;
+                },
                 .block, .block_comptime, .switch_block, .switch_block_err_union, .loop, .@"try", .call, .field_call, .builtin_call => {},
                 else => return error.UnsupportedBody,
             }

@@ -8,6 +8,277 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested switch prongs infer a destructured record and two flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn select(x: bool, y: bool, a: R, b: R) u8 {
+        \\    const r, const p, const q = switch (x) {
+        \\        false => .{ a, true, false },
+        \\        true => switch (y) {
+        \\            true => .{ b, false, false },
+        \\            false => .{ a, true, true },
+        \\        },
+        \\    };
+        \\    return r.n + @as(u8, @intFromBool(p)) + 2 * @as(u8, @intFromBool(q));
+        \\}
+        \\export fn start() u8 {
+        \\    const a: R = .{ .n = 10 };
+        \\    const b: R = .{ .n = 19 };
+        \\    if (select(false, false, a, b) != 11 or select(true, true, a, b) != 19) return 0;
+        \\    return select(true, false, a, b);
+        \\}
+    , "start", 13);
+}
+
+test "a by-value switch capture reads a nested tagged union from its declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Entry = struct { value: types.Outer };
+        \\fn read(e: Entry) u8 {
+        \\    var result: u8 = 0;
+        \\    switch (e.value) {
+        \\        .none => {},
+        \\        .inner => |it| result = it.value,
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return read(.{ .value = types.make(42) }); }
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Outer = union(enum) { none, inner: Inner };
+        \\pub const Inner = union(enum) { value: u8, other };
+        \\pub fn make(n: u8) Outer { return .{ .inner = .{ .value = n } }; }
+        },
+    }, "start", 42);
+}
+
+test "orelse returns before replacing a local tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { value: u8, none };
+        \\fn get(n: u8) ?U { return if (n == 0) null else U{ .value = n }; }
+        \\fn run(initial: U, n: u8) u8 {
+        \\    var v = initial;
+        \\    v = get(n) orelse return 2;
+        \\    return v.value;
+        \\}
+        \\export fn start() u8 { return run(.none, 40) + run(.none, 0); }
+    , "start", 42);
+}
+
+test "a loop replaces an inferred tagged union initialized by try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { name: struct { str: []const u8 }, none };
+        \\fn initial() !U { return .none; }
+        \\fn run(xs: []const u8) !u8 {
+        \\    var u = try initial();
+        \\    for (xs) |x| {
+        \\        if (x == 1) u = .{ .name = .{ .str = "*" } };
+        \\    }
+        \\    return if (u == .name) u.name.str[0] else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run("") catch return 1) != 0) return 2;
+        \\    return run("\x00\x01\x00") catch 3;
+        \\}
+    , "start", 42);
+}
+
+test "a checked optional union result can replace the input field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { value: U };
+        \\fn take(u: U) ?U { if (u == .skip) return null; return .{ .n = u.n + 2 }; }
+        \\fn apply(o: *Row) void { o.value = take(o.value).?; }
+        \\export fn start() u8 {
+        \\    var o = Row{ .value = .{ .n = 40 } };
+        \\    apply(&o);
+        \\    return o.value.n;
+        \\}
+    , "start", 42);
+}
+
+test "a conditional union assignment evaluates try only on the selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { value: U };
+        \\fn make(n: u8) error{Bad}!U { if (n == 0) return error.Bad; return .{ .n = n }; }
+        \\fn apply(o: *Row, yes: bool, n: u8) error{Bad}!void {
+        \\    const other: U = .{ .n = 12 };
+        \\    o.value = if (yes) try make(n) else other;
+        \\}
+        \\export fn start() u8 {
+        \\    var o = Row{ .value = .skip };
+        \\    apply(&o, true, 30) catch return 1;
+        \\    const n = o.value.n;
+        \\    apply(&o, false, 0) catch return 2;
+        \\    return n + o.value.n;
+        \\}
+    , "start", 42);
+}
+
+test "a local union snapshot copies its active record into a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Payload = struct { text: []const u8 };
+        \\const U = union(enum) { value: Payload, skip };
+        \\const Row = struct { item: U };
+        \\fn apply(o: *Row, text: []const u8) void {
+        \\    const other: U = .{ .value = .{ .text = text } };
+        \\    o.item = other;
+        \\}
+        \\export fn start() u8 {
+        \\    var o = Row{ .item = .skip };
+        \\    apply(&o, "a*");
+        \\    return o.item.value.text[1];
+        \\}
+    , "start", 42);
+}
+
+test "a dereferenced union initializes a record argument field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { item: U };
+        \\fn read(row: Row) u8 { return row.item.n; }
+        \\fn apply(i: *const U) u8 { return read(.{ .item = i.* }); }
+        \\export fn start() u8 {
+        \\    const i = U{ .n = 42 };
+        \\    return apply(&i);
+        \\}
+    , "start", 42);
+}
+
+test "a nested union pointer capture aliases the active payload and respects const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Inner = union(enum) { n: u8, skip };
+        \\const Outer = union(enum) { one: Inner, skip };
+        \\fn update(i: *Inner) void { i.n += 2; }
+        \\fn apply(o: *
+    ;
+    const tail =
+        \\Outer) void {
+        \\    switch (o.*) { .one => |*i| update(i), .skip => {} }
+        \\}
+        \\export fn start() u8 {
+        \\    var o = Outer{ .one = .{ .n = 40 } };
+        \\    apply(&o);
+        \\    return o.one.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const " ++ tail, "start"));
+}
+
+test "an optional union pointer capture passes the field address to a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { value: ?U };
+        \\fn update(i: *U) void { i.n += 2; }
+        \\fn apply(o: *
+    ;
+    const tail =
+        \\Row) void { if (o.value) |*i| update(i); }
+        \\export fn start() u8 {
+        \\    var o = Row{ .value = .{ .n = 40 } };
+        \\    apply(&o);
+        \\    return o.value.?.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const " ++ tail, "start"));
+}
+
+test "an optional slice of unions uses the union stride for pointer captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { items: ?[]U };
+        \\fn update(i: *U) void { i.n += 2; }
+        \\fn apply(o: *Row) void { if (o.items) |items| for (items) |*i| update(i); }
+        \\export fn start() u8 {
+        \\    var items = [_]U{ .{ .n = 7 }, .{ .n = 40 } };
+        \\    var o = Row{ .items = &items };
+        \\    apply(&o);
+        \\    return items[1].n;
+        \\}
+    , "start", 42);
+}
+
+test "a generic method takes a union literal holding an imported record snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\const U = union(enum) { row: data.Row, skip };
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        total: u8 = 0,
+        \\        fn add(self: *@This(), u: V) void { self.total += u.row.text[1]; }
+        \\    };
+        \\}
+        \\fn sum(rows: []const data.Row) u8 {
+        \\    var b: Box(U) = .{};
+        \\    for (rows) |row| b.add(.{ .row = row });
+        \\    return b.total;
+        \\}
+        \\export fn start() u8 { return sum(&.{ .{ .text = "a*" } }); }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const Row = struct { text: []const u8, other: ?[]U = null };
+        \\const U = union(enum) { a, b: u32 };
+        },
+    }, "start", 42);
+}
+
+test "returned enum switch runs labeled prong stores before nested breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { a, b };
+        \\const Count = struct { code: u8, comments: u8 };
+        \\fn update(state: State, c: *Count, flag: ?bool) State {
+        \\    return switch (state) {
+        \\        .a => blk: {
+        \\            if (flag) |yes| {
+        \\                if (yes) { c.comments += 1; break :blk .b; }
+        \\            }
+        \\            c.code += 1;
+        \\            break :blk .a;
+        \\        },
+        \\        .b => blk: { c.comments += 1; break :blk .a; },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var c = Count{ .code = 3, .comments = 0 };
+        \\    const first = update(.a, &c, false);
+        \\    const second = update(first, &c, true);
+        \\    if (update(second, &c, null) != .a) return 0;
+        \\    return c.code * 10 + c.comments;
+        \\}
+    , "start", 42);
+}
+
 test "switch breaks to the inner value or past the loop step and exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -281,13 +552,16 @@ test "try initializes a union payload inside a record argument" {
         \\    return .{ .data = bytes };
         \\}
         \\fn read(row: Row) u8 { return row.kind.data.data[0]; }
+        \\fn first(kind: Kind) u8 { return kind.data.data[0]; }
         \\fn run(bytes: []const u8) !u8 {
-        \\    return read(.{ .kind = .{ .data = try make(bytes) } });
+        \\    const a = first(.{ .data = try make(bytes) });
+        \\    return a + read(.{ .kind = .{ .data = try make(bytes[1..]) } });
         \\}
         \\export fn start() u8 {
-        \\    const a = run(")") catch return 0;
+        \\    const a = run("!\x05") catch return 0;
         \\    const b = run("") catch 1;
-        \\    return a + b;
+        \\    const c = run("!") catch 3;
+        \\    return a + b + c;
         \\}
     , "start", 42);
 }
@@ -432,6 +706,32 @@ test "inline switch return prongs skip first assignments on continuing paths" {
         \\}
         \\export fn start() u8 { return check(',') + check('*') + check('a') + check('?'); }
     , "start", 42);
+}
+
+test "a guarded switch borrows the optional union field with its original mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { value: u8, skip };
+        \\const R = struct { item: ?U };
+        \\fn update(r: *
+    ;
+    const tail =
+        \\R) void {
+        \\    if (r.item) |*item| switch (item.*) {
+        \\        .value => |*v| v.* += 2,
+        \\        .skip => {},
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .item = .{ .value = 40 } };
+        \\    update(&r);
+        \\    return r.item.?.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
 }
 
 test "assigning a tuple union slot to a slice preserves the tag and checks declaration identity" {
@@ -10769,4 +11069,180 @@ test "a switch supplying a union argument preserves the payload unwrap" {
     ;
     try tests.checkSource(&s, source, "start", 42);
     try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
+test "an optional union capture passed through else continue preserves writability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { n: u8, skip };
+        \\const Row = struct { item: ?U };
+        \\fn add(u: *U) void { u.n += 2; }
+        \\fn run(rows: []
+    ;
+    const tail =
+        \\Row) void {
+        \\    for (rows) |*r| add(if (r.item) |*it| it else continue);
+        \\}
+        \\fn read(r: *Row) u8 { return r.item.?.n; }
+        \\export fn start() u8 {
+        \\    var rows = [_]Row{ .{ .item = null }, .{ .item = .{ .n = 40 } } };
+        \\    run(&rows);
+        \\    return read(&rows[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
+test "return switch on a pointed union binds each inline prong tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8, skip };
+        \\fn get(u: *const U) u8 {
+        \\    return switch (u.*) {
+        \\        inline .a, .b => |_, tag| { return if (tag == .a) 12 else 30; },
+        \\        .skip => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return get(&.{ .a = 3 }) + get(&.{ .b = 4 }); }
+    , "start", 42);
+}
+
+test "recursive predicates take fresh union snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    leaf: u8,
+        \\    link: *const U,
+        \\    fn eql(a: U, b: U) bool {
+        \\        return switch (a) {
+        \\            .leaf => a.leaf == b.leaf,
+        \\            .link => eql(a.link.*, b.link.*),
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const a = U{ .leaf = 7 };
+        \\    const b = U{ .leaf = 9 };
+        \\    if (U.eql(.{ .link = &a }, .{ .link = &b })) return 1;
+        \\    return if (U.eql(.{ .link = &a }, .{ .link = &a })) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "a pointer capture of a union field preserves the receiver's constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Payload = struct { value: u8 };
+        \\const Symbol = union(enum) { empty, item: Payload };
+        \\const Node = struct { symbol: Symbol };
+        \\fn read(node: *
+    ;
+    const body =
+        \\Node) u8 {
+        \\    switch (node.symbol) {
+        \\        .empty => return 0,
+        \\        .item => |*payload| {
+    ;
+    const tail =
+        \\            return payload.value;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n = Node{ .symbol = .{ .item = .{ .value = 42 } } };
+        \\    return read(&n);
+        \\}
+    ;
+    const write = "payload.value = 4;";
+    try tests.checkSource(&s, head ++ "const " ++ body ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ body ++ write ++ tail, "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body ++ write ++ tail, "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}
+
+test "a recursive method propagates errors across a by-value union call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { leaf: u8, link: *const U, fail };
+        \\const Counter = struct {
+        \\    value: u8,
+        \\    fn visit(c: *Counter, u: U) error{Failed}!void {
+        \\        switch (u) {
+        \\            .leaf => |v| c.value += v,
+        \\            .link => |child| try c.visit(child.*),
+        \\            .fail => return error.Failed,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var c = Counter{ .value = 2 };
+        \\    const a = U{ .leaf = 40 };
+        \\    const b: U = .fail;
+        \\    c.visit(.{ .link = &a }) catch return 1;
+        \\    c.visit(.{ .link = &b }) catch return c.value;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "reading a nested union from an imported type snapshots the active payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const M = @import("model.zig");
+        \\fn read(o: *M.Outer) u8 {
+        \\    const inner = o.one;
+        \\    o.* = .skip;
+        \\    return inner.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var o = M.Outer{ .one = .{ .n = 42 } };
+        \\    return read(&o);
+        \\}
+        },
+        .{ .path = "model.zig", .bytes =
+        \\pub const Inner = union(enum) { n: u8, none };
+        \\pub const Outer = union(enum) { one: Inner, skip };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a switch on a pointed union returns an optional pointer from a capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { leaf: u8, link: *U, skip, bad };
+        \\fn find(u: *U) ?*U {
+        \\    return switch (u.*) {
+        \\        .leaf => u,
+    ;
+    const tail =
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var leaf = U{ .leaf = 42 };
+        \\    var link = U{ .link = &leaf };
+        \\    var skip: U = .skip;
+        \\    if (find(&skip) != null) return 1;
+        \\    return find(&link).?.leaf;
+        \\}
+    ;
+    const link = ".link => |child| find(child),";
+    const missing = ".skip, .bad => null,";
+    try tests.checkSource(&s, head ++ link ++ missing ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ link ++ ".skip => null, .bad => @panic(\"bad\")," ++ tail, "start", 42);
+    const branch =
+        \\.link => |child| {
+        \\    if (child == u) { return null; } else { return find(child); }
+        \\},
+    ;
+    try tests.checkSource(&s, head ++ branch ++ missing ++ tail, "start", 42);
 }

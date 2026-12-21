@@ -36,6 +36,29 @@ test "guarded enum breaks share one initializer before a fallback return" {
     , "start", 42);
 }
 
+test "anonymous namespace member preserves enum literal names" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Settings = struct { pub const keys = .{ .apple = .a, .pear = .p }; };
+        \\fn get(comptime T: type) u8 { return @tagName(T.keys.pear)[0]; }
+        \\export fn start() u8 { return get(Settings); }
+    , "start", 'p');
+}
+
+test "tag initializer resolves an integer through an alias of its own enum" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) {
+        \\    const Base = 41;
+        \\    const This = @This();
+        \\    first, middle = This.Base, last,
+        \\};
+        \\export fn start() u8 { return @intCast(@backingInt(Kind.last)); }
+    , "start", 42);
+}
+
 test "a method returns a directly declared anonymous enum" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -5788,6 +5811,59 @@ test "an explicitly dereferenced enum pointer supplies a method receiver" {
         \\export fn start() u8 {
         \\    var v: E = .b;
         \\    return read(&v);
+        \\}
+    , "start", 42);
+}
+
+test "reflected default pointer preserves the declared enum tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { first, last = 42 };
+        \\const A = struct { kind: Kind = .last };
+        \\fn get(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_types, info.field_attrs) |Field, attr| {
+        \\        if (attr.default_value_ptr) |v| {
+        \\            const ptr: *align(1) const Field = @ptrCast(v);
+        \\            return @backingInt(ptr.*);
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return get(A); }
+    , "start", 42);
+}
+
+test "runtime storage of a reflected enum default contains its backing byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { first, last = 42 };
+        \\const A = struct { x: E = .last };
+        \\fn check(p: ?*const anyopaque) u8 {
+        \\    return @as(*const u8, @ptrCast(p.?)).*;
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(A).@"struct".field_attrs) |a| return check(a.default_value_ptr);
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "a generic cast recovers an enum pointer from erased runtime storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { first, last = 42 };
+        \\const A = struct { x: E = .last };
+        \\fn check(comptime T: type, p: ?*const anyopaque) u8 {
+        \\    if (p == null) return 1;
+        \\    return @backingInt(@as(*align(1) const T, @ptrCast(p.?)).*);
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(A).@"struct".field_attrs) |a| return check(E, a.default_value_ptr);
+        \\    return 0;
         \\}
     , "start", 42);
 }

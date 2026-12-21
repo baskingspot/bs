@@ -17269,3 +17269,130 @@ test "computed slice results use the tagged union stride through a reflected man
     );
     try tests.checkFiles(&s, &files, "start", 42);
 }
+
+test "destructuring a frozen tuple keeps its tagged payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Data = struct {
+        \\    rows: []const struct { []const u8, Item },
+        \\    const Item = union(enum) { skip, use: []const u8 };
+        \\};
+        \\const input: Data = @import("data.zon");
+        \\export fn start() u8 {
+        \\    for (input.rows) |row| {
+        \\        const name, const action = row;
+        \\        switch (action) {
+        \\            .skip => {},
+        \\            .use => |text| return @intCast(name.len + text[1]),
+        \\        }
+        \\    }
+        \\    return 1;
+        \\}
+        },
+        .{ .path = "data.zon", .bytes =
+        \\.{ .rows = .{ .{ "ab", .skip }, .{ "def", .{ .use = "x!" } } } }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 36);
+}
+
+test "an optional sibling pointer need not copy its tagged record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Payload = struct { text: []const u8 };
+        \\const U = union(enum) { row: Payload, skip };
+        \\const Tree = struct {
+        \\    const Node = struct { symbol: U, n: u8 };
+        \\    fn read(n: *Node) u8 {
+        \\        var current: ?*Node = null;
+        \\        current = n;
+        \\        return current.?.n;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var n = Tree.Node{ .symbol = .skip, .n = 42 };
+        \\    return Tree.read(&n);
+        \\}
+    , "start", 42);
+}
+
+test "a pointed record lends a factory field to a record initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\const Node = struct { box: Box(u8) };
+        \\const Row = struct { child: Box(u8) };
+        \\fn read(n: *const Node) u8 {
+        \\    const row = Row{ .child = n.box };
+        \\    return row.child.value;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = Node{ .box = .{ .value = 42 } };
+        \\    return read(&n);
+        \\}
+    , "start", 42);
+}
+
+test "reading an imported factory field preserves the type argument's namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("factory.zig");
+        \\const Item = struct { n: u8 };
+        \\const Node = struct { box: lib.Box(Item) };
+        \\const Row = struct { child: lib.Box(Item) };
+        \\fn read(n: *const Node) u8 {
+        \\    const row = Row{ .child = n.box };
+        \\    return row.child.value.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = Node{ .box = .{ .value = .{ .n = 42 } } };
+        \\    return read(&n);
+        \\}
+        },
+        .{ .path = "factory.zig", .bytes = "pub fn Box(comptime T: type) type { return struct { value: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "reflected slices retain their sibling element declaration and constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    const Row = struct { value: u8 };
+        \\};
+        \\fn check(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        if (Field == []Model.Row) return 42;
+        \\        if (Field == []const Model.Row) return 17;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return check(Model); }
+    ;
+    try tests.checkSource(&s, "const Model = struct { rows: []Row," ++ body, "start", 42);
+    try tests.checkSource(&s, "const Model = struct { rows: []const Row," ++ body, "start", 17);
+}
+
+test "an optional field reflects its named union child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct {
+        \\    item: ?Item,
+        \\    const Item = union(enum) { value: u8, none };
+        \\};
+        \\fn check(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        if (@typeInfo(Field).optional.child == Model.Item) return 42;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return check(Model); }
+    , "start", 42);
+}

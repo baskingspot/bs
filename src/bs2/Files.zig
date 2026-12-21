@@ -694,7 +694,8 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .enum_row, .record_array, .packed_pointer => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .enum_row, .packed_pointer => return error.UnsupportedSignature,
+            .record_array => |a| try writer.print("AR{d}:{d}:{s}:{d};", .{ a.len, a.file.len, a.file, @backingInt(a.inst) }),
             .optional_schema => |schema| {
                 const zir = &schema.file.program.zir;
                 const child = namespace.structIndex(zir, schema.child) orelse return error.UnsupportedSignature;
@@ -704,6 +705,14 @@ pub const Decl = struct {
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
+            .const_slice_table => |child| switch (child) {
+                .nested => |int| try writer.print("SS{d};", .{@backingInt(int)}),
+                .record => |r| {
+                    if (r.factory != null) return error.UnsupportedSignature;
+                    try writer.print("SR{d}:{s}:{d};", .{ r.file.len, r.file, @backingInt(r.inst) });
+                },
+                .integer => unreachable,
+            },
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
             .address_array => |a| {
@@ -1690,8 +1699,15 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 }
                 const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
                 const ref = try p.result(body);
+                if (kind == .projection and rest < fields.len and try p.isThisBody(body)) {
+                    start = .{ .decl = fields[rest] };
+                    origin.* = origins[rest];
+                    rest += 1;
+                    if (try names.findMember(&p.zir, ns.scope, p.zir.typeDecls(ns.owner), start.decl) == null) return error.MissingMember;
+                    continue;
+                }
                 if (kind == .projection and rest + 1 == fields.len) {
-                    if (ref.toIndex()) |value| if (p.tag(value) == .struct_init)
+                    if (std.mem.eql(u8, fields[rest], "len") or (ref.toIndex() != null and p.tag(ref.toIndex().?) == .struct_init))
                         return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
                 }
                 try checkAlias(p, body[0 .. body.len - 1], ref);

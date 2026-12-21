@@ -292,7 +292,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     try operand(zir, param, body[2]) == body[1].toRef())
                 {
                     const child = zir.instructions.get(@backingInt(body[0]));
-                    if (child.tag == .int_type or (inst.tag == .param and (child.tag == .decl_val or (child.tag == .ptr_type and child.data.ptr_type.size == .slice))))
+                    const pointer = child.tag == .ptr_type and (child.data.ptr_type.size == .slice or child.data.ptr_type.size == .one);
+                    if (child.tag == .int_type or (inst.tag == .param and (child.tag == .decl_val or pointer)))
                         break :blk .{ .ref = body[1].toRef() };
                 }
                 const array_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .array_type;

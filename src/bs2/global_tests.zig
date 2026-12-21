@@ -6,6 +6,19 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file-level string slice passes both descriptors to a runtime call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const names: []const []const u8 = &.{ "a", "x*" };
+        \\fn read(xs: []const []const u8) u8 {
+        \\    if (xs.len != 2 or xs[0].len != 1 or xs[1].len != 2) return 0;
+        \\    return xs[1][1];
+        \\}
+        \\export fn start() u8 { return read(names); }
+    , "start", 42);
+}
+
 test "a record slice literal mixes inline and file-level records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -525,6 +538,91 @@ test "a factory constructor passes a comptime array of captured unions to a gene
         \\const box: Box(Item) = .init();
         \\export fn start() u8 { const x = box; return @intCast(x.value); }
     , "start", 42);
+}
+
+test "a generic swap snapshots nested tagged union elements through pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Data = struct { const Item = union(enum) { skip, use: []const u8 }; };
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: usize,
+        \\        const Context = struct {
+        \\            slots: []T,
+        \\            fn exchange(ctx: @This()) void { swap(Element, &ctx.slots[0], &ctx.slots[1]); }
+        \\        };
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var slots: [2]T = undefined;
+        \\                slots[0] = .{ .use = "x" };
+        \\                slots[1] = .{ .use = "hello" };
+        \\                const ctx = Context{ .slots = &slots };
+        \\                ctx.exchange();
+        \\                return .{ .value = slots[0].use.len * 10 + slots[1].use.len };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Data.Item) = .init();
+        \\export fn start() u8 { const x = box; return @intCast(x.value); }
+    ;
+    try tests.checkSource(&s, "const Element = Data.Item;\n" ++ source, "start", 51);
+    try testing.expectError(error.TypeMismatch, s.compile("const Element = union(enum) { skip, use: []const u8 };\n" ++ source, "start"));
+}
+
+test "a factory many pointer accepts a snapshot of its nested tagged elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = struct { const Item = union(enum) { skip, use: []const u8 }; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: usize,
+        \\        const Context = struct { slots: [*]const T };
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var slots: [2]T = undefined;
+        \\                slots[1] = .{ .use = "hello" };
+        \\                const saved = slots;
+        \\                const ctx = Context{ .slots = &saved };
+        \\                return .{ .value = ctx.slots[1].use.len };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Data.Item) = .init();
+        \\export fn start() u8 { const x = box; return @intCast(x.value); }
+    , "start", 5);
+}
+
+test "a comptime copy of a tagged array preserves byte slices across mutation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { skip, use: []const u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: usize,
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var slots: [2]T = undefined;
+        \\                slots[1] = .{ .use = "forty" };
+        \\                const saved = slots;
+        \\                slots[1] = .{ .use = "x" };
+        \\                return .{ .value = saved[1].use.len };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Item) = .init();
+        \\export fn start() u8 { const x = box; return @intCast(x.value); }
+    , "start", 5);
 }
 
 test "a factory slice field and a generic parameter share a nested union payload" {

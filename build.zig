@@ -901,7 +901,28 @@ pub fn build(b: *std.Build) void {
             \\    try expect(prefix.len == 1 and prefix[0] == 7 and span[1] == 513);
             \\}
             \\fn next(x: u8) u8 { return x + 1; }
+            \\const Kind = enum { a, b, c };
+            \\const Item = struct { kind: Kind, n: usize };
+            \\const Map = @import("std").enums.EnumMap(Kind, Item);
+            \\fn Rows(comptime T: type) type {
+            \\    return struct {
+            \\        items: []T,
+            \\        fn set(self: *@This(), row: T) void { self.items[1] = row; }
+            \\    };
+            \\}
             \\test "selected pass" {
+            \\    var map = Map{};
+            \\    map.put(.c, .{ .kind = .b, .n = 42 });
+            \\    var iter = map.iterator();
+            \\    const entry = iter.next().?;
+            \\    try expect(entry.key == .c and entry.value.n == 42);
+            \\    var row: [3][]const u8 = undefined;
+            \\    const cells: [][]const u8 = &row;
+            \\    @memset(cells, "abc");
+            \\    var storage: [2][]const []const u8 = undefined;
+            \\    var rows: Rows([]const []const u8) = .{ .items = &storage };
+            \\    rows.set(&row);
+            \\    try expect(mem.absorbSentinel(rows.items)[1][2][1] == 'b');
             \\    const auxv = @import("std").os.linux.elf_aux_maybe orelse return error.MissingAuxv;
             \\    const aux_words: [*]const usize = @ptrCast(auxv);
             \\    var pos: usize = 0;

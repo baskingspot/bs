@@ -69,12 +69,13 @@ pub const Result = union(enum) {
     optional_literal: ?Number,
     optional_int: OptionalInt,
     optional_type: ?TypeIdentity,
+    optional_metadata: ?Metadata,
     optional_bytes: ?[]const u8,
     present_null_slice: Program.Result.Slice,
     string: Program.Argument.String,
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
-    metadata: struct { site: Program.StructFields.Declaration, fields: []const MetadataField },
+    metadata: Metadata,
     field_names: Program.StructFields,
     labels: []const []const u8,
     field_types: []const Program.TupleField,
@@ -87,12 +88,21 @@ pub const Result = union(enum) {
     vector: Vector,
     record: *RecordOutput,
 };
+pub const Metadata = struct { site: Program.StructFields.Declaration, fields: []const MetadataField };
 pub const MetadataField = union(enum) {
-    builtin: Inst.Ref,
-    optional_pointer: pointer.Reflection,
-    pointer_type: pointer.Reflection,
+    type_value: Program.TypeValue,
+    union_type: struct { site: Program.StructFields.Declaration, optional: bool },
+    optional_record: Program.StructFields.Declaration,
+    nominal: Program.StructFields.Declaration,
+    optional_type: ?*const MetadataField,
+    optional_bytes: ?[]const u8,
+    enumeration: struct { site: Program.StructFields.Declaration, bits: u64 },
+    literal: Number,
+    scalar: struct { ty: Program.Scalar, bits: u64 },
+    record: Metadata,
+    pointer_type: struct { reflection: pointer.Reflection, optional: bool },
     attrs: struct { owner: Program.StructFields.Declaration, index: usize },
-    string: []const u8,
+    string: struct { bytes: []const u8, sentinel: ?u64 },
 };
 pub const Vector = union(enum) {
     words: struct { lane: Int, values: []const Literal },
@@ -120,6 +130,7 @@ pub const Inputs = struct {
     observed: *Slots,
     keep_integers: bool = false,
     slice_lengths: ?*Slots = null,
+    scalars: ?*Slots = null,
 
     pub fn word(inputs: Inputs, slot: usize) u64 {
         inputs.observed.set(slot);
@@ -152,6 +163,7 @@ reified_enums: Enum.Reification.Map,
 member_initializers: std.array_hash_map.Auto(struct { *const Files.File, Inst.Ref }, Files.Decl) = .empty,
 fixed_structs: std.ArrayList(*const Program.StructFields) = .empty,
 type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
+metadata_rows: std.ArrayList(Metadata) = .empty,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 // Nested error-set queries share the root declaration's scratch cache.
@@ -236,7 +248,7 @@ const FrozenStorage = struct {
     fn sealedBytes(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, remaining: *usize) anyerror!?u32 {
         const index = g.seals.types.get(ptr) orelse return null;
         const source = parent.evaluation.snapshots.items[index];
-        if (source != .array or !source.array.elem.same(.byte) or source.array.len != len) return error.UnsupportedBody;
+        if (source != .array or !source.array.elem.same(.byte) or source.array.len < len) return error.UnsupportedBody;
         const target = try f.add(g, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } }, remaining);
         return target;
     }
@@ -275,9 +287,9 @@ const FrozenStorage = struct {
                     try f.offsets.put(g.arena, ptr, base);
                     return base;
                 }
-                if (a.elem == .type_value) {
+                if (a.elem == .type_value or a.elem == .comptime_record) {
                     f.contains_types = true;
-                } else if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
+                } else if (a.elem != .scalar and a.elem != .enumeration and a.elem != .union_storage and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
             .record => |r| blk: {
@@ -296,6 +308,27 @@ const FrozenStorage = struct {
         switch (obj) {
             .integer => unreachable,
             .array => |a| {
+                if (a.elem == .union_storage) {
+                    const tagged = a.elem.union_storage.tagged orelse return error.UnsupportedBody;
+                    if (!tagged.read_only_bytes or tagged.mayBorrowPointer()) return error.UnsupportedBody;
+                    const tag = tagged.tag_offset orelse return error.UnsupportedBody;
+                    const width = @backingInt(tagged.tag_width) / 8;
+                    // Padding and inactive payloads can be undefined. Relocate
+                    // only the string selected by the stored discriminant.
+                    for (0..a.len) |i| {
+                        const pos: u32 = @intCast(i * tagged.layout.size);
+                        const bits = try g.mem.load(ptr + pos + tag, width);
+                        const active = tagged.tagIndex(bits) orelse return error.TypeMismatch;
+                        constant_data.writeBits(f.bytes.items[base + pos + tag ..][0..width], bits);
+                        const payload = pos + tagged.payloadOffset();
+                        switch (tagged.variants[active].ty) {
+                            .void_type => {},
+                            .slice_const_u8_type => try f.string(g, ptr + payload, base + payload, false),
+                            else => return error.UnsupportedBody,
+                        }
+                    }
+                    return base;
+                }
                 if (a.elem != .slice) {
                     for (f.bytes.items[base..end], 0..) |*b, i| b.* = @intCast(try g.mem.load(ptr + i, 1));
                     return base;
@@ -396,8 +429,9 @@ pub const RecordOutput = struct {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining, null);
-        // Only a local receiver can bring these words back into this declaration.
-        if (storage.contains_types and (graph.file_initializer != null or graph.outputs.result != .record)) return error.RuntimeArgument;
+        // A nested file receiver is also local to the enclosing evaluation.
+        // Never publish declaration-local identities into a runtime initializer.
+        if (storage.contains_types and ((graph.file_initializer != null and parent.evaluation.depth == 1) or graph.outputs.result != .record)) return error.RuntimeArgument;
         out.contains_types = storage.contains_types;
         if (storage.bytes.items.len != 0) out.storage = .{
             .bytes = try arena.dupe(u8, storage.bytes.items),
@@ -518,7 +552,7 @@ pub const RecordOutput = struct {
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
                 .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
-                .tag, .optional, .slice, .sentinel_slice => {},
+                .tag, .optional_tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };
             if (ty == .callback) {
@@ -596,9 +630,9 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global, .poison = false });
                 continue;
             }
-            if (ty == .optional) {
-                if (ty.optional == .never) continue;
-                const payload = ty.optional.scalar();
+            if (ty.scalarOptional()) |optional| {
+                if (optional == .never) continue;
+                const payload = optional.scalar();
                 const size = payload.layout().size;
                 const present = try mem.load(address + base + size, 1);
                 try out.words.append(arena, .scalar(base + size, .byte, present));
@@ -775,6 +809,7 @@ pub const Outputs = struct {
         extended: struct { ty: Inst.Ref, hi: ir.Ref },
         wide: struct { ty: Int, status: ir.Ref },
         optional_type: ir.Ref,
+        optional_metadata: struct { status: ir.Ref, site: Program.StructFields.Declaration },
         optional_bytes: ir.Ref,
         string: ir.Ref,
         byte_copy: ir.Ref,
@@ -893,7 +928,19 @@ pub fn prefixRecord(ctx: *Comptime, s: *Sema, ptr: ir.Ref, ty: *const Program.Re
     return out;
 }
 
-const Prefix = union(enum) { word, bytes: []u8, record: *RecordOutput, finish_type };
+pub fn prefixSlice(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror![]const u8 {
+    var bytes: []const u8 = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .slice = .{ .len = len, .bytes = &bytes } });
+    return bytes;
+}
+
+const Prefix = union(enum) {
+    word,
+    bytes: []u8,
+    slice: struct { len: ir.Ref, bytes: *[]const u8 },
+    record: *RecordOutput,
+    finish_type,
+};
 
 fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Prefix) anyerror!u64 {
     var values = s.values.items;
@@ -956,12 +1003,18 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const run = try execute(a, &graph, parent, wrapper, null);
     // The pointer belongs to this execution. Copy before the arena is released.
     if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
+    if (mode == .slice) {
+        const len = run.slots[mode.slice.len];
+        if (len > max_values) return error.NoSpaceLeft;
+        if (len != 0 and !graph.mem.immutableBacking(run.bits)) return error.RuntimeArgument;
+        mode.slice.bytes.* = try readBytes(s.symbols, &graph.mem, run.bits, len);
+    }
     if (mode == .record) {
         graph.record_argument = true;
         try mode.record.read(s.arena, parent, &graph, run.bits);
     }
     // Keep the active quota on failure for the diagnostic.
-    ctx.budget.restore(branches);
+    ctx.budget.restorePrefix(branches);
     return run.bits;
 }
 
@@ -1270,6 +1323,8 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 // A loop can pass a different subslice on every iteration.
                 // After the first mismatch lower a length-independent body.
                 var lengths: Inputs.Slots = .empty;
+                var scalars: Inputs.Slots = .empty;
+                if (graph.prefix) inputs.scalars = &scalars;
                 if (shared == null) inputs.slice_lengths = &lengths;
                 if (shared) |entry| if (entry.probe) {
                     entry.probe = false;
@@ -1411,6 +1466,13 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             if (bits >= ctx.type_ids.count()) return error.TypeMismatch;
             break :blk .{ .optional_type = ctx.type_ids.keys()[bits] };
         },
+        .optional_metadata => |m| blk: {
+            if (try graph.mem.load(slots[m.status], 1) != 0) break :blk .{ .optional_metadata = null };
+            if (bits >= ctx.metadata_rows.items.len) return error.TypeMismatch;
+            const row = ctx.metadata_rows.items[bits];
+            if (!std.meta.eql(m.site, row.site)) return error.TypeMismatch;
+            break :blk .{ .optional_metadata = row };
+        },
         .wide => |w| blk: {
             const absent = try graph.mem.load(slots[w.status], 1) != 0;
             break :blk .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } };
@@ -1496,31 +1558,32 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
 // Keep one leaf for the first call (length guards enabled) and one for
 // the general lowering after a mismatch. Never save a pointer argument.
 pub const PrefixLeaf = struct {
-    symbol: []const u8,
     quota: u32,
-    slot: ?usize,
-    length: u64,
+    branches: u32,
+    observed: Inputs.Slots,
+    words: []const u64,
     body: ir.Function,
+    sites: @FieldType(Sema, "instruction_sites"),
+    bindings: @FieldType(Sema, "bindings"),
 
-    fn entry(parent: *Sema, owner: Files.Decl, inputs: Inputs) ?*?*const PrefixLeaf {
+    fn entry(parent: *Sema, owner: Files.Decl, inputs: Inputs) ?*std.StringHashMapUnmanaged(*const PrefixLeaf) {
         // Exclude local captures and specializations with borrowed state.
         if (owner.enclosing != null or inputs.keep_integers) return null;
         for (owner.instance) |arg| switch (arg) {
             .fixed => {},
-            .type_arg => |ty| if (ty != .ref) return null,
+            .type_arg => |ty| if (ty != .ref and ty != .pointer) return null,
             else => return null,
         };
         return &parent.prefix_leaves[@intFromBool(inputs.slice_lengths != null)];
     }
 
-    fn lookup(leaf: *const PrefixLeaf, owner: Files.Decl, quota: u32, args: Inputs) ?ir.Program.Definition {
-        if (leaf.quota != quota or !std.mem.eql(u8, leaf.symbol, owner.symbol)) return null;
-        // The graph's own sharing decision must see the same observation.
-        if (leaf.slot) |slot| {
-            if (args.words[slot] != leaf.length) return null;
-            args.observed.set(slot);
-        }
-        return .{ .body = leaf.body, .calls = &.{}, .data = &.{} };
+    fn matches(leaf: *const PrefixLeaf, ctx: *Comptime, args: Inputs) bool {
+        if (leaf.quota != ctx.budget.branches.quota or leaf.branches > ctx.budget.branches.left) return false;
+        var it = leaf.observed.iterator(.{});
+        for (leaf.words) |word| if (args.words[it.next().?] != word) return false;
+        args.observed.* = leaf.observed;
+        ctx.budget.branches.left -= leaf.branches;
+        return true;
     }
 
     const Effects = struct {
@@ -1528,6 +1591,8 @@ pub const PrefixLeaf = struct {
         log: usize,
         sites: usize,
         snapshots: usize,
+        metadata_rows: usize,
+        type_ids: usize,
         queries: usize,
         templates: usize,
         namespaces: usize,
@@ -1540,6 +1605,8 @@ pub const PrefixLeaf = struct {
                 .log = ctx.log.text.items.len,
                 .sites = ctx.overflow_sites.items.len,
                 .snapshots = ctx.snapshots.items.len,
+                .metadata_rows = ctx.metadata_rows.items.len,
+                .type_ids = ctx.type_ids.count(),
                 .queries = ctx.queries.items.len,
                 .templates = ctx.templates.items.len,
                 .namespaces = ctx.checked_namespaces.count(),
@@ -1910,15 +1977,19 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
+        const cache = if (g.prefix and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
+        const prior = if (cache) |map| map.get(owner.symbol) else null;
+        var sema = Sema.init(a, a, parent.files, owner, ctx);
+        if (prior) |leaf| if (leaf.matches(ctx, request.arguments)) {
+            // Rebind direct calls and safety diagnostics in this execution.
+            sema.bindings = leaf.bindings;
+            sema.instruction_sites = leaf.sites;
+            return g.bind(&sema, leaf.body);
+        };
         if (request == .wrapper and g.file_initializer != null) {
             try ctx.budget.chargeWrapper();
         } else try ctx.budget.chargeLowering();
-        const cache = if (g.prefix and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
-        if (cache) |entry| if (entry.*) |leaf| {
-            if (leaf.lookup(owner, ctx.budget.branches.quota, request.arguments)) |def| return def;
-        };
-        const before = if (cache != null and cache.?.* == null) PrefixLeaf.Effects.capture(ctx) else null;
-        var sema = Sema.init(a, a, parent.files, owner, ctx);
+        const before = if (cache != null and prior == null) PrefixLeaf.Effects.capture(ctx) else null;
         sema.graph_parent = parent;
         sema.factory_constants = &g.factory_constants;
         if (request == .wrapper and request.wrapper.request == .expression) sema.comptime_site = request.wrapper.request.expression.node;
@@ -1948,33 +2019,36 @@ const Graph = struct {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
             try ctx.demand(&binding.decl, &owner.file.program);
         }
-        // Binding a record array reuses g.targets for the array writer.
-        const has_targets = g.targets.items.len != 0;
         const def = try g.bind(&sema, body);
-        // Nothing may need rebinding to another graph, including diagnostics.
         if (before) |effects| save: {
-            if (has_targets or sema.failures.items.len != 0 or
-                sema.instruction_sites.items.len != 0 or sema.error_returns.items.len != 0 or
-                !std.meta.eql(effects, PrefixLeaf.Effects.capture(ctx))) break :save;
+            var after = PrefixLeaf.Effects.capture(ctx);
+            const spent = std.math.sub(u32, effects.budget.branches.left, after.budget.branches.left) catch break :save;
+            after.budget.branches.left = effects.budget.branches.left;
+            if (sema.failures.items.len != 0 or sema.error_returns.items.len != 0 or
+                def.data.len != 0 or !std.meta.eql(effects, after)) break :save;
             const args = request.arguments;
-            if (args.observed.count() > 1) break :save;
-            const slot = args.observed.findFirstSet();
-            if (slot) |i| if (!(args.slice_lengths orelse break :save).isSet(i)) break :save;
+            var allowed = args.scalars.?.*;
+            if (args.slice_lengths) |lengths| allowed.setUnion(lengths.*);
+            if (!args.observed.subsetOf(allowed)) break :save;
             // Sema.finish allocates the slices in the wrapper arena. Exclude
             // indirect call ABIs and register ops so no nested pointers escape.
             if (body.naked != null) break :save;
-            for (body.values) |v| if (v.kind == .call or v.kind == .register_stores) break :save;
-            assert(def.calls.len == 0);
-            assert(def.data.len == 0);
+            for (body.values) |v| if ((v.kind == .call and v.kind.call.target != null) or v.kind == .register_stores) break :save;
+            for (sema.bindings.items) |binding| if (binding.decl.enclosing != null or binding.decl.instance.len != 0) break :save;
+            const words = try a.alloc(u64, args.observed.count());
+            var it = args.observed.iterator(.{});
+            for (words) |*word| word.* = args.words[it.next().?];
             const leaf = try a.create(PrefixLeaf);
             leaf.* = .{
-                .symbol = try a.dupe(u8, owner.symbol),
                 .quota = ctx.budget.branches.quota,
-                .slot = slot,
-                .length = if (slot) |i| args.words[i] else 0,
+                .branches = spent,
+                .observed = args.observed.*,
+                .words = words,
+                .sites = sema.instruction_sites,
+                .bindings = sema.bindings,
                 .body = body,
             };
-            cache.?.* = leaf;
+            try cache.?.put(a, try a.dupe(u8, owner.symbol), leaf);
         }
         return def;
     }
@@ -1991,6 +2065,12 @@ const Graph = struct {
     fn bind(g: *Graph, sema: *Sema, body: ir.Function) !ir.Program.Definition {
         const a = g.arena;
         const ctx = sema.evaluation;
+        // A typed file alias forwards the whole frozen table. Other users of
+        // borrowed type tables need relocated pointers to read their rows.
+        const alias = if (g.file_initializer) |file| std.mem.eql(u8, file.path, sema.file.path) and switch (sema.file.program.tag(file.root)) {
+            .decl_val, .field_ptr_load => true,
+            else => false,
+        } else false;
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         for (sema.instruction_sites.items) |site| try g.instruction_sites.put(a, &body.values[site.ref], site.location);
         for (sema.error_returns.items) |site| try g.error_returns.put(a, &body.values[site.ref], site.site);
@@ -2038,7 +2118,7 @@ const Graph = struct {
                     // A direct result can read a borrowed table, including its
                     // interior pointers, without forwarding it into a record.
                     .literal_aggregate => |literal| if ((binding.frozen_record == null or g.outputs.result == .table_slice or
-                        (g.outputs.result == .direct and !binding.returned_storage)) and
+                        (!binding.returned_storage and (g.outputs.result == .direct or (binding.frozen_record.?.contains_types and !alias)))) and
                         (literal.slots.len == 0 or literal.slots[0].target == .interior))
                     blk: {
                         if (binding.named_record != null) {
@@ -2070,7 +2150,7 @@ const Graph = struct {
                             if (g.outputs.result == .table_slice and g.outputs.result.table_slice.elem == .slice) {
                                 try g.interiors.put(a, address, literal.bytes[slot.target.interior..]);
                             }
-                            if (binding.string_descriptors and (g.outputs.result == .records or g.outputs.result == .record)) {
+                            if ((slot.string_descriptor or binding.string_descriptors) and (g.outputs.result == .records or g.outputs.result == .record)) {
                                 const len = std.mem.readInt(u64, literal.bytes[slot.offset + 8 ..][0..8], .little);
                                 try g.strings.put(a, address, literal.bytes[slot.target.interior..][0 .. len + 1]);
                             }

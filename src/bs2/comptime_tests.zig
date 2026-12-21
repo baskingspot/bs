@@ -11,6 +11,97 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory conditional field selects a void default through a named field query" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const key = "extra";
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        x: u8 = 42,
+        \\        y: if (@hasField(T, key)) u64 else void = if (@hasField(T, key)) 1 else {},
+        \\    };
+        \\}
+        \\const A = struct { other: u8 };
+        \\export fn start() u8 { const b = Box(A){}; return b.x; }
+    , "start", 42);
+}
+
+test "inline for reports a compile error only on exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn count(comptime n: usize) u8 {
+        \\    var x: u8 = 0;
+        \\    inline for (0..3) |i| {
+        \\        if (i == n) break;
+        \\        x += 21;
+        \\    } else { @compileError("missing index"); }
+        \\    return x;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return count(2); }", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "export fn start() u8 { return count(3); }", "start"));
+}
+
+test "reflected default pointers distinguish absent defaults from null and enum defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { one, two };
+        \\const Options = struct { a: Kind = .two, b: Kind, c: ?u8 = null };
+        \\fn mask(comptime T: type) u8 {
+        \\    var result: u8 = 0;
+        \\    inline for (@typeInfo(T).@"struct".field_attrs) |attr| {
+        \\        result = result * 2 + @as(u8, @intFromBool(attr.default_value_ptr != null));
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return comptime mask(Options); }
+    , "start", 5);
+}
+
+test "an interpreted guard can continue an inline loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn skip(i: usize) bool { return i == 1; }
+        \\fn count() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..4) |i| {
+        \\        if (skip(i)) { continue; }
+        \\        n += @intCast(i + 1);
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return comptime count(); }
+    , "start", 8);
+}
+
+test "generic array results retain slice descriptors at runtime and freeze comptime strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { label: []u8 };
+        \\fn wrap(comptime n: usize, bytes: []u8) [n]Row { return .{ .{ .label = bytes } }; }
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{3, 9};
+        \\    const rows = wrap(1, &buf);
+        \\    rows[0].label[1] = 42;
+        \\    return buf[1];
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\const Row = struct { label: []const u8 };
+        \\fn fill(comptime n: usize) [n]Row { return .{ .{ .label = "left" }, .{ .label = "right" } }; }
+        \\fn Box(comptime n: usize) type { return struct { items: [n]Row = fill(n) }; }
+        \\export fn start() u8 {
+        \\    const b = Box(2){};
+        \\    return b.items[1].label[1] - b.items[0].label[1];
+        \\}
+    , "start", 4);
+}
+
 test "a computed result length can precede a named array element" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -95,6 +186,35 @@ test "a comptime optional string field forwards both present and absent values" 
         \\fn parse(comptime options: Options) u8 { return use(options.name); }
         \\export fn start() u8 { return parse(.{ .name = get() }) + parse(.{}); }
     , "start", 49);
+}
+
+test "a frozen tagged array relocates only active string payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { skip, use: []const u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Table = struct { slots: [*]const T };
+        \\        const empty = [0]T{};
+        \\        const blank = Table{ .slots = &empty };
+        \\        table: *const Table = &blank,
+        \\        pub inline fn init() @This() {
+        \\            comptime {
+        \\                var self = @This(){};
+        \\                var slots: [2]T = undefined;
+        \\                slots[0] = .{ .skip = {} };
+        \\                slots[1] = .{ .use = "a*" };
+        \\                const saved = slots;
+        \\                self.table = &.{ .slots = &saved };
+        \\                return self;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const box: Box(Item) = .init();
+        \\export fn start() u8 { return box.table.slots[1].use[1]; }
+    , "start", 42);
 }
 
 test "a conditional type can select a generic function or void" {
@@ -721,6 +841,23 @@ test "result type captures a function table specialized on a local enum" {
         \\    return result.read();
         \\}
     , "run", 42);
+}
+
+test "inline helpers share a frozen file receiver but materialize their own address" {
+    const source =
+        \\const T = struct {
+        \\    n: u8,
+        \\    fn read(t: *const T, x: u8) u8 { return t.n + x; }
+        \\};
+        \\fn init() T { return .{ .n = 18 }; }
+        \\const table = init();
+        \\inline fn use(x: u8) u8 { return table.read(x); }
+        \\export fn start() u8 { return use(2) + use(4); }
+    ;
+    try checkLowerings(source, 1, 2);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "repeated frozen receivers do not expand every array element per use" {
@@ -3176,7 +3313,13 @@ test "a sibling context borrows both string descriptors and comptime record slot
         \\        }
         \\        fn update(ctx: anytype) void {
         \\            if (ctx.vals[0].n != 40) @compileError("bad row");
-        \\            ctx.keys[1] = ctx.keys[0];
+        \\            var n = ctx.keys[0].len;
+        \\            if (n > 1) {
+        \\                while (n > 1) {
+        \\                    n -= 1;
+        \\                    for (0..n) |_| ctx.keys[1] = ctx.keys[0];
+        \\                }
+        \\            }
         \\        }
         \\        inline fn run(comptime item: anytype) u8 {
         \\            comptime {
@@ -4152,6 +4295,119 @@ const type_table =
     \\    };
     \\}
 ;
+
+test "frozen metadata follows swapped rows and cannot be indexed at runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = type_table ++ "const Meta = struct { name: ?[]const u8, T: type };";
+    const table =
+        \\const t = Table(Meta).make(.{
+        \\    .{Meta{ .name = "first", .T = u8 }},
+        \\    .{Meta{ .name = null, .T = u16 }},
+        \\});
+    ;
+    try tests.checkSource(&s, head ++ "export fn start() u8 {" ++ table ++
+        \\if (t.get(2) != null or t.get(0).?.name != null) return 1;
+        \\return if (t.get(0).?.T == u16 and t.get(1).?.T == u8 and t.get(1).?.name.?.len == 5) 42 else 0;
+        \\}
+    , "start", 42);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.RuntimeArgument, s.supply(head ++ "export fn start(i: usize) u8 {" ++ table ++ "return @bitSizeOf(t.get(i).?.T); }"));
+}
+
+test "frozen metadata preserves distinct optional unions and records after an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Meta = struct { Params: ?type, T: type };
+        \\export fn start() u8 {
+        \\    const t = Table(Meta).make(.{
+        \\        .{Meta{ .Params = U, .T = ?V }},
+        \\        .{Meta{ .Params = V, .T = ?U }},
+        \\    });
+        \\    return if (t.get(0).?.T == ?U and t.get(1).?.T == ?V and t.get(0).?.Params.? == V and t.get(0).?.T != ?V) 42 else 0;
+        \\}
+    ;
+    inline for (.{ "union(enum)", "struct" }) |kind| {
+        const fields = " { x: u8, y: bool };";
+        try tests.checkSource(&s, type_table ++ "const U = " ++ kind ++ fields ++ "const V = " ++ kind ++ fields ++ body, "start", 42);
+    }
+}
+
+test "frozen metadata round trips type values, pointer children and large literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, type_table ++
+        \\const Item = struct { x: u8, y: bool };
+        \\const Meta = struct { n: comptime_int, T: type };
+        \\export fn start() u8 {
+        \\    const t = Table(Meta).make(.{
+        \\        .{Meta{ .n = 1 << 140, .T = ?[]const Item }},
+        \\        .{Meta{ .n = -9, .T = u13 }},
+        \\    });
+        \\    if (t.get(0).?.T != u13 or t.get(1).?.T != ?[]const Item) return 1;
+        \\    return if (t.get(1).?.n == 1 << 140 and t.get(0).?.n == -9) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a typed file alias forwards frozen metadata only within comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = type_table ++
+        \\const Meta = struct { name: ?[]const u8, T: type };
+        \\const original: Table(Meta) = .make(.{
+        \\    .{Meta{ .name = "first", .T = u8 }},
+        \\    .{Meta{ .name = null, .T = u16 }},
+        \\});
+        \\const t: Table(Meta) = original;
+    ;
+    try tests.checkSource(&s, head ++ "export fn start() u8 { return if (comptime t.get(0) != null and t.get(2) == null) 42 else 0; }", "start", 42);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.RuntimeArgument, s.supply(head ++ "export fn start(i: usize) u8 { return @bitSizeOf(t.get(i).?.T); }"));
+}
+
+test "a type constructor appends sentinel strings and a tuple to a comptime slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Selected() type {
+        \\    var methods: []const [:0]const u8 = &.{};
+        \\    methods = methods ++ [1][:0]const u8{"one"};
+        \\    methods = methods ++ [1][:0]const u8{"two!"};
+        \\    const names: []const []const u8 = methods ++ .{"other"};
+        \\    return [names[0].len + names[1].len + names[2].len]u8;
+        \\}
+        \\export fn start() u8 { return @sizeOf(Selected()) + 30; }
+    , "start", 42);
+}
+
+test "a file initializer sizes its tuple array and captures method slices in a nested constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        fn keys(self: @This()) []const u8 { return "abc"[0..self.n]; }
+        \\        fn count(self: @This()) T { return self.n; }
+        \\        inline fn make(comptime rows: anytype) @This() {
+        \\            comptime {
+        \\                return .{ .n = rows[0].@"0".len + rows[1].@"0"[0] };
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const src: Box(usize) = .{ .n = 2 };
+        \\const dst: Box(usize) = blk: {
+        \\    var rows: [src.keys().len]struct { []const u8 } = undefined;
+        \\    rows[0] = .{src.keys()};
+        \\    rows[1] = .{src.keys()[1..]};
+        \\    break :blk .make(rows);
+        \\};
+        \\export fn start() u8 { return if (comptime dst.count() == 100) 42 else 0; }
+    , "start", 42);
+}
 
 test "comptime type table resolves equal-layout declarations again after an edit" {
     var s = Session.init(gpa);
@@ -7757,6 +8013,20 @@ test "closed string calls replay branch cost and return fresh record storage" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 121);
+}
+
+test "inline comptime statements release graphs but keep branch charges" {
+    const source =
+        \\fn add(n: u8) u8 { return n + 1; }
+        \\inline fn make(comptime n: u8) u8 {
+        \\    comptime { return add(n); }
+        \\}
+        \\export fn start() u8 { return make(12) + make(28); }
+    ;
+    try checkLowerings(source, 2, 4);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "changing an interpreted address reuses the body but executes every store" {

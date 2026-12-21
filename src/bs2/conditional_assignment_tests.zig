@@ -310,6 +310,32 @@ test "labeled break initializes a tagged union or returns an error" {
     , "start", 42);
 }
 
+test "a loop fills a labeled union before exiting or returns on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { name: struct { str: []const u8 }, none };
+        \\fn run(xs: []const u8) !u8 {
+        \\    var n: u8 = 0;
+        \\    const u: U = blk: {
+        \\        for (xs) |x| {
+        \\            if (x == 1) { break :blk .{ .name = .{ .str = " " } }; }
+        \\            if (x == 2) {
+        \\                n = 1;
+        \\                break :blk .{ .name = .{ .str = "\t" } };
+        \\            }
+        \\        }
+        \\        return error.None;
+        \\    };
+        \\    return u.name.str[0] + n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run("") catch 3 != 3) return 1;
+        \\    return (run("\x01\x02") catch 0) + (run("\x00\x02") catch 0);
+        \\}
+    , "start", 42);
+}
+
 test "a labeled block joins else-if breaks with a computed tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

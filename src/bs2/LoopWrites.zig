@@ -136,7 +136,7 @@ fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) !bool {
     var ref = dest;
     while (ref.toIndex()) |i| {
         if (p.tag(i) == .ret_ptr) return true;
-        if (p.tag(i) == .alloc_mut) return input.snapshot == .none and try bindings.loopMemoryLocal(ref);
+        if (p.tag(i) == .alloc_mut or p.tag(i) == .resolve_inferred_alloc) return input.snapshot == .none and try bindings.loopMemoryLocal(ref);
         if (p.tag(i) == .field_ptr) return input.snapshot == .none and bindings.loopBorrowedField(ref);
         if (p.tag(i) != .struct_init_field_ptr) return false;
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -294,6 +294,14 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         .block => {
             if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;
             const node = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
+            // A try in the condition exits before either arm, even when
+            // the only action in the taken arm is a continue or break.
+            if (!w.has_return and p.tree.fullIf(node) != null) for (p.blockBody(inst)) |step| {
+                if (p.tag(step) == .@"try" or p.tag(step) == .try_ptr) {
+                    w.has_return = true;
+                    break;
+                }
+            };
             var buf: [2]Ast.Node.Index = undefined;
             var arms = updates;
             arms.ends_break = false;

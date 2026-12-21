@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try in a continue condition exits the inline loop on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn accept(n: u8) !bool {
+        \\    if (n == 0) return error.Bad;
+        \\    return n > 1;
+        \\}
+        \\inline fn sum(xs: []const u8) !u8 {
+        \\    var n: u8 = 0;
+        \\    for (xs) |x| {
+        \\        if (!(try accept(x))) continue;
+        \\        n += x;
+        \\    }
+        \\    return n;
+        \\}
+        \\fn run(xs: []const u8) u8 { return sum(xs) catch 2; }
+        \\export fn start() u8 { return run("\x01\x28") + run("\x03\x00\x04"); }
+    , "start", 42);
+}
+
+test "recursive anyerror propagation preserves distinct failures across frames" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn walk(n: usize, sum: *usize) anyerror!void {
+        \\    if (n == 0) return if (sum.* > 5) error.Stop else error.Small;
+        \\    sum.* += n;
+        \\    try walk(n - 1, sum);
+        \\}
+        \\fn run(n: usize) u8 {
+        \\    var sum: usize = 0;
+        \\    walk(n, &sum) catch |err| return if (err == error.Small) 1 else if (err == error.Stop) 2 else 3;
+        \\    return 4;
+        \\}
+        \\export fn start() u8 { return 10 * run(2) + run(3); }
+    , "start", 12);
+}
+
 test "repeated enum comparisons reuse the fallible specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3690,6 +3729,22 @@ test "a catch arm passes optional record fields in an immediate tuple" {
     , "start", 42);
 }
 
+test "an immediate tuple preserves a nullable record's borrowed slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { text: []const u8 };
+        \\fn read(args: anytype) u8 {
+        \\    if (args[0]) |v| return v.text[1];
+        \\    return 2;
+        \\}
+        \\fn run(text: ?[]const u8) u8 {
+        \\    return read(.{if (text) |t| View{ .text = t } else null});
+        \\}
+        \\export fn start() u8 { return run(null) + run("x("); }
+    , "start", 42);
+}
+
 test "an immediate tuple preserves a captured record's terminated byte view" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6546,6 +6601,39 @@ test "narrowing try shares a void helper with one inferred failure" {
     try testing.expect(s.committed.?.units.contains("root.zig:check"));
 }
 
+test "try shares a single-error void method but expands a method with distinct failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Counter = struct {
+        \\    n: u8,
+        \\    fn add(self: *Counter, x: u8) !void {
+        \\        if (x == 0) return error.Zero;
+        \\        self.n += x;
+        \\    }
+        \\    fn check(self: *Counter, first: u8) !void {
+        \\        if (self.n == first) return error.One;
+        \\        if (self.n == 2) return error.Two;
+        \\    }
+        \\};
+        \\fn run(n: u8) !u8 {
+        \\    var c: Counter = .{ .n = n };
+        \\    try c.check(1);
+        \\    try c.add(n);
+        \\    try c.add(2);
+        \\    return c.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != error.Zero) return 1;
+        \\    if (run(1) != error.One) return 2;
+        \\    if (run(2) != error.Two) return 3;
+        \\    return run(20) catch |err| return if (err == error.One) 4 else 5;
+        \\}
+    , "start", 42);
+    try testing.expect(s.committed.?.units.contains("root.zig:Counter:add"));
+    try testing.expect(!s.committed.?.units.contains("root.zig:Counter:check"));
+}
+
 test "recursive return and try forward a record, null and distinct ranked failures" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6807,6 +6895,48 @@ test "a catch return in the while condition exits before the body's switch" {
         \\    const c = find(3) catch 17;
         \\    return a + b + c;
         \\}
+    , "start", 42);
+}
+
+test "returned void catch switch recovers one error and forwards the rest" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) anyerror!void {
+        \\    if (n == 1) return error.A;
+        \\    if (n == 2) return error.B;
+        \\}
+        \\fn wrapper(n: u8) anyerror!void {
+        \\    return run(n) catch |err| switch (err) {
+        \\        error.A => {},
+        \\        else => return err,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    wrapper(0) catch return 1;
+        \\    wrapper(1) catch return 2;
+        \\    wrapper(2) catch |err| return if (err == error.B) 42 else 3;
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
+test "recursive try preserves a record result and distinct inferred errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: usize, m: usize };
+        \\fn walk(n: u8) !Item {
+        \\    if (n >= 3) return try walk(n - 3);
+        \\    if (n == 1) return error.Z;
+        \\    if (n == 2) return error.A;
+        \\    return .{ .n = 20, .m = 1 };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const found = walk(n) catch |e| return if (e == error.Z) 1 else 2;
+        \\    return @intCast(found.n + found.m);
+        \\}
+        \\export fn start() u8 { return read(6) + read(7) + 10 * read(8); }
     , "start", 42);
 }
 
@@ -16227,6 +16357,26 @@ test "catch captures the merged errors of a void switch" {
         \\    return 42;
         \\}
     , "start", 42);
+}
+
+test "deferred pointer stores run on both continue and loop fallthrough" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, skip };
+        \\fn replace(items: []U) void {
+        \\    for (items, 0..) |*item, i| {
+        \\        defer item.* = .{ .n = @intCast(i + 20) };
+        \\        if (i == 0) continue;
+        \\        item.* = .{ .n = 1 };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_]U{ .skip, .skip };
+        \\    replace(&items);
+        \\    return items[0].n + items[1].n;
+        \\}
+    , "start", 41);
 }
 
 test "noreturn calls leave a fallible void switch without contributing status" {

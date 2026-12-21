@@ -7,6 +7,59 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a constant matrix of slices supports two runtime indices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const table = [_][3][]const u8{ .{ "a", "b", "1234" }, .{ "", "xyz", "z" } };
+        \\fn get(i: usize, j: usize) []const u8 { return table[i][j]; }
+        \\export fn start() u8 {
+        \\    if (get(1, 1)[1] != 'y' or get(0, 2)[3] != '4') return 1;
+        \\    return @intCast(get(0, 2).len * 10 + get(1, 1).len + get(1, 0).len);
+        \\}
+    , "start", 43);
+}
+
+test "switch peers preserve the width of rows of aliased strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Str = []const u8;
+        \\const S = struct {
+        \\    const a = [_][2]Str{ .{ "x", "xx" }, .{ "yy", "y" } };
+        \\    const b = [_][2]Str{ .{ "1", "2" }, .{ "3", "4" } };
+        \\    fn get(v: bool, i: usize, j: usize) Str {
+        \\        const m = switch (v) { true => a, false => b };
+        \\        return m[i][j];
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    if (S.get(true, 1, 0)[1] != 'y') return 1;
+        \\    return S.get(false, 0, 1)[0];
+        \\}
+    , "start", '2');
+}
+
+test "reflected string defaults point to the slice descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { s: []const u8 = "hello", t: []const u8 = "" };
+        \\fn get(comptime T: type, raw: ?*const anyopaque) T {
+        \\    return @as(*align(1) const T, @ptrCast(raw.?)).*;
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(A).@"struct";
+        \\    inline for (info.field_types, info.field_attrs, 0..) |T, attr, i| {
+        \\        const text = get(T, attr.default_value_ptr);
+        \\        if (i == 0 and (text.len != 5 or text[4] != 'o')) return 1;
+        \\        if (i == 1 and text.len != 0) return 2;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "an inferred root constant keeps a folded array pointer in a tuple" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

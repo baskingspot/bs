@@ -155,7 +155,7 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var exhaustion: []const Inst.Index = &.{};
     if (syntax.ast.else_expr.unwrap()) |other| {
         fallback = valueFallback(tree, zir, other, loop, exit);
-        if (unroll and fallback == null and !z.voidBreak(exit, loop) and !returnsOnExhaustion(tree, other) and !continuesOuter(tree, other)) return error.UnsupportedBody;
+        if (unroll and fallback == null and !z.voidBreak(exit, loop) and !returnsOnExhaustion(tree, other) and !continuesOuter(tree, other) and z.tag(exit) != .compile_error) return error.UnsupportedBody;
         exhaustion = no;
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.

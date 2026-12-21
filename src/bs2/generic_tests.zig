@@ -8,6 +8,104 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured width determines optional rows, slices of rows and enum defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct { text: []const u8 };
+        \\const Align = enum { right, left };
+        \\fn Row(comptime n: usize) type { return [n]Cell; }
+        \\fn Table(comptime n: usize) type {
+        \\    return struct {
+        \\        header: ?Row(n) = null,
+        \\        rows: []const Row(n),
+        \\        alignments: [n]Align = @splat(.left),
+        \\        fn left(self: @This(), i: usize) bool { return self.alignments[i] == .left; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const row = [_]Cell{ .{ .text = "one" }, .{ .text = "two" } };
+        \\    const t = Table(2){ .header = row, .rows = &.{row} };
+        \\    const u = Table(2){ .rows = &.{}, .alignments = .{ .left, .right } };
+        \\    if (!t.left(1) or u.left(1)) return 1;
+        \\    if (t.header) |h| return h[1].text[0] - t.rows[0][0].text[0];
+        \\    return 2;
+        \\}
+    , "start", 5);
+}
+
+test "selected switch arm supplies a tuple argument element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { abc, d };
+        \\fn len(args: anytype) u8 { return @intCast(args[0].len); }
+        \\fn read(comptime T: type, value: T) u8 {
+        \\    return len(.{switch (@typeInfo(T)) {
+        \\        .@"enum" => @tagName(value),
+        \\        else => value,
+        \\    }});
+        \\}
+        \\export fn start() u8 { return read(Mode, .abc) + read(Mode, .d); }
+    , "start", 4);
+}
+
+test "type switch distinguishes slice and optional slice labels from enum types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b };
+        \\fn size(comptime T: type) u8 {
+        \\    const text = "x" ++ switch (T) {
+        \\        []const u8 => "a",
+        \\        ?[]const u8 => "bb",
+        \\        else => "cccc",
+        \\    };
+        \\    return text.len;
+        \\}
+        \\export fn start() u8 { return size(Mode) + size([]const u8) + 10 * size(?[]const u8); }
+    , "start", 37);
+}
+
+test "reflected defaults initialize a wide optional and an enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { a, b };
+        \\const A = struct { n: ?usize = null, m: Mode = .b, x: ?u64 = 0xf000000000000001 };
+        \\export fn start() u8 {
+        \\    var a: A = undefined;
+        \\    const fields = @typeInfo(A).@"struct";
+        \\    inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, T, attrs| {
+        \\        if (attrs.default_value_ptr) |raw| {
+        \\            const ptr: *align(1) const T = @ptrCast(raw);
+        \\            @field(a, name) = ptr.*;
+        \\        }
+        \\    }
+        \\    return if (a.n == null and a.m == .b and a.x.? == 0xf000000000000001) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "recursive type switch initializes a typed enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) {
+        \\    int, opt = 42,
+        \\    fn classify(comptime T: type, comptime opt_in: bool) Kind {
+        \\        const k: Kind = switch (@typeInfo(T)) {
+        \\            .int => .int,
+        \\            .optional => |o| return classify(o.child, true),
+        \\            else => @compileError("bad"),
+        \\        };
+        \\        return if (opt_in) .opt else k;
+        \\    }
+        \\};
+        \\export fn start() u8 { return @backingInt(comptime Kind.classify(?usize, false)); }
+    , "start", 42);
+}
+
 test "a type parameter exposes a constant with a qualified enum annotation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -12537,13 +12635,33 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\const Detail = struct { text: []const u8, err: anyerror };
         \\const Row = struct { detail: Detail, n: u32, err: anyerror };
     ;
-    inline for (.{ plain, errors, types }) |schema| {
+    const nested =
+        \\const lib = @import("lib.zig");
+        \\const U = union(enum) { text: []const u8, empty };
+        \\const Detail = struct { next: ?*u8 };
+        \\const Row = struct { item: U, detail: Detail, n: u32 };
+    ;
+    inline for (.{ plain, errors, nested, types }) |schema| {
         files[0].bytes = schema ++ escape;
         testing.allocator.free(try s.compileFiles(&files, "start"));
         files[0].bytes = schema ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read ++ edited;
         try tests.checkFiles(&s, &files, "start", 43);
     }
     const rows = files[0].bytes;
+    const captured =
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        const Data = struct { cost: V, id: u64 };
+        \\        table: lib.Table(Data),
+        \\    };
+        \\}
+        \\const State = Map(Row);
+    ;
+    files[0].bytes = nested ++ captured ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read;
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ middle ++ slot ++ target ++ cast ++ tail;
     files[0].bytes = "const lib = @import(\"lib.zig\");" ++ state ++ "id: u64, cost: [*]u8 }) };" ++
         \\fn run(state: *State) u8 {
         \\    var buf = [_]u8{ 3, 41, 7 };
@@ -27807,6 +27925,37 @@ test "a factory member supplies a reified layout to a typed literal" {
         \\export fn start() u8 {
         \\    const a: A.Vec = .{ .x = @splat(42) };
         \\    return a.x[1];
+        \\}
+    , "start", 42);
+}
+
+test "a generic function takes an optional erased pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, p: ?*const anyopaque) u8 {
+        \\    if (p == null) return 1;
+        \\    return @as(*align(1) const T, @ptrCast(p.?)).*;
+        \\}
+        \\export fn start() u8 {
+        \\    const x: u8 = 41;
+        \\    return check(u8, &x) + check(u8, null);
+        \\}
+    , "start", 42);
+}
+
+test "a reflected scalar default crosses a runtime pointer parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { x: u8 = 42 };
+        \\fn check(comptime T: type, p: ?*const anyopaque) u8 {
+        \\    if (p == null) return 1;
+        \\    return @as(*align(1) const T, @ptrCast(p.?)).*;
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(A).@"struct".field_attrs) |a| return check(u8, a.default_value_ptr);
+        \\    return 0;
         \\}
     , "start", 42);
 }

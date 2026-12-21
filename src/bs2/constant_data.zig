@@ -371,15 +371,34 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
-// Keep both levels of slice descriptors ahead of their string bytes. The
-// pointers then arrive in relocation order, with naturally aligned rows.
-fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref, nested: bool, alignment: u32) !Data {
-    const rows = try scratch.alloc([]const Ref, if (nested) operands.len else 1);
-    const outer = if (nested) operands.len else 0;
+// Fixed rows store their string descriptors inline. Only nested slices
+// need a leading table of row pointers and lengths.
+fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref, shape: union(enum) { flat, nested, fixed: u32 }, alignment: u32) !Data {
+    const rows = try scratch.alloc([]const Ref, if (shape == .flat) 1 else operands.len);
+    const outer = if (shape == .nested) operands.len else 0;
     var count: usize = outer;
     var size: usize = 0;
     for (rows, 0..) |*row, i_row| {
-        row.* = if (nested) try aggregate.referenceOperands(&p.zir, operands[i_row].toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature else operands;
+        row.* = switch (shape) {
+            .flat => operands,
+            .nested => try aggregate.referenceOperands(&p.zir, operands[i_row].toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature,
+            .fixed => |width| blk: {
+                const init = try p.arrayInit(operands[i_row].toIndex() orelse return error.TypeMismatch);
+                if (p.tag(init.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) {
+                    const ty = try p.arrayType(init.ty);
+                    if (ty.sentinel != .none or try p.integer(ty.len) != width) return error.TypeMismatch;
+                    const child = if (ty.elem_type.toIndex() != null and p.tag(ty.elem_type.toIndex().?) == .decl_val) named: {
+                        const alias = p.decls.get(try p.declName(ty.elem_type)) orelse return error.TypeMismatch;
+                        if (alias.kind != .@"const" or alias.type_body != null) return error.TypeMismatch;
+                        break :named try p.scalarBody(alias.value_body orelse return error.TypeMismatch);
+                    } else ty.elem_type;
+                    const ptr = try pointer.decode(&p.zir, child) orelse return error.TypeMismatch;
+                    if (!(try Program.Element.sliceType(ptr)).same(Sema.string_element)) return error.TypeMismatch;
+                }
+                if (init.operands.len != width) return error.ArrayLengthMismatch;
+                break :blk init.operands;
+            },
+        };
         count += row.len;
         for (row.*) |item| {
             const i = item.toIndex() orelse return error.UnsupportedSignature;
@@ -394,7 +413,7 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     var next = outer;
     var cursor = count * 16;
     for (rows, 0..) |row, index| {
-        if (nested) {
+        if (shape == .nested) {
             pointers[index] = .{ .offset = @intCast(index * 16), .target = symbol, .target_offset = if (row.len == 0) 0 else @intCast(next * 16), .encoding = .abs64 };
             writeBits(bytes[index * 16 + 8 ..][0..8], row.len);
         }
@@ -461,8 +480,10 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     };
     if (kind == .rodata and elem == .slice and array.sentinel == null) {
         const nested = elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer;
-        if (nested or elem.same(Sema.string_element)) return stringRows(arena, scratch, p, symbol, operands, nested, layout.alignment);
+        if (nested or elem.same(Sema.string_element)) return stringRows(arena, scratch, p, symbol, operands, if (nested) .nested else .flat, layout.alignment);
     }
+    if (kind == .rodata and elem == .slice_row and array.sentinel == null and elem.rowInfo().?.elem.same(Sema.string_element))
+        return stringRows(arena, scratch, p, symbol, operands, .{ .fixed = elem.slice_row.len }, layout.alignment);
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);
@@ -471,7 +492,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .comptime_record => return error.UnsupportedSignature,
+            .comptime_record, .slice_row => return error.UnsupportedSignature,
             .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .row => |ty| try writeRow(p, row, ty, operand),
             .wide_optional => |payload| try writeOptional(p, row, payload, operand),

@@ -50,6 +50,13 @@ pub const Budget = struct {
         b.branches = saved;
     }
 
+    /// A closed prefix can execute @setEvalBranchQuota. Keep its one-time
+    /// graph increase even when the next lowering is outside the interpreter.
+    pub fn restorePrefix(b: *Budget, saved: Branches) void {
+        b.extendLowering();
+        b.restore(saved);
+    }
+
     pub const Initializer = struct { branches: Branches, graph: ?Graph };
 
     /// A top-level aggregate or a named record freezes its storage and releases
@@ -206,6 +213,22 @@ test "temporary graphs charge the parent and cannot replenish nested work" {
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
     b.graph = outer;
     try std.testing.expectError(error.BudgetExceeded, b.beginTemporaryExpression());
+}
+
+test "prefix quota applies equally whether the last lowering drained the graph or left one slot" {
+    for (0..2) |left| {
+        var b: Budget = .{};
+        for (0..initial_limit - left) |_| try b.chargeLowering();
+        const saved = b.branches;
+        for (0..2) |_| {
+            b.branches.raise(initial_limit + 2);
+            try b.branches.charge();
+            b.restorePrefix(saved);
+        }
+        try std.testing.expectEqual(saved, b.branches);
+        for (0..left + 2) |_| try b.chargeLowering();
+        try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+    }
 }
 
 test "nested restores cannot refund lowerings or grant the same increase twice" {

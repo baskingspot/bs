@@ -9,6 +9,69 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an orelse guard joins the original slice with a trimmed switch result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn trim(s: []const u8, prefix: ?[]const u8) u8 {
+        \\    const value = switch (s.len == 2) {
+        \\        false => s,
+        \\        true => out: {
+        \\            const original = s[0..];
+        \\            const p = prefix orelse break :out original;
+        \\            if (s[0] == p[0]) break :out original[p.len..];
+        \\            break :out original;
+        \\        },
+        \\    };
+        \\    return @intCast(value.len + value[0]);
+        \\}
+        \\export fn start() u8 {
+        \\    if (trim("ab", null) != 99 or trim("cd", "x") != 101) return 0;
+        \\    return trim("a*", "a");
+        \\}
+    , "start", 43);
+}
+
+test "a null-filled array accepts anonymous records with optional slice fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(name: []const u8, note: ?[]const u8) u8 {
+        \\    var slots: [3]?struct { name: []const u8, note: ?[]const u8 } = @splat(null);
+        \\    slots[1] = .{ .name = name, .note = note };
+        \\    var n: u8 = 0;
+        \\    for (slots) |item| {
+        \\        if (item) |it| {
+        \\            n += it.name[0];
+        \\            if (it.note) |x| n += x[0];
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run("\x10", "\x02") + run("\x18", null); }
+    , "start", 42);
+}
+
+test "a runtime window of optional records honors both bounds and empty ranges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u8 };
+        \\fn run(lo: usize, hi: usize) u8 {
+        \\    var entries: [5]?Entry = @splat(null);
+        \\    entries[0] = .{ .n = 1 };
+        \\    entries[2] = .{ .n = 42 };
+        \\    entries[4] = .{ .n = 8 };
+        \\    var sum: u8 = 0;
+        \\    for (entries[lo..hi]) |entry| {
+        \\        if (entry) |e| sum += e.n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(1, 4) + run(2, 2); }
+    , "start", 42);
+}
+
 test "for writes an optional record on break and null on exhaustion" {
     var s: Session = .init(gpa);
     defer s.deinit();

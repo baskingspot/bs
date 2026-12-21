@@ -9,6 +9,31 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "qualified file record initialized by a conditional with a fallible arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(b: bool) !u8 {
+        \\    var file: lib.io.File = if (b) blk: {
+        \\        break :blk try lib.io.File.open();
+        \\    } else lib.io.File.input();
+        \\    file.n += 1;
+        \\    return file.n;
+        \\}
+        \\export fn start() u8 { return (read(true) catch 0) + (read(false) catch 0); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const io = @import(\"io.zig\");" },
+        .{ .path = "io.zig", .bytes = "pub const File = @import(\"File.zig\");" },
+        .{ .path = "File.zig", .bytes =
+        \\n: u8,
+        \\pub fn open() !@This() { return .{ .n = 32 }; }
+        \\pub fn input() @This() { return .{ .n = 8 }; }
+        },
+    }, "start", 42);
+}
+
 test "a local record field selects a union through a captured import member" {
     var s = Session.init(gpa);
     defer s.deinit();
