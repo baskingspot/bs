@@ -12180,6 +12180,23 @@ const LayoutQuery = struct {
             if (local == .record_type) {
                 if (local.record_type.record.reified) |info| local = .{ .struct_type = .{ .reified = info } };
             }
+            // A reflected factory field's declaration alone has lost the
+            // captured slice child. Its specialized layout still knows it.
+            if (query.kind == .field_type and local == .struct_type and local.struct_type == .record and local.struct_type.record.ty.factory != null) {
+                const record = local.struct_type.record.ty;
+                const field = record.fields[try record.fieldIndex(query.name)].ty;
+                if (field == .slice and !field.slice.optional) {
+                    const elem = field.slice.elem;
+                    const child: Program.TypeValue = if (elem == .scalar) try scalarTypeValue(elem.scalar) else if (elem == .record and elem.record.reified != null) reified: {
+                        const schema = try s.evaluation.scratch.create(Program.StructFields);
+                        schema.* = .{ .reified = elem.record.reified.? };
+                        break :reified .{ .nested_struct = schema };
+                    } else return error.UnsupportedCapture;
+                    const result = try s.arena.create(Local);
+                    result.* = pointerTypeValue(try .init(child, .slice, .{ .is_const = !field.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = field.slice.alignment }, null));
+                    return .{ .resolved = result };
+                }
+            }
             if (s.nominalIdentity(local)) |owner| {
                 if (owner.pointer_mutable != null) return error.TypeMismatch;
                 if (query.kind == .field_type and local == .struct_type and local.struct_type == .declared) {
@@ -28733,6 +28750,24 @@ fn computedContainer(s: *Sema, owner: Files.Decl, init_index: Inst.Index) anyerr
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     defer s.evaluation.budget.restore(saved);
     const value = try child.initializerOperand(init_index.toRef());
+    if (p.tag(init_index) == .struct_init_anon and value == .anonymous) {
+        // @TypeOf needs the specialized field types, never the temporary
+        // record addresses that the initializer constructed.
+        try child.checkFoldValues(s, s.values.items.len, true);
+        try child.discardFold(s);
+        var ty = value.anonymous.ty;
+        if (ty.fields == null) {
+            const fields = try s.evaluation.scratch.alloc(TupleField, value.anonymous.values.len);
+            for (fields, value.anonymous.values) |*field, item| {
+                if (item != .record) return .{ .struct_type = .{ .anonymous = ty } };
+                const info = try s.evaluation.scratch.create(Program.StructFields);
+                info.* = .{ .record = .{ .file = s.files.by_path.get(item.record.ty.file).?, .ty = item.record.ty } };
+                field.* = .{ .ty = .{ .nested_struct = info } };
+            }
+            ty.fields = fields;
+        }
+        return .{ .struct_type = .{ .anonymous = ty } };
+    }
     try child.finishFold(s, s.values.items.len);
     if (shared and value == .struct_type and value.struct_type == .reified)
         try child.reified_structs.put(s.arena, key, value.struct_type.reified);
@@ -77038,9 +77073,7 @@ fn queryAnonymous(s: *Sema, index: usize) !?Local {
         const root = (p.result(body) catch return null).toIndex() orelse return null;
         if (p.tag(root) == .struct_init_anon) {
             try s.visit(reached.items);
-            const value = try s.computedContainer(file.declaration(ordinal), root) orelse return null;
-            if (value != .anonymous) return null;
-            return .{ .struct_type = .{ .anonymous = value.anonymous.ty } };
+            return s.computedContainer(file.declaration(ordinal), root);
         }
         if (p.tag(root) != .field_ptr_load and p.tag(root) != .decl_val) return null;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -88520,6 +88553,8 @@ const ArgumentBinding = struct {
             return .{ .inline_struct = .{ .declared = d } };
         if (value == .struct_type and value.struct_type == .declared and value.struct_type.declared.schema().layout == .@"packed")
             return .{ .inline_struct = value.struct_type };
+        if (param.is_comptime and value == .struct_type and value.struct_type == .record)
+            return named.inlineLocal(index, value);
         if (value == .record_type) return .{ .record_type = value.record_type };
         if (value == .factory) return named.inlineLocal(index, value);
         if (value == .enum_type) return .{ .inline_enum = value.enum_type };
@@ -92666,15 +92701,21 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
 }
 
 fn checkFold(child: *const Sema, parent: *const Sema, body_start: usize) !void {
+    return child.checkFoldValues(parent, body_start, false);
+}
+
+fn checkFoldValues(child: *const Sema, parent: *const Sema, body_start: usize, type_query: bool) !void {
     if (child.blocks.items.len != parent.blocks.items.len) return error.RuntimeArgument;
     for (child.values.items[body_start..]) |v| switch (v.kind) {
         .constant => {},
         // A type constructor may take the address of a constant default.
-        // Only discard writes of constants to storage private to this fold.
+        // A type-only query can also discard private stores of data whose
+        // binding this fold checks below. Neither may write to the caller.
         .alloc => if (!child.type_result) return error.RuntimeArgument,
         .store => |store| {
-            if (!child.type_result or store.ptr < body_start or child.values.items[store.ptr].kind != .alloc or
-                child.values.items[store.value].kind != .constant) return error.RuntimeArgument;
+            if (!child.type_result or store.ptr < body_start or child.values.items[store.ptr].kind != .alloc) return error.RuntimeArgument;
+            const input = child.values.items[store.value].kind;
+            if (input != .constant and !(type_query and store.value >= body_start and input == .data)) return error.RuntimeArgument;
         },
         .data => |slot| switch (child.bindings.items[slot].dependency.kind) {
             .string => {},
@@ -92687,6 +92728,10 @@ fn checkFold(child: *const Sema, parent: *const Sema, body_start: usize) !void {
 
 fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
     try child.checkFold(parent, body_start);
+    try child.discardFold(parent);
+}
+
+fn discardFold(child: *Sema, parent: *const Sema) !void {
     // Byte parameters and reflected names can materialize string addresses.
     // A folded return keeps the observation but emits no relocation.
     try child.queries.appendSlice(child.arena, child.bindings.items[parent.bindings.items.len..]);
@@ -97105,6 +97150,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .pointer_info) {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) {
+                if (ptr.child == .nested_struct) return .{ .struct_type = ptr.child.nested_struct.* };
                 if (ptr.child == .tuple_error_set) return .{ .error_set = ptr.child.tuple_error_set };
                 if (ptr.child == .nested_struct) return .{ .struct_type = ptr.child.nested_struct.* };
                 if (ptr.child == .ref) if (namespace.containerIndex(&p.zir, ptr.child.ref)) |owner|

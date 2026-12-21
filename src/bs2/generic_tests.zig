@@ -1934,6 +1934,29 @@ test "aligned comptime slice keeps scalar values across edits" {
     try tests.checkSource(&s, source ++ "const data: []const Item align(32) = &.{ 8, 3 };", "start", 11);
 }
 
+test "anonymous factory fields retain distinct slice children across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Table(comptime T: type) type { return struct { data: []const T }; }
+        \\const small: []const u16 align(32) = &.{7,34};
+        \\const large: []const u32 align(32) = &.{9,55};
+        \\fn Child(comptime T: anytype) type {
+        \\    const S = @FieldType(T, "data");
+        \\    return @typeInfo(S).pointer.child;
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(@TypeOf(tables)).@"struct";
+        \\    comptime var result: u8 = 0;
+        \\    inline for (info.field_types) |F| result = result * 10 + @sizeOf(Child(F));
+        \\    return result;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u16){ .data = small }, .two = Table(u32){ .data = large } };", "start", 24);
+    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u32){ .data = large }, .two = Table(u16){ .data = small } };", "start", 42);
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
