@@ -2274,6 +2274,7 @@ const Local = union(enum) {
         } };
     }
 
+    const string_pointer: Program.Element = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = false } };
     const nullable_string: Program.Element = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = true } };
 
     fn tableSequence(value: Local) Local {
@@ -49304,8 +49305,7 @@ fn nullableStrings(ty: Program.Record.FieldType) bool {
 
 fn stringVector(s: *Sema, operand: Inst.Ref, depth: u32) !struct { ptr: ir.Ref, len: ir.Ref } {
     if (operand.toIndex()) |i| if (try aggregate.referenceOperands(&s.file.program.zir, i)) |items| {
-        const elem: Program.Element = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = false } };
-        const seq = (try s.immutableArray(.literal(elem, items, null), depth)).sequence;
+        const seq = (try s.immutableArray(.literal(Local.string_pointer, items, null), depth)).sequence;
         if (seq.local_storage) return error.UnsupportedBody;
         return .{ .ptr = seq.ptr, .len = seq.len };
     };
@@ -84895,9 +84895,8 @@ const CallArguments = struct {
                 else => return error.UnsupportedSignature,
             }
         } else if (ty.passing == .many_string) {
-            const value = try s.infer(arg, depth + 1, null);
-            if (value != .many_string) return error.TypeMismatch;
-            a.inputs[slot] = value.many_string;
+            const ptr = try s.manyArgument(arg, .{ .elem = Local.string_pointer, .passing = .many }, depth + 1);
+            a.inputs[slot] = ptr.slice_ptr.ptr;
         } else if (ty.passing == .slice_string) {
             const vector = try s.stringVector(arg, depth);
             a.inputs[slot..][0..2].* = .{ vector.ptr, vector.len };
@@ -91525,6 +91524,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }
     if (target.passing.isArray() and (value == .field_address or value == .scalar_ptr)) return value;
+    if (value == .many_string and !address) return .{ .slice_ptr = .{ .elem = Local.string_pointer, .ptr = value.many_string, .writable = false } };
     if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single or value == .null_value) and !address) return value;
     if (value == .array_snapshot and address and s.evaluation.depth != 0 and !value.array_snapshot.slice) {
         const cell = value.array_snapshot.cell;

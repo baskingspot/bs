@@ -6905,6 +6905,26 @@ test "string literals form a slice of sentinel pointers at a call" {
     , "start", 166);
 }
 
+test "an array of sentinel pointers decays to a read-only many pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const read =
+        \\export fn read(rows: [*]const [*:0]const u8) u8 { return rows[1][0]; }
+    ;
+    try tests.checkSource(&s, read ++
+        \\export fn start() u8 {
+        \\    const rows = [2][*:0]const u8{ "a", "*" };
+        \\    return read(&rows);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(read ++
+        \\export fn start() u8 {
+        \\    const rows = [2][*]const u8{ "a", "*" };
+        \\    return read(&rows);
+        \\}
+    , "start"));
+}
+
 test "nested slice arguments capture runtime bytes and descriptors in order" {
     var s = Session.init(gpa);
     defer s.deinit();
