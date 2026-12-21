@@ -80300,6 +80300,49 @@ fn guardedRecord(s: *Sema, edge: Edge, yes: ValueArm, no: ValueArm, ty: *const P
     return .{ .ty = ty, .ptr = try s.merge(edge.runtime, good, bad, .qword), .borrows_local = a.borrows_local or b.borrows_local };
 }
 
+// Factory specializations keep field values, not the initializer's IR.
+// Recover the parameter's nominal type before rebuilding a by-value argument.
+fn optionRecord(s: *Sema, inst: Inst.Index, ty: *const Program.Record) !RecordValue {
+    const p = &s.file.program;
+    const slot = Program.generic.captureSlot(p.zir, inst) orelse return error.TypeMismatch;
+    const scope = s.caller.enclosing orelse return error.TypeMismatch;
+    const factory = scope.factory orelse return error.TypeMismatch;
+    if (factory.origin != .file) return error.UnsupportedCapture;
+    const binding = try factory.captureBinding(p, slot);
+    if (binding.arg != .options or p.tag(binding.param) != .param_comptime) return error.TypeMismatch;
+    var path: [names.max_fields][]const u8 = undefined;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const param = try names.read(&p.zir, try p.parameterType(binding.param), null, &path);
+    const def = try s.typeDefinition(s.file, param, &reached);
+    if (!ty.fileOwned() or def.ref != ty.inst.toRef() or !std.mem.eql(u8, def.file.path, ty.file)) return error.TypeMismatch;
+    try s.visit(reached.items);
+    const fields = binding.arg.options.fields;
+    if (fields.len != ty.fields.len) return error.UnsupportedCapture;
+    const ptr = try s.stackSpace(ty.layout);
+    for (fields, ty.fields) |item, field| {
+        if (field.fixed or !std.mem.eql(u8, item.name, field.name)) return error.UnsupportedCapture;
+        switch (item.value) {
+            .boolean => |b| {
+                if (field.ty != .scalar or field.ty.scalar != .boolean) return error.TypeMismatch;
+                try s.storeScalarBits(ptr, field.offset, .boolean, @intFromBool(b));
+            },
+            .integer => |n| {
+                if (field.ty != .scalar or field.ty.scalar != .integer or field.ty.scalar.integer != n.ty or n.ty.bits() > 64) return error.UnsupportedCapture;
+                try s.storeScalarBits(ptr, field.offset, field.ty.scalar, (try s.constant(n.number, n.ty)).kind.constant);
+            },
+            .tag => |t| {
+                if (field.ty != .tag) return error.TypeMismatch;
+                const e = try s.fieldEnum(ty, field.ty);
+                if (e.tag.bits() > 64) return error.UnsupportedCapture;
+                const n = e.fields.get(t.member) orelse return error.MissingMember;
+                try s.storeScalarBits(ptr, field.offset, .{ .integer = e.tag }, (try s.constant(n, e.tag)).kind.constant);
+            },
+            else => return error.UnsupportedCapture,
+        }
+    }
+    return .{ .ty = ty, .ptr = ptr };
+}
+
 fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32) !RecordValue {
     const p = &s.file.program;
     const inst = arg.toIndex() orelse return error.TypeMismatch;
@@ -80332,6 +80375,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         for (slots.offsets, ty.fields) |offset, field| if (offset != field.offset) return error.TypeMismatch;
         return .{ .ty = ty, .ptr = slots.ptr, .borrows_local = std.mem.findScalar(bool, slots.local_slices, true) != null };
     }
+    if (obj == .options) return s.optionRecord(inst, ty);
     if (obj != .record or obj.record.borrow != .none) return error.TypeMismatch;
     const source = obj.record;
     if (ty.sameType(source.ty)) return source;

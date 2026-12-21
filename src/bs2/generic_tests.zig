@@ -12346,6 +12346,41 @@ test "named comptime record arguments select contextual literals across edits" {
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "factory methods pass captured records by value with their declared identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Kind = enum(u16) { small = 5, large = 300 };
+        \\pub const Config = struct {
+        \\    enabled: bool, kind: Kind, delta: i8,
+        \\    pub fn init(kind: Kind) Config { return .{ .enabled = true, .kind = kind, .delta = -7 }; }
+        \\};
+        \\const Other = struct { enabled: bool, kind: Kind, delta: i8 };
+        \\pub fn Wrap(comptime config: Config) type {
+        \\    return struct {
+        \\        bytes: []const u8,
+        \\        pub fn read(self: @This()) u8 { return use(config, self.bytes); }
+        \\    };
+        \\}
+        \\fn use(config:
+    ;
+    const tail = ", bytes: []const u8) u8 { return if (config.enabled and config.kind == .large and config.delta == -7) bytes[0] else 0; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { item: lib.Wrap(lib.Config.init(.large)) };
+        \\export fn start() u8 {
+        \\    const row = Row{ .item = .{ .bytes = "*" } };
+        \\    return row.item.read();
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = source ++ "Config" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = source ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "named comptime record arguments preserve file constants in factory captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
