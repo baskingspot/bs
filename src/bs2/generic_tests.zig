@@ -80,6 +80,42 @@ test "generic factory method returns a captured local record across edits" {
     try tests.checkSource(&s, head ++ " 17" ++ tail, "start", 17);
 }
 
+test "a local result field forwards its captured type through an imported factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\fn Box(comptime T: type) type {
+        \\    const Result = struct { cell: lib.Cell(T) };
+        \\    return struct {
+        \\        pub fn make(comptime n: anytype) Result {
+        \\            return .{ .cell = .{ .value = n } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " Box(u8).make(42).cell.value; }" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type { return Custom(T, equal); }
+        \\fn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }
+        \\fn Custom(comptime T: type, comptime eq: fn ([]const u8, []const u8) bool) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn matches() bool { return eq("a", "b"); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ " Box(u8).make(false).cell.value; }";
+    try testing.expectError(error.UnsupportedExpression, s.compileFiles(&files, "start"));
+    try testing.expect(s.diagnostic.?.reason == .found_bool);
+    files[0].bytes = head ++ " @truncate(Box(u16).make(299).cell.value); }";
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
 test "generic array length uses enum tag bits in parameter order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

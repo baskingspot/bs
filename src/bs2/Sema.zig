@@ -22682,7 +22682,8 @@ pub const NamedParams = struct {
             }
         };
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, field, params.call orelse &reached);
+        const outer = if (params.enclosing) |scope| scope.factory else null;
+        const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, outer, field, params.call orelse &reached);
         if (params.call == null) try params.sema.visit(reached.items);
         if (record.factory.?.params.len == 2) return record;
         if (record.factory.?.nominal == null and record.factory.?.args[0].type_arg != .single_pointer) {
@@ -60219,11 +60220,21 @@ const PointerLayout = struct {
 
     // Layout needs the carrier. Preserve the declaration separately so the
     // initializer never interprets a caller instruction in the factory.
-    fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+    fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, outer: ?*const Program.Factory, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const p = &file.program;
         const i = field.ty.toIndex().?;
         if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
         const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        // A closure slot names a type in the field owner's specialization, not a file path.
+        if (outer) |f| if (f.owner == owner) {
+            const body = (try names.setCall(&p.zir, i)).argument;
+            if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null) {
+                const target = try bindFactory(s, file, scope, i, reached);
+                if (target.params.len != 2) return error.UnsupportedSignature;
+                const arg = try f.capturedParameter(p, body) orelse return error.UnsupportedSignature;
+                return materializeForwarded(s, target, try target.specialize(s, arg), reached);
+            }
+        };
         const record = try factoryCallRecord(s, arena, file, scope, i, reached);
         // Forwarded factories already materialized their specialized layout.
         if (record.factory.?.params.len == 2) return record;
@@ -60245,18 +60256,20 @@ const PointerLayout = struct {
         return layout;
     }
 
+    fn materializeForwarded(s: *Sema, target: BoundFactory, instance: Program.Factory, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
+        // The materialized global and its captures must live as long as the layout read.
+        const factory = try s.evaluation.symbols.create(Program.Factory);
+        factory.* = instance;
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, target.owner, null);
+        const layout = try factoryFields(s, ns, factory, reached);
+        factory.record = try layout.materialize(s, ns, .global);
+        return factory.record.?;
+    }
+
     fn factoryCallRecord(s: *Sema, arena: Allocator, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const target = try bindFactory(s, file, scope, i, reached);
         const callee = &target.file.program;
-        if (target.params.len == 2) {
-            // The materialized global and its captures must live as long as the layout read.
-            const factory = try s.evaluation.symbols.create(Program.Factory);
-            factory.* = try target.forwardedInstance(s, file, scope, i, reached);
-            const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, target.owner, null);
-            const layout = try factoryFields(s, ns, factory, reached);
-            factory.record = try layout.materialize(s, ns, .global);
-            return factory.record.?;
-        }
+        if (target.params.len == 2) return materializeForwarded(s, target, try target.forwardedInstance(s, file, scope, i, reached), reached);
         const factory = try arena.create(Program.Factory);
         const body = target.argument;
         if (body.len >= 2 and file.program.tag(body[body.len - 2]) == .error_union_type) {
@@ -60711,7 +60724,7 @@ const PointerLayout = struct {
                             break :blk record.layout;
                         } else |_| {}
                     }
-                    field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
+                    field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, factory, f.*, &reached);
                     break :blk field.factory.?.layout;
                 };
             } else if (order == .@"extern" and (tag == .decl_val or tag == .field_ptr_load)) {
@@ -61664,7 +61677,7 @@ fn factoryFieldPointer(s: *Sema, record: *const Program.Record, index: usize, us
         child.type_body = raw.type_body[0 .. raw.type_body.len - 1];
         var reached: std.ArrayList(Files.Namespace) = .empty;
         // A method queued through the loaded pointer retains its factory arguments.
-        const expected = try PointerLayout.factoryRecord(s, s.evaluation.symbols, owner, record.inst, child, &reached);
+        const expected = try PointerLayout.factoryRecord(s, s.evaluation.symbols, owner, record.inst, null, child, &reached);
         try s.visit(reached.items);
         break :blk .{ .record = expected };
     } else blk: {
