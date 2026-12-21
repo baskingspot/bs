@@ -7392,7 +7392,32 @@ test "generic byte views preserve extern record identity, constness and alignmen
         \\    return b[0];
         \\}
     , "start", 42);
+    try tests.checkSource(&session, helper ++
+        \\export fn start() u8 {
+        \\    const a = [4]u8{ 17, 0, 0, 0 };
+        \\    var b align(16) = [4]u8{ 0, 0, 0, 0 };
+        \\    const p: *align(1) const R = view(R, &a);
+        \\    const q: *align(16) R = view(R, &b);
+        \\    const weak: *align(1) const R = view(R, &b);
+        \\    if (@TypeOf(weak) != *align(1) const R) return 3;
+        \\    q.x = p.x + 25;
+        \\    return @intCast(weak.x);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, session.begin(helper ++
+        \\fn leak() *const R {
+        \\    var a align(16) = [4]u8{ 17, 0, 0, 0 };
+        \\    const p: *align(16) const R = view(R, &a);
+        \\    return p;
+        \\}
+        \\export fn start() u32 { return leak().x; }
+    , "start"));
     inline for (.{ "*const R", "*align(1) R" }) |dest| {
+        try testing.expectError(error.TypeMismatch, session.begin(helper ++
+            \\export fn start() u8 {
+            \\    const a = [4]u8{ 17, 0, 0, 0 };
+            \\    const p:
+        ++ dest ++ " = view(R, &a); return @intCast(p.x); }", "start"));
         try testing.expectError(error.TypeMismatch, session.begin(helper ++ "fn take(r: " ++ dest ++
             \\) u8 { return @intCast(r.x); }
             \\export fn start() u8 {

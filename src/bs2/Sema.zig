@@ -45189,12 +45189,18 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
             }
             if (p.tag(target) == .ptr_type) {
-                if (p.data(target).ptr_type.size == .slice) return null;
+                const dest = p.data(target).ptr_type;
+                if (dest.size == .slice) return null;
+                if (dest.size == .one and dest.flags.has_align and !dest.flags.is_allowzero) {
+                    const ptr = try pointer.aligned(&p.zir, dest);
+                    const child = try p.typeOperand(ptr.child);
+                    const record = try s.contextRecordType(child) orelse try s.tryImportRecord(child) orelse return error.UnsupportedSignature;
+                    const alignment = try s.explicitAlignment(ptr.alignment);
+                    return try s.coerceRecordLoan(try s.infer(rhs, 0, null), .{ .record = record }, !ptr.is_const, alignment);
+                }
                 if (try pointer.decode(&p.zir, type_ref)) |ptr| if (try s.namedPointerCall(ptr, i)) |value| return value;
                 if (try s.literalOwner(type_ref)) |record| {
-                    const value = try s.infer(rhs, 0, null);
-                    if (value != .record or value.record.borrow == .none or !record.sameType(value.record.ty)) return error.TypeMismatch;
-                    return value;
+                    return try s.coerceRecordLoan(try s.infer(rhs, 0, null), .{ .record = record }, false, null);
                 }
             }
             if (try s.localUnion(type_ref)) |u| {
@@ -80293,6 +80299,14 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
     return .{ .ty = ty, .ptr = dest, .borrows_local = source.borrows_local };
 }
 
+fn coerceRecordLoan(s: *Sema, source: Local, elem: Program.Element, writable: bool, alignment: ?std.mem.Alignment) !Local {
+    _ = try s.borrowedAddress(source, elem, writable, alignment);
+    var value = source.record;
+    if (!writable and value.borrow == .writable) value.borrow = .read_only;
+    value.field_alignment = alignment;
+    return .{ .record = value };
+}
+
 // For `const p: *T = .make(...)` the pointee owns the declaration. Neither
 // lookup nor pointer coercion needs to construct a value layout for T.
 fn namedPointerCall(s: *Sema, ty: pointer.Type, call: Inst.Index) !?Local {
@@ -80307,18 +80321,15 @@ fn namedPointerCall(s: *Sema, ty: pointer.Type, call: Inst.Index) !?Local {
     const ns = s.incomplete_types.get(child.incomplete.?) orelse return error.UnsupportedSignature;
     if (s.caller.enclosing) |outer| if (ns.parent == outer.owner and s.files.by_path.values()[ns.file] == s.file) {
         if (try params.nestedFactoryRecord(outer, ns.container)) |record| {
-            var value = s.locals.get(call.toRef()) orelse try s.contextualCall(call, 0, .{ .container_type = .{ .file = s.file, .ref = ns.container.toRef() } });
-            if (value != .record or value.record.borrow == .none or !record.sameType(value.record.ty)) return error.TypeMismatch;
-            if (ty.passing == .writable and value.record.borrow != .writable) return error.TypeMismatch;
-            if (ty.passing == .read_only) value.record.borrow = .read_only;
-            return value;
+            const value = s.locals.get(call.toRef()) orelse try s.contextualCall(call, 0, .{ .container_type = .{ .file = s.file, .ref = ns.container.toRef() } });
+            const loan = try s.coerceRecordLoan(value, .{ .record = record }, ty.passing == .writable, null);
+            return loan;
         }
     };
     var value = s.locals.get(call.toRef()) orelse try s.contextualCall(call, 0, .{ .pointer_namespace = ns });
-    if (value == .record and ty.passing == .read_only) {
-        if (value.record.borrow == .none or !ns.identifies(s.files, value.record.ty)) return error.TypeMismatch;
-        if (value.record.borrow == .writable) value.record.borrow = .read_only;
-        return value;
+    if (value == .record) {
+        const loan = try s.coerceRecordLoan(value, child, ty.passing == .writable, null);
+        return loan;
     }
     if (value != .incomplete_pointer) return error.TypeMismatch;
     const ptr = &value.incomplete_pointer;
