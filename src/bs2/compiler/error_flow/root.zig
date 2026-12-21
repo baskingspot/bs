@@ -108,6 +108,10 @@ test "global codes reserve zero, deduplicate names and exceed status width" {
 pub const Capture = struct {
     names: std.array_hash_map.String(void),
     open: bool,
+    identity_slot: ?u32 = null,
+    dynamic: bool = false,
+
+    pub const dynamic_status = std.math.maxInt(u8);
 
     pub const empty: Capture = .{ .names = .empty, .open = false };
 
@@ -117,7 +121,7 @@ pub const Capture = struct {
     }
 
     pub fn code(set: *Capture, arena: Allocator, name: []const u8) !u8 {
-        if (set.names.count() == std.math.maxInt(u8)) return set.lookup(name) orelse error.BudgetExceeded;
+        if (set.names.count() == dynamic_status - @as(usize, @intFromBool(set.dynamic))) return set.lookup(name) orelse error.BudgetExceeded;
         const entry = try set.names.getOrPut(arena, name);
         return @intCast(entry.index + 1);
     }

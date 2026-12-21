@@ -26,6 +26,48 @@ test "while discards a void success payload and stops polling on break" {
     , "start", 42);
 }
 
+test "a captured optional result forwards both named and dynamic errors through try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Event = union(enum) { ready, data: usize };
+        \\const Queue = struct {
+        \\    closed: ?anyerror,
+        \\    fail: bool = false,
+        \\    fn pop(self: *Queue) !Event {
+        \\        if (self.fail) return error.Early;
+        \\        if (self.closed) |err| return err;
+        \\        return .ready;
+        \\    }
+        \\    fn next(self: *Queue) !Event { return try self.pop(); }
+        \\};
+        \\fn read(q: *Queue) !?u8 {
+        \\    const event = try q.next();
+        \\    if (event == .ready) return 3;
+        \\    return null;
+        \\}
+        \\fn check(q: *Queue) u8 {
+        \\    const n = read(q) catch |err| {
+        \\        if (err == error.Closed) return 20;
+        \\        if (err == error.Other) return 11;
+        \\        if (err == error.Early) return 7;
+        \\        return 80;
+        \\    };
+        \\    return n orelse 5;
+        \\}
+        \\export fn start() u8 {
+        \\    var q = Queue{ .closed = null };
+        \\    if (check(&q) != 3) return 1;
+        \\    q.closed = error.Closed;
+        \\    if (check(&q) != 20) return 2;
+        \\    q.closed = error.Other;
+        \\    if (check(&q) != 11) return 3;
+        \\    q.fail = true;
+        \\    return check(&q);
+        \\}
+    , "start", 7);
+}
+
 test "forward a captured optional error from a fallible tagged union function" {
     var s = Session.init(gpa);
     defer s.deinit();

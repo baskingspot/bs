@@ -8987,8 +8987,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         if (p.zir.getFnInfo(func).inferred_error_set) {
-            const set = try s.frameErrors(s.caller, true);
-            if (set.members.len > 1) switch (result) {
+            if (try s.inferredFrameErrors(s.caller, true)) |set| if (set.members.len > 1) switch (result) {
                 .error_record => |*r| r.errors = set,
                 .error_scalar => |*r| r.errors = set,
                 else => unreachable,
@@ -67579,6 +67578,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         else
             return error.UnsupportedBody;
         const status = try s.errorStatus(call);
+        // A fused error switch dispatches on ranks directly. An arbitrary
+        // identity must not silently select its fallback arm.
+        if (codes.dynamic) return error.UnsupportedBody;
         // A discarded payload needs no value join. Its handler can resume
         // execution after the switch, just like a void statement.
         const statement = is_statement or use == .discard or (use == .returned and (result == .error_void or result == .plain_void));
@@ -67931,7 +67933,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     const status = try s.errorStatus(call);
     const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
-        try s.locals.put(s.arena, body[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
+        try s.locals.put(s.arena, body[0].toRef(), try s.capturedFailure(codes, status));
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
         if (use == .binding and valueTarget(p, body) == @backingInt(block) and try p.result(body) != .void_value) {
@@ -69412,7 +69414,7 @@ fn pollErrorUnion(s: *Sema, node: Ast.Node.Index, poll: iteration.ErrorLoop, act
         } else call.value = try s.merge(split, yes, try s.endArm(skipped), width);
     }
     const status = try s.errorStatus(call);
-    const failure: Local = if (open) |v| .{ .error_identity = v.identity } else .{ .captured_error = .{ .names = codes.?, .ref = status } };
+    const failure: Local = if (open) |v| .{ .error_identity = v.identity } else try s.capturedFailure(codes.?, status);
     try s.locals.put(s.arena, poll.code, failure);
     const edge = try s.runtimeCompare(.eq, status, zero, byte);
     if (poll.payload != .none) try s.bindPayload(poll.payload, call);
@@ -73081,7 +73083,7 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
     if (capture) {
         if (p.tag(cond.no[0]) == .save_err_ret_index) cond.no = cond.no[1..];
         if (cond.no.len == 0 or p.tag(cond.no[0]) != .err_union_code or p.data(cond.no[0]).un_node.operand != ref) return unsupported;
-        const failure: Local = if (identity) |addr| .{ .error_identity = addr } else .{ .captured_error = .{ .names = codes.?, .ref = status } };
+        const failure: Local = if (identity) |addr| .{ .error_identity = addr } else try s.capturedFailure(codes.?, status);
         try s.locals.put(s.arena, cond.no[0].toRef(), failure);
         cond.no = try p.afterCapture(cond.no);
     }
@@ -74187,8 +74189,21 @@ fn optionalErrorWord(s: *Sema, dest: ?Program.ErrorSet, value: Local) !ir.Ref {
     return s.bareErrorWord(dest, value);
 }
 
+fn capturedFailure(s: *Sema, codes: *ErrorNames, status: ir.Ref) !Local {
+    const capture: CapturedError = .{ .names = codes, .ref = status };
+    if (codes.dynamic) return .{ .error_identity = try s.captureIdentity(capture) };
+    return .{ .captured_error = capture };
+}
+
 fn captureIdentity(s: *Sema, capture: CapturedError) !ir.Ref {
     var word = try s.coerce(.{ .literal = 0 }, usize_type);
+    if (capture.names.dynamic) {
+        const edge = try s.runtimeCompare(.eq, capture.ref, try s.coerce(.{ .literal = ErrorNames.dynamic_status }, byte), byte);
+        const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = capture.names.identity_slot.?, .offset = 0 } } });
+        const yes = try s.endArm(address);
+        try s.beginElse(edge.runtime);
+        word = try s.merge(edge.runtime, yes, try s.endArm(word), .qword);
+    }
     for (capture.names.names.keys(), 1..) |name, index| {
         const edge = try s.compare(.eq, capture.ref, try s.coerce(.{ .literal = index }, byte), byte);
         if (edge == .known and !edge.known) continue;
@@ -74302,6 +74317,16 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
         };
         if (result.errors() != null) return error.TypeMismatch;
         const status = try s.errorStatus(call);
+        if (source_codes.dynamic) {
+            const identity = try s.captureIdentity(.{ .names = source_codes, .ref = status });
+            const failed = try s.runtimeCompare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+            const code = try s.identityStatus(identity, result, try s.coerce(.{ .literal = 1 }, byte));
+            const width = call.ty.storage();
+            const yes = try s.endArm(try s.coerce(.typed(byte, code), width.integer()));
+            try s.beginElse(failed.runtime);
+            out.value = try s.merge(failed.runtime, yes, try s.endArm(call.value), width);
+            return out;
+        }
         for (source_codes.names.keys(), 1..) |name, src| {
             const dst = if (names_out) |codes| try codes.code(s.evaluation.scratch, name) else try s.returnStatus(name, result);
             if (src != dst) out.value = try s.replaceStatus(status, out.value, src, dst);
@@ -74638,9 +74663,14 @@ fn identityStatus(s: *Sema, identity: ir.Ref, result: Program.Result, status: ir
         // nested catch still needs the actual identity, not a byte rank.
         var root = s;
         while (root.inline_parent) |parent| root = parent;
-        if (s.evaluation.frame_parent == null or root.error_names != codes) return error.UnsupportedBody;
         codes.open = true;
-        return status;
+        if (s.evaluation.frame_parent != null and root.error_names == codes) return status;
+        const slot = codes.identity_slot orelse return error.UnsupportedBody;
+        if (codes.names.count() == ErrorNames.dynamic_status) return error.BudgetExceeded;
+        s.values.items[slot] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+        codes.dynamic = true;
+        try s.storeAddress(slot, 0, identity);
+        return s.replaceStatus(status, status, 1, ErrorNames.dynamic_status);
     }
     if (!(try s.errorCodes()).names.contains("SkipZigTest")) return status;
     const skip = try s.dataAddress(s.inlineData(.{ .error_name = "SkipZigTest" }));
@@ -90135,8 +90165,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     } else if (ordinary and !inline_only and ranked and sig.result == .error_scalar and expansion != null and expansion.?.inferred_error_set) {
         // Shared fallible helpers need their error names, not another copy
         // of their entire call graph at each propagation site.
-        expansion = null;
-        infer_frame = true;
+        // An open set has no fixed ranking. Keep its expansion so dynamic
+        // failures can write the caller's capture slot.
+        if (try s.inferredFrameErrors(decl, true) != null) {
+            expansion = null;
+            infer_frame = true;
+        }
     }
     // Expand only this discard. An independently emitted body must still
     // reject local borrows for every caller that can observe its result.
@@ -91410,6 +91444,11 @@ fn expand(s: *Sema, call: ?Inst.Index, decl: Files.Decl, info: frontend.Zir.FnIn
     if (call) |i| child.freezing_return = ctx.depth != 0 and s.query_depth == 0 and
         ctx.active_receivers[ctx.depth - 1] == &s.file.program.zir.instructions.items(.data)[@backingInt(i)];
     child.discard_result = discard_result;
+    if (codes) |set| if (s.error_names != set and set.identity_slot == null) {
+        // Reserve a definition that dominates every exit. Only a dynamic
+        // return turns it into storage; closed sets need no stack space.
+        set.identity_slot = try s.add(try s.constant(0, usize_type));
+    };
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
     child.inline_parent = s;
