@@ -101729,6 +101729,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             return s.selectNominal(i, .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = ty.factory });
         if (local == .nominal_type and local.nominal_type.pointer_mutable == null)
             return s.selectNominal(i, .{ .file = local.nominal_type.file, .ref = local.nominal_type.index.toRef() });
+        if (local == .struct_type and local.struct_type == .declared) {
+            const decl = local.struct_type.declared;
+            if (decl.schema().captures.len == 0) return s.selectNominal(i, .{ .file = decl.file, .ref = decl.inst.toRef() });
+        }
         if (recordIdentity(local)) |record| {
             if (record.fileOwned()) return s.selectNominal(i, .{ .file = s.files.by_path.get(record.file).?, .ref = record.inst.toRef() });
         }

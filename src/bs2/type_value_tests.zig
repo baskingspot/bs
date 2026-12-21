@@ -853,6 +853,38 @@ test "a generic local uses its selected declaration for a dot initializer" {
     , "start", 42);
 }
 
+test "addressed type switches distinguish selected declarations and preserve local lifetimes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const Lib = struct {
+        \\    const A = struct { x: u8 };
+        \\    const B = struct { x: u8 };
+        \\};
+        \\fn Select(comptime flag: bool) type { return switch (flag) { true => Lib.A, false => Lib.B }; }
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn bytes(comptime T: type) []const u8 {
+        \\    const b: []const u8 = &switch (T) { Lib.A => .{ 2, 15 }, Lib.B => .{ 3, 6, 27 }, else => unreachable };
+        \\    return b;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Select(true);
+        \\    const B = Select(false);
+        \\    const a = bytes(A);
+        \\    const b = bytes(B);
+        \\    return a[1] + b[2];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+        \\fn bytes(comptime T: type, x: u8) []const u8 {
+        \\    const b: []const u8 = &switch (T) { Lib.A => .{ 2, x }, else => unreachable };
+        \\    return b;
+        \\}
+        \\export fn start() u8 { const A = Select(true); return bytes(A, 42)[1]; }
+    , "start"));
+}
+
 test "local array length reads a constant from a file factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();
