@@ -50418,7 +50418,8 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         const runtime_param = s.evaluation.depth == 0 and tag == .param;
         const local_address = field.target != null and
             (tag == .make_ptr_const or tag == .ref) and s.locals.contains(referenceBase(p, operand));
-        const projection = tag == .field_ptr and s.localProjection(operand) != null;
+        const projection = tag == .field_ptr and (s.localProjection(operand) != null or
+            s.localProjection(p.zir.extraData(Inst.Field, p.data(operand.toIndex().?).pl_node.payload_index).data.lhs) != null);
         const capture = !field.optional and field.target == null and tag == .optional_payload_unsafe;
         if (field.alignment != null or runtime_param or local_address or projection or capture) {
             const obj = try s.infer(operand, depth + 1, null);

@@ -1568,6 +1568,29 @@ test "aggregate assignment through a pointer accepts either slice argument" {
     }
 }
 
+test "an optional pointer field borrows a nested subobject through a receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Count = struct { n: usize = 43 };
+        \\const State = struct { count: Count = .{} };
+        \\const Parser = struct {
+        \\    count: ?*Count = null,
+        \\    fn inc(self: *Parser) void { const c = self.count.?; c.n += 2; }
+        \\};
+        \\const Loop = struct {
+        \\    state: *State,
+        \\    fn run(self: *Loop) void { var p: Parser = .{ .count = &self.state.count }; p.inc(); }
+        \\};
+        \\export fn start() usize {
+        \\    var st: State = .{};
+        \\    var l: Loop = .{ .state = &st };
+        \\    l.run();
+        \\    return st.count.n;
+        \\}
+    , "start", 45);
+}
+
 test "a by-value receiver stores a nested field through a pointer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
