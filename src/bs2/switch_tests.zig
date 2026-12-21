@@ -42,6 +42,27 @@ test "record switch capture preserves input slice provenance" {
     , "run"));
 }
 
+test "inline try in a wide optional switch distinguishes failure from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(bad: bool) !void { if (bad) return error.Bad; }
+        \\inline fn pick(k: u8, bad: bool) !u8 {
+        \\    const n: ?u64 = switch (k) {
+        \\        0 => null,
+        \\        1 => one: { try check(bad); break :one 11; },
+        \\        else => two: { try check(bad); break :two 22; },
+        \\    };
+        \\    return @intCast(n orelse 3);
+        \\}
+        \\fn call(k: u8, bad: bool) u8 { return pick(k, bad) catch 7; }
+        \\export fn start() u8 {
+        \\    if (call(0, true) != 3 or call(1, false) != 11 or call(2, false) != 22) return 1;
+        \\    return call(1, true) + call(2, true);
+        \\}
+    , "start", 14);
+}
+
 test "record switch initializer joins live arms and returns from terminal arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

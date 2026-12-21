@@ -4411,6 +4411,27 @@ test "a qualified record subslice uses its declared stride" {
     , "start", 4);
 }
 
+test "a failed inline try exits the else arm of a slice expression" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(bad: bool) ![]const u8 {
+        \\    if (bad) return error.Bad;
+        \\    return "abc";
+        \\}
+        \\inline fn pick(first: bool, bad: bool) !usize {
+        \\    const bytes = if (first) "a" else try read(bad);
+        \\    return bytes.len;
+        \\}
+        \\fn call(first: bool, bad: bool) usize {
+        \\    return pick(first, bad) catch 7;
+        \\}
+        \\export fn start() usize {
+        \\    return call(true, true) * 100 + call(false, false) * 10 + call(false, true);
+        \\}
+    , "start", 137);
+}
+
 test "a failed inline try exits a labeled slice fallback before using its result" {
     var s = Session.init(gpa);
     defer s.deinit();
