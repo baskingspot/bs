@@ -14823,6 +14823,22 @@ test "a fallible group launch compiles with or without deferred cancellation" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "discarded optional field captures test the tag without copying borrowed slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = struct { data: []u8 };
+        \\const S = struct { preview: ?V = null };
+        \\fn check(s: *const S) usize { return if (s.preview) |_| 7 else 3; }
+        \\export fn start() usize {
+        \\    var b = [_]u8{1};
+        \\    const a: S = .{};
+        \\    const c: S = .{ .preview = .{ .data = &b } };
+        \\    return check(&a) * 10 + check(&c);
+        \\}
+    , "start", 37);
+}
+
 test "field writes through optional pointer captures and checked projections update the owner" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

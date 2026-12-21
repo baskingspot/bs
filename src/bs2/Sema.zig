@@ -76306,6 +76306,20 @@ fn checkPayloadOperand(s: *Sema, use: error_flow.PayloadTest.Use, ref: Inst.Ref,
 }
 
 fn conditionBranch(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) !Edge {
+    // A discarded capture observes the tag, not the record's borrowed fields.
+    const p = &s.file.program;
+    if (ref.toIndex()) |test_inst| discard: {
+        if (p.tag(test_inst) != .is_non_null or p.tag(owner) != .block) break :discard;
+        const field = p.data(test_inst).un_node.operand.toIndex() orelse break :discard;
+        if (p.tag(field) != .field_ptr_load) break :discard;
+        const syntax = p.tree.fullIf(p.data(owner).pl_node.src_node.toAbsolute(s.baseline)) orelse break :discard;
+        const token = syntax.payload_token orelse break :discard;
+        if (!std.mem.eql(u8, p.tree.tokenSlice(token), "_")) break :discard;
+        if (try s.optionalAggregateField(field)) |projection| {
+            const f = projection.field;
+            return s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);
+        }
+    }
     return s.branch(ref, depth) catch |err| return s.conditionFailure(owner, ref, .first, err);
 }
 
