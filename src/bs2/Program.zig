@@ -8595,7 +8595,7 @@ pub const Signature = struct {
                 sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
                 return;
             }
-            if (ty == .vector and array.mode == .value) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = null, .vector = ty.vector }, .value);
+            if (ty == .vector) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = null, .vector = ty.vector }, array.mode);
             if (ty != .enum_type) return error.UnsupportedSignature;
             const backing = try ty.enum_type.runtimeTag();
             const elem: Element = .{ .enumeration = ty.enum_type };
@@ -8608,9 +8608,14 @@ pub const Signature = struct {
             return;
         };
         var child = array.elem;
-        const nested = if (child.toIndex()) |i| p.tag(i) == .array_type or p.tag(i) == .vector_type else false;
-        if (array.mode != .value and !nested)
-            return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
+        if (array.mode != .value) {
+            const nested = if (child.toIndex()) |i| switch (p.tag(i)) {
+                .array_type, .vector_type => true,
+                .param_comptime => (try arrayTypeValue(sig.instance, p, array.params, child)) == .vector,
+                else => false,
+            } else false;
+            if (!nested) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
+        }
         var leaf: ?u32 = null;
         var rows: ?u32 = null;
         var planes: ?u32 = null;

@@ -12502,6 +12502,7 @@ const LayoutQuery = struct {
                         const ty = try q.resolveType(ref, 0);
                         if (ty.wordPair()) |int| break :blk if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
                         if (ty.indirectInt()) |int| break :blk q.wideElement(int);
+                        if (ty == .vector) break :blk .{ .vector = ty.vector };
                         if (ty == .array) {
                             const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel };
                             try row.validate();

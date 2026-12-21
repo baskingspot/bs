@@ -709,6 +709,39 @@ test "a local uses sibling array and vector aliases from its factory" {
     , "start", 37);
 }
 
+test "fixed array pointers preserve named vector stride and constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Vec = @Vector(3, u32);
+        \\export fn start() u32 {
+        \\    var rows: [3]Vec = .{ .{ 2, 3, 5 }, .{ 7, 11, 13 }, .{ 17, 19, 23 } };
+        \\    write(&rows, 1, rows[2]);
+        \\    return rows[0][2] + read(&rows) + rows[2][0];
+        \\}
+        \\fn write(out: *[3]Vec, i: usize, v: Vec) void { out[i] = v + out[0]; }
+        \\fn read(in: *const [3]Vec) u32 {
+        \\    if (@intFromPtr(in[1..]) - @intFromPtr(in) != 16) return 0;
+    ;
+    try tests.checkSource(&s, source ++ "return in[1][2]; }", "start", 50);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "in[1] = in[0]; return 0; }", "start"));
+}
+
+test "fixed array pointers preserve generic vector outputs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(comptime Vec: type, out: *[16]Vec, v: Vec) void { out[15] = v; }
+        \\fn read(comptime Vec: type, src: *const [16]Vec) u32 { return src[15][1]; }
+        \\export fn start() u32 {
+        \\    const V = @Vector(4, u32);
+        \\    var rows: [16]V = undefined;
+        \\    write(V, &rows, .{ 1, 42, 3, 4 });
+        \\    return read(V, &rows);
+        \\}
+    , "start", 42);
+}
+
 test "factory array parameters preserve vector rows, constness and alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
