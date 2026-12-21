@@ -53436,6 +53436,8 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
 const TupleStores = struct {
     fields: []Destructure.FieldStore,
     peers: ?[]?Program.Scalar = null,
+    conditional_tail: bool = false,
+    validation: ?Inst.Index = null,
     block: ?Inst.Index = null,
     prong: ?Ast.Node.Index = null,
     inferred: bool = false,
@@ -53630,20 +53632,25 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         }
         if (stmts.len != 0 and p.tree.fullSwitch(stmts[stmts.len - 1]) != null)
             return s.tupleSwitchExits(block, stmts, ds.variables, suffix, result, depth);
-        if (stmts.len == 1 and p.tree.fullIf(stmts[0]) != null and tailBreaks(p.tree, stmts[0], 1)) {
+        if (stmts.len != 0 and p.tree.fullIf(stmts[stmts.len - 1]) != null and tailBreaks(p.tree, stmts[stmts.len - 1], 1)) {
             // AstGen also emits stores for the implicit void fallthrough.
             // Every live edge breaks, so only the explicit stores contribute.
+            var first: ?[]Destructure.FieldStore = null;
             for (body, 0..) |inst, pos| {
                 if (p.tag(inst) != .ensure_result_used) continue;
                 const owner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                const cond = try p.conditional(owner);
-                const first = try s.breakStores(block, ds.variables, cond.yes);
-                const next = try s.prepareDestructure(ds.variables, suffix, first.fields, null);
-                const outer = s.tuple_label;
-                defer s.tuple_label = outer;
-                s.tuple_label = .{ .owner = block, .target = block, .nodes = ds.variables, .fields = first.fields };
-                if (try s.lowerStatements(stmts, body[0 .. pos + 1], result, depth + 1)) return error.UnsupportedBody;
-                try s.publishDestructure(first.fields);
+                if (p.tag(owner) != .block) continue;
+                const node = p.data(owner).pl_node.src_node.toAbsolute(s.baseline);
+                if (first == null and (iteration.guardedExit(p.tree, node) or node == stmts[stmts.len - 1])) {
+                    const cond = try p.conditional(owner);
+                    first = (try s.tupleArmStores(block, ds.variables, cond.yes, false)).fields;
+                }
+                if (node != stmts[stmts.len - 1]) continue;
+                var stores: TupleStores = .{ .fields = first.?, .conditional_tail = true };
+                const peers: ?TuplePeers = if (iteration.guardedExit(p.tree, stmts[0])) .{ .block = &stores } else null;
+                const next = try s.prepareDestructure(ds.variables, suffix, stores.fields, peers);
+                try s.destructureExits(block, stmts, body[0 .. pos + 1], ds.variables, stores, result, depth + 1);
+                try s.publishDestructure(stores.fields);
                 return next;
             }
         }
@@ -53953,6 +53960,29 @@ fn blockStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index) !Tupl
         return error.UnsupportedBody;
     }
     return s.breakStores(block, nodes, inner);
+}
+
+fn tupleArmStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, body: []const Inst.Index, guard: bool) !TupleStores {
+    const p = &s.file.program;
+    // A tuple-valued operand is validated once, then projected into the
+    // destinations. Match the suffix so earlier destructures stay local.
+    const pos = body.len -| (2 * nodes.len + 3);
+    if (pos < body.len and p.tag(body[pos]) == .validate_destructure) {
+        const inst = body[pos];
+        const check = p.zir.extraData(Inst.ValidateDestructure, p.data(inst).pl_node.payload_index).data;
+        if (check.expect_len != nodes.len) return error.UnsupportedBody;
+        const fields = try s.arena.alloc(Destructure.FieldStore, nodes.len);
+        const end = pos + 1 + try Destructure.stores(&p.zir, p.tree, nodes, body[pos + 1 ..], check.operand, fields);
+        if (end + 2 != body.len or p.tag(body[end]) != .extended or p.data(body[end]).extended.opcode != .restore_err_ret_index or try p.voidTarget(body[end + 1]) != block) return error.UnsupportedBody;
+        return .{ .block = block, .prefix = body[0..pos], .fields = fields, .validation = inst };
+    }
+    if (guard) return .{ .fields = try s.tupleBreak(block, nodes, body) };
+    return s.breakStores(block, nodes, body);
+}
+
+fn storeTupleArm(s: *Sema, arm: TupleStores, peers: ?[]?Program.Scalar, depth: u32) !void {
+    if (arm.validation) |inst| try s.projectDestructure(try s.validateDestructure(inst, depth), arm.fields);
+    try s.storeDestructureArm(arm.fields, peers);
 }
 
 fn breakStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, inner: []const Inst.Index) !TupleStores {
@@ -54289,11 +54319,11 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
                 .runtime => |split| s.invertBranch(split),
                 .known => |present| edge = .{ .known = !present },
             };
-            const arm = try s.tupleBreak(block, nodes, if (unwrap) cond.no else cond.yes);
-            for (arm, fields) |item, field| if (item.lhs != field.lhs) return error.UnsupportedBody;
+            const arm = try s.tupleArmStores(block, nodes, if (unwrap) cond.no else cond.yes, true);
+            for (arm.fields, fields) |item, field| if (item.lhs != field.lhs) return error.UnsupportedBody;
             const incoming = s.variables;
             if (edge == .known) {
-                if (edge.known) return s.storeDestructureArm(arm, stores.peers);
+                if (edge.known) return s.storeTupleArm(arm, stores.peers, depth);
                 if (unwrap) try s.bindConst(owner.toRef(), try s.infer(try p.result(cond.yes), depth + 1, null));
                 return s.destructureExits(block, stmts[1..], body[pos + 1 ..], nodes, stores, result, depth + 1);
             }
@@ -54301,7 +54331,7 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             defer s.runtime_depth -= 1;
             const before = s.early_returns.items.len;
             s.variables = try incoming.clone(s.arena);
-            try s.storeDestructureArm(arm, stores.peers);
+            try s.storeTupleArm(arm, stores.peers, depth);
             const left = s.variables;
             s.variables = incoming;
             if (stores.peers) |peers| {
@@ -54323,6 +54353,13 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             return;
         }
         return error.UnsupportedBody;
+    }
+    if (stores.conditional_tail) {
+        const outer = s.tuple_label;
+        defer s.tuple_label = outer;
+        s.tuple_label = .{ .owner = block, .target = block, .nodes = nodes, .fields = fields, .peers = stores.peers };
+        if (try s.lowerStatements(stmts, body, result, depth)) return error.UnsupportedBody;
+        return;
     }
     if (try s.statementsBeforeReturn(stmts, body, result, depth, null)) return error.UnsupportedBody;
     if (stores.fallback) |fallback| {
@@ -72971,12 +73008,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     if (s.tuple_label) |label| if (p.tag(last) == .@"break" and try p.breakTarget(last) == label.target.?) {
         const arm = statements orelse &.{target};
         if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") return error.UnsupportedBody;
-        const stores = try s.breakStores(label.target.?, label.nodes, body);
+        const stores = try s.tupleArmStores(label.target.?, label.nodes, body, false);
         for (stores.fields, label.fields) |field, dest| if (field.lhs != dest.lhs) return error.UnsupportedBody;
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
         if (try s.statementsBeforeReturn(arm[0 .. arm.len - 1], stores.prefix, result orelse return error.UnsupportedBody, depth + 1, null)) return true;
-        try s.storeDestructureArm(stores.fields, stores.peers);
+        try s.storeTupleArm(stores, label.peers, depth);
         try s.runActions(base, stores.actions, false);
         return false;
     };

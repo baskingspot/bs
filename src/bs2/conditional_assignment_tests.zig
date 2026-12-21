@@ -3075,6 +3075,38 @@ test "loop destructures mix typed and inferred constants at labeled block exits"
     , "start", 14);
 }
 
+test "guarded tuple break precedes an exhaustive conditional in a loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn read(i: u8) struct { u8, u8 } {
+        \\    calls += 1;
+        \\    return .{ 7, i };
+        \\}
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        const a: u8, const b = pair: {
+        \\            if (i == 1) break :pair read(i);
+        \\            if (i == 0) {
+        \\                break :pair .{ 2, i };
+        \\            } else {
+        \\                break :pair .{ 5, i };
+        \\            }
+        \\        };
+        \\        total += a + b;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    const result = sum(3);
+        \\    return if (calls == 1) result else 0;
+        \\}
+    , "start", 17);
+}
+
 test "loop destructures update existing variables across iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
