@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory integer switch returns short circuit comparisons" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        data: [n]u8,
+        \\        fn same(a: @This(), b: @This()) bool {
+        \\            return switch (n) {
+        \\                3 => a.data[0] == b.data[0] and a.data[1] == b.data[1] and a.data[2] == b.data[2],
+        \\                else => unreachable,
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Row(3){ .data = .{ 2, 3, 5 } };
+        \\    if (!a.same(a) or a.same(.{ .data = .{ 2, 3, 6 } })) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "an inline switch assignment skips the store and loop tail on continue" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

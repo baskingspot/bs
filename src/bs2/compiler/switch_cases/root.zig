@@ -1221,6 +1221,9 @@ const Reader = struct {
             if (ref == value) return true;
             const inst = r.zir.instructions.get(@backingInt(user));
             switch (inst.tag) {
+                .bool_br_and, .bool_br_or => if (r.zir.extraData(Inst.BoolBr, inst.data.pl_node.payload_index).data.lhs == ref) {
+                    ref = user.toRef();
+                },
                 .extended => if (inst.data.extended.opcode == .select) {
                     const select = r.zir.extraData(Inst.Select, inst.data.extended.operand).data;
                     if (select.elem_type == ref or select.a == ref or select.b == ref or select.pred == ref) ref = user.toRef();
@@ -1532,7 +1535,7 @@ const Reader = struct {
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,
             .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
-                if (tag == .splat and r.feedsResult(i.toRef(), body[next..], value)) continue;
+                if ((tag == .splat or tag == .bool_br_and or tag == .bool_br_or) and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .vector_type) {
                     const bin = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
                     try r.vectorOperand(bin.lhs);
