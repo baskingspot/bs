@@ -46505,11 +46505,24 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
             };
             return elem orelse err;
         }
-        if (err != error.UnsupportedSignature or s.caller.enclosing == null) return err;
+        if (err != error.UnsupportedSignature) return err;
         if (p.tag(ref.toIndex() orelse return err) != .decl_val) return err;
         const name = try p.declName(ref);
         const binding = try s.caller.lookup(name);
-        if (binding == .file) return err;
+        if (binding == .file) {
+            // A guard before the returned struct prevents direct factory binding.
+            const alias = s.file.declaration(binding.file);
+            if (alias.decl.kind != .@"const" or alias.decl.type_body != null or alias.decl.linkage != .normal) return err;
+            const call = (try p.result(alias.decl.value_body orelse return err)).toIndex() orelse return err;
+            if (p.tag(call) != .call and p.tag(call) != .field_call) return err;
+            try p.checkDecl(alias.decl);
+            const value = try s.fileTypeCall(alias, call) orelse return err;
+            if (value != .factory) return err;
+            const owner = &value.factory.factory_file.?.program;
+            if (namespace.structIndex(&owner.zir, value.factory.owner.toRef()) == null or isPacked(owner, value.factory.owner.toRef())) return err;
+            return .{ .record = try s.factoryLayout(value.factory) };
+        }
+        if (s.caller.enclosing == null) return err;
         if (binding == .missing or try p.isThisAlias(binding.sibling) or s.caller.enclosing.?.factory != null) {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             const resolved = try params.siblingResult(ref) orelse return err;

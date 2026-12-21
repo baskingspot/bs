@@ -104,6 +104,22 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "literal evaluates a guarded file factory in its declaring scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    if (@typeInfo(T) != .float) @compileError("expected float");
+        \\    return extern struct { value: T };
+        \\}
+        \\const Item = Box(f64);
+        \\export fn start() u8 {
+        \\    const v = Item{ .value = 21.25 };
+        \\    return @intFromFloat(v.value * 2);
+        \\}
+    , "start", 42);
+}
+
 test "factory field holds rows of captured floats" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
