@@ -6632,7 +6632,8 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
             for (params) |param| if (!param.isTypeArgument()) return null;
         }
         if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
-        if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
+        // A method can pass its own type parameter to a file-level factory.
+        if (binding == .file and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
             .type_of, .type_call => return null,
             .parameter => |slot| if (signature.params[slot].isTypeArgument() and generic.isRegular(p.zir, index)) {
                 if (bindings != null) return null;

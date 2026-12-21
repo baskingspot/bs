@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method returns another specialization of its factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    if (@typeInfo(T) != .int) @compileError("expected integer");
+        \\    return struct {
+        \\        value: T,
+        \\        fn widen(self: @This(), comptime U: type) Box(U) {
+        \\            return .{ .value = self.value };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Box(u8){ .value = 21 };
+        \\    const b: Box(u16) = a.widen(u16);
+        \\    return @intCast(b.value * @sizeOf(@TypeOf(b.value)));
+        \\}
+    , "start", 42);
+}
+
 test "factory field matches a constructor through a sibling alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
