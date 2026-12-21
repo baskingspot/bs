@@ -2443,6 +2443,41 @@ test "a namespace constant infers a record from a static constructor" {
     try tests.checkSource(&s, head ++ ".small, false" ++ tail, "start", 3);
 }
 
+test "an imported field factory takes a constructed record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Size = lib.Size;
+        \\const R = struct { b: lib.Box(Size.make(
+    ;
+    const tail =
+        \\)) };
+        \\export fn start() u8 {
+        \\    const r = R{ .b = .{ .bytes = "cat" } };
+        \\    return r.b.bytes[1] + r.b.len();
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "3" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Size = struct {
+        \\    n: u8,
+        \\    pub fn make(n: u8) Size { return .{ .n = n }; }
+        \\};
+        \\pub fn Box(comptime size: Size) type {
+        \\    return struct { bytes: []const u8, pub fn len(_: @This()) u8 { return size.n; } };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 100);
+    files[0].bytes = head ++ "false" ++ tail;
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    try testing.expectEqual(41, s.diagnostic.?.location.column);
+    files[0].bytes = head ++ "4" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 101);
+}
+
 test "a constant record needs every array element known to fold its flag" {
     var s = Session.init(gpa);
     defer s.deinit();

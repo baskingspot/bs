@@ -59362,7 +59362,8 @@ const PointerLayout = struct {
 
     // The initializer belongs to the caller, but defaults and field types
     // belong to the options declaration. No local references escape the query.
-    fn layoutOptions(s: *Sema, p: *const Program, i: Inst.Index, body: []const Inst.Index, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !Program.Factory {
+    fn layoutOptions(s: *Sema, caller: *const Files.File, scope: ?names.Container, initializer: Inst.Index, i: Inst.Index, body: []const Inst.Index, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
+        const p = &caller.program;
         const callee = &file.program;
         var site: Program.generic.Site = .declaration;
         const sig = try callee.genericSignature(callee.decls.values()[index], s.arena, null, null, &site) orelse return error.UnsupportedSignature;
@@ -59371,9 +59372,20 @@ const PointerLayout = struct {
         const schema = &def.file.program;
         const owner = namespace.structIndex(&schema.zir, def.ref) orelse return error.UnsupportedSignature;
         try checkFactory(&schema.zir, owner);
+        if (p.tag(initializer) == .field_call) {
+            // Field instructions are relative to the struct, not the declaration
+            // that requested its layout. Freeze the call in that file's scope.
+            _ = try p.scalarResult(body, initializer.toRef());
+            const container = (scope orelse return error.UnsupportedSignature).owner;
+            const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), container) orelse return error.UnsupportedSignature;
+            var root = caller.declaration(p.decls.getIndex(p.zir.nullTerminatedString(name)) orelse return error.UnsupportedSignature);
+            root.decl.src_node = p.zir.getStructDecl(container).fields_baseline_src_node;
+            const frozen = try s.frozenReceiver(root, initializer, null);
+            if (frozen.ty.inst != owner or !std.mem.eql(u8, frozen.ty.file, def.file.path)) return error.TypeMismatch;
+            return s.factoryOptions(frozen);
+        }
         const decl = schema.zir.getStructDecl(owner);
         const fields = try aggregate.fields(&schema.zir, owner, try s.arena.alloc(aggregate.Field, decl.field_names.len));
-        const initializer = (try Program.generic.operand(p.zir, i, body[body.len - 1])).toIndex() orelse return error.TypeMismatch;
         for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
             .validate_struct_init_result_ty, .struct_init_field_type, .int, .negate => {},
             .struct_init, .struct_init_empty_result => if (step != initializer) return error.UnsupportedExpression,
@@ -59428,12 +59440,11 @@ const PointerLayout = struct {
         }
         if (used != supplied.len) return error.MissingMember;
         try reached.appendSlice(s.arena, walk.reached.items);
-        const arg: Program.Argument = .{ .options = .{
+        return .{ .options = .{
             .schema = schema.tree.getNodeSource(decl.src_node),
             .fields = options,
             .borrowed = s.evaluation.depth != 0,
         } };
-        return layoutFactory(.{ .sema = s, .file = file, .enclosing = null }, index, try s.symbols.dupe(Program.Argument, &.{arg}));
     }
 
     // A forwarded container of a nested union needs the declaring
@@ -59801,8 +59812,8 @@ const PointerLayout = struct {
                 // memberType queued the named row's namespace checks with the layout.
                 if (destination == null and !(output == .member and ty.prefix != null)) try checkFactory(&ty.file.program.zir, inst);
                 element = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
-            } else if (tag != .struct_init and tag != .struct_init_empty_result) return null;
-            break :blk argument;
+            } else if (tag != .struct_init and tag != .struct_init_empty_result and tag != .field_call) return null;
+            break :blk .{ argument, ref.toIndex().? };
         } else if (c.data.flags.args_len >= 2) null else return null;
         const end = if (output == .member and body.len >= 6 and p.tag(body[body.len - 2]) == .field_ptr_load) body.len - 2 else body.len;
         if (end < 4 or body[end - 2] != i or p.tag(body[end - 3]) != .dbg_stmt or
@@ -59892,17 +59903,23 @@ const PointerLayout = struct {
             return specialized;
         }
         var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = null };
-        if (options) |argument| {
+        if (options) |input| {
+            const argument, const initializer = input;
             const dest = destination.?;
             // Evaluating the factory emits scratch IR. During signature resolution the
             // next value still has to be the first runtime parameter.
             const mark = s.values.items.len;
             defer s.rewindValues(mark);
             const factory = try s.symbols.create(Program.Factory);
-            factory.* = try layoutOptions(s, p, i, argument, target.file, target.index, reached);
+            const arg = try layoutOptions(s, file, scope, initializer, i, argument, target.file, target.index, reached);
+            factory.* = try layoutFactory(resolver, target.index, try s.symbols.dupe(Program.Argument, &.{arg}));
             resolver.call = reached;
             const record = try factory.resolveLayout(s.symbols, callee, &resolver);
             try bindUnionFields(s, target.file, factory);
+            if (p.tag(initializer) == .field_call) {
+                dest.value = .{ .record = record };
+                return record.layout;
+            }
             dest.option_record = record;
             // Retain only the offsets and children for storage queries.
             for (record.fields) |member| {
@@ -89791,10 +89808,9 @@ fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Pro
     return .{ .options = .{ .schema = site.file.program.tree.getNodeSource(site.schema().src_node), .fields = fields } };
 }
 
-fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
-    const output = record.frozen orelse return error.RuntimeArgument;
-    const fields = try s.symbols.alloc(Program.Option, record.ty.fields.len);
-    for (fields, record.ty.fields) |*option, field| {
+fn factoryOptions(s: *Sema, output: *const Comptime.RecordOutput) !Program.Argument {
+    const fields = try s.symbols.alloc(Program.Option, output.ty.fields.len);
+    for (fields, output.ty.fields) |*option, field| {
         const value: Program.Option.Value = switch (field.ty) {
             .slice => |slice| blk: {
                 if (slice.optional or slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature;
@@ -89807,7 +89823,7 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
             },
             .tag => |tag| blk: {
                 if (tag.captured != null or tag.name.len == 0) return error.UnsupportedSignature;
-                const ty = try s.fieldEnum(record.ty, field.ty);
+                const ty = try s.fieldEnum(output.ty, field.ty);
                 const n = decode(ty.tag, output.wordAt(field.offset).bits);
                 const index = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return error.UnsupportedEnum;
                 break :blk .{ .tag = .{ .file = tag.file, .owner = tag.name, .member = ty.fields.keys()[index] } };
@@ -89821,7 +89837,7 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
         };
         option.* = .{ .name = field.name, .value = value };
     }
-    return .{ .options = .{ .schema = record.ty.literal, .fields = fields } };
+    return .{ .options = .{ .schema = output.ty.literal, .fields = fields } };
 }
 
 fn factoryUnionArg(s: *Sema, local: Local) anyerror!Program.Argument {
@@ -90554,7 +90570,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                     const local = named.inline_locals[index].*;
                     frozen[index] = switch (local) {
                         .anonymous => |r| try child.comptimeFactoryOptions(r),
-                        .record => |r| try child.factoryOptions(r),
+                        .record => |r| try child.factoryOptions(r.frozen orelse return error.RuntimeArgument),
                         else => try child.factoryUnionArg(local),
                     };
                     continue;
