@@ -566,6 +566,15 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                 const first = zir.instructions.get(@backingInt(steps[0]));
                 if (steps.len == 1) {
                     if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
+                } else if ((steps.len == 3 or steps.len == 4) and first.tag == .block_comptime) {
+                    // AstGen isolates the optional child's type expression.
+                    if (steps.len == 4) {
+                        const ptr = zir.instructions.get(@backingInt(steps[1]));
+                        if (ptr.tag != .ptr_type or zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type != steps[0].toRef()) return error.UnsupportedExpression;
+                    }
+                    const last = steps.len - 2;
+                    const wrapper = zir.instructions.get(@backingInt(steps[last]));
+                    if (wrapper.tag != .optional_type or wrapper.data.un_node.operand != steps[last - 1].toRef() or steps[last].toRef() != label) return error.UnsupportedExpression;
                 } else if (steps.len == 2 and (first.tag == .ptr_type or (first.tag == .extended and first.data.extended.opcode == .closure_get))) {
                     if (steps[0].toRef() != label) return error.UnsupportedExpression;
                 } else if (first.tag == .decl_val and steps.len >= 3) {

@@ -10091,10 +10091,11 @@ pub const Signature = struct {
         }
         if (spec.result == .pointer and (spec.result.pointer.child == .parameter or spec.result.pointer.child == .named)) {
             const ptr = spec.result.pointer;
-            if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;
+            if (ptr.many) return error.UnsupportedSignature;
             const passing: pointer.Passing = .forSingle(ptr.writable, false);
             var single = if (ptr.child == .named) blk: {
                 const i = ptr.child.named;
+                if (spec.wrapper == .optional) break :blk Result.Single.init(try p.optionalChild(i.toRef(), resolver), passing);
                 if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk Result.Single.init(.{ .record = record }, passing);
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
@@ -10124,7 +10125,14 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 single.alignment = try resolver.resultAlignment(decl, inst, sig.instance);
             }
-            sig.result = if (spec.wrapper == .fallible) .{ .error_single = .{ .payload = single, .errors = set } } else .{ .single = single };
+            sig.result = switch (spec.wrapper) {
+                .optional => if (single.child == .record or single.child == .incomplete)
+                    .{ .optional_single = .{ .child = single.child, .passing = passing, .alignment = single.alignment, .nested = false } }
+                else
+                    return error.UnsupportedSignature,
+                .fallible => .{ .error_single = .{ .payload = single, .errors = set } },
+                .plain => .{ .single = single },
+            };
             return;
         }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.result == .parameter and spec.wrapper == .fallible) {

@@ -447,6 +447,37 @@ test "conditional null initializes an optional union selected by a type factory"
     , "start", 19);
 }
 
+test "generic optional pointer result preserves the imported payload address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Item = @import("item.zig");
+        \\const Box = struct { item: ?Item };
+        \\inline fn get(box: anytype) ?*const Item {
+        \\    switch (@TypeOf(box.item)) {
+        \\        ?*const Item => return box.item,
+        \\        ?*Item, Item => @compileError("wrong wrapper"),
+        \\        ?Item => {
+        \\            if (box.item == null) return null;
+        \\            return &box.item.?;
+        \\        },
+        \\        else => @compileError("wrong record"),
+        \\    }
+        \\}
+        \\fn read(box: *Box) u8 {
+        \\    const p = get(box) orelse return 7;
+        \\    if (p != &box.item.?) return 1;
+        \\    return p.x;
+        \\}
+        \\export fn start() u8 {
+        \\    var yes = Box{ .item = .{ .x = 35 } };
+        \\    var no = Box{ .item = null };
+        \\    return read(&yes) + read(&no);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "item.zig", .bytes = "x: u8," } }, "start", 42);
+}
+
 test "factory field matches a constructor through a sibling alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

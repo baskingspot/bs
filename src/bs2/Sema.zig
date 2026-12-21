@@ -25520,19 +25520,39 @@ pub const NamedParams = struct {
         return ty;
     }
 
-    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref, factory: ?*const Program.Factory = null, slice: ?pointer.Info = null };
+    pub const TypeKey = struct {
+        file: ?*const Files.File = null,
+        ref: Inst.Ref,
+        factory: ?*const Program.Factory = null,
+        slice: ?pointer.Info = null,
+        wrapper: enum { plain, optional, optional_const_ptr, optional_ptr } = .plain,
+    };
 
     pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
         if (@backingInt(ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ref };
-        if (try pointer.decode(&params.file.program.zir, ref)) |ptr| {
+        const p = &params.file.program;
+        if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (!ptr.passing.isSlice()) return error.UnsupportedExpression;
             return .{ .ref = .none, .slice = try .fromPassing(try Program.intType(ptr.elem), ptr.passing, null) };
         }
-        const ty = try params.switchType(ref);
-        if (@backingInt(ty.ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ty.ref };
+        var key: TypeKey = .{ .ref = ref };
+        if (ref.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+            key.wrapper = .optional;
+            key.ref = try p.typeOperand(p.data(idx).un_node.operand);
+            if (try pointer.decode(&p.zir, key.ref)) |ptr| {
+                key.wrapper = switch (ptr.passing) {
+                    .writable => .optional_ptr,
+                    .read_only => .optional_const_ptr,
+                    else => return error.UnsupportedSignature,
+                };
+                key.ref = try p.typeOperand(ptr.elem);
+            }
+        };
+        const ty = try params.switchType(key.ref);
+        if (@backingInt(ty.ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ty.ref, .wrapper = key.wrapper };
         const zir = &ty.file.program.zir;
         const owner = namespace.containerIndex(zir, ty.ref) orelse return error.UnsupportedSignature;
-        return .{ .file = ty.file, .ref = owner.toRef() };
+        return .{ .file = ty.file, .ref = owner.toRef(), .wrapper = key.wrapper };
     }
 
     pub fn duplicateType(params: *NamedParams, node: Ast.Node.Index, key: TypeKey, pair: switch_cases.Duplicate) !void {
@@ -99819,6 +99839,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     if (by_ref) return null;
     const bound = try s.findLocal(block.main_operand);
     if (bound) |local| {
+        if (local == .optional_record_type and local.optional_record_type.fileOwned()) {
+            const record = local.optional_record_type;
+            return s.selectNominal(i, .{ .file = s.files.by_path.get(record.file).?, .ref = record.inst.toRef(), .wrapper = .optional });
+        }
         if (s.generatedType(local)) |ty|
             return s.selectNominal(i, .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = ty.factory });
         if (local == .nominal_type and local.nominal_type.pointer_mutable == null)
