@@ -1248,6 +1248,63 @@ test "library replay restores separate method instances and follows only demande
     }
 }
 
+test "library replay restores an unqueued closed factory method" {
+    const lib =
+        \\const Kind = enum { sequence, scalar };
+        \\fn Iterator(comptime T: type, comptime kind: Kind) type {
+        \\    return struct {
+        \\        buffer: []const T,
+        \\        index: ?usize,
+        \\        delimiter: switch (kind) { .sequence => []const T, .scalar => T },
+        \\        const Self = @This();
+        \\        fn next(self: *Self) T { return self.buffer[self.index.?] + self.delimiter[0]; }
+        \\    };
+        \\}
+        \\pub fn run(i: usize) u8 {
+        \\    var it: Iterator(u8, .sequence) = .{ .buffer = "ab", .index = i, .delimiter = "!" };
+        \\    return it.next();
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_][:0]const u8{ "0", "1" }, 0..) |index, i| {
+        const root = try pool.allocator().printSentinel("export fn start() u8 {{ return @import(\"std\").run({s}); }}", .{index}, 0);
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, @intCast(130 + i), 2 * i);
+    }
+}
+
+test "library replay misses a factory method when an application field changes transitively" {
+    const lib =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        key: u8,
+        \\        pub fn read(self: *@This(), item: T) u8 { return self.key + item.tag; }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const lib = @import("std");
+        \\const Item = struct { a: Word, b: Word, c: Word, tag: u8 };
+        \\export fn start() u8 {
+        \\    var box: lib.Box(Item) = .{ .key = 1 };
+        \\    return box.read(.{ .a = 1, .b = 2, .c = 3, .tag = 41 });
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_][:0]const u8{ root ++ "const Word = u32;", root ++ "const Word = u64;" }) |source| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, 42, 0);
+    }
+}
+
 test "library replay rebinds named record arguments and invalidates changed layouts" {
     const lib =
         \\const Item = struct { value: Word };

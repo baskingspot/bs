@@ -6,10 +6,12 @@ const testing = std.testing;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
+const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 
 const Files = @import("Files.zig");
 const instance_codec = @import("instance_codec.zig");
+const Receiver = instance_codec.Receiver;
 const Program = @import("Program.zig");
 
 const Self = @This();
@@ -18,15 +20,21 @@ root: u32,
 member: ?struct { owner: u32, slot: u32, has_parent: bool, has_file: bool } = null,
 
 fn save(decl: Files.Decl) ?Self {
+    return locate(decl, null);
+}
+
+fn locate(decl: Files.Decl, receiver: ?Program.Enclosing) ?Self {
     if (decl.decl.kind != .@"const") return null;
     const file = decl.file;
     const p = &file.program;
     const locator: Self = if (decl.enclosing) |e| blk: {
-        if (e.source != null or e.factory != null or (e.factory_file != null and e.factory_file != file) or
-            e.factory_parent != null or e.element_owner != null or e.local_record != null) return null;
-        const path = after(e.prefix, file.path) orelse return null;
-        const name = path[0 .. std.mem.findAny(u8, path, ":.") orelse path.len];
-        const root = p.decls.getIndex(name) orelse return null;
+        if ((e.factory_file != null and e.factory_file != file) or e.factory_parent != null or e.element_owner != null or e.local_record != null) return null;
+        const root = if (receiver) |scope| scope.factory.?.origin.file else named: {
+            if (e.source != null or e.factory != null) return null;
+            const path = after(e.prefix, file.path) orelse return null;
+            const name = path[0 .. std.mem.findAny(u8, path, ":.") orelse path.len];
+            break :named p.decls.getIndex(name) orelse return null;
+        };
         if (@backingInt(e.owner) >= p.zir.instructions.len or namespace.containerIndex(&p.zir, e.owner.toRef()) == null) return null;
         const body = decl.decl.value_body orelse return null;
         if (body.len == 0) return null;
@@ -40,7 +48,7 @@ fn save(decl: Files.Decl) ?Self {
             .has_file = e.factory_file != null,
         } };
     } else .{ .root = @intCast(p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return null) };
-    const found = locator.base(file, decl.symbol, decl.instance.len) orelse return null;
+    const found = locator.bind(file, decl.symbol, decl.instance.len, receiver) orelse return null;
     if (decl.enclosing) |e| {
         const scope = found.enclosing.?;
         if (scope.parent != e.parent or !std.mem.eql(u8, scope.prefix, e.prefix)) return null;
@@ -56,15 +64,33 @@ pub const Target = struct {
     arguments: []const u8,
 
     pub fn capture(arena: std.mem.Allocator, files: *const Files, decl: Files.Decl) ?Target {
+        var buffer: [instance_codec.max_bytes]u8 = undefined;
+        if (decl.enclosing) |e| if (e.factory) |f| {
+            if (decl.instance.len != 0 or e.factory_file != decl.file or f.origin != .file or f.scope != .checked) return null;
+            const record = f.record orelse return null;
+            const owner = record.factory orelse return null;
+            const kind: Receiver = if (owner == f) .direct else if (owner.scope == .local) .local_copy else .checked_copy;
+            const bytes = kind.encodeArgs(&buffer, f.args, files) orelse return null;
+            const scope = factoryScope(arena, decl.file, f.origin.file, f.args, kind, decl.symbol) orelse return null;
+            if (!std.mem.eql(u8, e.source orelse return null, scope.source.?)) return null;
+            if (!matches(f, scope.factory.?)) return null;
+            const locator = locate(decl, scope) orelse return null;
+            return .{ .locator = locator, .arguments = arena.dupe(u8, bytes) catch return null };
+        };
         const locator = save(decl) orelse return null;
         if (decl.instance.len == 0) return .{ .locator = locator, .arguments = &.{} };
-        var buffer: [instance_codec.max_bytes]u8 = undefined;
         const bytes = instance_codec.encode(&buffer, decl.instance, files) orelse return null;
         return .{ .locator = locator, .arguments = arena.dupe(u8, bytes) catch return null };
     }
 
     pub fn resolve(t: Target, arena: std.mem.Allocator, files: *const Files, file: *const Files.File, symbol: []const u8) ?Files.Decl {
         if (t.arguments.len == 0) return t.locator.base(file, symbol, 0);
+        if (std.enums.fromInt(Receiver, t.arguments[0])) |kind| {
+            const args = instance_codec.decode(arena, t.arguments[1..], files) catch return null;
+            if (!Receiver.closed(args)) return null;
+            const scope = factoryScope(arena, file, t.locator.root, args, kind, symbol) orelse return null;
+            return t.locator.bind(file, symbol, 0, scope);
+        }
         const args = instance_codec.decode(arena, t.arguments, files) catch return null;
         if (args.len == 0) return null;
         var result = t.locator.base(file, symbol, args.len) orelse return null;
@@ -78,6 +104,10 @@ pub const Target = struct {
 };
 
 fn base(locator: Self, file: *const Files.File, key: []const u8, arity: usize) ?Files.Decl {
+    return locator.bind(file, key, arity, null);
+}
+
+fn bind(locator: Self, file: *const Files.File, key: []const u8, arity: usize, receiver: ?Program.Enclosing) ?Files.Decl {
     const symbol = if (arity == 0) key else blk: {
         const rest = std.mem.cutPrefix(u8, key, ":generic:") orelse return null;
         const size, const text = std.mem.cutScalar(u8, rest, ':') orelse return null;
@@ -89,7 +119,8 @@ fn base(locator: Self, file: *const Files.File, key: []const u8, arity: usize) ?
     if (locator.root >= p.decls.count()) return null;
     var result = file.declaration(locator.root);
     if (locator.member) |m| {
-        var scope = enclosing(file, locator.root, @fromBackingInt(m.owner), symbol) orelse return null;
+        var scope = receiver orelse enclosing(file, locator.root, @fromBackingInt(m.owner), symbol) orelse return null;
+        if (receiver != null and (!m.has_file or m.owner != @backingInt(scope.owner))) return null;
         // A receiver can carry a qualified type name without a lookup parent.
         // Preserve that distinction even when the lexical parent is known.
         if (m.has_parent and scope.parent == null) return null;
@@ -109,6 +140,54 @@ fn base(locator: Self, file: *const Files.File, key: []const u8, arity: usize) ?
     if (arity != 0 and p.zir.getFnInfo(func).total_params_len != arity) return null;
     result.symbol = symbol;
     return result;
+}
+
+// Recompute the layout without a resolver. A source-stable factory can
+// otherwise carry a field whose type depends on the application.
+fn factoryScope(arena: std.mem.Allocator, file: *const Files.File, root: usize, args: []const Program.Argument, kind: Receiver, symbol: []const u8) ?Program.Enclosing {
+    const p = &file.program;
+    if (import_path.stdRelative(file.path) == null or root >= p.decls.count()) return null;
+    var parent = file.declaration(root);
+    if (parent.decl.linkage != .normal or p.tree.nodeTag(parent.decl.src_node) != .fn_decl) return null;
+    const func = (p.result(parent.decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+    const info = p.zir.getFnInfo(func);
+    if (args.len != info.total_params_len or args.len > info.param_body.len) return null;
+    parent.instantiate(arena, args) catch return null;
+    const prefix, _ = std.mem.cutScalarLast(u8, symbol, ':') orelse return null;
+    if (!std.mem.eql(u8, prefix, parent.symbol)) return null;
+    const owner = arena.create(Program.Factory) catch return null;
+    owner.* = (p.returnedStruct(root, args) catch return null) orelse return null;
+    if (kind != .local_copy) owner.scope = .checked;
+    const record = owner.layout(arena, p) catch return null;
+    for (record.fields) |field| switch (field.ty) {
+        inline .scalar, .optional => |s| if (s != .integer) return null,
+        .slice => |s| if (s.elem != .scalar or s.elem.scalar != .integer) return null,
+        else => return null,
+    };
+    const f = if (kind == .direct) owner else copy: {
+        const checked = arena.create(Program.Factory) catch return null;
+        checked.* = owner.*;
+        checked.scope = .checked;
+        break :copy checked;
+    };
+    return .{ .source = parent.source(), .prefix = prefix, .owner = f.owner, .factory = f, .factory_file = file };
+}
+
+fn matches(f: *const Program.Factory, rebuilt: *const Program.Factory) bool {
+    const record = f.record.?;
+    const fresh = rebuilt.record.?;
+    // The lookup scope may be a checked copy of the layout owner.
+    for ([_]*const Program.Factory{ f, record.factory.? }, [_]*const Program.Factory{ rebuilt, fresh.factory.? }) |old, new| {
+        var expected = new.*;
+        expected.record = record;
+        if (!std.meta.eql(old.*, expected)) return false;
+    }
+    var expected = fresh.*;
+    expected.factory = record.factory;
+    expected.fields = record.fields;
+    if (!std.meta.eql(record.*, expected) or record.fields.len != fresh.fields.len) return false;
+    for (record.fields, fresh.fields) |old, new| if (!std.meta.eql(old, new)) return false;
+    return true;
 }
 
 fn after(path: []const u8, prefix: []const u8) ?[]const u8 {
@@ -316,6 +395,45 @@ test "DeclLocator rejects mismatched instance keys and arities" {
     var buf: [instance_codec.max_bytes]u8 = undefined;
     target.arguments = instance_codec.encode(&buf, &.{ .{ .literal = 13 }, .fixed }, &files).?;
     try testing.expect(target.resolve(a, &files, file, d.symbol) == null);
+}
+
+test "DeclLocator verifies the receiver layout even with a matching factory symbol" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: Files = .empty;
+    defer files.releaseExcept(testing.allocator, &.empty);
+    const file = try parse(&files, a,
+        \\fn Make(comptime T: type) type {
+        \\    return struct { value: T, fn read(self: *@This()) T { return self.value; } };
+        \\}
+    );
+    const args = &[_]Program.Argument{.{ .type_arg = .{ .ref = .u8_type } }};
+    var parent = file.declaration(0);
+    try parent.instantiate(a, args);
+    const symbol = try a.print("{s}:read", .{parent.symbol});
+    var owner = (try file.program.returnedStruct(0, args)).?;
+    const z = &file.program.zir;
+    const method = namespace.method(z, z.typeDecls(owner.owner)[0]).?;
+    var d: Files.Decl = .init(file, method.decl, symbol);
+    var record = (try owner.layout(a, &file.program)).*;
+    owner.record = &record;
+    var checked = owner;
+    checked.scope = .checked;
+    d.enclosing = .{ .owner = owner.owner, .factory = &checked, .factory_file = file, .prefix = parent.symbol, .source = parent.source() };
+    const saved = Target.capture(a, &files, d).?;
+    const copy = saved.resolve(a, &files, file, symbol).?.enclosing.?.factory.?;
+    try testing.expect(copy.scope == .checked and copy.record.?.factory.?.scope == .local);
+    try testing.expect(saved.resolve(a, &files, file, "wrong:read") == null);
+    owner.scope = .checked;
+    d.enclosing.?.factory = &owner;
+    const direct = Target.capture(a, &files, d).?;
+    const rebound = direct.resolve(a, &files, file, symbol).?.enclosing.?.factory.?;
+    try testing.expect(rebound.record.?.factory == rebound);
+    const fields = try a.dupe(Program.Record.Field, record.fields);
+    record.fields = fields;
+    fields[0].offset += 1;
+    try testing.expect(Target.capture(a, &files, d) == null);
 }
 
 test "DeclLocator does not infer a named owner from a captured factory result" {

@@ -21,6 +21,30 @@ const Sema = @import("Sema.zig");
 
 pub const max_bytes = 4096;
 
+// The first byte of an ordinary instance is its argument count. Reserve
+// values above that range for the layout owner of a factory method.
+pub const Receiver = enum(u8) {
+    direct = ir.max_arguments + 1,
+    checked_copy,
+    local_copy,
+
+    pub fn encodeArgs(kind: Receiver, buffer: *[max_bytes]u8, args: []const Argument, files: *const Files) ?[]const u8 {
+        if (!closed(args)) return null;
+        buffer[0] = @backingInt(kind);
+        const bytes = encode(buffer[1..], args, files) orelse return null;
+        return buffer[0 .. 1 + bytes.len];
+    }
+
+    pub fn closed(args: []const Argument) bool {
+        for (args) |arg| switch (arg) {
+            .type_arg => |ty| if (ty != .ref and ty != .small) return false,
+            .enum_arg, .literal => {},
+            else => return false,
+        };
+        return args.len != 0;
+    }
+};
+
 /// Returns a view of buffer, or null for a cache miss (including no space).
 pub fn encode(buffer: []u8, args: []const Argument, files: *const Files) ?[]const u8 {
     var w = Writer.fixed(buffer[0..@min(buffer.len, max_bytes)]);
