@@ -1639,6 +1639,28 @@ test "a file initializer preserves a factory local result's captures" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const b = Builder(i8).make(25);" ++ tail, "start"));
 }
 
+test "a comptime record with a borrowed slice preserves its enum tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u16) { short = 300, long = 500 };
+        \\const View = struct { kind: Kind, name: []const u8 };
+        \\const Names = struct {
+        \\    short: ?u8,
+        \\    fn view(self: *const Names) View {
+        \\        if (self.short) |*p| return .{ .kind = .short, .name = @as(*const [1]u8, p) };
+        \\        return .{ .kind = .long, .name = "long" };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const v = comptime Names.view(&.{ .short = 'h' });
+        \\    if (v.kind != .short) return 1;
+        \\    const copy = v.name[0..v.name.len].*;
+        \\    return copy[0];
+        \\}
+    , "start", 'h');
+}
+
 test "a file receiver freezes nested byte views but rejects a local loan" {
     var s = Session.init(gpa);
     defer s.deinit();

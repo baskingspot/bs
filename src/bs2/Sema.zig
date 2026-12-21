@@ -204,10 +204,13 @@ const LoanRecord = struct {
                 const bytes = word.bytes orelse return error.UnsupportedBody;
                 return if (word.borrowed_bytes) .{ .loan_bytes = bytes } else s.comptimeBytes(bytes);
             },
-            .scalar => |ty| if (ty == .integer or ty == .boolean) {
+            .scalar, .tag => {
+                if (field.ty == .scalar and field.ty.scalar != .integer and field.ty.scalar != .boolean) return error.UnsupportedBody;
                 const word = r.output.wordAt(offset);
                 if (word.poison) return error.Uninitialized;
-                return .typed(ty, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
+                const ref = try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } });
+                if (field.ty == .scalar) return .typed(field.ty.scalar, ref);
+                return .{ .enum_value = .{ .ty = try s.fieldEnum(r.ty, field.ty), .ref = ref } };
             },
             else => {},
         }
@@ -2069,6 +2072,7 @@ const Local = union(enum) {
     type_record: *const Comptime.RecordOutput,
     loan_record: LoanRecord,
     loan_bytes: []const u8,
+    loan_array_ptr: []const u8,
     record_states: struct { ty: *const Program.Record, items: []RecordState, writable: bool },
     comptime_address: ComptimeAddress,
     comptime_slice: *ComptimeSlice,
@@ -32215,6 +32219,12 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .comptime_address) return base.comptime_address.load(s);
             if (base == .constant_pointer) return base.constant_pointer.*;
+            // Only the array copy can escape, never the borrowed address.
+            if (base == .loan_array_ptr) {
+                var copy = try s.comptimeBytes(base.loan_array_ptr);
+                copy.sequence.array = true;
+                return copy;
+            }
             if (base == .pointer_word) return base.pointer_word.load();
             if (base == .borrowed_single_slot) return s.loadOptionalSingle(base.borrowed_single_slot.slot);
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
@@ -54779,6 +54789,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         };
     const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
     if (storage == .loan_record or storage == .loan_bytes) {
+        if (storage == .loan_bytes and (op == .slice_end or op == .slice_length)) {
+            const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, storage.loan_bytes.len);
+            return .{ .loan_array_ptr = storage.loan_bytes[start..end] };
+        }
         if (op != .elem_ptr_load and op != .elem_ptr_node) return error.UnsupportedBody;
         const len = if (storage == .loan_bytes) storage.loan_bytes.len else storage.loan_record.count orelse return error.TypeMismatch;
         const index = s.tupleIndex(start_ref, depth, len) catch |err| {
