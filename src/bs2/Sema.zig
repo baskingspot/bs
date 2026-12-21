@@ -59450,6 +59450,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             }
             var member = try PointerLayout.recordMember(s, record.ty, index);
             if (member.value == .void_value) continue;
+            if (member.callback_alias != null and !member.underaligned) {
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
+                continue;
+            }
             if (!member.underaligned) if (member.nested) |ns| {
                 const nested = try PointerLayout.resolve(s, ns, 0);
                 try s.visit(nested.reached);

@@ -128,8 +128,12 @@ test "a null callback field default preserves an explicit override" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Hooks = struct { run: ?*const fn (u8) u8 = null, n: u8 = 17 };
-        \\fn plus(n: u8) u8 { return n + 8; }
-        \\fn read(h: Hooks) u8 { return if (h.run) |f| f(h.n) else h.n; }
+        \\fn plus(n: u8) u8 { return n + 6; }
+        \\fn read(input: Hooks) u8 {
+        \\    var h = input;
+        \\    h.n += 1;
+        \\    return if (h.run) |f| f(h.n) else h.n;
+        \\}
         \\export fn start() u8 { return read(.{}) + read(.{ .run = plus }); }
     , "start", 42);
 }
