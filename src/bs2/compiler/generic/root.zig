@@ -1364,7 +1364,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             try checkTryCall(zir, body, body.len - 2);
             try intOperands(zir, body[0 .. body.len - 3]);
         },
-        .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
+        .block, .typeof_builtin, .extended, .decl_val, .load, .deref, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
         .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .decl_val, .str => {},
             else => return error.UnsupportedSignature,

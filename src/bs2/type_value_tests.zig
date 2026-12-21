@@ -537,6 +537,88 @@ test "a projected optional record type includes the presence flag in its size" {
     , "start", 42);
 }
 
+test "optionalizing reflected enum and slice fields preserves tags and null defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const Row = struct { choice: enum { one, two }, label: []const u8 };
+        \\const Partial = blk: {
+        \\    const info = @typeInfo(Row).@"struct";
+        \\    var types = info.field_types[0..].*;
+        \\    var attrs: [types.len]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    for (&types, &attrs) |*T, *attr| {
+        \\        T.* = ?T.*;
+        \\        attr.* = .{ .default_value_ptr = &@as(T.*, null) };
+        \\    }
+        \\    break :blk @Struct(.auto, null, info.field_names, &types, &attrs);
+        \\};
+        \\export fn start() u8 {
+        \\    const empty: Partial = .{};
+        \\    const row: Partial = .{ .choice = .two };
+        \\    if (empty.choice != null or row.label != null) return 1;
+        \\    return if (row.choice.? == .two) 42 else 2;
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = union(enum) { @\"struct\": Struct, pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; }; };" },
+    }, "start", 42);
+}
+
+test "reflection reads the current type of each pointer capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = u8;
+        \\    types[1] = ?u16;
+        \\    for (&types) |*T| {
+        \\        T.* = if (@typeInfo(T.*) != .optional) ?T.* else T.*;
+        \\    }
+        \\    const first = types[0];
+        \\    const second = types[1];
+        \\    return if (first == ?u8 and second == ?u16) u16 else u64;
+        \\}
+        \\export fn start() u8 { return 40 + @sizeOf(choose()); }
+    , "start", 42);
+}
+
+test "a bounded copy of reflected field types has independent writable cells" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u32, b: u8, c: u16 };
+        \\fn choose() type {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    var types = info.field_types[1..3].*;
+        \\    types[0] = types[1];
+        \\    const original = info.field_types[1];
+        \\    const result = types[0];
+        \\    return if (original == u8) result else u64;
+        \\}
+        \\export fn start() u8 { return 40 + @sizeOf(choose()); }
+    , "start", 42);
+}
+
+test "an explicit language Struct annotation preserves reflected fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const R = struct { alpha: u8, beta: u16 };
+        \\export fn start() u8 {
+        \\    const info: std.lang.Type.Struct = @typeInfo(R).@"struct";
+        \\    return @intCast(40 + info.field_names.len);
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = union(enum) { @\"struct\": Struct, pub const Struct = struct { field_names: []const []const u8 }; };" },
+    }, "start", 42);
+}
+
 test "parallel comptime iteration pairs functions with writable type cells" {
     var s = Session.init(gpa);
     defer s.deinit();

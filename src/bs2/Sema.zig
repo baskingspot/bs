@@ -34939,7 +34939,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
             if (s.pointerLocal(operand)) |v| switch (v) {
                 .immutable_ptr => |ptr| if (ptr.child.indirectInt()) |ty| return .{ .packed_words = .{ .ptr = ptr.ptr, .ty = .{ .integer = ty } } },
-                .comptime_element => |elem| if (elem.array.slots == .records or elem.array.slots == .numbers or elem.array.slots == .scalars) return elem.array.read(s, elem.index),
+                .comptime_element => |elem| if (elem.array.slots == .records or elem.array.slots == .numbers or elem.array.slots == .scalars or elem.array.slots == .types) return elem.array.read(s, elem.index),
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
                 .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.readPointer(ptr, i),
@@ -34947,6 +34947,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 else => {},
             };
             const base = try s.derefBase(i, depth + 1) orelse return s.invalidProjection(i, operand, null, error.TypeMismatch);
+            if (base == .type_list and base.type_list.kind == .pointer) return .{ .type_list = .{ .values = base.type_list.values, .kind = .array } };
             if (base == .type_address) return .{ .record_type = base.type_address };
             if (base == .indirect_field) {
                 const field = base.indirect_field;
@@ -36345,6 +36346,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 return .{ .sequence = .{ .ptr = ptr, .elem = .{ .extended = v.lane.ref }, .len = try s.coerce(.{ .literal = v.len }, usize_type), .array = true } };
             }
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
+            if (binding == .optional_enum_type and cast.operand == .null_value) return s.optionalEnum(i, binding.optional_enum_type, null);
             if (binding == .optional_function_type) {
                 if (cast.operand == .null_value) return .null_value;
                 const expected_fn = binding.optional_function_type;
@@ -41589,6 +41591,13 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
 fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captured: ErrorNames) !?Variable {
     const p = &s.file.program;
     var value = initial;
+    if (value == .type_list and value.type_list.kind == .array and s.type_result) {
+        if (value.type_list.values.len > Comptime.max_values) return error.NoSpaceLeft;
+        const items = try s.arena.alloc(?InlineArray.Type, value.type_list.values.len);
+        for (items, value.type_list.values) |*item, field| item.* = try InlineArray.Type.init(s, field);
+        try s.bindMutableAggregate(dest, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .types = items } } });
+        return null;
+    }
     if (value == .comptime_array and value.comptime_array.slots == .records and !value.comptime_array.slice) {
         const rows = &value.comptime_array.slots.records;
         rows.values = try s.arena.dupe(?Local, rows.values);
@@ -52082,6 +52091,14 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     const p = &s.file.program;
     const op = rhs.toIndex() orelse return null;
     const local = s.locals.get(rhs);
+    if (p.tag(op) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(op).pl_node.payload_index).data;
+        if (Program.generic.typeInfoOperand(p.zir, field) != null and std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "struct")) {
+            if (try s.importPath(try p.typeOperand(dest))) |path| {
+                if (try s.isInfoMember(path, "Struct")) return s.typeInfoField(field);
+            }
+        }
+    }
     const caught = p.tag(op) == .block and p.tree.nodeTag(site) == .@"catch";
     if (local) |v| {
         if (v != .record and v != .tuple) return null;
@@ -59442,6 +59459,14 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         view.fields = view.fields[start..end];
         return .{ .tuple_fields = view };
     }
+    if (base == .record_fields and !base.record_fields.attrs and (op == .slice_start or op == .slice_end or op == .slice_length)) {
+        const list = ReflectedList.from(base).?;
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, list.len());
+        if (end - start > Comptime.max_values) return error.NoSpaceLeft;
+        const values = try s.arena.alloc(Local, end - start);
+        for (values, start..) |*value, index| value.* = try list.at(s, index);
+        return .{ .type_list = .{ .values = values, .kind = .pointer } };
+    }
     if (base == .type_list) {
         const values = base.type_list.values;
         if (op == .elem_ptr_load) return values[s.tupleIndex(start_ref, depth, values.len) catch |err| return s.selectionFailure(i, base, err)];
@@ -60752,6 +60777,43 @@ const InlineArray = struct {
         slice: pointer.Reflection,
         optional_slice: pointer.Reflection,
         value: Program.TypeValue,
+
+        fn init(s: *Sema, value: Local) !Type {
+            return switch (value) {
+                .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
+                .optional_pointer_type => |ptr| if (ptr.size == .slice) .{ .optional_slice = ptr } else return error.UnsupportedSignature,
+                .record_pointer_type => |ptr| blk: {
+                    if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
+                    const ty = try s.symbols.create(Program.Argument.RecordType);
+                    ty.* = ptr.ty;
+                    break :blk .{ .value = .{ .tuple_pointer = .{ .file = ty.record.file, .inst = ty.record.inst, .mutable = ptr.passing == .writable, .alignment = ptr.alignment, .specialization = ty } } };
+                },
+                .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
+                .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
+                .enum_type => |e| .{ .value = .{ .tuple_enum = e } },
+                .optional_enum_type => |e| .{ .optional_enum = e },
+                .optional_record_type => |r| .{ .optional_record = r },
+                .nominal_type => |ty| if (ty.structDeclaration()) |decl|
+                    .{ .declared = decl }
+                else if (ty.pointer_mutable == null and ty.file.program.data(ty.index).extended.opcode == .enum_decl)
+                    .{ .value = .{ .tuple_enum = try s.fileEnum(ty.file, ty.index, null) } }
+                else
+                    .{ .value = try ty.tupleField() },
+                .factory => |scope| .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } },
+                .record_type => |r| .{ .record = r },
+                .union_type => |u| blk: {
+                    if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+                    break :blk .{ .value = .{ .tuple_record = .{ .file = u.file.path, .inst = u.owner, .layout = (try s.unionStorage(u)).layout } } };
+                },
+                .struct_type => |ty| blk: {
+                    if (ty == .reified) break :blk .{ .reified = ty.reified };
+                    if (ty == .record) break :blk .{ .record = try s.recordTypeArgument(ty.record.ty) orelse return error.UnsupportedSignature };
+                    if (ty != .declared) return error.UnsupportedSignature;
+                    break :blk .{ .declared = ty.declared };
+                },
+                else => return error.TypeMismatch,
+            };
+        }
 
         // Storing a declaration in a type array does not require its layout.
         // Resolve it only when the element is read or used in a tuple.
@@ -71306,38 +71368,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 },
                 .types => |items| {
                     if (store.rhs == .undef) return error.Uninitialized;
-                    items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
-                        .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
-                        .optional_pointer_type => |ptr| if (ptr.size == .slice) .{ .optional_slice = ptr } else return error.UnsupportedSignature,
-                        .record_pointer_type => |ptr| blk: {
-                            if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
-                            const ty = try s.symbols.create(Program.Argument.RecordType);
-                            ty.* = ptr.ty;
-                            break :blk .{ .value = .{ .tuple_pointer = .{ .file = ty.record.file, .inst = ty.record.inst, .mutable = ptr.passing == .writable, .alignment = ptr.alignment, .specialization = ty } } };
-                        },
-                        .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
-                        .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
-                        .enum_type => |e| .{ .value = .{ .tuple_enum = e } },
-                        .optional_enum_type => |e| .{ .optional_enum = e },
-                        .optional_record_type => |r| .{ .optional_record = r },
-                        .nominal_type => |ty| if (ty.structDeclaration()) |decl|
-                            .{ .declared = decl }
-                        else
-                            .{ .value = try ty.tupleField() },
-                        .factory => |scope| .{ .record = .{ .record = try s.factoryLayout(scope), .symbol = scope.prefix } },
-                        .record_type => |r| .{ .record = r },
-                        .union_type => |u| blk: {
-                            if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
-                            break :blk .{ .value = .{ .tuple_record = .{ .file = u.file.path, .inst = u.owner, .layout = (try s.unionStorage(u)).layout } } };
-                        },
-                        .struct_type => |ty| blk: {
-                            if (ty == .reified) break :blk .{ .reified = ty.reified };
-                            if (ty == .record) break :blk .{ .record = try s.recordTypeArgument(ty.record.ty) orelse return error.UnsupportedSignature };
-                            if (ty != .declared) return error.UnsupportedSignature;
-                            break :blk .{ .declared = ty.declared };
-                        },
-                        else => return error.TypeMismatch,
-                    };
+                    items[elem.index] = try InlineArray.Type.init(s, try s.infer(store.rhs, 0, null));
                 },
             }
             return;
@@ -86238,6 +86269,17 @@ fn schemaChild(s: *Sema, schema: @FieldType(Program.TypeValue, "optional_schema"
     return s.infer(schema.child, 0, null);
 }
 
+fn capturedTypeCell(s: *Sema, ref: Inst.Ref) anyerror!?Local {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .deref) return null;
+    const ptr = s.pointerLocal(p.data(i).un_node.operand) orelse return null;
+    if (ptr != .comptime_element or ptr.comptime_element.array.slots != .types) return null;
+    const value = try ptr.comptime_element.array.read(s, ptr.comptime_element.index);
+    if (value == .type_value and value.type_value == .tuple_enum) return .{ .enum_type = value.type_value.tuple_enum };
+    return value;
+}
+
 fn optionalType(s: *Sema, i: Inst.Index) !?Local {
     const p = &s.file.program;
     const child = try p.typeOperand(p.data(i).un_node.operand);
@@ -86249,8 +86291,9 @@ fn optionalType(s: *Sema, i: Inst.Index) !?Local {
     if (try s.errorSetType(child)) |set| return .{ .optional_error_type = set };
     if (try s.optionalAggregateType(child)) |ty| return ty;
     if (child.toIndex()) |idx| if (p.tag(idx) == .call or p.tag(idx) == .field_call or p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load or p.tag(idx) == .error_union_type or isTypeQuery(p, idx)) try s.bindLocal(child);
-    const ty = if (try s.findLocal(child)) |local| switch (local) {
+    const ty = if (try s.capturedTypeCell(child) orelse try s.findLocal(child)) |local| switch (local) {
         .enum_type => |e| return .{ .optional_enum_type = e },
+        .reflected_pointer => |ptr| return if (ptr.size == .slice) .{ .optional_pointer_type = ptr } else null,
         .union_type => |u| return .{ .optional_tagged_type = u },
         .error_set => |set| return .{ .optional_error_type = set },
         .error_union_type => |eu| return .{ .optional_union_type = eu },
@@ -86303,6 +86346,7 @@ fn siblingTypeCall(s: *Sema, ref: Inst.Ref) !?Local {
 fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
+    if (try s.capturedTypeCell(ref)) |value| return value;
     if (try s.siblingTypeCall(ref)) |local| return local;
     if (ref == .anyerror_type) return .{ .error_set = .all };
     if (s.extended_argument) |arg| if (arg.call == ref) return .{ .type_value = .{ .ref = arg.ty } };
@@ -100625,8 +100669,16 @@ fn typeFields(s: *Sema, site: Inst.Index, fields: []const aggregate.InitField, d
 fn isFieldAttrs(s: *Sema, elem: Inst.Ref, container: []const u8) !bool {
     var path = try s.importPath(elem) orelse return false;
     const n = path.fields.len;
-    if (n < 2 or !std.mem.eql(u8, path.fields[n - 1], "FieldAttributes") or !std.mem.eql(u8, path.fields[n - 2], container)) return false;
-    path.fields = path.fields[0 .. n - 2];
+    if (n < 2 or !std.mem.eql(u8, path.fields[n - 1], "FieldAttributes")) return false;
+    path.fields = path.fields[0 .. n - 1];
+    return s.isInfoMember(path, container);
+}
+
+fn isInfoMember(s: *Sema, target: names.Path, container: []const u8) !bool {
+    var path = target;
+    const n = path.fields.len;
+    if (n == 0 or !std.mem.eql(u8, path.fields[n - 1], container)) return false;
+    path.fields = path.fields[0 .. n - 1];
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const def = try s.typeDefinition(s.file, path, &reached);
     try s.visit(reached.items);
