@@ -32373,6 +32373,10 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 slot.borrows_local = slot.borrows_local or base.incomplete_pointer.local;
                 return s.unionCopy(slot);
             };
+            if (base == .union_slot) switch (p.tag(operand.toIndex().?)) {
+                .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => return s.unionCopy(base.union_slot),
+                else => {},
+            };
             if (base == .descriptor) return s.loadDescriptor(base.descriptor, ref);
             if (base == .type_slot) return .{ .type_id = try s.wordAt(base.type_slot, 0) };
             if (base != .sequence or !base.sequence.array_ptr) return s.invalidProjection(i, operand, base, error.TypeMismatch);

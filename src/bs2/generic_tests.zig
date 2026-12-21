@@ -220,7 +220,9 @@ test "pointer capture of an optional union field in a factory record" {
         \\fn read(set: bool) u8 {
         \\    var r = Result(Choice){ .value = null };
         \\    if (set) r.value = @unionInit(Choice, "b", 31);
-        \\    if (r.value) |*v| return v.b + 4;
+        \\    if (r.value) |*v| {
+        \\        if (v.* == .b) return v.b + 4;
+        \\    }
         \\    return 7;
         \\}
         \\export fn start() u8 { return read(true) + read(false); }
