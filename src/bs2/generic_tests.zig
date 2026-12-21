@@ -1231,6 +1231,37 @@ test "anonymous method result captures factory records through a nested builder"
     , "probe", 1042);
 }
 
+test "reified field arrays retain enum types and alignment through a factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const E = enum(u16) { a, b };
+        \\fn Row(comptime natural: bool) type {
+        \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    var types: [2]type = undefined;
+        \\    inline for (0..2) |i| {
+        \\        const F = if (i == 0) E else u8;
+        \\        types[i] = F;
+        \\        attrs[i] = .{ .@"comptime" = false, .@"align" = if (natural) @alignOf(F) else null };
+        \\    }
+        \\    return @Struct(if (natural) .auto else .@"packed", null, &.{"a", "b"}, &types, &attrs);
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct { pub fn size() u8 { return @sizeOf(T) * 10 + @alignOf(T); } };
+        \\}
+        \\export fn start() u8 { return Box(Row(true)).size(); }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"comptime": bool = false, @"align": ?u29 = null }; };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "reified field arrays freeze optional defaults before the next iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

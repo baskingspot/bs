@@ -55364,9 +55364,17 @@ const InlineArray = struct {
                 if (std.mem.eql(u8, field.name, "default_value_ptr")) {
                     result.default = try freezeDefault(s, field.operand);
                 } else if (std.mem.eql(u8, field.name, "align")) {
-                    const a = try s.infer(field.operand, 0, null);
-                    if (a != .pointer_alignment) return error.UnsupportedSignature;
-                    result.alignment = a.pointer_alignment;
+                    const selected, _ = try s.comptimeIfOperand(field.operand, 0);
+                    const operand = s.file.program.elementOperand(selected);
+                    if (operand == .null_value) continue;
+                    const a = try s.infer(operand, 0, null);
+                    if (a == .pointer_alignment) {
+                        result.alignment = a.pointer_alignment;
+                    } else if (a == .integer) {
+                        const alignment: Program.Alignment = .resolve(s.knownInt(a.integer) orelse return error.RuntimeArgument);
+                        if (alignment == .invalid) return error.InvalidAlignment;
+                        result.alignment = alignment.valid;
+                    } else return error.UnsupportedSignature;
                 } else if (std.mem.eql(u8, field.name, "comptime")) {
                     const flag = try s.infer(field.operand, 0, null);
                     if (flag != .boolean or s.knownInt(.typed(byte, flag.boolean)) != 0) return error.UnsupportedSignature;
@@ -94678,7 +94686,8 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyStruct, p.data(i).extended.operand).data;
     try s.checkConstructorHead(args.node, args.layout, .layout);
-    const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
+    const layout_ref, _ = try s.comptimeIfOperand(try p.typeOperand(args.layout), 0);
+    const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, layout_ref)) orelse return error.TypeMismatch;
     if (args.backing_ty != .null_value) return error.UnsupportedSignature;
     if (try p.typeOperand(args.field_names) == .undef) return s.undefinedConstructorArg(args.node, 2);
     const labels = try s.structLabels(args.field_names);
@@ -94726,7 +94735,10 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         const runtime: Program.Record.FieldType = switch (field.ty) {
             .scalar => |t| if (t == .optional and layout == .auto)
                 .{ .optional = t.optional }
-            else if (layout == .auto and t == .pointer and std.meta.eql(t.pointer, try pointer.Info.fromPassing(byte, .slice, null)))
+            else if (t == .tuple_enum and layout == .auto) blk: {
+                const e = t.tuple_enum;
+                break :blk .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = try e.runtimeTag(), .captured = e } };
+            } else if (layout == .auto and t == .pointer and std.meta.eql(t.pointer, try pointer.Info.fromPassing(byte, .slice, null)))
                 .{ .slice = .{ .elem = .byte, .writable = false } }
             else
                 .{ .scalar = try t.scalar() },
@@ -94794,7 +94806,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 fixed = try attributeBool(a.operand);
             } else return error.UnsupportedSignature;
         }
-        if (aggregate.structFieldError(layout, fixed, field.default != null, alignment != null)) |message| {
+        if (aggregate.structFieldError(layout, fixed, field.default != null, alignment != null or field.alignment != null)) |message| {
             s.report(s.file, s.constructorSpan(args.node, 4), .{ .lowering = message });
             return error.TypeMismatch;
         }
@@ -94818,6 +94830,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         slot.* = switch (runtime) {
             .type_fields => .{ .size = 0, .alignment = 1 },
             .slice => .{ .size = 16, .alignment = 8 },
+            .tag => |tag| (Program.Scalar{ .integer = tag.ty }).layout(),
             .record => |r| r.layout,
             .optional => |payload| try payload.optionalLayout(),
             .scalar => |scalar| scalar.layout(),

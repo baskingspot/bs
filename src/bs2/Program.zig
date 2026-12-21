@@ -13002,6 +13002,15 @@ fn literalContains(p: *const Program, ref: Inst.Ref, block: Inst.Ref, depth: u32
     return false;
 }
 
+// AstGen pushes the store's element coercion into each arm of an if.
+pub fn elementOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {
+    const idx = ref.toIndex() orelse return ref;
+    if (p.tag(idx) != .as_node) return ref;
+    const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+    if (p.tag(cast.dest_type.toIndex() orelse return ref) != .elem_type) return ref;
+    return cast.operand;
+}
+
 pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Inst.Ref {
     var result_ref = ref;
     var receiver: ?Inst.Ref = null;
@@ -13065,6 +13074,13 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .is_non_null => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .block_comptime => {
+            const source = p.elementOperand(result_ref);
+            if (source.toIndex()) |idx| if (p.tag(idx) == .align_of and p.data(idx).un_node.operand == i.toRef()) {
+                const inner = p.comptimeBody(i.toRef()).?;
+                if (inner.len != 1) return error.UnsupportedExpression;
+                _ = try p.result(inner);
+                continue;
+            };
             if (result_ref.toIndex()) |idx| if (p.tag(idx) == .reify_int) {
                 const args = p.storeOperands(idx);
                 if (args.lhs != i.toRef() and args.rhs != i.toRef()) return error.UnsupportedExpression;

@@ -495,9 +495,14 @@ pub const Decl = struct {
         var name: Io.Writer.Allocating = .init(arena);
         try name.writer.print(":reified:{d}:{s}:{d}:", .{ site.file.path.len, site.file.path, @backingInt(site.inst) });
         for (info.fields) |field| {
-            if (field.ty != .scalar or field.alignment != null or field.default != null) return error.UnsupportedSignature;
+            if (field.ty != .scalar or field.default != null) return error.UnsupportedSignature;
             try name.writer.print("{d}:{s}=", .{ field.name.len, field.name });
-            try writeType(&name.writer, field.ty.scalar);
+            if (field.alignment) |a| try name.writer.print("a{d}:", .{a.toByteUnits()});
+            if (field.ty.scalar == .tuple_enum) {
+                const key = field.ty.scalar.tuple_enum.key;
+                if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+                try name.writer.print("E{d}:{s}:{d}", .{ key.file.path.len, key.file.path, @backingInt(key.index) });
+            } else try writeType(&name.writer, field.ty.scalar);
             try name.writer.writeByte(';');
         }
         return .{ .record = info.storage.record, .symbol = try name.toOwnedSlice() };
