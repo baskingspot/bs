@@ -1855,7 +1855,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk try resolver.namedField(arena, f);
         } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(f.type_body[f.type_body.len - 2]) == .call) blk: {
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
-            break :blk try resolver.computedField(call);
+            break :blk try resolver.computedField(context.?, call);
         } else if (context) |c|
             try c.fieldType(p, arena, f, resolver)
         else

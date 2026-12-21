@@ -132,6 +132,25 @@ test "factory switch compares a record type with a captured alias" {
     , "start", 42);
 }
 
+test "factory method returns anonymous record with nested factory fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    if (@typeInfo(T) != .int) @compileError("not integer");
+        \\    return struct { value: T };
+        \\}
+        \\fn Calc(comptime T: type) type {
+        \\    const Item = Box(T);
+        \\    return struct {
+        \\        data: T,
+        \\        fn run(a: Item) struct { x: Item, y: Box(T) } { return .{ .x = a, .y = a }; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Calc(u8).run(Box(u8){ .value = 42 }).y.value; }
+    , "start", 42);
+}
+
 test "generic method mixes captured factory parameters with anytype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -25464,14 +25464,22 @@ pub const NamedParams = struct {
         return record;
     }
 
-    pub fn computedField(params: *NamedParams, call: Program.generic.Call) anyerror!Program.Record.FieldType {
+    pub fn computedField(params: *NamedParams, owner: *Program.Factory, call: Program.generic.Call) anyerror!Program.Record.FieldType {
         const factory = params.enclosing.?.factory.?;
         const p = &params.file.program;
         const decl = switch (factory.origin) {
             .file => |index| p.decls.values()[index],
             .local => |local| (local.method orelse return error.UnsupportedSignature).*,
         };
-        const result = try params.isolatedType(decl, call, &.{}, p.zir.getStructDecl(factory.owner).fields_baseline_src_node);
+        // A signature struct numbers its own captures. Its nested slots
+        // refer back to the method's factory, not directly to its arguments.
+        const saved = params.enclosing;
+        defer params.enclosing = saved;
+        if (owner.parent == factory and owner.origin == .local and owner.origin.local.signature_slot != null) {
+            params.enclosing.?.owner = owner.owner;
+            params.enclosing.?.factory = owner;
+        }
+        const result = try params.isolatedType(decl, call, &.{}, p.zir.getStructDecl(params.enclosing.?.owner).fields_baseline_src_node);
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
         if (result == .inline_array_type) return .{ .array = result.inline_array_type };
