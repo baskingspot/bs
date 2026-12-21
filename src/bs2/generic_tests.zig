@@ -2029,6 +2029,25 @@ test "anonymous factory fields retain distinct slice children across edits" {
     try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u32){ .data = large }, .two = Table(u16){ .data = small } };", "start", 46);
 }
 
+test "comptime field lookup follows an imported anonymous factory table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\const tables = data.tables;
+        \\fn Item(comptime name: []const u8) type { return @FieldType(@TypeOf(tables), name); }
+        \\fn get(comptime name: []const u8) Item(name) { return @field(tables, name); }
+        \\export fn start() u8 { const item = comptime get("second"); return item.value; }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\pub const tables = .{ .first = Box(u16){ .value = 300 }, .second = Box(u8){ .value = 42 } };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

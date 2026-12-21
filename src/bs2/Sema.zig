@@ -28865,6 +28865,10 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
 // Reified containers live in the analysis arena. Run their initializer in
 // its declaring scope, then keep only the type and the reads that made it.
 fn computedContainer(s: *Sema, owner: Files.Decl, init_index: Inst.Index) anyerror!?Local {
+    return s.containerInitializer(owner, init_index, null);
+}
+
+fn containerInitializer(s: *Sema, owner: Files.Decl, init_index: Inst.Index, member: ?[]const u8) anyerror!?Local {
     const p = &owner.file.program;
     if (p.tag(init_index) == .block) {
         const result = (p.result(p.blockBody(init_index)) catch return null).toIndex() orelse return null;
@@ -28897,9 +28901,10 @@ fn computedContainer(s: *Sema, owner: Files.Decl, init_index: Inst.Index) anyerr
     defer s.evaluation.budget.restore(saved);
     const value = try child.initializerOperand(init_index.toRef());
     if (p.tag(init_index) == .struct_init_anon and value == .anonymous) {
+        try child.checkFoldValues(s, s.values.items.len, true);
+        if (member) |name| return value.anonymous.values[try value.anonymous.ty.index(name)];
         // @TypeOf needs the specialized field types, never the temporary
         // record addresses that the initializer constructed.
-        try child.checkFoldValues(s, s.values.items.len, true);
         try child.discardFold(s);
         var ty = value.anonymous.ty;
         if (ty.fields == null) {
@@ -52788,6 +52793,13 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         else => try s.memberName(field.name.toRef(), depth + 1, true),
     };
     const obj = storage orelse {
+        if (p.tag(i) == .field_ptr_named_load) {
+            const base = referenceBase(p, field.object);
+            if (base.toIndex()) |idx| if (p.tag(idx) == .decl_ref or p.tag(idx) == .decl_val) {
+                const found = try s.caller.lookup(try p.declName(base));
+                if (found == .file) if (try s.queryAnonymous(found.file, name)) |value| return value;
+            };
+        }
         if (try s.localUnion(field.object)) |u| if (u.tag) |tag| {
             if (u.fields.contains(name)) return s.enumValue(i, tag, .{ .enum_literal = name });
         };
@@ -77456,7 +77468,7 @@ fn finishInferredCall(s: *Sema, call: *Emitted, codes: *ErrorNames) !void {
     if (s.query_depth == 0) call.value = try s.convertCodes(.{ .names = codes, .ref = try s.errorStatus(call.*) }, call.value, set, null, .implicit);
 }
 
-fn queryAnonymous(s: *Sema, index: usize) !?Local {
+fn queryAnonymous(s: *Sema, index: usize, member: ?[]const u8) !?Local {
     var file = s.file;
     var ordinal = index;
     var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -77469,6 +77481,7 @@ fn queryAnonymous(s: *Sema, index: usize) !?Local {
         if (p.tag(root) == .struct_init_anon) {
             try s.visit(reached.items);
             if (s.replaying) return error.UnsupportedExpression;
+            if (member != null) return s.containerInitializer(file.declaration(ordinal), root, member);
             // Repeated @TypeOf queries on the same file constant share the
             // field types, never the initializer's temporary addresses.
             const key: Program.StructFields.Declaration = .{ .file = file, .inst = root };
@@ -78302,7 +78315,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
         };
         if (args.len == 1) if (arg.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
             const found = try s.caller.lookup(try p.declName(arg));
-            if (found == .file) if (try s.queryAnonymous(found.file)) |ty| {
+            if (found == .file) if (try s.queryAnonymous(found.file, null)) |ty| {
                 try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
                 return ty;
             };
