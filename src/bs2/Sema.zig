@@ -69851,11 +69851,6 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
     const action = tree.nodeData(stmt).node;
-    if (tree.fullIf(action)) |guard| {
-        if (!scopedEffect(tree, guard.ast.then_expr)) return false;
-        const other = guard.ast.else_expr.unwrap() orelse return true;
-        return scopedEffect(tree, other);
-    }
     if (tree.fullSwitch(action)) |sw| {
         for (sw.ast.cases) |case| {
             const target = tree.fullSwitchCase(case).?.ast.target_expr;
@@ -69869,6 +69864,11 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
 }
 
 fn scopedEffect(tree: Ast, action: Ast.Node.Index) bool {
+    if (tree.fullIf(action)) |guard| {
+        if (!scopedEffect(tree, guard.ast.then_expr)) return false;
+        const other = guard.ast.else_expr.unwrap() orelse return true;
+        return scopedEffect(tree, other);
+    }
     if (tree.nodeTag(action) == .@"comptime" or error_flow.callSyntax(tree, action)) return true;
     // Ending a SysV cursor has no SSA effect to publish across a scope exit.
     const token = tree.nodeMainToken(action);
@@ -69880,7 +69880,7 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index) bool {
         return statements.len == 0 and error_flow.callSyntax(tree, call);
     }
     if (tree.blockStatements(&buf, action)) |statements| {
-        for (statements) |child| if (!error_flow.callSyntax(tree, child) and !scopedStore(tree, child)) return false;
+        for (statements) |child| if (!scopedEffect(tree, child)) return false;
         return true;
     }
     if (discardRhs(tree, action)) |rhs| {

@@ -330,6 +330,41 @@ test "a deferred scalar write reaches the loop step and the next iteration" {
     , "start", 69);
 }
 
+test "conditional defer block updates a field on each loop exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { log: u32 = 0 };
+        \\fn run(state: *State, fail: bool) error{Bad}!u32 {
+        \\    var i: u32 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        if (i == 0) continue;
+        \\        defer {
+        \\            if (i == 0 or i == 2) {
+        \\                state.log = state.log * 10 + 7;
+        \\            } else {
+        \\                state.log = state.log * 10 + i;
+        \\            }
+        \\        }
+        \\        if (i == 1) continue;
+        \\        if (i == 3) {
+        \\            if (fail) return error.Bad;
+        \\            return state.log;
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u32 {
+        \\    var a = State{};
+        \\    var b = State{};
+        \\    const value = run(&a, false) catch return 1;
+        \\    if (value != 17 or a.log != 173) return 2;
+        \\    _ = run(&b, true) catch return b.log;
+        \\    return 3;
+        \\}
+    , "start", 173);
+}
+
 test "optional scalar arms scope bindings before a fallible break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
