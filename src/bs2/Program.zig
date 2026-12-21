@@ -7308,6 +7308,8 @@ pub const Factory = struct {
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            if (@TypeOf(resolver) != @TypeOf(null) and ptr.passing == .mutable_slice)
+                return .{ .slice = .{ .elem = try resolver.mutableSliceElement(ptr.elem), .writable = true } };
             return try f.memberPointerField(p, ptr) orelse p.namedPointerField(arena, f.owner, ptr);
         }
         if (body.len == 3) {

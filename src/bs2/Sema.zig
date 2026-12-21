@@ -25657,7 +25657,7 @@ pub const NamedParams = struct {
             .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
             .inline_local => {
                 const value = params.inline_locals[i].*;
-                if (value == .union_type or value == .error_set or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
+                if (value == .union_type or value == .error_set or value == .reflected_pointer or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
                     (p.tag(call.params[i]) == .param_anytype_comptime and value == .function_record) or
                     (p.tag(call.params[i]) == .param_comptime and value == .sequence) or
                     (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .optional_slice or value == .null_value)) or
@@ -46353,7 +46353,7 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
             if (capture == .decl_val or (capture == .instruction and std.mem.findScalar(Inst.Index, c.factory.params, capture.instruction) != null)) {
                 const local = try s.findLocal(owner.toRef()) orelse return null;
                 if (local == .factory) {
-                    const record = try s.factoryLayout(local.factory);
+                    const record = try PointerLayout.factoryElementRecord(s, local.factory);
                     return record;
                 }
                 if (local == .struct_type and local.struct_type == .declared) {
@@ -62525,15 +62525,17 @@ const PointerLayout = struct {
 
     fn factoryElementRecord(s: *Sema, scope: *const Program.Enclosing) !*const Program.Record {
         const file = scope.factory_file.?;
-        // A nested packed field may capture the extern owner itself. Resolve
+        // A nested packed field may capture the owner itself. Resolve
         // that shape with the same specialization walk used for pointer fields.
         if (s.factoryLayout(scope)) |record| return record else |err| {
-            if (err != error.UnsupportedCapture or file.program.zir.getStructDecl(scope.owner).layout != .@"extern") return err;
+            if (err != error.UnsupportedCapture or file.program.zir.getStructDecl(scope.owner).layout == .@"packed") return err;
         }
         const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, scope.owner, null);
         const fields = try factoryFields(s, ns, scope.factory.?, null);
         try s.visit(fields.reached);
-        return fields.materialize(s, ns, .value);
+        const record = try fields.materialize(s, ns, .value);
+        scope.factory.?.record = record;
+        return record;
     }
 
     fn directFactoryRecord(s: *Sema, file: *const Files.File, body: []const Inst.Index, call: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
@@ -62553,11 +62555,10 @@ const PointerLayout = struct {
         const spec = try callee.genericSignature(callee.decls.values()[target.index], s.arena, null, null, &site) orelse return error.UnsupportedSignature;
         const args = try s.symbols.alloc(Program.Argument, spec.params.len);
         try callee.factoryArguments(spec, args, file, s.arena, direct, s.files, reached) orelse return error.UnsupportedSignature;
-        for (args) |arg| if (arg != .value_arg) {
-            const result = try callee.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
-            return factoryElementRecord(s, &try s.factoryAliasScope(target.file, result));
-        };
         const factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
+        for (args) |arg| if (arg != .value_arg) {
+            return factoryElementRecord(s, &try s.factoryAliasScope(target.file, factory));
+        };
         return s.factoryLayout(&try s.factoryScope(target.file, factory));
     }
 
@@ -63739,7 +63740,7 @@ const PointerLayout = struct {
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
-                    if (tag == .call and order == .@"extern" and factory != null) {
+                    if (tag == .call and factory != null) {
                         const call = try Program.generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
                         if (call.count > 1) {
                             const inner = try nestedFieldFactory(s, file, factory.?, call, &reached);
@@ -87604,6 +87605,13 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 try s.visit(imports.items);
                 const bits = try PointerMethod.call(&ty.file.program, ty.decl, member, metadata);
                 const child = metadata.child orelse {
+                    if (info == .pointer_info and info.pointer_info.size == .slice and info.pointer_info.child == .tuple_record) {
+                        const elem = (try s.reflectedSliceType(info.pointer_info)).elem;
+                        if (elem == .record) return .{ .emitted = .{
+                            .ty = .{ .optional_record = elem.record },
+                            .value = try s.coerce(.{ .literal = 0 }, usize_type),
+                        } };
+                    }
                     if (info == .pointer_info and info.pointer_info.child == .pointer and info.pointer_info.child.pointer.size == .slice) {
                         const slice = Program.Result.fromSlice(info.pointer_info.child.pointer).slice;
                         return .{ .inline_optional = .{ .optional_slice = try s.optionalSliceValue(slice, .null_value, depth) } };
@@ -96428,7 +96436,7 @@ const RecordAttributes = struct {
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
-        if (a.factory) |outer| if (ref.toIndex()) |i| if (p.tag(i) == .call and a.owner.schema().layout == .@"extern") {
+        if (a.factory) |outer| if (ref.toIndex()) |i| if (p.tag(i) == .call and a.owner.schema().layout != .@"packed") {
             const body = a.field().type_body;
             const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{});
             var reached: std.ArrayList(Files.Namespace) = .empty;

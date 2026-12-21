@@ -8,6 +8,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "union slice elements select a factory branch by bit width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const Word = [2]Elem;
+        \\    return packed struct(u0) {
+        \\        comptime { if (@FieldType(Owner, "methods") != @This()) @compileError("wrong"); }
+        \\        comptime { if (@bitOffsetOf(Owner, "methods") != 0) @compileError("offset"); }
+        \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
+        \\    };
+        \\}
+        \\fn Gray(comptime T: type) type {
+        \\    if (@bitSizeOf(T) % 8 == 0) return extern struct { value: T } else return struct { methods: Methods(@This(), T) = .{}, value: T };
+        \\}
+        \\const Small = Gray(u1);
+        \\const Big = Gray(u16);
+        \\const U = union(enum) { small: []Small, big: []Big, empty };
+        \\fn read(u: U) u8 { return switch (u) { .small => |data| @intCast(data.len), .big => |data| @intCast(data.len), .empty => 42 }; }
+        \\fn make() U { return .empty; }
+        \\export fn start() u8 { return read(make()); }
+    , "start", 42);
+}
+
+test "a union payload factory has slices of a file alias and its parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Color(comptime T: type) type { return extern struct { x: T, y: T }; }
+        \\const Pixel = Color(u8);
+        \\fn Storage(comptime T: type) type { return struct { palette: []Pixel, indices: []T }; }
+        \\const Data = Storage(u1);
+        \\const U = union(enum) { data: Data, empty };
+        \\fn read(u: U) u8 { return switch (u) { .data => |data| @intCast(data.indices.len), .empty => 42 }; }
+        \\fn make() U { return .empty; }
+        \\export fn start() u8 { return read(make()); }
+    , "start", 42);
+}
+
 test "try propagates errors before assigning a tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -28,6 +28,17 @@ test "local method parameter selects a nested record from a captured factory" {
     , "start", 42);
 }
 
+test "a computed optional result sees the reflected slice parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = extern struct { x: u8, y: u8 };
+        \\fn Elem(comptime T: type) type { return @typeInfo(T).pointer.child; }
+        \\inline fn none(comptime T: type) ?Elem(T) { return null; }
+        \\export fn start() u8 { return if (none([]P) == null) 42 else 1; }
+    , "start", 42);
+}
+
 test "local method captures a type info switch payload per specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8104,6 +8115,8 @@ test "slice reflection checks the active payload and computed optional type" {
         \\export fn start() u8 {
     ;
     try tests.checkFiles(&session, &reflectionFiles(prefix ++
+        \\    const Pair = extern struct { x: u8, y: u8 };
+        \\    if (end([]Pair) != null) return 4;
         \\    const a = [_:0]u64{ 7 };
         \\    const x: [:0]const u64 = &a;
         \\    const z = comptime end(@TypeOf(x));
@@ -15406,9 +15419,12 @@ test "an imported extern slice keeps the alignment of captured fields" {
         \\const pair = @import("pair.zig");
         \\fn count(a: []pair.Wide) u8 { return @intCast(a.len + 42); }
         \\fn size(comptime T: type) u8 { return @sizeOf(T) + @alignOf(T); }
+        \\fn Bytes(comptime T: type) type { return @Pointer(.slice, @typeInfo(T).pointer.attrs, u8, null); }
+        \\fn empty(a: anytype) Bytes(@TypeOf(a)) { return &[_]u8{}; }
         \\export fn start() u8 {
         \\    var items: []pair.Wide = &[_]pair.Wide{};
         \\    items = items[0..];
+        \\    if (empty(items).len != 0) return 0;
         \\    return count(items) + size(pair.Wide);
         \\}
         },
