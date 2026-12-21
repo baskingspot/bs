@@ -2339,6 +2339,8 @@ test "reflected field types retain factory arguments across edits" {
         \\    const info = @typeInfo(Row).@"struct";
         \\    const A = info.field_types[0];
         \\    const B = info.field_types[1];
+        \\    const ByName = @FieldType(Row, "second");
+        \\    if (ByName != B) return 2;
         \\    if (A == B) return 0;
         \\    if (info.field_attrs[1].defaultValue(B)) |_| return 1;
         \\    const b = B{ .bytes = "cat" };

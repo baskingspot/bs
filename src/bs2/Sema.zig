@@ -11813,6 +11813,17 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
         local.* = .{ .reflected_pointer = ptr };
         return .{ .resolved = local };
     }
+    // Use the same specialization as field_types, not the factory's
+    // unspecialized return declaration.
+    if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and p.data(owner).extended.opcode == .struct_decl) {
+        const record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(def.file.path).?, owner, null));
+        const member_ty = record.fields[try record.fieldIndex(query.name)].ty;
+        if (member_ty == .record and member_ty.record.factory != null) {
+            const local = try s.arena.create(Local);
+            local.* = .{ .record_type = try s.recordTypeArgument(member_ty.record) orelse return error.UnsupportedSignature };
+            return .{ .resolved = local };
+        }
+    };
     const value = try s.scalarExpr(def.file, ref, walk, depth + 1, field.payload.baseline);
     if (value != .type_value) return error.TypeMismatch;
     return .{ .ty = value.type_value };
@@ -12184,7 +12195,7 @@ const LayoutQuery = struct {
         if (path != null or names.isThis(&p.zir, ref)) {
             const result = try s.lookupMember(q.file, path, query, walk, params, depth);
             if (q.scalar != null) return result;
-            if (result == .nominal) {
+            if (result == .nominal or result == .resolved) {
                 try s.visit(walk.reached.items);
             } else {
                 if (path) |*saved| saved.fields = try s.arena.dupe([]const u8, saved.fields);
