@@ -1733,6 +1733,7 @@ const Graph = struct {
             try ctx.budget.chargeWrapper();
         } else try ctx.budget.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
+        sema.graph_parent = parent;
         sema.factory_constants = &g.factory_constants;
         if (request == .wrapper and request.wrapper.request == .expression) sema.comptime_site = request.wrapper.request.expression.node;
         const body = (switch (request) {

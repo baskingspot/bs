@@ -6097,6 +6097,23 @@ fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
 }
 
+test "nested comptime queries reuse a closed file type initializer" {
+    const source =
+        \\fn width() usize { return 4; }
+        \\fn Row(comptime n: usize) type {
+        \\    if (n != 4) @compileError("wrong width");
+        \\    return @Struct(.auto, null, &.{"x"}, &.{u32}, &@splat(.{}));
+        \\}
+        \\const R = Row(width());
+        \\fn size() usize { return @sizeOf(R); }
+        \\export fn start() usize { return @sizeOf(R) + comptime size(); }
+    ;
+    try checkLowerings(source, 4, 1);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 8);
+}
+
 test "reified labels release temporary graphs but share branch charges" {
     const source =
         \\fn size(args: anytype) usize { return 1 + @as(usize, @intFromBool(args[0] > 0)); }

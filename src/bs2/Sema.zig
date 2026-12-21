@@ -2947,6 +2947,7 @@ const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: Scalar
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
 file_structs: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, Program.StructFields) = .empty,
+graph_parent: ?*const Sema = null,
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
@@ -6949,7 +6950,14 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     if (s.inline_depth >= 16) return error.DepthExceeded;
     const key: Program.StructFields.Declaration = .{ .file = root.file, .inst = idx };
     const closed = root.enclosing == null and root.instance.len == 0 and !s.replaying;
-    if (closed) if (s.file_structs.get(key)) |ty| return .{ .struct_type = ty };
+    if (closed) {
+        // A suspended graph has already recorded the file declaration's
+        // dependencies. Borrow its completed type, never its IR or values.
+        var frame: ?*const Sema = s;
+        while (frame) |f| : (frame = f.graph_parent) {
+            if (f.file_structs.get(key)) |ty| return .{ .struct_type = ty };
+        }
+    }
     const p = &root.file.program;
     const payload = p.data(idx).pl_node.payload_index;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -91973,6 +91981,7 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
 
 fn resumeAnalysis(s: *Sema, from: *Sema) void {
     s.file_structs = from.file_structs;
+    s.graph_parent = from.graph_parent;
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;
     s.incomplete_types = from.incomplete_types;
