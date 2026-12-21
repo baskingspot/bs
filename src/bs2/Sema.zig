@@ -34139,6 +34139,8 @@ fn booleanVectorOperand(s: *Sema, value: Local) !Local {
 }
 
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
+    if (lhs.arrayValue() and rhs.hasLanes()) return s.binaryValue(i, tag, try s.arrayPeerLanes(lhs.sequence, vectorLen(rhs)), rhs);
+    if (rhs.arrayValue() and lhs.hasLanes()) return s.binaryValue(i, tag, lhs, try s.arrayPeerLanes(rhs.sequence, vectorLen(lhs)));
     if (lhs == .partial_vector or rhs == .partial_vector) return s.foldPartialVector(tag, lhs, rhs);
     if (lhs == .vector_arg and rhs == .vector_arg) {
         const v = lhs.vector_arg.ty;
@@ -76200,8 +76202,8 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     }
     var right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
     // Keep the array's lane type until both operands choose a peer width.
-    if (left.arrayValue() and right.hasLanes()) left = try s.arrayComparisonLanes(left.sequence, vectorLen(right));
-    if (right.arrayValue() and left.hasLanes()) right = try s.arrayComparisonLanes(right.sequence, vectorLen(left));
+    if (left.arrayValue() and right.hasLanes()) left = try s.arrayPeerLanes(left.sequence, vectorLen(right));
+    if (right.arrayValue() and left.hasLanes()) right = try s.arrayPeerLanes(right.sequence, vectorLen(left));
     try s.checkComparison(cmp, op, bin, left, right);
     if (left == .undef or right == .undef) {
         const target = if (left == .undef) left.undef else right.undef;
@@ -76336,7 +76338,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
     return .{ .scalar = try s.scalarComparison(cmp, op, left, right) };
 }
 
-fn arrayComparisonLanes(s: *Sema, seq: Sequence, len: u32) !Local {
+fn arrayPeerLanes(s: *Sema, seq: Sequence, len: u32) !Local {
     if (try seq.fixedLen(s) != len or seq.elem != .scalar) return error.TypeMismatch;
     return switch (seq.elem.scalar) {
         .integer, .boolean, .float => s.loadVector(seq),

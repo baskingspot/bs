@@ -11,6 +11,25 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "float array field divides by a vector splat" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    data: [3]f32,
+        \\    fn scale(self: @This(), d: f32) @This() {
+        \\        const result = self.data / @as(@Vector(3, f32), @splat(d));
+        \\        return .{ .data = result };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const row = Row{ .data = .{ 3, 4, 80 } };
+        \\    const r = row.scale(2);
+        \\    return @intFromFloat(r.data[1] + r.data[2]);
+        \\}
+    , "start", 42);
+}
+
 test "destructure preserves float vector lanes across discards" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
