@@ -107,6 +107,29 @@ test "a comptime switch selects a function table entry for a runtime call" {
     }, "start", 42);
 }
 
+test "a function table calls a re-exported factory with a caller enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Choice = enum { a, b };
+        \\const parsers = .{ .command = lib.ops.make(Choice) };
+        \\fn apply(comptime table: anytype) u8 {
+        \\    const choice = table.command(1) catch return 0;
+        \\    return if (choice == .b) 42 else 1;
+        \\}
+        \\export fn start() u8 { return apply(parsers); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const ops = @import(\"ops.zig\");" },
+        .{ .path = "ops.zig", .bytes =
+        \\pub fn make(comptime T: type) fn(u8) error{Bad}!T {
+        \\    return struct { fn parse(x: u8) error{Bad}!T { return if (x == 1) .b else error.Bad; } }.parse;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "an imported comptime function table keeps each factory specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

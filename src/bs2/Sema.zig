@@ -6145,10 +6145,10 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     const target = try names.lookup(&p.zir, &p.decls, scope.container(), name);
     if (target == .missing) return error.UnknownFunction;
     if (target == .sibling) return if (call == null) s.bindMethod(file, scope, target.sibling) else error.ExpectedFunction;
-    return s.callbackAlias(file, target.file, call, if (scope.factory != null) scope else null, reached);
+    return s.callbackAlias(file, file, target.file, call, if (scope.factory != null) scope else null, reached);
 }
 
-fn callbackAlias(s: *Sema, file: *const Files.File, index: usize, call: ?Program.generic.Call, enclosing_factory: ?Program.Enclosing, reached: *std.ArrayList(Files.Namespace)) !Files.Decl {
+fn callbackAlias(s: *Sema, caller: *const Files.File, file: *const Files.File, index: usize, call: ?Program.generic.Call, enclosing_factory: ?Program.Enclosing, reached: *std.ArrayList(Files.Namespace)) !Files.Decl {
     const p = &file.program;
     const decl = file.declaration(index);
     if (!p.isFunctionDecl(decl.decl)) return error.ExpectedFunction;
@@ -6172,7 +6172,10 @@ fn callbackAlias(s: *Sema, file: *const Files.File, index: usize, call: ?Program
             else
                 return error.UnsupportedSignature;
         }
-    } else try p.factoryArguments(spec, args, file, s.arena, factory, s.files, reached) orelse return error.UnsupportedSignature;
+    } else try p.factoryArguments(spec, args, caller, s.arena, factory, s.files, reached) orelse {
+        for (spec.params) |param| if (!param.isTypeArgument()) return error.UnsupportedSignature;
+        @memcpy(args, try PointerLayout.mixedArguments(s, caller, null, .root, factory, decl, null, null, reached));
+    };
     for (args) |arg| {
         if (arg == .inline_enum) continue;
         if (arg != .record_type and arg != .type_arg and arg != .value_arg) return error.UnsupportedSignature;
@@ -6433,7 +6436,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             const owner = &root.file.program;
             const body = root.decl.value_body.?;
             const call = try Program.generic.directCall(owner.zir, body[0 .. body.len - 1], try owner.result(body), &.{});
-            return s.callbackAlias(root.file, owner.decls.getIndex(call.name) orelse return error.UnknownFunction, call, null, reached);
+            return s.callbackAlias(root.file, root.file, owner.decls.getIndex(call.name) orelse return error.UnknownFunction, call, null, reached);
         }
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
@@ -46545,12 +46548,25 @@ fn functionTable(s: *Sema, file: *const Files.File, body: []const Inst.Index, ro
         const call = if (end == 1 and p.tag(operand) == .decl_val)
             null
         else
-            Program.generic.directCall(p.zir, steps[0..end], field.operand, &.{}) catch return null;
+            Program.generic.factoryCall(p.zir, steps[0..end], field.operand) catch return null;
         steps = steps[end..];
-        const name = if (call) |c| c.name else try p.declName(field.operand);
-        const index = p.decls.getIndex(name) orelse return null;
-        if (!p.isFunctionDecl(p.decls.values()[index])) return null;
-        const method = try s.callbackAlias(file, index, call, null, &reached);
+        const callee, const index = if (p.tag(operand) == .field_call) blk: {
+            const receiver = p.zir.extraData(Inst.FieldCall, p.data(operand).pl_node.payload_index).data.obj_ptr;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.read(&p.zir, receiver, call.?.name, &fields) catch return null;
+            var origin: Files.Origin = .empty;
+            const target = s.files.bind(.call, s.arena, file, path, &reached, &origin) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => return null,
+            };
+            if (target.member != null or target.receiver != null or target.factory_method != null) return null;
+            break :blk .{ target.file, target.index };
+        } else blk: {
+            const name = if (call) |c| c.name else try p.declName(field.operand);
+            break :blk .{ file, p.decls.getIndex(name) orelse return null };
+        };
+        if (!callee.program.isFunctionDecl(callee.program.decls.values()[index])) return null;
+        const method = try s.callbackAlias(file, callee, index, call, null, &reached);
         label.* = field.name;
         value.* = .{ .function = .{ .returned = try s.fileCallback(method) } };
     }
