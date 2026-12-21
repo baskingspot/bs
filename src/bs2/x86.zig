@@ -22,6 +22,10 @@ fn isMultiply(op: ir.Op) bool {
     return op == .mul or op == .mul_high or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
 }
 
+fn isAdd(op: ir.Op) bool {
+    return op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
+}
+
 // A byte index already is its offset. Only checked full-width MUL is
 // eligible: wrapping products can supply flags to a following overflow.
 fn unitStride(values: []const ir.Value, index: usize) bool {
@@ -616,6 +620,9 @@ const Frame = struct {
                             if (!unitStride(f.values, i)) try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
                             try f.use(b.lhs, false);
+                        } else if (v.width == .qword and isAdd(b.op) and f.rax == b.lhs) {
+                            // Keep the live addend in RAX. Only the other needs a home.
+                            try f.reserve(b.rhs);
                         } else {
                             // Register subtraction computes RCX - RAX.
                             try f.reserve(b.lhs);
@@ -752,6 +759,9 @@ const Emitter = struct {
         if (compareImmediate(e.frame.values[b.rhs])) |inst| {
             if (live != .lhs) try e.load(b.lhs);
             try e.put(inst);
+        } else if (e.frame.values[b.lhs].width == .qword and e.frame.slots[b.rhs] != 0) {
+            try e.load(b.lhs);
+            try e.aluHome(.cmp, b.rhs);
         } else {
             // A slotless rhs is still in RAX. Save it before loading lhs.
             if (e.frame.slots[b.rhs] == 0) try e.put(.mov_rcx_rax) else try e.loadRcx(b.rhs);
@@ -821,6 +831,17 @@ const Emitter = struct {
         try e.put(.store_r10_rdx_rcx8);
         e.bytes.items[success - 1] = @intCast(e.bytes.items.len - success);
         e.bytes.items[full - 1] = @intCast(e.bytes.items.len - full);
+    }
+
+    fn aluHome(e: *Emitter, op: x86.memory.AccumulatorOp, ref: ir.Ref) !void {
+        // An object's home names its address, not a spilled pointer.
+        if (e.frame.object(ref)) |_| {
+            try e.loadRcx(ref);
+            return e.put(if (op == .add) .add_rax_rcx else .cmp_rax_rcx);
+        }
+        const slot = e.frame.slots[ref];
+        assert(slot != 0);
+        try e.memory(.{ .alu_rax = .{ .op = op, .src = if (Frame.register(slot)) |r| .{ .reg = r } else .{ .rbp = slot } } });
     }
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
@@ -1677,7 +1698,7 @@ const Emitter = struct {
         const rhs = b.rhs;
         if (op.signedDivision()) return e.signedDivision(width, b.bits, op, lhs, rhs);
         const wide = width == .qword;
-        const add = op == .add or op == .add_signed or op == .add_wrap or op == .add_sat or op == .add_sat_signed;
+        const add = isAdd(op);
         const operand = e.frame.values[rhs].kind;
         if (op.unsignedDivision()) {
             try e.load(lhs);
@@ -1734,6 +1755,10 @@ const Emitter = struct {
         } else if (add and operand == .constant and operand.constant <= 127) {
             try e.load(lhs);
             try e.put(.{ .add_rax_imm8 = @intCast(operand.constant) });
+        } else if (add and wide and operand != .constant) {
+            const swap = e.frame.slots[lhs] == 0;
+            try e.load(if (swap) lhs else rhs);
+            try e.aluHome(.add, if (swap) rhs else lhs);
         } else {
             if (operand == .constant) {
                 // Qword immediates sign-extend from 32 bits. Keep the full rhs.
@@ -2320,8 +2345,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                     try e.load(b.index);
                     if (!safe) {
-                        try e.loadRcx(b.len);
-                        try e.put(.cmp_rax_rcx);
+                        try e.aluHome(.cmp, b.len);
                         try e.trapIf(if (b.inclusive) .above else .above_equal, v.line);
                     }
                 },
@@ -2944,6 +2968,30 @@ test "native branches compare either operand in RAX or an immediate at its decla
                 try std.testing.expectEqual(@as(u8, @intFromBool(if (swap) y < x else x < y)), run(a, b));
             };
         };
+    }
+}
+
+test "a live sum feeds either side of ADD directly from RAX" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ false, true }) |swap| {
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 0, .rhs = 1 } } },
+                .{ .width = .qword, .line = 7, .kind = .{ .binary = .{ .op = .add, .lhs = if (swap) 0 else 2, .rhs = if (swap) 2 else 0 } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        // mov %rsi,%rax; add %rdi,%rax; add %rdi,%rax. No intermediate spill.
+        try testing.expectEqualSlices(u8, "\x48\x89\xf0\x48\x03\xc7\x48\x03\xc7", code.bytes[4..13]);
+        try testing.expectEqual(Row{ .offset = 10, .line_delta = 7 }, code.rows[0]);
     }
 }
 

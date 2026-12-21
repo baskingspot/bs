@@ -4,12 +4,15 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const Address = struct { base: u4, displacement: i32 };
+pub const Source = union(enum) { reg: u4, rbp: i32 };
+pub const AccumulatorOp = enum(u8) { add = 0x03, cmp = 0x3b };
 
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
     lea_reg_rbp: struct { reg: u4, displacement: i32 },
     store_reg_rbp: struct { reg: u4, displacement: i32, wide: bool },
-    extend_arg: struct { dst: u4, src: union(enum) { reg: u4, rbp: i32 }, word: bool, signed: bool },
+    extend_arg: struct { dst: u4, src: Source, word: bool, signed: bool },
+    alu_rax: struct { op: AccumulatorOp, src: Source },
     lea_rax_rip: i32,
     load_rax_fs_zero,
     lea_rax_rax_disp32: i32,
@@ -33,6 +36,12 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .lea_rax_rbp => |d| based(out, "\x48\x8d", 5, d),
         .lea_reg_rbp => |a| frame(out, "\x8d", a.reg, a.displacement, true),
         .store_reg_rbp => |a| frame(out, "\x89", a.reg, a.displacement, a.wide),
+        .alu_rax => |a| switch (a.src) {
+            .reg => |r| put(out, &.{ 0x48 | @as(u8, r >> 3), @backingInt(a.op), 0xc0 | @as(u8, r & 7) }),
+            .rbp => |d| switch (a.op) {
+                inline else => |op| based(out, &.{ 0x48, @backingInt(op) }, 5, d),
+            },
+        },
         .extend_arg => |a| {
             // REX selects low byte registers (SIL, DIL), never AH..BH.
             const op: u8 = (if (a.signed) @as(u8, 0xbe) else 0xb6) + @as(u8, @intFromBool(a.word));
@@ -115,6 +124,8 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .lea_reg_rbp = .{ .reg = 9, .displacement = -129 } }, "\x4c\x8d\x8d\x7f\xff\xff\xff" },
         .{ .{ .store_reg_rbp = .{ .reg = 8, .displacement = -128, .wide = true } }, "\x4c\x89\x45\x80" },
         .{ .{ .store_reg_rbp = .{ .reg = 7, .displacement = -4, .wide = false } }, "\x89\x7d\xfc" },
+        .{ .{ .alu_rax = .{ .op = .add, .src = .{ .reg = 10 } } }, "\x49\x03\xc2" },
+        .{ .{ .alu_rax = .{ .op = .cmp, .src = .{ .rbp = -129 } } }, "\x48\x3b\x85\x7f\xff\xff\xff" },
         .{ .{ .extend_arg = .{ .dst = 7, .src = .{ .reg = 10 }, .word = false, .signed = false } }, "\x41\x0f\xb6\xfa" },
         .{ .{ .extend_arg = .{ .dst = 8, .src = .{ .reg = 6 }, .word = false, .signed = true } }, "\x4c\x0f\xbe\xc6" },
         .{ .{ .extend_arg = .{ .dst = 9, .src = .{ .rbp = -129 }, .word = true, .signed = true } }, "\x4c\x0f\xbf\x8d\x7f\xff\xff\xff" },
