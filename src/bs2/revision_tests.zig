@@ -369,6 +369,28 @@ test "borrow a writable slice descriptor without copying its bytes" {
     try tests.checkSource(&s, body, "start", 42);
 }
 
+test "borrow a writable record slice descriptor without publishing local storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Item = struct { id: usize };
+        \\export fn start() u8 {
+        \\    var buf = [_]Item{ .{ .id = 7 }, .{ .id = 42 } };
+        \\    var items: []Item = &buf;
+        \\    trim(&items);
+        \\    if (items.len != 1) return 0;
+        \\    var box = Box{ .items = &buf };
+        \\    trim(&box.items);
+        \\    if (box.items.len != 1 or items[0].id != 42) return 0;
+        \\    return @intCast(box.items[0].id);
+        \\}
+        \\const Box = struct { items: []Item };
+        \\fn trim(items: *[]Item) void {
+    ;
+    try tests.checkSource(&s, body ++ "items.* = items.*[1..]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(body ++ "var local = [_]Item{.{ .id = 9 }}; items.* = &local; }", "start"));
+}
+
 test "borrow a field projected through a caller's tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

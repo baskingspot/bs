@@ -52856,6 +52856,20 @@ fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, ba
     // Element.Address cannot represent an explicit pointee alignment.
     if (member.ty == .single and member.ty.single.child == .integer and member.ty.single.alignment != null) return s.pointerMemberSlot(record, member, base);
     const ptr = try s.memberPtr(record.ptr, member.offset, fieldKey(record.ty, member.name));
+    if (member.ty == .record_slice or member.ty == .slice) {
+        const resolved = try s.fieldValueType(record.ty, member.ty, .access);
+        if (resolved != .slice or resolved.slice.elem != .record) return error.TypeMismatch;
+        const slice = resolved.slice;
+        return .{ .descriptor = .{
+            .ptr = ptr,
+            .child = .{ .child = .{ .record = slice.elem.record }, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment },
+            .alignment = record.ty.fieldPointer(record.field_alignment, member),
+            .writable = record.writable(base),
+            .ownership = .field,
+            .local_storage = record.borrow == .none or record.local_projection or record.borrows_local,
+            .table = @fromBackingInt(ptr),
+        } };
+    }
     if (member.ty == .indirect_optional) {
         try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, record.ty.fieldPointer(record.field_alignment, member), null);
         return .{ .indirect_field = .{

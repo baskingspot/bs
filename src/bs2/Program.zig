@@ -2200,7 +2200,7 @@ pub const Record = struct {
             .error_void_storage => ErrorSet.layout.alignment,
             .error_union => |eu| eu.layout.alignment,
             .optional_record => |r_child| r_child.layout.alignment,
-            .indirect_optional => 8,
+            .indirect_optional, .slice, .record_slice => 8,
             .tagged => |t| t.layout.alignment,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout().alignment,
             .packed_record => |child| (Scalar{ .integer = child.int }).layout().alignment,
@@ -12721,7 +12721,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if ((passing == .read_only or passing == .writable) and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
                 if (passing == .read_only and (inner.passing == .read_only or inner.passing == .writable)) nested = .{ .address = try .decode(inner) };
-                if (inner.passing.isSlice()) nested = try Element.sliceType(inner);
+                if (inner.passing.isSlice()) {
+                    if (!c_abi and (inner.passing == .slice or inner.passing == .mutable_slice)) {
+                        if (try p.resultRecord(inner.elem, resolver, context)) |record| nested = .{ .slice = .{
+                            .child = .{ .record = record },
+                            .writable = inner.passing.isMutableSlice(),
+                            .optional = false,
+                        } };
+                    }
+                    if (nested == null) nested = try Element.sliceType(inner);
+                }
             };
             if (decl.linkage == .normal) {
                 if (try p.tableElement(ptr)) |elem| {
