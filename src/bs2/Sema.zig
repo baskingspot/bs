@@ -40667,6 +40667,8 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
             for (seq.elem.record.fields) |field| switch (field.ty) {
                 .scalar, .tag, .many, .optional, .record_pointer, .packed_record => {},
+                // initRecord propagates local borrows from nested initializers and record copies.
+                .record => {},
                 .slice => |slice| if (slice.elem != .scalar) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             };

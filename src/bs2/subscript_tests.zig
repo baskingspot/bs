@@ -4099,6 +4099,30 @@ test "indexed record initializers keep many pointer borrows through element copi
     try testing.expectError(error.UnsupportedBody, s.begin(put ++ "var tmp = [_]u8{ 5, 9 }; const view = tmp[0..bytes.len];" ++ store, "start"));
 }
 
+test "indexed record initializers check slices inside nested records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const View = struct { items: []u8 };
+        \\const Cell = struct { view: View };
+        \\export fn start() u8 {
+        \\    var cells: [2]Cell = undefined;
+        \\    var data = [_]u8{ 5, 37 };
+        \\    put(&cells, &data);
+        \\    return cells[0].view.items[0] + cells[1].view.items[0];
+        \\}
+        \\fn put(buf: []Cell, incoming: []u8) void {
+    ;
+    const body =
+        \\    for (buf, 0..) |_, i| {
+        \\        buf[i] = .{ .view = .{ .items = bytes[i..] } };
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const bytes = incoming;" ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var local = [_]u8{ 5, 37 }; const bytes = local[0..incoming.len];" ++ body, "start"));
+}
+
 test "whole initializers through array fields check incoming pointer lifetimes" {
     var s = Session.init(gpa);
     defer s.deinit();
