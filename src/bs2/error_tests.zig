@@ -13498,6 +13498,41 @@ test "fallible slice replay checks both the payload and the declared errors" {
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "a loop in a returned switch prong retries before yielding a record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u8 };
+        \\fn read(n: u8) error{Retry, Bad}!Entry {
+        \\    if (n == 0) return error.Retry;
+        \\    if (n == 2) return error.Bad;
+        \\    return .{ .n = n + 41 };
+        \\}
+        \\fn choose(which: bool, n: u8) !Entry {
+        \\    return switch (which) {
+        \\        true => blk: {
+        \\            var i = n;
+        \\            while (true) {
+        \\                break :blk read(i) catch |e| {
+        \\                    if (e == error.Retry) {
+        \\                        @branchHint(.unlikely);
+        \\                        i += 1;
+        \\                        continue;
+        \\                    } else return e;
+        \\                };
+        \\            }
+        \\        },
+        \\        false => error.Bad,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(true, 2)) |_| return 1 else |e| if (e != error.Bad) return 2;
+        \\    const v = choose(true, 0) catch return 3;
+        \\    return v.n;
+        \\}
+    , "start", 42);
+}
+
 test "forward a stored fallible slice after changing its backing" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -68011,7 +68011,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         try s.locals.put(s.arena, body[0].toRef(), try s.capturedFailure(codes, status));
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
-        if (use == .binding and valueTarget(p, body) == @backingInt(block) and try p.result(body) != .void_value) {
+        if (use == .binding and valueTarget(p, body) == @backingInt(block) and returnOperand(p, try p.result(body)) != .void_value) {
             const success = try p.result(cond.yes);
             if (success != unwrap.payload) {
                 const cast = breakCast(p, success) orelse return error.UnsupportedBody;
@@ -68084,7 +68084,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     }
     if (use == .binding or use == .inplace) {
         try s.bindPayload(unwrap.payload, call);
-        try s.bindConst(ref, try s.infer(try p.result(cond.yes), depth + 1, null));
+        try s.bindConst(ref, try s.infer(returnOperand(p, try p.result(cond.yes)), depth + 1, null));
     }
     return false;
 }
@@ -68960,7 +68960,13 @@ const LoopValue = struct {
             if (try s.initVariant(ptr, 0, ty, operand, null, v.depth + 1, null)) return error.UnsupportedBody;
             return ptr;
         }
-        return v.join(s, try s.inferBreak(operand, v.depth + 1, v.arg_type));
+        const p = &s.file.program;
+        const source = returnOperand(p, operand);
+        if (source.toIndex()) |i| if (v.outer != null and p.tag(i) == .block and !s.locals.contains(source)) {
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            if (isCapture(p.tree, node) and try s.capturedCatch(node, source, s.body_result orelse return error.UnsupportedBody, v.depth, .{ .binding = null })) return error.UnsupportedBody;
+        };
+        return v.join(s, try s.inferBreak(source, v.depth + 1, v.arg_type));
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
@@ -75666,6 +75672,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             // A returned switch can preserve a whole labeled prong as its operand.
             const syntax = if (p.tree.fullSwitch(node) != null) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else node;
             if (p.tree.blockStatements(&buf, syntax)) |stmts| {
+                // A loop can retry before breaking to the returned label. Only
+                // its successful exit supplies the value to coerce here.
+                if (stmts.len != 0 and p.tree.fullWhile(stmts[stmts.len - 1]) != null) {
+                    _ = try s.valueBlock(i, stmts, result, depth) orelse return;
+                    return s.returnExpr(ref, result, syntax, depth + 1);
+                }
                 return s.returnBlock(i, stmts, p.blockBody(i), result, depth);
             }
             const cond = try p.conditional(i);
