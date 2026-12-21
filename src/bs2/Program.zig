@@ -2418,7 +2418,10 @@ pub const Record = struct {
             captured: ?*const Enum = null,
 
             fn eql(a: EnumTag, b: EnumTag) bool {
-                return a.captured == b.captured and a.ty == b.ty and std.mem.eql(u8, a.file, b.file) and std.mem.eql(u8, a.name, b.name);
+                if (a.captured) |e| {
+                    if (!e.sameType(b.captured orelse return false)) return false;
+                } else if (b.captured != null) return false;
+                return a.ty == b.ty and std.mem.eql(u8, a.file, b.file) and std.mem.eql(u8, a.name, b.name);
             }
         };
 

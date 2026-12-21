@@ -4011,8 +4011,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         const record = emitted.ty.record;
         // Factory layouts can belong to the evaluation graph. Check the
         // constructor here and freeze the result with the caller's layout.
-        if (request.record_default) |expected| if (!expected.sameType(record)) return error.TypeMismatch;
-        result.* = .{ .record = request.record_default orelse if (struct_field) record else try parent.resultRecord(record) };
+        const layout = request.record_default orelse if (struct_field) record else if (record.factory != null and parent.file == s.file and error_flow.isCall(p.tag(root))) blk: {
+            const shape = try parent.typeQuery(root, .{ .operands = &.{root.toRef()} });
+            if (shape != .struct_type or shape.struct_type != .record) return error.UnsupportedSignature;
+            break :blk shape.struct_type.record.ty;
+        } else try parent.resultRecord(record);
+        if (!layout.sameType(record)) return error.TypeMismatch;
+        result.* = .{ .record = layout };
     } else if (emitted.ty == .array) {
         try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.elem.same(.byte) and

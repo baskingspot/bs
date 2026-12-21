@@ -2196,8 +2196,8 @@ test "factory result carries a nonstandard optional integer" {
     try tests.checkSource(&s,
         \\fn Box(comptime T: type) type { return struct { x: T, code: ?u21 }; }
         \\fn make(x: u8) Box(u8) { return .{ .x = x, .code = 0x10002 }; }
-        \\export fn start() u8 { const x = make(40); return x.x + @as(u8, @truncate(x.code.?)); }
-    , "start", 42);
+        \\export fn start() u8 { const x = make(40); const y = comptime make(2); return x.x + y.x + @as(u8, @truncate(x.code.?)); }
+    , "start", 44);
 }
 
 test "factory result stores a named packed field" {
