@@ -1714,6 +1714,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (tag == .load and loadedInRax(input.values[start..block.end], i - start)) {
                         // A store, unlike a load, can leave dirty upper bits.
                         if (v.width != .qword and input.values[i - 1].kind == .store) try e.widen(v.width);
+                        if (slot == 0 and offset_before == e.bytes.items.len) {
+                            if (v.line) |line| try e.rowAt(offset_before, line);
+                            continue;
+                        }
                     } else {
                         try e.load(if (tag == .load) l.ptr else l);
                         const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
@@ -2607,6 +2611,32 @@ test "index guards require the right edge, signedness and strictness" {
     std.mem.swap(ir.Ref, &b.yes, &b.no);
     try testing.expectError(error.OutOfBounds, input.execute(&.{ 3, 2 }, &.{}, &scratch, 8));
     try testing.expect(!proven(input, 1, 2, 2));
+}
+
+test "a forwarded load preserves the line of a synthetic bounds trap" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .line = 3, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .line = 4, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .bounds = .{ .index = 2, .len = 1 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    const trap = std.mem.find(u8, code.bytes, "\x0f\x0b").?;
+    var line: u32 = 0;
+    for (code.rows) |row| {
+        if (row.offset > trap) break;
+        line = row.line_delta;
+    }
+    try testing.expectEqual(4, line);
 }
 
 test "index guards for smaller constants preserve the next synthetic trap's line" {
