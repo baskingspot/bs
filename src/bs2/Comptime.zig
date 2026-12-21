@@ -148,6 +148,8 @@ checked_namespaces: std.StringHashMapUnmanaged(void),
 namespace_errors: ?*NamespaceErrors = null,
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,
+// Nested type initializers share their declaring scope across child Semas.
+member_initializers: std.array_hash_map.Auto(struct { *const Files.File, Inst.Ref }, Files.Decl) = .empty,
 fixed_structs: std.ArrayList(*const Program.StructFields) = .empty,
 type_ids: std.array_hash_map.Auto(TypeIdentity, void) = .empty,
 active_layouts: std.ArrayList([]const u8),

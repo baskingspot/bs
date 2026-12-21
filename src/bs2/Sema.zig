@@ -2139,7 +2139,7 @@ const Local = union(enum) {
     optional_literal: ?Number,
     integer_success: struct { set: error_sets.Set, value: Number },
     optional_wide: struct { child: Program.TypeValue, payload: ?*const Local, runtime: bool = false, present: ?ir.Ref = null },
-    optional_vector_slot: OptionalVectorSlot,
+    optional_vector_slot: *const OptionalVectorSlot,
     optional_string: ir.Ref,
     many_string: ir.Ref,
     process: struct {
@@ -22811,7 +22811,7 @@ pub const NamedParams = struct {
             const child = namespace.container(&p.zir, decl) orelse return error.UnsupportedSignature;
             break :blk .{ .file = params.file, .ref = child.toRef() };
         } else try s.typeDefinition(params.file, path, &reached);
-        if (def.initializer) |owner| {
+        if (def.initializer(s)) |owner| {
             const local = try s.computedContainer(owner, def.ref.toIndex().?) orelse return error.UnsupportedSignature;
             if (local != .enum_type) return error.UnsupportedSignature;
             try s.visit(reached.items);
@@ -25384,7 +25384,7 @@ pub const NamedParams = struct {
 
     fn taggedDefinition(params: *NamedParams, def: TypeDefinition, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record.Tagged {
         const s = params.sema;
-        if (def.initializer) |owner| {
+        if (def.initializer(s)) |owner| {
             const local = try s.computedContainer(owner, def.ref.toIndex().?) orelse return null;
             if (local != .union_type) return null;
             const u = local.union_type;
@@ -27345,7 +27345,17 @@ const TypeDefinition = struct {
     baseline: Ast.Node.Index = .root,
     enum_name: ?[]const u8 = null,
     union_name: ?[]const u8 = null,
-    initializer: ?Files.Decl = null,
+    // Packed types carry this definition in every Local and Variable.
+    // A member's file and initializer ref already identify it. Keep the
+    // allocated symbol and prefix out of std.meta.eql.
+    init_owner: ?union(enum) { file: usize, member } = null,
+
+    fn initializer(def: TypeDefinition, s: *Sema) ?Files.Decl {
+        return switch (def.init_owner orelse return null) {
+            .file => |i| def.file.declaration(i),
+            .member => s.evaluation.member_initializers.get(.{ def.file, def.ref }).?,
+        };
+    }
 
     fn extended(def: TypeDefinition) ?Inst.Index {
         const i = def.ref.toIndex() orelse return null;
@@ -27353,7 +27363,7 @@ const TypeDefinition = struct {
     }
 
     fn reifiedRecord(def: TypeDefinition, s: *Sema) !?*const Program.Record {
-        const owner = def.initializer orelse return null;
+        const owner = def.initializer(s) orelse return null;
         const root = def.ref.toIndex().?;
         if (try PointerLayout.initializerOpcode(&def.file.program, root) != .reify_struct) return null;
         const value = try s.computedContainer(owner, root) orelse return error.UnsupportedSignature;
@@ -27437,14 +27447,19 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
             };
         };
         if ((body.len == 2 and body[0].toRef() == ref and file.program.tag(body[0]) == .block) or aggregate.reifiedDeclaration(&file.program.zir, body)) {
-            const initializer = if (parent) |ns| blk: {
-                const prefix = try s.symbols.print("{s}:{s}", .{ file.path, ns.name.? });
-                const name = file.program.zir.nullTerminatedString(decl.name);
-                var member: Files.Decl = .init(file, decl, try s.symbols.print("{s}:{s}", .{ prefix, name }));
-                member.enclosing = .{ .owner = ns.container, .prefix = prefix, .source = null, .factory = null };
-                break :blk member;
-            } else file.declaration(bound.index.?);
-            return .{ .file = file, .ref = ref, .initializer = initializer };
+            if (parent) |ns| {
+                const ctx = s.evaluation;
+                const key = .{ file, ref };
+                if (!ctx.member_initializers.contains(key)) {
+                    const prefix = try ctx.symbols.print("{s}:{s}", .{ file.path, ns.name.? });
+                    const name = file.program.zir.nullTerminatedString(decl.name);
+                    var member: Files.Decl = .init(file, decl, try ctx.symbols.print("{s}:{s}", .{ prefix, name }));
+                    member.enclosing = .{ .owner = ns.container, .prefix = prefix, .source = null, .factory = null };
+                    try ctx.member_initializers.put(ctx.scratch, key, member);
+                }
+                return .{ .file = file, .ref = ref, .init_owner = .member };
+            }
+            return .{ .file = file, .ref = ref, .init_owner = .{ .file = bound.index.? } };
         }
         if (ref.toIndex()) |i| if (file.program.tag(i) == .vector_type or (parent == null and file.program.tag(i) == .array_type)) {
             return .{ .file = file, .ref = try file.program.scalarBody(body), .baseline = decl.src_node };
@@ -45808,12 +45823,14 @@ const OptionalVectorSlot = struct {
     payload: Sequence,
     tag: ir.Ref,
 
-    fn init(s: *Sema, value: Local) !OptionalVectorSlot {
+    fn init(s: *Sema, value: Local) !*const OptionalVectorSlot {
         const ty = value.optional_wide.child.vector;
         const seq = try s.arrayStorage(.{ .scalar = try vectorScalar(ty) }, ty.len, null);
         if (value.optional_wide.payload) |v| try s.storeVector(seq, v.*);
         const tag = try s.stackInteger(.{ .ty = byte, .ref = try s.widePresence(value) }, true);
-        return .{ .ty = ty, .payload = seq, .tag = tag.ptr };
+        const slot = try s.arena.create(OptionalVectorSlot);
+        slot.* = .{ .ty = ty, .payload = seq, .tag = tag.ptr };
+        return slot;
     }
 
     fn load(slot: OptionalVectorSlot, s: *Sema) !Local {
@@ -47782,7 +47799,7 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             };
             const def = try s.packedDefinition(s.file, try s.packedTypeOperand(literal.ty), &walk);
             if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.packedTypeOperand(dest), &walk))) return error.TypeMismatch;
-            if (def.initializer) |root| if (try s.computedContainer(root, def.ref.toIndex().?)) |ty| {
+            if (def.initializer(s)) |root| if (try s.computedContainer(root, def.ref.toIndex().?)) |ty| {
                 const record = recordIdentity(ty) orelse return error.TypeMismatch;
                 try s.visit(walk.reached.items);
                 return s.recordInitAt(site, .{ .record = record }, literal.fields, stores, depth);
@@ -62199,7 +62216,7 @@ const PointerLayout = struct {
             }
             return try reflectedTag(s, bound, false, field) orelse return err;
         };
-        if (def.initializer) |owner| {
+        if (def.initializer(s)) |owner| {
             if (depth >= 64) return error.ExpressionTooDeep;
             const initializer = def.ref.toIndex().?;
             const opcode = try initializerOpcode(&def.file.program, initializer);
@@ -96615,7 +96632,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
             if (err == error.OutOfMemory) return err;
             break :qualified;
         };
-        const ty = if (def.initializer) |owner|
+        const ty = if (def.initializer(s)) |owner|
             try s.computedContainer(owner, def.ref.toIndex().?) orelse break :qualified
         else if (def.union_name != null and !def.is_info)
             Local{ .union_type = try s.namedUnion(def.file, def.extended().?) }

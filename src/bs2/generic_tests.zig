@@ -2760,9 +2760,27 @@ test "qualified literal reads a reified member block's default" {
         \\        break :blk @Struct(.auto, null, &.{"count"}, &.{u8}, &.{.{ .default_value_ptr = &n }});
         \\    };
         \\};
-        \\export fn probe() u8 { return @field(Kind.Values{}, "count") - @field(Kind.Values{ .count = 7 }, "count"); }
+        \\export fn probe() u8 {
+        \\    const v: Kind.Values = Kind.Values{};
+        \\    return @field(v, "count") - @field(Kind.Values{ .count = 7 }, "count");
+        \\}
     ;
     try tests.checkSource(&s, source, "probe", 35);
+}
+
+test "identically shaped reified siblings have distinct types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const K = struct {
+        \\    const A = @Struct(.auto, null, &.{"x"}, &.{u8}, &.{.{}});
+        \\    const B = @Struct(.auto, null, &.{"x"}, &.{u8}, &.{.{}});
+        \\};
+        \\export fn probe() u8 {
+        \\    const v: K.A = K.B{ .x = 17 };
+        \\    return v.x;
+        \\}
+    , "probe"));
 }
 
 test "generic error result retains optional slice and reified member fields" {
