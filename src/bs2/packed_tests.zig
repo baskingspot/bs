@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested packed constants name their own type in annotations and literals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Inner = packed struct {
+        \\        n: u6,
+        \\        const first: Inner = .{ .n = 2 };
+        \\        const last = Inner{ .n = 40 };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Outer.Inner.first;
+        \\    const b = Outer.Inner.last;
+        \\    return a.n + b.n;
+        \\}
+    , "start", 42);
+}
+
+test "packed field default resolves a declaration literal in its field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = packed struct {
+        \\    n: u6,
+        \\    const none: Inner = .{ .n = 40 };
+        \\};
+        \\const Item = packed struct { flag: u2, inner: Inner = .none };
+        \\const item: Item = .{ .flag = 2 };
+        \\export fn start() u8 {
+        \\    const v = item;
+        \\    return @as(u8, v.inner.n) + v.flag;
+        \\}
+    , "start", 42);
+}
+
 test "packed array fields resolve declaration literals at the element stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -21,9 +57,11 @@ test "packed array fields resolve declaration literals at the element stride" {
         \\export fn start() u8 {
         \\    const f: Format = .{ .slots = .{ .first, .last } };
         \\    if (f.slots[0].n != 2) return 1;
-        \\    return @intCast(f.slots[1].n);
+        \\    var sum: u16 = 0;
+        \\    for (f.slots) |slot| sum += slot.n;
+        \\    return @intCast(sum);
         \\}
-    , "start", 40);
+    , "start", 42);
 }
 
 test "nested packed layout resolves a qualified tag factory and an enclosing index" {

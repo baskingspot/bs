@@ -1329,6 +1329,7 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .splat) return error.UnsupportedSignature;
             const array = try sema.recordArrayField(record, try record.fieldIndex(field.name));
+            if (array.elem != .record) return error.UnsupportedBody;
             const child = array.elem.record;
             const stride = child.layout.size;
             if (array.len == 0 or stride == 0) return error.UnsupportedSignature;

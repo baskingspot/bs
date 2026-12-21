@@ -18173,7 +18173,7 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         if (bound.field != null or symbol != null) return null;
         const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
         if (p.tag(i) != .bitcast and p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty_result and p.tag(i) != .struct_init_empty) return null;
-        const def = try s.packedDefinition(bound.file, ty.toRef(), walk);
+        const def = try params.packedConstantType(type_ref, walk);
         if (!isPacked(&def.file.program, def.ref)) return null;
         if (p.tag(i) == .bitcast) {
             const cast = p.storeOperands(i);
@@ -18182,8 +18182,8 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             return packed_value;
         }
         const literal = try s.readStruct(p, i);
-        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration and
-            !std.meta.eql(def, try s.packedDefinition(bound.file, literal.ty, walk))) return error.TypeMismatch;
+        if (literal.ty != type_ref and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration and
+            !std.meta.eql(def, try params.packedConstantType(literal.ty, walk))) return error.TypeMismatch;
         const packed_value = try s.packedConstant(bound, def, .{ .fields = literal.fields }, walk);
         return packed_value;
     };
@@ -22733,6 +22733,16 @@ pub const NamedParams = struct {
         if (parts == null and p.decls.contains(name)) return null;
         const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, .decl(name)) orelse return null).owner;
         return .{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .parent = parent, .name = path };
+    }
+
+    // Resolve both the annotation and the initializer in the constant's
+    // declaring scope, not the function reading it.
+    fn packedConstantType(params: *NamedParams, ref: Inst.Ref, walk: *ScalarWalk) !TypeDefinition {
+        if (try params.nestedSelf(ref)) |ns| {
+            try walk.reached.append(params.sema.arena, ns);
+            return .{ .file = params.file, .ref = ns.container.toRef() };
+        }
+        return params.sema.packedDefinition(params.file, ref, walk);
     }
 
     pub fn nestedSelfPointer(params: *NamedParams, ref: Inst.Ref) !?Program.Element {
@@ -46994,14 +47004,24 @@ fn inferEnumField(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !Local {
 fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index, default_owner: ?Inst.Ref) anyerror!Number {
     if (ty == .void_value) return if (ref == .void_value) .{ .small = 0 } else error.TypeMismatch;
     if (ty == .record) {
-        const literal = try s.readStruct(&file.program, ref.toIndex() orelse return error.TypeMismatch);
-        if (literal.ty != default_owner) {
-            const target = if (default_owner) |owner| try s.packedMemberType(&file.program, file.program.zir.typeDecls(owner.toIndex().?), literal.ty) else literal.ty;
-            try s.checkPackedLiteral(ty.record, file, target, walk);
-        }
-        const words = if (ty.record.carrier.bits() > 64) try s.wordBuffer(ty.record.carrier) else null;
-        const v = try s.packedRecord(ty.record, .{ .file = file, .fields = literal.fields, .baseline = baseline, .words = words }, walk, depth + 1);
-        if (words) |bytes| return Number.fromBytes(s.arena, bytes);
+        const i = ref.toIndex() orelse return error.TypeMismatch;
+        const previous = walk.container;
+        defer walk.container = previous;
+        var init_value: PackedInit = if (file.program.tag(i) == .decl_literal) blk: {
+            const member = try s.packedLiteralMember(ty.record, try literalName(&file.program, ref));
+            walk.container = .{ .owner = member.bound.owner.?, .scope = .file };
+            break :blk .{ .file = member.bound.file, .fields = member.fields, .baseline = member.bound.decl.src_node };
+        } else blk: {
+            const literal = try s.readStruct(&file.program, i);
+            if (literal.ty != default_owner) {
+                const target = if (default_owner) |owner| try s.packedMemberType(&file.program, file.program.zir.typeDecls(owner.toIndex().?), literal.ty) else literal.ty;
+                try s.checkPackedLiteral(ty.record, file, target, walk);
+            }
+            break :blk .{ .file = file, .fields = literal.fields, .baseline = baseline };
+        };
+        if (ty.record.carrier.bits() > 64) init_value.words = try s.wordBuffer(ty.record.carrier);
+        const v = try s.packedRecord(ty.record, init_value, walk, depth + 1);
+        if (init_value.words) |bytes| return Number.fromBytes(s.arena, bytes);
         return .{ .small = v.raw };
     }
     if (ty == .tag) return .{ .small = try s.tagInitializer(file, ty.tag, ref, walk, if (default_owner) |owner| owner.toIndex() else null) };
@@ -47977,7 +47997,7 @@ fn argumentFields(s: *Sema, call: Inst.Index, arg: Inst.Ref) !?[]const aggregate
     return null;
 }
 
-fn localPackedLiteral(s: *Sema, record: PackedType, name: []const u8) !Local {
+fn packedLiteralMember(s: *Sema, record: PackedType, name: []const u8) !struct { bound: Files.ScalarDecl, fields: []const aggregate.InitField } {
     if (record.def.file != s.file or record.specialization != null) return error.UnsupportedExpression;
     const p = &s.file.program;
     const owner = record.def.ref.toIndex().?;
@@ -47990,10 +48010,15 @@ fn localPackedLiteral(s: *Sema, record: PackedType, name: []const u8) !Local {
         try s.reads.append(s.arena, .declSource(p, root));
     }
     const body = decl.value_body orelse return error.TypeMismatch;
-    const literal = try s.readStruct(p, (try p.result(body)).toIndex() orelse return error.TypeMismatch);
+    const literal = try s.readStruct(p, (try p.scalarBody(body)).toIndex() orelse return error.TypeMismatch);
     if (literal.ty != member.toRef()) return error.TypeMismatch;
+    return .{ .bound = .{ .file = s.file, .owner = owner, .index = null, .decl = decl }, .fields = literal.fields };
+}
+
+fn localPackedLiteral(s: *Sema, record: PackedType, name: []const u8) !Local {
+    const member = try s.packedLiteralMember(record, name);
     var walk: ScalarWalk = .{};
-    return s.packedConstant(.{ .file = s.file, .owner = owner, .index = null, .decl = decl }, record.def, .{ .fields = literal.fields }, &walk);
+    return s.packedConstant(member.bound, record.def, .{ .fields = member.fields }, &walk);
 }
 
 fn packedDeclLiteral(s: *Sema, record: PackedType, name: []const u8) !Local {
@@ -49896,6 +49921,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             };
         }
         if (field.target != null) {
+            if (tag == .@"try" and !s.locals.contains(operand)) _ = try s.nestedTry(operand.toIndex().?, depth + 1);
             const obj = s.locals.get(operand);
             const union_addr = obj != null and (obj.? == .union_slot or obj.? == .union_value);
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
@@ -50102,7 +50128,7 @@ pub fn recordArrayField(s: *Sema, record: *const Program.Record, index: usize) !
     const field = try PointerLayout.recordMember(s, record, index);
     const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
     const elem = try field.namedArrayElement(s, ns, .view) orelse return error.UnsupportedBody;
-    if (elem != .record or field.array_len > std.math.maxInt(u32)) return error.UnsupportedBody;
+    if ((elem != .record and elem != .packed_record) or field.array_len > std.math.maxInt(u32)) return error.UnsupportedBody;
     return .{ .elem = elem, .len = @intCast(field.array_len) };
 }
 
@@ -65510,8 +65536,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (proj.obj != .record) return error.UnsupportedBody;
         const record = proj.obj.record;
         const field = record.ty.fields[try record.ty.fieldIndex(proj.name)];
-        if (field.ty == .enum_pointer) {
+        if (field.ty == .enum_pointer or field.ty == .address_ptr) {
             const dest = try s.recordField(record, field, proj.base, base);
+            if (dest == .address_slot) return s.storeAddressElement(dest.address_slot, store.rhs);
+            if (dest != .enum_slot) return error.UnsupportedBody;
             return dest.enum_slot.store(s, store.rhs);
         }
         if (field.ty != .single or field.ty.single.child != .void_value) return error.UnsupportedBody;
@@ -84922,6 +84950,12 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     };
     const pointer_expr = switch (p.tag(address)) {
         .optional_payload_unsafe, .call, .field_call => true,
+        .deref => blk: {
+            const field = s.localProjection(p.data(address).un_node.operand) orelse break :blk false;
+            if (field.obj != .record) break :blk false;
+            const ty = field.obj.record.ty;
+            break :blk ty.fields[try ty.fieldIndex(field.name)].ty == .address_ptr;
+        },
         .block => !s.locals.contains(arg),
         .extended => p.data(address).extended.opcode == .field_parent_ptr,
         else => cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional,

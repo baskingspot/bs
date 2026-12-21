@@ -13,6 +13,7 @@ test "fallible factory result points to a captured pointer slot" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\var y: u8 = 42;
         \\fn Box(comptime T: type) type {
         \\    return struct {
         \\        const Result = struct { ptr: *T };
@@ -23,10 +24,34 @@ test "fallible factory result points to a captured pointer slot" {
         \\    };
         \\}
         \\export fn start() u8 {
-        \\    var x: u8 = 42;
+        \\    var x: u8 = 3;
         \\    var box: Box(*u8) = .{ .value = &x };
         \\    const r = box.get() catch return 1;
+        \\    if (r.ptr.*.* != 3) return 2;
+        \\    r.ptr.* = &y;
         \\    return r.ptr.*.*;
+        \\}
+    , "start", 42);
+}
+
+test "try assigns a record pointer field only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Holder = struct { ptr: *Item };
+        \\var y: Item = .{ .n = 42 };
+        \\fn get(b: bool) error{Bad}!*Item {
+        \\    if (b) return error.Bad;
+        \\    return &y;
+        \\}
+        \\fn put(h: *Holder, b: bool) error{Bad}!void { h.ptr = try get(b); }
+        \\export fn start() u8 {
+        \\    var x: Item = .{ .n = 2 };
+        \\    var h: Holder = .{ .ptr = &x };
+        \\    put(&h, true) catch { if (h.ptr.n != 2) return 3; };
+        \\    put(&h, false) catch return 1;
+        \\    return h.ptr.n;
         \\}
     , "start", 42);
 }
