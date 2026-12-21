@@ -62020,8 +62020,8 @@ const PointerLayout = struct {
             } },
         };
         _ = specializedLayout(s, bound.file, enclosing, decl.src_node, body, call, output, &reached) catch |err| {
-            // A pointer can name a file factory whose arguments need full comptime evaluation.
-            if (err != error.UnsupportedSignature or mode != .sibling or enclosing != null) return err;
+            // A file factory's arguments can need full comptime evaluation.
+            if (err != error.UnsupportedSignature or mode == .member or enclosing != null) return err;
             const result = try s.factoryRecordAt(bound.file, bound.index orelse return err, &reached) orelse return err;
             try s.visit(reached.items);
             return .{ .record = result };

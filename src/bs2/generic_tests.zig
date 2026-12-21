@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "empty initializer of an imported factory alias with two integer arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "buffer.zig", .bytes =
+        \\pub fn Buffer(split: usize, len: usize) type {
+        \\    return struct {
+        \\        items: [len]u8 = undefined,
+        \\        n: usize = 0,
+        \\        pub fn set(self: *@This()) void { self.items[split] = 42; }
+        \\    };
+        \\}
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const Buffer = @import("buffer.zig").Buffer(1, 3);
+        \\export fn start() u8 {
+        \\    var b: Buffer = .{};
+        \\    b.set();
+        \\    return b.items[1];
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "comptime callback pointer with an anytype parameter propagates errors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
