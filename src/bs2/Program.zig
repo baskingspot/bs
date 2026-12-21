@@ -5311,6 +5311,7 @@ pub const Option = struct {
         integer: struct { ty: Int, number: Int.Literal },
         tag: struct { file: []const u8, owner: []const u8, member: []const u8 },
         optional_tag: struct { file: []const u8, owner: []const u8, bits: ?u64 },
+        byte_array: []const u8,
         bytes: []const u8,
         optional_bytes: ?[]const u8,
     };
@@ -5325,6 +5326,7 @@ pub const Option = struct {
             .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
                 std.mem.eql(u8, t.file, b.value.optional_tag.file) and std.mem.eql(u8, t.owner, b.value.optional_tag.owner),
             .bytes => |v| b.value == .bytes and std.mem.eql(u8, v, b.value.bytes),
+            .byte_array => |v| b.value == .byte_array and std.mem.eql(u8, v, b.value.byte_array),
             .optional_bytes => |v| b.value == .optional_bytes and sameBytes(v, b.value.optional_bytes),
             else => std.meta.eql(a.value, b.value),
         };
@@ -6183,6 +6185,7 @@ pub const Argument = union(enum) {
                             t.owner = try arena.dupe(u8, t.owner);
                         },
                         .bytes => |v| field.value.bytes = try arena.dupe(u8, v),
+                        .byte_array => |v| field.value.byte_array = try arena.dupe(u8, v),
                         .optional_bytes => |v| if (v) |bytes| {
                             field.value.optional_bytes = try arena.dupe(u8, bytes);
                         },
@@ -7612,7 +7615,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .literal, .tag, .optional_tag, .bytes, .optional_bytes, .declared, .factory_type => unreachable,
+        .literal, .tag, .optional_tag, .bytes, .byte_array, .optional_bytes, .declared, .factory_type => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }
@@ -13861,6 +13864,8 @@ pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref
         };
     }
     if (try p.callbackPointerBody(body, ref)) return true;
+    if (p.tag(i) == .ptr_type and body.len == 3 and body[1] == i and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .opaque_decl)
+        return try pointer.plainChild(&p.zir, p.data(i).ptr_type) == body[0].toRef();
     if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel and p.tag(i) != .vector_type and p.tag(i) != .field_type_ref) return false;
     _ = try p.scalarResult(body, ref);
     return true;

@@ -11710,6 +11710,14 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
         },
         else => return null,
     };
+    const source = &def.file.program;
+    if (mutable == null) if (def.ref.toIndex()) |t| if (source.tag(t) == .ptr_type) {
+        const ptr = source.data(t).ptr_type;
+        if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or ptr.flags.has_align) return null;
+        const opaque_type = namespace.containerIndex(&source.zir, try pointer.plainChild(&source.zir, ptr)) orelse return null;
+        if (source.data(opaque_type).extended.opcode != .opaque_decl) return null;
+        return .{ .file = def.file, .index = opaque_type, .pointer_mutable = ptr.flags.is_mutable };
+    };
     const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return null;
     return .{ .file = def.file, .index = owner, .pointer_mutable = mutable };
 }
@@ -18999,8 +19007,69 @@ fn demandFunction(s: *Sema, bound: Files.Decl) !void {
     _ = try s.functionQuery(try s.resolvedFunctionAddress(target, scope, .address, bound, .empty));
 }
 
+// A discarded callback needs checked slots, but no callable ABI.
+fn demandCallback(s: *Sema, root: Files.Decl, block: Inst.Index, walk: *ScalarWalk) !void {
+    const p = &root.file.program;
+    const func = (try p.result(p.blockBody(block))).toIndex() orelse return error.ExpectedFunction;
+    var child = init(s.arena, s.symbols, s.files, root, s.evaluation);
+    child.baseline = root.decl.src_node;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    errdefer s.childFailure(&child);
+    _ = child.prototype(func) catch |err| {
+        if (err != error.UnsupportedCallConv or child.diagnostic != null or p.tag(func) != .func_fancy) return err;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = p.tree.fullFnProto(&buf, p.data(func).pl_node.src_node.toAbsolute(child.baseline)) orelse return err;
+        const cc = proto.ast.callconv_expr.unwrap() orelse return err;
+        if (p.tree.nodeTag(cc) != .identifier) return err;
+        const literal = try child.namedConvention(p.tree.getNodeSource(cc), walk);
+        if (literal.tag != .x86_64_win and literal.tag != .x86_64_sysv) return err;
+        const bits = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index).data.bits;
+        _ = try child.prototypeSlots(func, .c, bits.is_var_args);
+        return;
+    };
+}
+
+fn namedConvention(s: *Sema, name: []const u8, walk: *ScalarWalk) !ConventionLiteral {
+    var file = s.file;
+    var path = names.Path.decl(name);
+    var fields: [names.max_fields][]const u8 = undefined;
+    for (0..Program.alias_limit) |_| {
+        const target = try s.bindConstant(file, path, walk, null);
+        if (target.field != null or target.decl.kind != .@"const") return error.UnsupportedCallConv;
+        file = target.file;
+        const p = &file.program;
+        const body = try p.selectedSwitch(target.decl.value_body orelse return error.UnsupportedCallConv, s.files.platform());
+        const value = try p.result(body);
+        const ty = target.decl.type_body orelse {
+            try Files.checkAlias(p, body[0 .. body.len - 1], value);
+            path = try names.read(&p.zir, value, null, &fields);
+            continue;
+        };
+        const t = try p.result(ty);
+        if (!p.stdPath(t, &.{ "builtin", "CallingConvention" }) and !p.stdPath(t, &.{ "lang", "CallingConvention" })) {
+            const binding = try s.bindConstant(file, try names.read(&p.zir, t, null, &fields), walk, null);
+            const decl_name = binding.file.program.decls.keys()[binding.index orelse return error.UnsupportedCallConv];
+            if (!std.mem.eql(u8, decl_name, "CallingConvention") or !std.mem.eql(u8, import_path.stdRelative(binding.file.path) orelse "", "lang.zig")) return error.UnsupportedCallConv;
+        }
+        const i = value.toIndex() orelse return error.UnsupportedCallConv;
+        if (p.tag(i) != .struct_init) return error.UnsupportedCallConv;
+        return conventionLiteral(&p.tree, p.data(i).pl_node.src_node.toAbsolute(target.decl.src_node)) orelse error.UnsupportedCallConv;
+    }
+    return error.NameTooDeep;
+}
+
 fn demandConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void {
     const p = &bound.file.program;
+    if (bound.index) |index| if (bound.decl.type_body == null) if (bound.decl.value_body) |body| if ((try p.result(body)).toIndex()) |i| {
+        const root = bound.file.declaration(index);
+        switch (p.tag(i)) {
+            .call, .field_call => if (try s.fileTypeCall(root, i) != null) return,
+            .struct_init => if (try s.recordConstant(bound, walk) != null) return,
+            .ptr_type => if (try p.callbackPointerBody(body, i.toRef())) return s.demandCallback(root, body[0], walk),
+            else => {},
+        }
+    };
     if (bound.decl.type_body) |body| if ((try p.result(body)).toIndex()) |i| {
         if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
             const def = try s.projectionType(bound, walk);
@@ -89136,8 +89205,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         if (local.* == .record and local.record.ptr == pos and local.record.frozen != null) break;
                     } else return error.RuntimeArgument;
                 },
-                .store => |store| {
-                    if (store.ptr < argument_start or s.values.items[store.ptr].kind != .alloc) return error.RuntimeArgument;
+                .binary, .store => {
+                    const ptr = if (v.kind == .store) v.kind.store.ptr else @as(ir.Ref, @intCast(pos));
+                    const addr = try ir.baseAddress(s.values.items, ptr) orelse return error.RuntimeArgument;
+                    if (addr.base < argument_start or s.values.items[addr.base].kind != .alloc) return error.RuntimeArgument;
+                    if (v.kind == .binary) continue;
+                    const store = v.kind.store;
                     const input = s.values.items[store.value].kind;
                     if (input != .constant and !(store.value >= argument_start and input == .data)) return error.RuntimeArgument;
                 },
@@ -90092,6 +90165,20 @@ fn factoryOptions(s: *Sema, output: *const Comptime.RecordOutput) !Program.Argum
     const fields = try s.symbols.alloc(Program.Option, output.ty.fields.len);
     for (fields, output.ty.fields) |*option, field| {
         const value: Program.Option.Value = switch (field.ty) {
+            .array => |a| blk: {
+                if (!a.elem.same(.byte) or a.sentinel != null) return error.UnsupportedSignature;
+                const bytes = try s.symbols.alloc(u8, a.len);
+                var count: usize = 0;
+                for (output.words.items) |word| {
+                    if (word.offset < field.offset or word.offset - field.offset >= a.len) continue;
+                    if (word.poison) return error.Uninitialized;
+                    if (word.width != .byte) return error.UnsupportedSignature;
+                    bytes[word.offset - field.offset] = @intCast(word.bits);
+                    count += 1;
+                }
+                if (count != a.len) return error.UnsupportedSignature;
+                break :blk .{ .byte_array = bytes };
+            },
             .slice => |slice| blk: {
                 if (slice.optional or slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature;
                 const bytes = output.wordAt(field.offset).bytes orelse return error.UnsupportedSignature;
@@ -93678,6 +93765,10 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     if (ref.toIndex()) |i| if (p.tag(i) == .extended or p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
         var walk: ScalarWalk = .lexical(s);
         if (try s.nominalType(s.file, ref, &walk)) |ty| {
+            if (ty.pointer_mutable != null) {
+                try s.visit(walk.reached.items);
+                return .{ .nominal_type = ty };
+            }
             if ((ty.file != s.file or names.isThis(&p.zir, ref)) and ty.file.program.data(ty.index).extended.opcode == .union_decl) {
                 try s.visit(walk.reached.items);
                 return .{ .union_type = try s.namedUnion(ty.file, ty.index) };
@@ -94908,6 +94999,7 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
                 break :blk s.constantOptionalTag(ty, t.bits);
             },
             .bytes => |v| s.comptimeBytes(v),
+            .byte_array => |v| s.frozenArray(.byte, @intCast(v.len), v),
             .optional_bytes => |v| .{ .optional_bytes = v },
         };
     }

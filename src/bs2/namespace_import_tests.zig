@@ -2306,6 +2306,38 @@ test "reflected declaration addresses reach public imports in declaration order"
     for (selected, expected) |t, name| try testing.expectEqualStrings(name, t.name);
 }
 
+test "reflected declaration addresses check callback slots through opaque pointer aliases" {
+    const prefix =
+        \\const Event = *opaque {};
+        \\const cc: @import("std").builtin.CallingConvention = .{ .x86_64_win = .{} };
+        \\fn visit(comptime T: type) void { _ = &@field(T, "Notify"); }
+        \\export fn start() u8 { visit(@This()); return 7; }
+        \\pub const Notify = *const fn (
+    ;
+    const suffix = ", *anyopaque) callconv(cc) void;";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "Event" ++ suffix, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "noreturn" ++ suffix, "start"));
+}
+
+test "reflected declaration addresses specialize factories with fixed byte array fields" {
+    const prefix =
+        \\const Key = extern struct { id: u32, bytes: [2]u8 };
+        \\fn Make(key: Key) type {
+        \\    return struct { pub fn read() u8 { return key.bytes[1]; } };
+        \\}
+        \\fn visit(comptime T: type) void { _ = &@field(T, "Item"); }
+        \\export fn start() u8 { visit(@This()); return Item.read(); }
+        \\pub const Item = Make(.{ .id = 17, .bytes = [_]u8{ 1,
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "3 } });", "start", 3);
+    try tests.checkSource(&s, prefix ++ "91 } });", "start", 91);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "300 } });", "start"));
+}
+
 test "reflected nested enum declarations keep the full path and demand ordinary methods" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

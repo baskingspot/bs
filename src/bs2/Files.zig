@@ -447,6 +447,7 @@ pub const Decl = struct {
                         .tag => |t| try name.writer.print("e{d}:{s}{d}:{s}{d}:{s}", .{ t.file.len, t.file, t.owner.len, t.owner, t.member.len, t.member }),
                         .optional_tag => |t| try name.writer.print("?e{d}:{s}{d}:{s}={?d};", .{ t.file.len, t.file, t.owner.len, t.owner, t.bits }),
                         .bytes => |v| try name.writer.print("b{x}:", .{v}),
+                        .byte_array => |v| try name.writer.print("a{x}:", .{v}),
                         .optional_bytes => |v| if (v) |bytes| try name.writer.print("s{x}:", .{bytes}) else try name.writer.writeByte('n'),
                     }
                 }
