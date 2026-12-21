@@ -56804,12 +56804,12 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         else
             try s.infer(store.rhs, 0, null);
         if (src != .record or src.record.borrow != .none or !dest.ty.sameType(src.record.ty)) return error.TypeMismatch;
-        // A dereference copies the fields, not the address of the source
-        // record. Check their reaching stores on the resolved graph.
+        // The store copies the fields, not the address of the source record.
+        // For a try payload only the success edge reaches this store.
         if (src.record.borrows_local) {
             if (s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
             switch (p.tag(rhs)) {
-                .deref => {},
+                .deref, .@"try" => {},
                 .field_call => {
                     const call = p.zir.extraData(Inst.FieldCall, p.data(rhs).pl_node.payload_index).data;
                     const receiver = s.locals.get(call.obj_ptr) orelse return error.UnsupportedBody;
@@ -57332,10 +57332,14 @@ fn arrayCopyFrom(s: *Sema, seq: Sequence, variant: ?u8) !Local {
             (record.kind != .tuple or seq.writer != .none or !seq.nonlocal_children)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }
+    return .{ .sequence = try s.copyArrayStorage(seq, variant) };
+}
+
+fn copyArrayStorage(s: *Sema, seq: Sequence, variant: ?u8) !Sequence {
     const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
     const ptr = try s.stackSpace(layout);
     if (layout.size != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = ptr, .src = seq.ptr, .bytes = layout.size, .variant = variant } } });
-    return .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .sentinel = seq.sentinel, .sentinel_binding = seq.sentinel_binding, .local_storage = true, .owns_pointer_slots = seq.elem == .address } };
+    return .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .sentinel = seq.sentinel, .sentinel_binding = seq.sentinel_binding, .local_storage = true, .owns_pointer_slots = seq.elem == .address };
 }
 
 fn optionalRecordArray(s: *Sema, ptr: ir.Ref, a: @FieldType(Program.Record.FieldType, "optional_records"), local: bool) !Local {
@@ -67691,7 +67695,11 @@ const ForInputs = struct {
                         }
                     }
                     if (base != elem.iterable and seq.array and seq.writer != .none and item.capture != .none) {
-                        if (defer_copy) f.snapshot = seq.writer else item.value.sequence = (try s.arrayCopy(seq)).sequence;
+                        // A call on the captured record can write through a field
+                        // alias. Snapshot the array, leaving its pointees shared.
+                        if (seq.elem == .record and seq.elem.record.hasBorrow(.writable)) {
+                            item.value.sequence = try s.copyArrayStorage(seq, null);
+                        } else if (defer_copy) f.snapshot = seq.writer else item.value.sequence = (try s.arrayCopy(seq)).sequence;
                     }
                 },
                 .slice_ptr => |ptr| {

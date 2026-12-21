@@ -81,6 +81,47 @@ test "inferred calls through pointer captures borrow tuple arguments with factor
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = @intFromPtr(args[0]);" ++ tail, "start"));
 }
 
+test "fallible record stores keep pointer fields local through a by-value loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct {
+        \\    ptr: *u8,
+        \\    adjustment: u8,
+        \\    fn make(p: *u8) error{Empty}!Item {
+        \\        if (p.* == 0) return error.Empty;
+        \\        return .{ .ptr = p, .adjustment = 0 };
+        \\    }
+        \\    fn read(item: Item) u8 { return item.ptr.* + item.adjustment; }
+        \\};
+        \\fn fill(n: u8) error{Empty}!u8 {
+        \\    var input = [_]u8{ 10, n };
+        \\    var items: [2]Item = undefined;
+        \\    for (&items, &input) |*slot, *p| slot.* = try Item.make(p);
+        \\    var sum: u8 = 0;
+        \\    for (items) |item| {
+        \\        items[1].adjustment = 5;
+        \\        sum += item.read();
+        \\    }
+        \\    return sum;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "export fn start() u8 { return fill(32) catch 99; }", "start", 42);
+    try tests.checkSource(&s, head ++ "export fn start() u8 { return fill(0) catch 99; }", "start", 99);
+    const escape = head ++
+        \\fn save(out: *Item) error{Empty}!void {
+        \\    var local: u8 = 1;
+        \\    out.* = try Item.make(&local);
+        \\}
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    save(&item) catch return 99;
+        \\    return item.read();
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+}
+
 test "selected array factory preserves the chosen element type across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
