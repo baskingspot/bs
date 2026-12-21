@@ -4070,3 +4070,22 @@ test "else-if captures initialize the same labeled record" {
         \\export fn start() u8 { return pick(10, 0) + pick(null, 16) + pick(null, null); }
     , "start", 42);
 }
+
+test "a typed initializer ignores the synthetic void break after two returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn read(x: ?E, y: ?u8) u8 {
+        \\    const v: E = if (x) |n| n else {
+        \\        if (y) |k| {
+        \\            return k;
+        \\        } else {
+        \\            return 12;
+        \\        }
+        \\    };
+        \\    return if (v == .a) 20 else 2;
+        \\}
+        \\export fn start() u8 { return read(.a, null) + read(.b, 3) + read(null, 8) + read(null, null); }
+    , "start", 42);
+}

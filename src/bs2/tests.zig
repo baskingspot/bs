@@ -2472,6 +2472,24 @@ test "a narrowing argument follows its imported parameter across revisions" {
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @intCast(256); }", "start"));
 }
 
+test "a runtime breakpoint raises SIGTRAP only on the taken edge" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn hit(enabled: bool) u8 {
+        \\    if (enabled) @breakpoint();
+        \\    return 42;
+        \\}
+    ;
+    const skipped = try s.compile(prefix ++ "export fn start() u8 { return hit(false); }", "start");
+    defer testing.allocator.free(skipped);
+    try execute(skipped, .{ .exited = 42 });
+    const taken = try s.compile(prefix ++ "export fn start() u8 { return hit(true); }", "start");
+    defer testing.allocator.free(taken);
+    try execute(taken, .{ .signal = .TRAP });
+}
+
 test "division clears high product bits and checks zero at the first known stage" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

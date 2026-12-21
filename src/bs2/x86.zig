@@ -398,7 +398,7 @@ const Frame = struct {
                             f.slots[i] = -@as(i32, @intCast(bottom));
                         } else try f.reserve(@intCast(i));
                     },
-                    .pause, .thread_pointer, .xcr0 => {},
+                    .pause, .breakpoint, .thread_pointer, .xcr0 => {},
                     .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
@@ -1910,8 +1910,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.memory(.{ .lea_rax_rbp = slot + 8 + slack });
                     if (slack != 0) try e.put(.{ .and_rax = -@as(i32, @intCast(a.alignment)) });
                 },
-                .pause => {
-                    try e.put(.pause);
+                .pause, .breakpoint => {
+                    try e.put(if (v.kind == .pause) .pause else .int3);
                     continue;
                 },
                 .thread_pointer => try e.memory(.load_rax_fs_zero),

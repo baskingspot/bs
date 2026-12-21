@@ -27133,6 +27133,93 @@ test "a comptime switch selects the layout of a mutable loop local" {
     , "start", 42);
 }
 
+test "switch on record peers distinguishes reified types from matching layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Gen(comptime T: type) type { return @Struct(.auto, null, &.{"x"}, &.{T}, &.{.{}}); }
+        \\const R = Gen(u8);
+        \\const S = struct { x: u8 };
+        \\fn add(a: anytype, b: anytype) @TypeOf(a, b) {
+        \\    return switch (@TypeOf(a, b)) {
+        \\        R => .{ .x = a.x + b.x },
+        \\        else => .{ .x = a.x - b.x },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = add(R{ .x = 35 }, R{ .x = 5 });
+        \\    const b = add(S{ .x = 9 }, S{ .x = 7 });
+        \\    return a.x + b.x;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected type condition selects a vector with a named dimension" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const len = 4;
+        \\const A = struct {};
+        \\fn Result(comptime T: type) type {
+        \\    return if (@typeInfo(T) == .vector or T == A) @Vector(len, u8) else u8;
+        \\}
+        \\fn make(comptime T: type, n: u8) Result(T) {
+        \\    return if (@typeInfo(T) == .vector or T == A) @splat(n) else n;
+        \\}
+        \\export fn start() u8 { return make(A, 40)[2] + make(u16, 2); }
+    , "start", 42);
+}
+
+test "peer type results preserve a common by-value record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn add(a: anytype, b: anytype) @TypeOf(a, b) {
+        \\    return .{ .x = a.x + b.x };
+        \\}
+        \\fn run(a: R, b: R) R { return add(a, b); }
+        \\export fn start() u8 { return run(.{ .x = 40 }, .{ .x = 2 }).x; }
+    , "start", 42);
+}
+
+test "a generated sibling type initializes an explicit argument literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn V(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{@Vector(4, T)}, &.{.{}});
+        \\}
+        \\const Family = struct {
+        \\    const T = V(u8);
+        \\    fn read(v: T) u8 { return v.x[2]; }
+        \\    fn make(n: u8) u8 { return read(T{ .x = @splat(n) }); }
+        \\};
+        \\export fn start() u8 { return Family.make(42); }
+    , "start", 42);
+}
+
+test "a switch initializes a generated record selected through a factory member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn V(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{@Vector(4, T)}, &.{.{}});
+        \\}
+        \\fn Family(comptime T: type) type { return struct { const Vec = V(T); }; }
+        \\const A = Family(u8);
+        \\const Box = struct { u: union(enum) { a: u8, b: u8 } };
+        \\fn read(p: *const Box) u8 {
+        \\    const out: A.Vec = switch (p.u) {
+        \\        .a => |v| blk: { const n = v + 1; break :blk .{ .x = @splat(n) }; },
+        \\        .b => |v| .{ .x = @splat(v) },
+        \\    };
+        \\    return out.x[2];
+        \\}
+        \\export fn start() u8 { return read(&.{ .u = .{ .a = 20 } }) + read(&.{ .u = .{ .b = 21 } }); }
+    , "start", 42);
+}
+
 test "a generic frame takes a tagged snapshot before runtime and comptime scalars" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

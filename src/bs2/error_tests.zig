@@ -16080,3 +16080,23 @@ test "try propagates a generic helper's inferred errors into a bare set" {
     try tests.checkSource(&s, head ++ ", Invalid" ++ body, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "start"));
 }
+
+test "a fallible slice result retains its qualified enum element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { const E = enum(u32) { a, b }; };
+        \\fn get(x: []const S.E, fail: bool) ![]const S.E {
+        \\    if (fail) return error.Failed;
+        \\    return x;
+        \\}
+        \\fn read(x: []const S.E, fail: bool) u8 {
+        \\    const y = get(x, fail) catch return 2;
+        \\    return if (y[1] == .b) 40 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = [_]S.E{ .a, .b };
+        \\    return read(&x, true) + read(&x, false);
+        \\}
+    , "start", 42);
+}

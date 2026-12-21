@@ -63,6 +63,43 @@ test "a copied optional integer uses its ABI presence offset beyond two words" {
     , "start", 42);
 }
 
+test "constCast of a borrowed record field preserves its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn inc(self: *Item) void { self.n += 1; }
+        \\};
+        \\const Box = struct { item: Item };
+        \\fn update(b: *const Box) void { @constCast(&b.item).inc(); }
+        \\export fn start() u8 {
+        \\    var box: Box = .{ .item = .{ .n = 41 } };
+        \\    update(&box);
+        \\    return box.item.n;
+        \\}
+    , "start", 42);
+}
+
+test "a nested field store calls the pointer producer once and updates its pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Loc = struct { end: u32 };
+        \\const Node = struct { loc: Loc };
+        \\const Parser = struct {
+        \\    n: Node,
+        \\    calls: u8 = 0,
+        \\    fn node(p: *Parser) *Node { p.calls += 1; return &p.n; }
+        \\};
+        \\export fn start() u8 {
+        \\    var p: Parser = .{ .n = .{ .loc = .{ .end = 0 } } };
+        \\    p.node().loc.end = 41;
+        \\    return @as(u8, @intCast(p.n.loc.end)) + p.calls;
+        \\}
+    , "start", 42);
+}
+
 test "a field write through an inferred pointer variable updates the pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23576,6 +23613,30 @@ test "slice assignment through loop capture resolves an aliased record element" 
         \\    var segments: [1]Path.Segment = undefined;
         \\    fill(&segments, &points);
         \\    return segments[0].commands[0].x;
+        \\}
+    , "start", 42);
+}
+
+test "a captured optional bool pointer field writes through to its caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { flag: ?*bool = null };
+        \\fn init(s: *S, b: *bool) void {
+        \\    s.* = .{ .flag = b };
+        \\}
+        \\fn set(s: *S) void {
+        \\    if (s.flag) |v| v.* = true;
+        \\}
+        \\export fn start() u8 {
+        \\    var b = false;
+        \\    var s: S = .{};
+        \\    set(&s);
+        \\    init(&s, &b);
+        \\    set(&s);
+        \\    if (!b) return 0;
+        \\    if (s.flag) |v| v.* = false;
+        \\    return if (!b) 42 else 0;
         \\}
     , "start", 42);
 }

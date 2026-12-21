@@ -5719,3 +5719,19 @@ test "an enum method takes a sibling alias for a multiword integer" {
         \\export fn start() u8 { return if (I.byte.fits(42)) 42 else 0; }
     , "start", 42);
 }
+
+test "an explicitly dereferenced enum pointer supplies a method receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) {
+        \\    a, b,
+        \\    fn number(self: E) u8 { return if (self == .b) 42 else 0; }
+        \\};
+        \\fn read(ptr: *E) u8 { return ptr.*.number(); }
+        \\export fn start() u8 {
+        \\    var v: E = .b;
+        \\    return read(&v);
+        \\}
+    , "start", 42);
+}

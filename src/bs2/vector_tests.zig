@@ -4665,6 +4665,67 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     try testing.expectError(error.TypeMismatch, s.begin(mask ++ "return @bitCast(@as(@Vector(8, bool), matches)); }", "main"));
 }
 
+test "a type helper selects a vector mask from peer arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const len = 4;
+        \\fn Mask(comptime T: type) type {
+        \\    return if (@typeInfo(T) == .vector) @Vector(len, bool) else bool;
+        \\}
+        \\fn lt(a: anytype, b: anytype) Mask(@TypeOf(a, b)) { return a < b; }
+        \\export fn start() u8 {
+        \\    const a: @Vector(4, u8) = .{ 1, 2, 3, 4 };
+        \\    const b: @Vector(4, u8) = @splat(3);
+        \\    return @select(u8, lt(a, b), @as(@Vector(4, u8), @splat(42)), a)[1];
+        \\}
+    , "start", 42);
+}
+
+test "a vector result reflects its length and lane from different arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn gather(slice: anytype, index: anytype) @Vector(@typeInfo(@TypeOf(index)).vector.len, @typeInfo(@TypeOf(slice)).pointer.child) {
+        \\    const n = @typeInfo(@TypeOf(index)).vector.len;
+        \\    const E = @typeInfo(@TypeOf(slice)).pointer.child;
+        \\    var out: [n]E = undefined;
+        \\    comptime var i = 0;
+        \\    inline while (i < n) : (i += 1) out[i] = slice[index[i]];
+        \\    return out;
+        \\}
+        \\const values = [_]u16{ 11, 42, 7 };
+        \\export fn start() u16 {
+        \\    const idx: @Vector(2, u16) = .{ 2, 1 };
+        \\    return gather(@as([]const u16, &values), idx)[1];
+        \\}
+    , "start", 42);
+}
+
+test "a vector cast through a field result pointer uses the destination lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Out = struct { x: @Vector(4, u16) };
+        \\fn run(v: @Vector(4, f32)) u16 {
+        \\    const out: Out = .{ .x = @intFromFloat(@round(v)) };
+        \\    return out.x[2];
+        \\}
+        \\export fn start() u16 { return run(.{ 1, 2, 41.8, 3 }); }
+    , "start", 42);
+}
+
+test "a vector parameter and expanded vector result use their named dimension" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const n: usize = 4;
+        \\fn twice(xs: @Vector(n, f32)) @Vector(n, f32) { return xs + xs; }
+        \\fn read(xs: @Vector(n, f32)) u8 { return @intFromFloat(twice(xs)[2]); }
+        \\export fn start() u8 { return read(.{ 0, 0, 21, 0 }); }
+    , "start", 42);
+}
+
 test "a selected vector block copies into its own zero-filled array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

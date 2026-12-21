@@ -5360,6 +5360,15 @@ pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
     return .{ .len = len, .lane = try p.typeValue(args.rhs).vectorLane() };
 }
 
+fn parameterVector(p: *const Program, i: Inst.Index, resolver: anytype) !Vector {
+    if (@TypeOf(resolver) == @TypeOf(null)) return p.literalVector(i);
+    const args = p.storeOperands(i);
+    const dim = args.lhs.toIndex() orelse return p.literalVector(i);
+    if (!p.namedSignatureType(dim)) return p.literalVector(i);
+    const len = std.math.cast(u32, try resolver.namedDimension(args.lhs)) orelse return error.UnsupportedSignature;
+    return .{ .len = len, .lane = try p.typeValue(args.rhs).vectorLane() };
+}
+
 // A padded integer or vector may be an instruction in the caller.
 // Keep its identity, never that file's instruction index, across replay.
 pub const TypeValue = union(enum) {
@@ -6826,7 +6835,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
         // A method can pass its own type parameter to a file-level factory.
         if (binding == .file and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
-            .type_of, .type_call => return null,
+            .type_of, .peers, .type_call => return null,
             .parameter => |slot| if (signature.params[slot].isTypeArgument() and generic.isRegular(p.zir, index)) {
                 if (bindings != null) return null;
                 if (original.count != 1) generic.comptimeParameters(p.zir, index, buf[0..call.count]) catch return err;
@@ -9090,13 +9099,13 @@ pub const Signature = struct {
         return resolvedDimension(instance, p, array.params, array.len, 0, resolver);
     }
 
-    fn recordArrayParameter(sig: *Signature, index: usize, record: *const Record, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
-        // A by-value argument snapshots the records, not their pointees.
-        if (mode != .value and record.hasBorrow(.any)) return error.UnsupportedSignature;
+    fn aggregateArrayParameter(sig: *Signature, index: usize, elem: Element, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
+        // A by-value argument snapshots the elements, not their pointees.
+        if (mode != .value and (elem != .record or elem.record.hasBorrow(.any))) return error.UnsupportedSignature;
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
-        _ = try record.layout.array(count);
+        _ = try elem.layout().array(count);
         const shape = try resolver.sema.symbols.create(NestedArray);
-        shape.* = .{ .elem = .{ .record = record }, .len = len };
+        shape.* = .{ .elem = elem, .len = len };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = shape };
         sig.passing[index] = arrayPassing(mode);
@@ -9131,7 +9140,11 @@ pub const Signature = struct {
             const ty = try resolver.signatureTypeFor(array.elem, .parameter);
             if (ty == .record or ty == .file_record) {
                 const record = if (ty == .record) ty.record else try resolver.fileRecord(array.elem, .value) orelse return error.UnsupportedSignature;
-                return sig.recordArrayParameter(index, record, len, array.mode, resolver);
+                return sig.aggregateArrayParameter(index, .{ .record = record }, len, array.mode, resolver);
+            }
+            if (ty == .union_type and ty.union_type.kind == .tagged and !ty.union_type.comptime_payload) {
+                const elem = try resolver.unionElementType(ty.union_type.file, ty.union_type.owner);
+                return sig.aggregateArrayParameter(index, elem, len, array.mode, resolver);
             }
             if (ty == .integer) return sig.arrayParameter(index, try .initMode(ty.integer, len, array.mode), array.mode);
             if (ty == .array) {
@@ -9975,7 +9988,7 @@ pub const Signature = struct {
                 }
             }
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .vector_type) {
-                const v = try sig.dependentVector(p, decl, param, index) orelse try p.literalVector(i);
+                const v = try sig.dependentVector(p, decl, param, index) orelse try p.parameterVector(i, resolver);
                 break :blk try sig.vectorLane(index, v);
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
@@ -10681,6 +10694,20 @@ pub const Signature = struct {
             sig.result = if (int.bits() > 64) .{ .wide = int } else .{ .scalar = .{ .integer = int } };
             return;
         }
+        if (spec.wrapper == .plain and spec.result == .peers) {
+            var it = spec.result.peers;
+            var record: ?*const Record = null;
+            while (it.next()) |i| {
+                if (!sig.runtime(i) or sig.named_params.isSet(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) break;
+                const param = sig.parameter(i);
+                if (param.passing != .value or param.elem != .record) break;
+                if (record) |r| if (!r.sameType(param.elem.record)) return error.TypeMismatch;
+                record = param.elem.record;
+            } else if (record) |r| {
+                sig.result = .{ .record = r };
+                return;
+            }
+        }
         const ty = try p.resolveValueType(spec.result, sig);
         if (ty == .integer and ty.integer.isWordPair()) {
             const int = ty.integer;
@@ -10858,6 +10885,7 @@ pub const Signature = struct {
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
         if (sig.extended[index] != .none) return error.UnsupportedSignature;
         if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirectType(index) != null) return error.UnsupportedSignature;
+        if (sig.named_params.isSet(index) or sig.void_params.isSet(index) or sig.aggregate_info[index].record != null) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
@@ -12501,7 +12529,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     break :slice try (context orelse return error.UnsupportedSignature).factory.capturedSlice(p, elem, ty.payload);
                 if (@TypeOf(resolver) == @TypeOf(null) or (ptr.passing != .slice and ptr.passing != .mutable_slice)) return error.UnsupportedSignature;
                 const child = try resolver.pointerIdentity(ptr.elem);
-                if (child != .incomplete) return error.UnsupportedSignature;
+                if (child != .incomplete and child != .enumeration) return error.UnsupportedSignature;
                 break :slice .{ .elem = child, .passing = ptr.passing };
             } else .{ .elem = try p.element(ptr.elem), .passing = ptr.passing };
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
@@ -13180,7 +13208,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 } else {
                     if (try p.resultRecord(array.elem, resolver, context)) |record| {
                         const count = try Signature.arrayDimension(&.{}, p, array, resolver);
-                        try sig.recordArrayParameter(index, record, count, array.mode, resolver);
+                        try sig.aggregateArrayParameter(index, .{ .record = record }, count, array.mode, resolver);
                     } else try sig.fixedArrayParameter(index, p, array, resolver);
                     sig.optional_pointers.set(index);
                 }
@@ -13503,7 +13531,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 break :blk try resolver.computedElement(&sig, index, decl, call);
             }
             if (p.tag(i) == .vector_type) {
-                const v = try p.literalVector(i);
+                const v = try p.parameterVector(i, resolver);
                 if (c_abi and v.indirect()) return error.UnsupportedSignature;
                 break :blk .{ .scalar = try sig.vectorLane(index, v) };
             }
@@ -13760,7 +13788,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
     var result_ref = ref;
     var receiver: ?Inst.Ref = null;
     // A literal result alone does not prove the initializer is pure.
-    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+    for (body[0 .. body.len - 1], 1..) |i, next| switch (p.tag(i)) {
         .as_node => {
             // AstGen pushes the declaration or field coercion into each arm.
             // Sema applies it once, after evaluating the selected arm.
@@ -13819,6 +13847,12 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .is_non_null => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .block_comptime => {
+            if (p.tag(body[next]) == .type_info and p.data(body[next]).un_node.operand == i.toRef()) {
+                const inner = p.comptimeBody(i.toRef()).?;
+                if (inner.len != 1) return error.UnsupportedExpression;
+                _ = try p.result(inner);
+                continue;
+            }
             const source = p.elementOperand(result_ref);
             if (source.toIndex()) |idx| if (p.tag(idx) == .align_of and p.data(idx).un_node.operand == i.toRef()) {
                 const inner = p.comptimeBody(i.toRef()).?;
@@ -13832,9 +13866,14 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
                 _ = try generic.castTarget(p.zir, i.toRef());
                 continue;
             };
-            if (result_ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
-                const array = try p.arrayType(result_ref);
-                if (array.len != i.toRef() and array.elem_type != i.toRef()) return error.UnsupportedExpression;
+            if (result_ref.toIndex()) |idx| if (p.tag(idx) == .array_type or p.tag(idx) == .vector_type) {
+                if (p.tag(idx) == .array_type) {
+                    const array = try p.arrayType(result_ref);
+                    if (array.len != i.toRef() and array.elem_type != i.toRef()) return error.UnsupportedExpression;
+                } else {
+                    const vector = p.storeOperands(idx);
+                    if (vector.lhs != i.toRef() and vector.rhs != i.toRef()) return error.UnsupportedExpression;
+                }
                 const inner = p.comptimeBody(i.toRef()).?;
                 _ = try p.result(inner);
                 for (inner[0 .. inner.len - 1]) |step| switch (p.tag(step)) {

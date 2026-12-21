@@ -9949,6 +9949,96 @@ test "a tagged field switch destructures into a union and an enum" {
     , "start", 42);
 }
 
+test "a scalar switch carries an initially undefined byte across continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { initial, finish };
+        \\fn run(n: u8) u8 {
+        \\    var digit: u8 = undefined;
+        \\    state: switch (State.initial) {
+        \\        .initial => { digit = n; continue :state .finish; },
+        \\        .finish => return digit + 2,
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(40); }
+    , "start", 42);
+}
+
+test "a nested switch can end on an outer continue instead of a trap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = enum { a, b, c };
+        \\fn run(t: T, start_tag: T, flag: bool) u8 {
+        \\    var n: u8 = 40;
+        \\    outer: switch (t) {
+        \\        .a => { n += 1; },
+        \\        else => {
+        \\            inner: switch (start_tag) {
+        \\                .a => { n += 1; continue :inner .b; },
+        \\                .b => {},
+        \\                else => {
+        \\                    switch (flag) {
+        \\                        true => continue :outer .a,
+        \\                        false => unreachable,
+        \\                    }
+        \\                },
+        \\            }
+        \\            n += 1;
+        \\        },
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(.c, .c, true) + run(.c, .a, true) - 41; }
+    , "start", 42);
+}
+
+test "an early return before an inferred tuple field uses its eventual width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { first: u32, second: u32 };
+        \\fn check(fail: bool) !void { if (fail) return error.Bad; }
+        \\inline fn pick(p: *Pair, tag: bool, fail: bool) !u32 {
+        \\    const a, const b: u32 = switch (tag) {
+        \\        true => blk: {
+        \\            try check(fail);
+        \\            break :blk .{ p.first, p.second };
+        \\        },
+        \\        false => .{ p.second, p.first },
+        \\    };
+        \\    return a + b;
+        \\}
+        \\fn run(tag: bool, fail: bool) u32 {
+        \\    var p: Pair = .{ .first = 10, .second = 8 };
+        \\    return pick(&p, tag, fail) catch 6;
+        \\}
+        \\export fn start() u8 { return @intCast(run(true, true) + run(true, false) + run(false, true)); }
+    , "start", 42);
+}
+
+test "try in an inline destructuring switch skips the remaining tuple stores on error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b };
+        \\fn check(fail: bool) !void { if (fail) return error.Bad; }
+        \\inline fn pick(comptime T: type, tag: Tag, fail: bool) !T {
+        \\    const a: u8, const b: u8 = switch (tag) {
+        \\        .a => blk: {
+        \\            try check(fail);
+        \\            break :blk .{ @as(u8, 10), 2 };
+        \\        },
+        \\        .b => .{ @as(u8, 20), 3 },
+        \\    };
+        \\    return a + b;
+        \\}
+        \\fn run(tag: Tag, fail: bool) u8 { return pick(u8, tag, fail) catch 7; }
+        \\export fn start() u8 { return run(.a, true) + run(.a, false) + run(.b, true); }
+    , "start", 42);
+}
+
 test "a tagged union captures a slice of slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -9990,4 +10080,68 @@ test "a switch breaks to either its initializer or the label around the loop" {
         \\}
         \\export fn start() u8 { return if (!read(null) and !read(1) and read(2)) 42 else 0; }
     , "start", 42);
+}
+
+test "an optional initializer joins switch prong writes with the null edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: ?u8) u8 {
+        \\    var bits: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        const any = if (x) |v| switch (v) {
+        \\            1 => blk: {
+        \\                bits |= 4;
+        \\                break :blk false;
+        \\            },
+        \\            2 => true,
+        \\            else => false,
+        \\        } else false;
+        \\        if (any) return 38;
+        \\    }
+        \\    return bits;
+        \\}
+        \\export fn start() u8 { return read(null) + read(1) + read(2) + read(3); }
+    , "start", 42);
+}
+
+test "integer switch labels combine enum backing values above the low word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a = 2, b = 3 };
+        \\fn read(x: u64) u8 {
+        \\    const prefix = @as(u64, @backingInt(E.a)) << 32;
+        \\    return switch (x) {
+        \\        prefix | @backingInt(E.b) => 40,
+        \\        prefix | @backingInt(E.a) => 2,
+        \\        else => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read(0x200000003) + read(0x200000002) + read(3); }
+    , "start", 42);
+}
+
+test "redispatch checks whether a bool was initialized on the selected path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const State = union(enum) { init: bool, done };
+        \\fn read(x: State) u8 {
+        \\    var flag: bool = undefined;
+        \\    again: switch (x) {
+        \\        .init => |v| {
+        \\            flag = v;
+        \\            continue :again .done;
+        \\        },
+        \\        .done => break :again,
+        \\    }
+        \\    return if (flag) 40 else 2;
+        \\}
+        \\export fn start() u8 { return read(.{ .init = true }) + read(.{ .init = false }); }
+        \\export fn bad() u8 { return read(.done); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
 }

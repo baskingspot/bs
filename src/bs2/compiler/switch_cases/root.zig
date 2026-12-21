@@ -211,11 +211,12 @@ pub const ArmEnd = union(enum) {
     // A plain fallthrough can join assignments. AstGen also emits a break
     // for calls that may resolve to noreturn. An enclosing loop can need a
     // break last, but only a local continue closes this switch header.
-    fn priority(end: ArmEnd, zir: Zir) enum { terminal, outer_break, repeat, call, live } {
+    fn priority(end: ArmEnd, zir: Zir) enum { terminal, outer_continue, outer_break, repeat, call, live } {
         switch (end) {
             .terminal => return .terminal,
             .transfer => |edge| return switch (edge) {
-                .outer_continue => .terminal,
+                // An enclosing switch needs a back edge, not a trap, last.
+                .outer_continue => .outer_continue,
                 .outer_break => .outer_break,
                 .repeat => .repeat,
             },
@@ -1811,7 +1812,7 @@ const Reader = struct {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .load, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
             .int, .int_big, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
             .from_backing_int_arg_ty, .from_backing_int => if (kind != .enumeration) return error.UnsupportedExpression,
-            .backing_int => if (kind != .integer) return error.UnsupportedExpression,
+            .backing_int, .bit_or, .bit_and, .xor, .shl, .shr => if (kind != .integer) return error.UnsupportedExpression,
             .int_cast, .bitcast => |tag| {
                 if (tag == .bitcast and kind != .integer) return error.UnsupportedExpression;
                 const cast = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index).data;

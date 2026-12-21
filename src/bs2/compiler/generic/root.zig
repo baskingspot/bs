@@ -548,7 +548,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 else => args,
             } else args;
             for (body[0..pos]) |i| switch (tags[@backingInt(i)]) {
-                .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .dbg_stmt, .int, .int_type => {},
+                .decl_ref, .decl_val, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .dbg_stmt, .int, .int_type => {},
                 .add, .sub, .mul, .div => if (i.toRef() != args.lhs) return error.UnsupportedSignature,
                 .call, .field_call => if (i.toRef() != args.rhs and i.toRef() != lengths.lhs and i.toRef() != lengths.rhs) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
@@ -1062,7 +1062,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         }
     }
     if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .vector_type) {
-        for (body[0 .. body.len - 1]) |step| if (zir.instructions.items(.tag)[@backingInt(step)] != .int) return error.UnsupportedSignature;
+        const args = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
+        for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+            .int => {},
+            .decl_val => if (step.toRef() != args.lhs) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
         return .{ .ref = result };
     }
     if (zir.instructions.items(.tag)[@backingInt(last)] == .call) {

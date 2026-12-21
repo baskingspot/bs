@@ -5,6 +5,39 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "direct factory fields retain the scope of a sibling element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u32 };
+        \\const Pair = struct { a: lib.Make(A) = .{}, b: lib.Make(B) = .{}, tag: u8 };
+        \\fn init(n: u8) Pair { return .{ .tag = n }; }
+        \\export fn start() u8 { return init(42).tag; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const lists = @import("lists.zig");
+        \\pub fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Entry = struct { value: T };
+        \\        pub const List = lists.List(Entry);
+        \\        items: List = .{},
+        \\    };
+        \\}
+        },
+        .{ .path = "lists.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        len: usize = 0,
+        \\        pub fn size() usize { return @sizeOf(T); }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a file alias follows edits to a qualified string slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -83,6 +116,25 @@ test "method initializes a mutable This with an imported field" {
         \\export fn start() u8 { return Box.make(40).item.n; }
         },
         .{ .path = "item.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    }, "start", 42);
+}
+
+test "a tagged array argument snapshots its payload before a later mutation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn mutate(x: *lib.U) u8 { x.* = .{ .a = 30 }; return 1; }
+        \\fn sum(xs: [2]lib.U, n: u8) u8 { return xs[0].a + xs[1].b + n; }
+        \\export fn start() u8 {
+        \\    var x: [2]lib.U = undefined;
+        \\    x[0] = .{ .a = 15 };
+        \\    x[1] = .{ .b = 26 };
+        \\    return sum(x, mutate(&x[0]));
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const U = union(enum) { a: u8, b: u8 };" },
     }, "start", 42);
 }
 

@@ -8463,6 +8463,24 @@ test "an optional tagged union call peers with null through anytype" {
     , "start", 42);
 }
 
+test "a loop replaces a nullable tagged union with a nested slice literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { stdin, paths: []const []const u8 };
+        \\fn parse(args: []const []const u8) Mode {
+        \\    var mode: ?Mode = null;
+        \\    var i: usize = 0;
+        \\    while (i < args.len) : (i += 1) {
+        \\        mode = .{ .paths = args[i..] };
+        \\    }
+        \\    const result = mode orelse unreachable;
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return parse(&.{ "x", "*" }).paths[0][0]; }
+    , "start", 42);
+}
+
 test "breaking an optional tagged union loop skips the next poll" {
     var s = Session.init(gpa);
     defer s.deinit();

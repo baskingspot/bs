@@ -63,6 +63,19 @@ test "an array of tuples keeps the resolved union and the adjacent slice" {
     , "start", 42);
 }
 
+test "a sibling result copies a sentinel slice alongside a qualified enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = struct { const Kind = enum { a, b }; };
+        \\const Parser = struct {
+        \\    const Iter = struct { src: [:0]const u8, kind: Info.Kind };
+        \\    fn iter(src: [:0]const u8) Iter { return .{ .src = src, .kind = .a }; }
+        \\};
+        \\export fn start() u8 { return Parser.iter("*").src[0]; }
+    , "start", 42);
+}
+
 test "an indexed union payload accepts a record assignment" {
     var s = Session.init(gpa);
     defer s.deinit();
