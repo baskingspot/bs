@@ -1273,6 +1273,8 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\const Item = Row(true);
         \\const rows: []const Item align(@max(32, @alignOf(Item))) = &.{ .{ .a = .a, .b = 3 }, .{ .b = 38, .a = .b } };
         \\export fn read() u8 { return rows[0].b + rows[1].b + @as(u8, @intCast(@intFromEnum(rows[1].a))); }
+        \\fn Field(comptime name: []const u8) type { return @FieldType(Row(true), name); }
+        \\export fn reflect() u8 { return if (Field("a") == E) 1 else 0; }
         },
         .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
         .{ .path = "std:lang.zig", .bytes =
@@ -1283,6 +1285,7 @@ test "reified field arrays retain enum types and alignment through a factory" {
     };
     try tests.checkFiles(&s, &files, "start", 42);
     try tests.checkFiles(&s, &files, "read", 42);
+    try tests.checkFiles(&s, &files, "reflect", 1);
 }
 
 test "reified field arrays freeze optional defaults before the next iteration" {
@@ -1967,12 +1970,12 @@ test "anonymous factory fields retain distinct slice children across edits" {
         \\    const info = @typeInfo(@TypeOf(tables)).@"struct";
         \\    comptime var result: u8 = 0;
         \\    inline for (info.field_types) |F| result = result * 10 + @sizeOf(Child(F));
-        \\    return result;
+        \\    return result + @sizeOf(Child(@FieldType(@TypeOf(tables), "one")));
         \\}
         \\
     ;
-    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u16){ .data = small }, .two = Table(u32){ .data = large } };", "start", 24);
-    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u32){ .data = large }, .two = Table(u16){ .data = small } };", "start", 42);
+    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u16){ .data = small }, .two = Table(u32){ .data = large } };", "start", 26);
+    try tests.checkSource(&s, source ++ "const tables = .{ .one = Table(u32){ .data = large }, .two = Table(u16){ .data = small } };", "start", 46);
 }
 
 test "dependent overflow tuples pass multiword vectors at runtime" {

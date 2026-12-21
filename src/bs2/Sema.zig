@@ -12274,6 +12274,11 @@ const LayoutQuery = struct {
                     if (query.kind == .declaration) return .{ .present = false };
                     for (r.fields) |field| if (std.mem.eql(u8, query.name, field.name)) {
                         if (query.kind == .field) return .{ .present = true };
+                        if (field.ty == .scalar and field.ty.scalar == .tuple_enum) {
+                            const result = try s.arena.create(Local);
+                            result.* = .{ .enum_type = field.ty.scalar.tuple_enum };
+                            return .{ .resolved = result };
+                        }
                         return switch (field.ty) {
                             .scalar => |ty| .{ .ty = ty },
                             .type_fields => error.UnsupportedExpression,
@@ -12289,7 +12294,14 @@ const LayoutQuery = struct {
                     if (NominalType.fromTuple(s.files, field.ty)) |nominal| return .{ .nominal = nominal };
                     return .{ .ty = field.ty };
                 },
-                .anonymous => |a| return .{ .present = try query.anonymous(a.labels) },
+                .anonymous => |a| {
+                    if (query.kind != .field_type) return .{ .present = try query.anonymous(a.labels) };
+                    const index = try a.index(query.name);
+                    const list: ReflectedList = .{ .tuple_fields = .{ .fields = a.fields orelse return error.UnsupportedExpression, .attrs = false } };
+                    const result = try s.arena.create(Local);
+                    result.* = try list.at(s, index);
+                    return .{ .resolved = result };
+                },
             };
             if (local != .type_value) return error.TypeMismatch;
             break :blk local.type_value;
@@ -95918,7 +95930,7 @@ const ReflectedList = union(enum) {
             .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
-                .scalar => |ty| .{ .type_value = ty },
+                .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else .{ .type_value = ty },
                 .record => |rec| .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
             },
             .function_params => |f| {
