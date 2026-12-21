@@ -50994,9 +50994,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const info = try PointerLayout.recordMember(s, record, member_index);
                 if (record.factory != null and (init_field.operand != .undef or info.tagged_union == null)) return error.UnsupportedBody;
                 if (init_field.operand != .undef) if (try s.constArrayField(s.files.by_path.get(record.file).?, record.inst, info.raw.ty)) |array| {
-                    const value = try s.arrayPointerValue(init_field.operand, .{ .elem = .{ .scalar = array.elem }, .passing = .const_array }, array.len, depth + 1);
-                    if (value.sequence.local_storage) return error.UnsupportedBody;
-                    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.sequence.ptr } } });
+                    if (try s.storeRecordPointer(ptr, offset + field.offset, record, .{
+                        .target = null,
+                        .array_len = array.len,
+                        .array_scalar = array.elem,
+                        .writable = false,
+                    }, init_field.operand, depth)) borrows_local = true;
                     continue;
                 };
                 if (try info.recordSlice(s, record)) |slice| {
@@ -51462,8 +51465,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         };
         if (freeze) {
             const info = try PointerLayout.recordMember(s, record, index);
-            if (overridden and info.value == .slice) continue;
-            const owner = &s.files.by_path.get(record.file).?.program;
+            const file = s.files.by_path.get(record.file).?;
+            if (overridden and (info.value == .slice or try s.constArrayField(file, record.inst, info.raw.ty) != null)) continue;
+            const owner = &file.program;
             const body = field.default_body orelse return error.UnsupportedBody;
             // Resolve the element only at construction. A signature can name
             // a slice of the record currently being laid out.
@@ -51501,7 +51505,6 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 continue;
             }
             if (info.value == .void_value) {
-                const file = s.files.by_path.get(record.file).?;
                 if (file != s.file) try s.visit(&.{});
                 const v = try s.globalDefaultOperand(file, record, try owner.scalarBody(body));
                 if (v != .void_value) {

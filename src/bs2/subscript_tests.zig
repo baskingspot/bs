@@ -2964,6 +2964,31 @@ test "record array keeps enum defaults and nested string slices across edits" {
     try tests.checkSource(&s, head ++ "\"a\"" ++ tail, "start", 235);
 }
 
+test "a const array pointer field observes writes to a live local array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { digits: *const [3]u8 = "abc" };
+        \\export fn start() u8 {
+        \\    var digits = [3]u8{ 7, 11, 13 };
+        \\    const view = View{ .digits = &digits };
+        \\    digits[1] = 42;
+        \\    return view.digits[1];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const View = struct { digits: *const [3]u8 = "abc" };
+        \\fn make() View {
+        \\    var digits = [3]u8{ 7, 11, 13 };
+        \\    const view = View{ .digits = &digits };
+        \\    digits[1] = 42;
+        \\    return view;
+        \\}
+        \\const frozen = make();
+        \\export fn start() u8 { return frozen.digits[1]; }
+    , "start"));
+}
+
 test "iteration projects a constant record slice with fixed string pointers across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
