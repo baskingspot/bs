@@ -211,21 +211,13 @@ pub const Recorder = struct {
             r.failed = true;
             return;
         }
-        // An executable does not discover tests. A file without checks has
-        // no first-visit effects; nested owners can still have @exports.
-        if (container == .main_struct_inst and file.program.checks.len == 0) return;
+        // The next library boundary compares every visited namespace, even
+        // those without checks or exports. Replay the same set on a body hit.
         const prior = r.seen.getOrPut(r.arena, .{ index, container }) catch {
             r.failed = true;
             return;
         };
         if (prior.found_existing) return;
-        if (container != .main_struct_inst) {
-            const zir = &file.program.zir;
-            for (zir.typeDecls(container)) |i| {
-                const decl = zir.getDeclaration(i);
-                if (decl.linkage == .@"export" or decl.kind == .@"comptime") break;
-            } else return;
-        }
         r.visits.append(r.arena, .{ .file = file.path, .container = @backingInt(container), .name = name }) catch {
             r.failed = true;
         };

@@ -76,16 +76,17 @@ fn digest(bytes: []const u8) Cache.BinDigest {
     return h.peekBin();
 }
 
-/// Two lengths separate the library group and the startup requests from
-/// independent declarations. A lookup can miss without losing the others.
+/// Keep one alternate set of specializations alongside the original group.
+/// A new format string replaces that small prefix, not the shared tail.
 pub const Seed = struct {
     target: ?*const Cache.BinDigest = null,
     record: []const u8 = &.{},
+    recent: []const u8 = &.{},
     declarations: []const u8 = &.{},
     persistent: ?[]const u8 = null,
     startup: []const u8 = &.{},
 
-    pub const header_size = 8 + @sizeOf(Cache.BinDigest);
+    pub const header_size = 12 + @sizeOf(Cache.BinDigest);
 
     pub fn targetKey(files: *const Files) Cache.BinDigest {
         var h: Cache.HashHelper = .{};
@@ -105,19 +106,21 @@ pub const Seed = struct {
         if (bytes.len < header_size) return .{};
         const len: usize = std.mem.readInt(u32, bytes[0..4], .little);
         const startup: usize = std.mem.readInt(u32, bytes[4..8], .little);
+        const recent: usize = std.mem.readInt(u32, bytes[8..12], .little);
         const payload = bytes[header_size..];
-        if (len > payload.len or startup > payload.len - len) return .{};
+        if (len > payload.len or startup > payload.len - len or recent > payload.len - len - startup) return .{};
         return .{
-            .target = bytes[8..header_size],
+            .target = bytes[12..header_size],
             .record = payload[0..len],
             .startup = payload[len..][0..startup],
-            .declarations = payload[len + startup ..],
+            .recent = payload[len + startup ..][0..recent],
+            .declarations = payload[len + startup + recent ..],
         };
     }
 
-    pub fn write(out: *std.Io.Writer.Allocating, limit: usize, cut: Boundary, tail: ?Boundary, files: *const Files, math: Runtime, auxv: ?[]const u8, image: atom_cache.Image) !void {
+    pub fn write(out: *std.Io.Writer.Allocating, limit: usize, cut: Boundary, tail: ?Boundary, files: *const Files, math: Runtime, auxv: ?[]const u8, image: atom_cache.Image, part: enum { original, recent }) !void {
         if (tail == null and std.meta.eql(cut.id, Boundary.unavailable)) return;
-        if (limit < header_size + 2 * cut.id.len) return;
+        if (limit - out.written().len < 2 * cut.id.len) return;
         var inputs: std.ArrayList(atom_cache.Input) = .empty;
         var remaining: usize = source_limit;
         for (files.by_path.values()[cut.files..]) |file| {
@@ -129,15 +132,15 @@ pub const Seed = struct {
             remaining -= source.len;
             try inputs.append(out.allocator, .{ .path = file.path, .digest = digest(source) });
         }
-        if (inputs.items.len == 0) return;
+        if (inputs.items.len == 0 and part == .original) return;
         var group: atom_cache.Group = .{ .membership = cut.reads.membership, .inputs = inputs.items, .literals = cut.literals, .image = image, .runtime = @backingInt(math), .auxv = auxv };
-        if (tail) |t| {
+        if (part == .original) if (tail) |t| {
             var skip: usize = 0;
             for (files.by_path.keys()[cut.files..t.files]) |path| {
                 if (!std.mem.eql(u8, path, import_path.builtin)) skip += 1;
             }
             group.tail = .{ .inputs = skip, .atoms = t.units - cut.units, .data = t.data - cut.data, .literals = t.literals, .reverse = t.reverse };
-        }
+        };
         try out.writer.writeAll(&cut.id);
         try out.writer.writeAll(if (tail) |*t| &t.id else &cut.id);
         try group.write(&out.writer, limit - out.written().len);
@@ -147,6 +150,7 @@ pub const Seed = struct {
 /// Decoded slices borrow the persistent seed or the snapshot's own copy.
 pub const Hit = struct {
     record: []const u8,
+    recent: []const u8,
     group: atom_cache.Group,
     math: Runtime,
 
@@ -154,10 +158,13 @@ pub const Hit = struct {
         if (std.meta.eql(id, Boundary.unavailable)) return null;
         if (seed.record.len < 2 * id.len or seed.record.len > atom_cache.max_size) return null;
         const offset: usize = if (tail) id.len else 0;
-        if (!std.mem.startsWith(u8, seed.record[offset..], &id)) return null;
+        const alternate = !std.mem.startsWith(u8, seed.record[offset..], &id);
+        if (alternate and (tail or !std.mem.startsWith(u8, seed.recent, &id) or
+            !std.mem.startsWith(u8, seed.recent[id.len..], seed.record[id.len .. 2 * id.len]))) return null;
         const record = if (seed.persistent != null) seed.record else try arena.dupe(u8, seed.record);
+        const recent = if (seed.persistent != null) seed.recent else try arena.dupe(u8, seed.recent);
         var group = try atom_cache.Group.read(arena, record[2 * id.len ..]);
-        if (tail) {
+        if (tail or alternate) {
             const t = group.tail orelse return null;
             if (t.inputs >= group.inputs.len or t.atoms == 0 or t.atoms >= group.image.atoms.len or t.data > group.image.data.len) return null;
             group.inputs = group.inputs[t.inputs..];
@@ -169,16 +176,42 @@ pub const Hit = struct {
         if (!reads.validRoot(files)) return null;
         const math = std.enums.fromInt(Runtime, group.runtime) orelse return null;
         if (group.image.atoms.len == 0 or group.inputs.len == 0) return null;
-        if (!try rebind(arena, scratch, &group, pool)) return null;
+        if (alternate) {
+            var prefix = try atom_cache.Group.read(arena, recent[2 * id.len ..]);
+            const observed: Files.Observations = .{ .membership = prefix.membership };
+            if (!observed.validRoot(files) or prefix.tail != null or prefix.image.atoms.len == 0) return null;
+            if (!try rebind(arena, scratch, &prefix, pool)) return null;
+            // Recreate the pool at the second cut. The shared tail can use
+            // a literal owned by either the application or the new prefix.
+            var expanded = try pool.clone(scratch);
+            for (prefix.literals) |literal| {
+                if (expanded.contains(literal.bytes)) continue;
+                const loc: Location = if (literal.prefix)
+                    .{ .symbol = (literal.fallback orelse return null).symbol }
+                else
+                    .{ .symbol = literal.symbol, .offset = literal.offset };
+                try expanded.put(scratch, literal.bytes, loc);
+            }
+            if (!try rebind(arena, scratch, &group, &expanded)) return null;
+            group.inputs = try std.mem.concat(arena, atom_cache.Input, &.{ prefix.inputs, group.inputs });
+            group.image.atoms = try std.mem.concat(arena, atom.Atom, &.{ prefix.image.atoms, group.image.atoms });
+            group.image.data = try std.mem.concat(arena, Data, &.{ prefix.image.data, group.image.data });
+        } else if (!try rebind(arena, scratch, &group, pool)) return null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (group.inputs) |input| {
             if (import_path.stdRelative(input.path) == null or !import_path.canonical(input.path) or
                 !std.mem.endsWith(u8, input.path, ".zig") or files.by_path.contains(input.path)) return null;
             if ((try seen.getOrPut(scratch, input.path)).found_existing) return null;
         }
-        return .{ .record = record, .group = group, .math = math };
+        return .{ .record = record, .recent = recent, .group = group, .math = math };
     }
 };
+
+/// Only Queue.literalName creates these binding-private symbols. The same
+/// name survives declaration replay, unlike the original Sema dependencies.
+pub fn privateLiteral(symbol: []const u8) bool {
+    return std.mem.startsWith(u8, symbol, ":str:") or std.mem.startsWith(u8, symbol, ":str-band:");
+}
 
 const Replacements = std.StringHashMapUnmanaged(struct { symbol: []const u8, offset: u32 });
 
@@ -204,8 +237,7 @@ fn rebind(arena: Allocator, scratch: Allocator, group: *atom_cache.Group, pool: 
         if (current) |loc| {
             if (literal.prefix and loc.offset == literal.offset and std.mem.eql(u8, loc.symbol, literal.symbol)) continue;
         } else if (!literal.prefix) continue;
-        if (literal.offset != 0 or (!std.mem.startsWith(u8, literal.symbol, ":str:") and
-            !std.mem.startsWith(u8, literal.symbol, ":str-band:"))) return false;
+        if (literal.offset != 0 or !privateLiteral(literal.symbol)) return false;
         if (current) |loc| {
             try changes.put(scratch, literal.symbol, .{ .symbol = loc.symbol, .offset = loc.offset });
         } else {

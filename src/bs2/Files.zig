@@ -92,6 +92,7 @@ pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observatio
 
 pub const Observations = struct {
     root: bool = false,
+    sibling: bool = false,
     /// Immutable discovery slices shared with memos. Names borrow std ZIR or saved transcripts.
     membership: ?[]const Membership = null,
     error_codes: bool = false,
@@ -144,6 +145,7 @@ pub const Observations = struct {
 
 pub fn mergeObservations(files: *Files, other: Observations) void {
     const o = &files.observations;
+    o.sibling = o.sibling or other.sibling;
     o.error_codes = o.error_codes or other.error_codes;
     if (o.root or other.root) {
         o.root = true;
@@ -1627,7 +1629,10 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 if (files.discovery) |*d| d.missing_module = if (specialModule(literal)) null else .{ .file = file, .literal = literal };
                 return error.UnsupportedImport;
             };
-            if (import_path.isMain(path)) files.observations.root = true;
+            if (import_path.isMain(path)) {
+                files.observations.root = true;
+                if (!std.mem.eql(u8, path, files.by_path.keys()[0])) files.observations.sibling = true;
+            }
             if (import_path.isZon(path)) return error.ExpectedNamespace;
             const index = files.by_path.getIndex(path) orelse missing: {
                 if (files.candidates) |c| if ((import_path.stdRelative(path) != null or import_path.named(path) != null) and

@@ -246,8 +246,27 @@ const Snapshot = struct {
     }
 
     const Work = union(enum) {
-        function: struct { decl: Files.Decl, quota: u32 = 0, deferred: bool = false },
+        function: Function,
         test_root: struct { decl: Files.Decl, name: []const u8 },
+
+        const Function = struct {
+            decl: Files.Decl,
+            quota: u32 = 0,
+            deferred: bool = false,
+            early: bool = false,
+            checked: bool = false,
+            input: ?std.Build.Cache.BinDigest = null,
+
+            // A demand keeps its first declaration even if later callers raise
+            // the quota. The two cuts hash that quota separately.
+            fn key(f: *Function, files: *const Files, scratch: Allocator) ?std.Build.Cache.BinDigest {
+                if (!f.checked) {
+                    f.input = LibraryInput.key(files, f.decl, scratch);
+                    f.checked = true;
+                }
+                return f.input;
+            }
+        };
     };
     const Queue = struct {
         // The two per-function maps grow throughout discovery. Return their
@@ -274,6 +293,7 @@ const Snapshot = struct {
         probe: ?LibraryClosure.Probe = null,
         buffered: Files.Inputs = .empty,
         called_application: bool = false,
+        guarded_root: bool = false,
         guarded_callback: ?*const Program.Argument.Callback = null,
         literals: LibraryClosure.Literals = .empty,
         borrowed_literals: usize = 0,
@@ -579,16 +599,21 @@ const Snapshot = struct {
         fn demand(q: *Queue, decl: Files.Decl, quota: u32) !void {
             if (decl.decl.linkage == .@"extern") return;
             if (q.recording) |*r| r.demand(decl, quota);
-            if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null and !q.guardedCallback(decl)) q.called_application = true;
+            const external = import_path.stdRelative(decl.file.path) == null;
+            if (q.frontier != 0 and external and !q.guardedCallback(decl) and
+                !(q.guarded_root and import_path.named(decl.file.path) != null)) q.called_application = true;
             // The tail may also call a specialization we already emitted.
             // Remember its quota before deduplication raises it. A call back
             // into application code cannot be certified by a library input.
             if (q.split != 0) if (q.reverse) |*reverse| {
-                if (import_path.stdRelative(decl.file.path) == null) {
-                    q.reverse = null;
+                if (external) {
+                    if (!q.guarded_root) q.reverse = null;
                 } else if (q.work.getIndex(decl.symbol)) |i| {
                     const first = &q.work.values()[i].function;
-                    if (i < q.split and specialized(first.decl)) {
+                    if (i < q.split and first.early and q.guarded_root) {
+                        // The guarded cut already includes every available key.
+                        if (first.input == null) q.reverse = null;
+                    } else if (i < q.split and first.early) {
                         _ = reverse.getOrPutValue(q.scratch, i, first.quota) catch {
                             q.reverse = null;
                         };
@@ -604,7 +629,8 @@ const Snapshot = struct {
                 pending.quota = @max(pending.quota, quota);
                 return;
             }
-            slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota, .deferred = q.private_caller and specialized(decl) } };
+            const early = q.split == 0 and specialized(decl);
+            slot.value_ptr.* = .{ .function = .{ .decl = decl, .quota = quota, .early = early, .deferred = q.private_caller and early } };
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
@@ -831,9 +857,9 @@ const Snapshot = struct {
             for (saved) |*entry| {
                 const item = it.next().?;
                 const i = item.key_ptr.*;
-                const decl = q.work.values()[i].function.decl;
-                const input = LibraryInput.key(&s.files, decl, scratch) orelse return null;
-                entry.* = .{ .symbol = decl.symbol, .input = input, .quota = item.value_ptr.* };
+                const f = &q.work.values()[i].function;
+                const input = f.key(&s.files, scratch) orelse return null;
+                entry.* = .{ .symbol = f.decl.symbol, .input = input, .quota = item.value_ptr.* };
             }
             return saved;
         }
@@ -859,12 +885,28 @@ const Snapshot = struct {
             h.add(@as(u3, @bitCast(q.panic_use)));
             const root = &s.files.by_path.values()[0].program;
             // A hit bypasses demandPanic, unlike entry selection above.
-            if (root.decls.get("panic")) |decl| if (decl.is_pub) return null;
+            if (root.decls.get("panic")) |decl| if (decl.is_pub and !q.guarded_root) return null;
+            h.add(q.guarded_root);
+            if (q.guarded_root) {
+                // A fresh cut after callbacks can include root reads and named
+                // module calls. Guard their sources, import bindings and every
+                // existing symbol that can satisfy a demand in the suffix.
+                h.addListOfBytes(s.files.by_path.keys()[0..s.files.observed]);
+                h.addListOfBytes(s.files.modules.keys());
+                for (s.files.modules.values()) |module| {
+                    h.addBytes(module.root);
+                    h.addListOfBytes(module.deps.keys());
+                    h.addListOfBytes(module.deps.values());
+                }
+                h.addListOfBytes(q.work.keys());
+            }
             h.addBytes(s.files.by_path.keys()[0]);
             // File slots are local to discovery. Keep library inputs and their
             // visits in order, interleaving only observable application errors.
             for (s.files.by_path.values()[0..s.files.observed], 0..) |file, index| {
-                if (library(file.path) != null or std.mem.eql(u8, file.path, import_path.builtin)) {
+                if (library(file.path) != null or std.mem.eql(u8, file.path, import_path.builtin) or
+                    (q.guarded_root and (index == 0 or import_path.named(file.path) != null)))
+                {
                     h.add(@as(u8, 1));
                     h.addBytes(file.path);
                     h.addBytes(file.program.tree.source);
@@ -881,24 +923,13 @@ const Snapshot = struct {
                 }
             }
             h.add(@as(u8, 0));
-            const local = scratch.alloc(bool, s.data.count()) catch return null;
-            @memset(local, false);
             // Private file functions cannot be observed by the library. Keep
             // exported names and methods that can satisfy a guarded callback.
             for (s.units.keys(), s.units.values()) |name, *unit| {
                 const private = std.mem.findScalar(u8, name, ':') != null;
                 if (!private or (!tail and q.work.getPtr(name).?.function.decl.enclosing != null)) h.addBytes(name);
                 if (unit.output_facts.require_wait != null or unit.output_facts.joined != null) return null;
-                for (unit.dependencies, 0..) |*dep, i| {
-                    if (dep.require_outputs.len != 0) return null;
-                    if (i >= unit.relocations.len or dep.target != null or dep.kind != .literal_aggregate) continue;
-                    // An unnamed array without relocations belongs to this
-                    // binding alone. Its caller supplies fresh bytes even when
-                    // the library reads them through a runtime argument.
-                    const t = dep.kind.literal_aggregate;
-                    if (t.symbol == null and t.public == null and t.slots.len == 0)
-                        local[s.data.getIndex(unit.relocations[i].target) orelse return null] = true;
-                }
+                for (unit.dependencies) |*dep| if (dep.require_outputs.len != 0) return null;
             }
             h.addBytes("");
             h.add(q.work.count() - s.units.count());
@@ -906,11 +937,18 @@ const Snapshot = struct {
             for (q.work.values()) |*work| {
                 const f = &work.function;
                 if (import_path.stdRelative(f.decl.file.path) == null) continue;
-                if (tail and specialized(f.decl)) continue;
-                const input = LibraryInput.key(&s.files, f.decl, scratch) orelse {
+                if (q.guarded_root) h.add(f.early);
+                if (tail and f.early) {
+                    if (q.guarded_root) {
+                        h.add(f.quota);
+                        h.addOptional(f.key(&s.files, scratch));
+                    }
+                    continue;
+                }
+                const input = f.key(&s.files, scratch) orelse {
                     // Local layouts have no persistent identity. Keep recording
                     // the cut, but only probe after analyzing those bodies.
-                    if (tail or !specialized(f.decl)) return null;
+                    if (tail or !f.early) return null;
                     keyed = false;
                     continue;
                 };
@@ -965,7 +1003,7 @@ const Snapshot = struct {
             var literals = q.literals.iterator();
             while (literals.next()) |literal| {
                 const loc = literal.value_ptr;
-                if (tail) {
+                if (tail and !q.guarded_root) {
                     loc.earlier = loc.used;
                     loc.earlier_fallback = loc.fallback;
                 }
@@ -974,14 +1012,10 @@ const Snapshot = struct {
             }
             var cells: std.ArrayList(Data) = .empty;
             cells.ensureTotalCapacity(scratch, s.data.count()) catch return null;
-            for (s.data.values(), local) |cell, private| {
-                if (private) continue;
-                // Keep named storage and descriptor tables byte for byte.
-                if (cell.pointers.len == 0 and cell.bytes.len != 0 and cell.bytes[cell.bytes.len - 1] == 0) {
-                    if (q.literals.get(cell.bytes[0 .. cell.bytes.len - 1])) |loc| {
-                        if (loc.offset == 0 and std.mem.eql(u8, loc.symbol, cell.name)) continue;
-                    }
-                }
+            for (s.data.values()) |cell| {
+                // The prefix supplies its own unnamed arrays and strings on
+                // both paths. Keep named storage and descriptor tables exact.
+                if (cell.public == null and cell.pointers.len == 0 and LibraryClosure.privateLiteral(cell.name)) continue;
                 cells.appendAssumeCapacity(cell);
             }
             var data: Io.Writer.Allocating = .init(scratch);
@@ -998,7 +1032,7 @@ const Snapshot = struct {
             }
         };
 
-        fn next(q: *Queue) ?usize {
+        fn next(q: *Queue, s: *Snapshot, scratch: Allocator) ?usize {
             if (q.retry) |index| {
                 q.retry = null;
                 return index;
@@ -1025,12 +1059,18 @@ const Snapshot = struct {
                     while (q.cursor < q.work.count()) {
                         const i = q.cursor;
                         q.cursor += 1;
-                        if (q.work.values()[i].function.deferred) continue;
-                        const d = q.work.values()[i].function.decl;
-                        if (specialized(d) or (i >= q.frontier and import_path.stdRelative(d.file.path) == null)) {
-                            q.specialization += 1;
-                            return i;
+                        const f = &q.work.values()[i].function;
+                        if (f.deferred) continue;
+                        if (import_path.stdRelative(f.decl.file.path) == null) {
+                            if (i < q.frontier) continue;
+                        } else if (!f.early) {
+                            // A snapshot-local input cannot guard a pending
+                            // demand. Analyze it and its callbacks before the cut.
+                            if (f.key(&s.files, scratch) != null) continue;
+                            f.early = true;
                         }
+                        q.specialization += 1;
+                        return i;
                     }
                     // Drain the root and startup specializations before private
                     // imports can change which caller first demands a dependency.
@@ -1049,8 +1089,8 @@ const Snapshot = struct {
                     const i = q.cursor;
                     q.cursor += 1;
                     if (i >= q.split) return i;
-                    const d = q.work.values()[i].function.decl;
-                    if (import_path.stdRelative(d.file.path) != null and !specialized(d)) return i;
+                    const f = &q.work.values()[i].function;
+                    if (!f.early and import_path.stdRelative(f.decl.file.path) != null) return i;
                 }
                 return null;
             }
@@ -1375,9 +1415,9 @@ const Snapshot = struct {
             if (!retry) if (s.boundary) |*cut| {
                 s.files.mergeObservations(cut.reads);
                 cut.reads = s.files.observations;
-                if (cut.reads.root) s.boundary = null;
+                if (cut.reads.sibling or (cut.reads.root and !queue.guarded_root)) s.boundary = null;
             };
-            const i = queue.next() orelse {
+            const i = queue.next(s, scratch) orelse {
                 if (queue.demandPanic(s, session, scratch) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
                     return err;
@@ -1409,10 +1449,16 @@ const Snapshot = struct {
                 }
                 continue;
             };
-            const tail = specializing and !queue.specializing and s.boundary != null;
-            if (((app and !queue.applications_first) or tail) and s.prefix != null and emission == .synchronous) {
+            const split = specializing and !queue.specializing;
+            if (((app and !queue.applications_first) or split) and s.prefix != null and emission == .synchronous) {
+                if (split and (s.boundary == null or queue.called_application)) {
+                    queue.guarded_root = true;
+                    queue.guarded_callback = null;
+                    queue.called_application = false;
+                }
+                const tail = split and !queue.guarded_root;
                 const boundary_slot = if (tail) &s.tail else &s.boundary;
-                boundary_slot.* = queue.boundary(s, scratch, tail);
+                boundary_slot.* = queue.boundary(s, scratch, split);
                 if (boundary_slot.*) |cut| {
                     const candidate = LibraryClosure.Hit.open(a, scratch, s.seed, cut.id, &s.files, &queue.literals, tail) catch null;
                     if (candidate) |hit| accept: {
@@ -1421,8 +1467,8 @@ const Snapshot = struct {
                                 const index = queue.work.getIndex(d.symbol) orelse break :accept;
                                 if (index >= queue.split) break :accept;
                                 const f = &queue.work.values()[index].function;
-                                if (!Queue.specialized(f.decl) or f.quota != d.quota) break :accept;
-                                const input = LibraryInput.key(&s.files, f.decl, scratch) orelse break :accept;
+                                if (!f.early or f.quota != d.quota) break :accept;
+                                const input = f.key(&s.files, scratch) orelse break :accept;
                                 if (!std.meta.eql(input, d.input)) break :accept;
                             }
                             for (hit.group.image.atoms) |atom| if (s.units.contains(atom.name)) break :accept;
@@ -1450,8 +1496,7 @@ const Snapshot = struct {
             const source = caller.source();
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
-            // Rebuild the complete namespace visits for the second probe.
-            const library_id = if (queue.specializing) null else if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
+            const library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;
@@ -1765,7 +1810,8 @@ const Snapshot = struct {
             }
             try queue.addUnit(s, key, unit);
         }
-        if (s.files.observations.root or !queue.closed(s)) s.boundary = null;
+        if (s.files.observations.sibling or (!queue.guarded_root and s.files.observations.root) or !queue.closed(s)) s.boundary = null;
+        if (queue.guarded_root and queue.reverse == null) s.boundary = null;
         if (s.tail) |*cut| {
             if (queue.reverseDemands(s, a, scratch)) |reverse| cut.reverse = reverse else s.tail = null;
         }
@@ -2032,31 +2078,42 @@ pub fn restorePersistentDeclarations(s: *Session, bytes: []const u8) void {
     s.state.discovering.snapshot.seed.persistent = bytes;
 }
 
+fn writeGroup(out: *Io.Writer.Allocating, limit: usize, snapshot: *const Snapshot, cut: LibraryClosure.Boundary) !void {
+    const atoms = try out.allocator.alloc(Atom, snapshot.units.count() - cut.units);
+    for (atoms, snapshot.units.keys()[cut.units..], snapshot.units.values()[cut.units..]) |*atom, name, *u| atom.* = u.atom(name);
+    const image: atom_cache.Image = .{ .atoms = atoms, .data = snapshot.data.values()[cut.data..] };
+    try LibraryClosure.Seed.write(out, limit, cut, snapshot.tail, &snapshot.files, snapshot.math, snapshot.startup.auxv, image, if (snapshot.cached == null) .original else .recent);
+}
+
 /// Evaluated units can outlive their temporary dependencies only with a
 /// complete transcript. Prefer the smaller, independent proof for leaves.
 pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]const u8 {
     const header = LibraryClosure.Seed.header_size;
     if (limit < header) return &.{};
     const snapshot = &s.committed.?;
-    if (snapshot.cached != null) if (snapshot.seed.persistent) |bytes| {
+    const refresh = snapshot.cached != null and snapshot.tail != null and snapshot.boundary != null;
+    if (snapshot.cached != null and !refresh) if (snapshot.seed.persistent) |bytes| {
         if (bytes.len <= limit) return bytes;
     };
     var out: Io.Writer.Allocating = .init(arena);
-    try out.writer.writeAll(&@as([8]u8, @splat(0)));
+    try out.writer.writeAll(&@as([12]u8, @splat(0)));
     try out.writer.writeAll(&LibraryClosure.Seed.targetKey(&snapshot.files));
     if (snapshot.cached) |*hit| {
         if (hit.record.len <= limit - header) try out.writer.writeAll(hit.record);
     } else if (snapshot.boundary) |cut| {
-        const atoms = try arena.alloc(Atom, snapshot.units.count() - cut.units);
-        for (atoms, snapshot.units.keys()[cut.units..], snapshot.units.values()[cut.units..]) |*atom, name, *u| atom.* = u.atom(name);
-        const image: atom_cache.Image = .{ .atoms = atoms, .data = snapshot.data.values()[cut.data..] };
-        LibraryClosure.Seed.write(&out, limit, cut, snapshot.tail, &snapshot.files, snapshot.math, snapshot.startup.auxv, image) catch out.shrinkRetainingCapacity(header);
+        writeGroup(&out, limit, snapshot, cut) catch out.shrinkRetainingCapacity(header);
     }
     std.mem.writeInt(u32, out.written()[0..4], @intCast(out.written().len - header), .little);
     if (snapshot.startup_requests.len <= limit - out.written().len) {
         std.mem.writeInt(u32, out.written()[4..8], @intCast(snapshot.startup_requests.len), .little);
         try out.writer.writeAll(snapshot.startup_requests);
     }
+    if (snapshot.cached) |*hit| if (hit.record.len <= limit - header) {
+        const start = out.written().len;
+        if (refresh) writeGroup(&out, limit, snapshot, snapshot.boundary.?) catch out.shrinkRetainingCapacity(start);
+        if (start == out.written().len and hit.recent.len <= limit - start) try out.writer.writeAll(hit.recent);
+        std.mem.writeInt(u32, out.written()[8..12], @intCast(out.written().len - start), .little);
+    };
     if (snapshot.cached != null and snapshot.seed.declarations.len <= limit - out.written().len) {
         // A later edit may change the group but still reuse individual bodies.
         try out.writer.writeAll(snapshot.seed.declarations);
@@ -2349,8 +2406,18 @@ fn complete(s: *Session) !?[]const u8 {
     const seed = &d.snapshot.seed;
     if (d.snapshot.cached == null) {
         seed.* = .{};
-    } else if (seed.persistent == null) {
-        seed.* = .{ .declarations = try d.snapshot.arena.allocator().dupe(u8, seed.declarations) };
+    } else {
+        const arena = d.snapshot.arena.allocator();
+        if (seed.persistent == null) seed.* = .{ .declarations = try arena.dupe(u8, seed.declarations) };
+        // A tail hit finishes before the normal end-of-discovery recording.
+        // Save just the newly emitted prefix while the queue still owns its reads.
+        if (d.snapshot.tail != null) if (d.snapshot.boundary) |*cut| {
+            if (std.meta.eql(cut.id, LibraryClosure.Boundary.unavailable) or cut.units == d.snapshot.units.count()) {
+                d.snapshot.boundary = null;
+            } else cut.record(arena, &queue.literals, &d.snapshot.data, true) catch {
+                d.snapshot.boundary = null;
+            };
+        };
     }
     queue.deinit();
     s.state = .{ .building = d.snapshot };

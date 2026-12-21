@@ -384,6 +384,45 @@ test "library closure preserves root membership through declaration replay" {
     }
 }
 
+test "library closure starts again after a public panic override and guards root reads" {
+    const root =
+        \\pub const panic = @import("std").handler;
+        \\export fn start() u8 { return @import("app.zig").value() +% @import("std").call("abc"); }
+    ;
+    const lib =
+        \\pub fn handler() noreturn { unreachable; }
+        \\const bytes: *const [64]u8 = &@splat(3);
+        \\pub fn call(comptime label: []const u8) u8 { _ = label; return read(bytes); }
+        \\pub fn read(data: []const u8) u8 { return data[63] +% @import("root").bias +% @import("leaf.zig").n; }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { u8, []const u8, u8, u8, bool }{
+        .{ 1, "2", 10, 16, false },
+        .{ 5, "2", 10, 20, true },
+        .{ 5, "9", 10, 27, false },
+        .{ 5, "9", 20, 37, false },
+        .{ 5, "@import(\"app.zig\").n", 20, 33, false },
+        .{ 7, "@import(\"app.zig\").n", 20, 37, false },
+    }) |step| {
+        const a = pool.allocator();
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = try a.printSentinel("{s}\npub const bias: u8 = {s};", .{ root, step[1] }, 0) },
+            .{ .path = "app.zig", .bytes = try a.printSentinel("pub const n: u8 = {d}; pub fn value() u8 {{ return n; }}", .{step[0]}, 0) },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = try a.printSentinel("pub const n: u8 = {d};", .{step[2]}, 0) },
+        }, step[3]);
+        try testing.expectEqual(step[4], s.committed.?.cached != null);
+        // The private array came from the replayed specialization, whose
+        // original Sema dependencies are no longer available at the cut.
+        if (step[4]) try testing.expectEqual(2, s.committed.?.reused);
+        saved = try s.saveDeclarations(a, 4096);
+    }
+}
+
 test "library closure checks root values even after a bare namespace binding" {
     const lib =
         \\pub fn get() u8 {
@@ -594,8 +633,11 @@ test "library closure keeps both probes and checks new and lost literal aliases"
         .{ call ++ "\"a\", 1); }", 103, 4 },
         .{ call ++ "\"a\", 2); }", 104, 2 },
         .{ call ++ "\"b\", 2); }", 105, 3 },
+        .{ call ++ "\"b\", 4); }", 107, 2 },
         .{ call ++ "\"a\", 3); }", 105, 2 },
+        .{ call ++ "\"b\", 5); }", 108, 2 },
         .{ call ++ "\"x\", 1); }", 136, 3 },
+        .{ call ++ "\"x\", 2); }", 137, 2 },
         .{ call ++ "\"c\", 1); }", 105, 3 },
     }) |step| {
         var s = Session.init(testing.allocator);
@@ -618,6 +660,50 @@ test "library closure keeps both probes and checks new and lost literal aliases"
             inputs[0].bytes = call ++ "\"x\", 2); }";
             try tests.checkFiles(&s, &inputs, "start", 141);
         }
+    }
+}
+
+test "library closure rechecks alternate membership and moves a shared literal back to the specialization" {
+    const call = "export fn start() u8 { return @import(\"std\").render(";
+    const original = call ++ "\"a\", \"a\"); }";
+    const shared = call ++ "\"b\", \"b\"); }";
+    const moved = call ++ "\"b\", \"a\"); }";
+    const flag = "pub const flag = 0;";
+    const lib =
+        \\pub fn render(comptime fmt: []const u8, arg: []const u8) u8 {
+        \\    const extra: u8 = if (fmt[0] == 'b' and @hasDecl(@import("root"), "flag")) 20 else 0;
+        \\    return read(fmt, arg) + extra + @import("middle.zig").n;
+        \\}
+        \\fn read(s: []const u8, arg: []const u8) u8 {
+        \\    const other: []const u8 = "b";
+        \\    return s[0] + @import("leaf.zig").n + @as(u8, if (s.ptr == other.ptr) 10 else 0) + @as(u8, if (arg.ptr == s.ptr) 5 else 0);
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ original, 107, 4 },
+        .{ shared, 118, 3 },
+        // The alternate borrowed "b" from the application. Its fallback
+        // must now supply both the specialization and the original tail.
+        .{ moved, 113, 2 },
+        .{ original, 107, 2 },
+        .{ shared, 118, 2 },
+        .{ moved ++ flag, 133, 3 },
+        .{ shared ++ flag, 138, 2 },
+        .{ moved, 113, 3 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:middle.zig", .bytes = "pub const n: u8 = 2;" },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 3;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.files.parsed);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
     }
 }
 
