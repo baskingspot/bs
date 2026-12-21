@@ -12181,6 +12181,7 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
         if (p.typeValue(ref).wordPair()) |int| return if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
+        if (p.typeValue(ref).indirectInt()) |int| return q.wideElement(int);
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) {
@@ -12411,6 +12412,7 @@ const LayoutQuery = struct {
                         };
                         const ty = try q.resolveType(ref, 0);
                         if (ty.wordPair()) |int| break :blk if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
+                        if (ty.indirectInt()) |int| break :blk q.wideElement(int);
                         if (ty == .array) {
                             const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel };
                             try row.validate();

@@ -26,6 +26,29 @@ test "wide file integers preserve high words across edits and reject overflow" {
     try tests.checkSource(&s, prefix ++ "(1 << 255) + (11 << 138) + 42" ++ suffix, "start", 11);
 }
 
+test "array literals keep multiword constants through element type aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Wide = u256;
+        \\const large: u256 = (37 << 192) + 5;
+        \\export fn start() u8 {
+        \\    var total: u8 = 0;
+        \\    for ([_]
+    ;
+    const tail =
+        \\}) |x| {
+        \\        total += @truncate(x >> 192);
+        \\        total += @truncate(x);
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u256{ 1, large - 1 " ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "Wide{ 1, large - 1 " ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Wide{ 1, true " ++ tail, "start"));
+}
+
 test "wide file integers keep signed and non-word widths across imports" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
