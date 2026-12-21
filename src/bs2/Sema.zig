@@ -97321,9 +97321,13 @@ fn scalarMember(s: *Sema, site: Inst.Index, t: NominalType, decl: Program.Decl) 
             return .{ .optional_pointer_type = slice };
         }
     };
-    const value = try s.resolveScalar(bound, &walk, 0);
+    const value = try s.bindingProjection(bound, &walk, 0, false);
     try s.visit(walk.reached.items);
-    return s.scalarLocal(value);
+    if (value == .record) {
+        const output = value.record;
+        return .{ .record = .{ .ty = output.ty, .ptr = try s.materializeRecord(output), .frozen = output } };
+    }
+    return s.scalarLocal(try value.scalarValue());
 }
 
 // A type parameter can expose both types and values through the same alias

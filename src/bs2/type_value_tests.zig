@@ -3625,9 +3625,11 @@ test "grouped type info prongs guard a declaration lookup" {
         \\    }
         \\    return Score.init(1);
         \\}
+        \\fn scoreValue(value: anytype) u8 { return score(@TypeOf(value)).n; }
         \\export fn start() u8 {
         \\    const Row = struct { item: Item };
         \\    const T = @typeInfo(Row).@"struct".field_types[0];
+        \\    if (scoreValue(Item{ .bytes = "abc" }) != 40) return 0;
         \\    return score(T).n + score(Score).n + score(u8).n;
         \\}
         },
