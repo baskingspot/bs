@@ -23029,6 +23029,8 @@ test "mutable tagged union slice from a factory field" {
         \\    items[items.len - 1] = .{ .b = 40 };
         \\    return items[4].b;
         \\}
+        \\fn inspect(comptime T: type, items: []const T) u8 { return items[4].b; }
+        \\fn read(items: anytype) u8 { return inspect(@typeInfo(@TypeOf(items)).array.child, &items); }
         \\export fn start() u8 {
         \\    const items: []const Item = &.{ .{ .a = 11 }, .{ .b = 2 } };
         \\    var buf: Buffer(5) = undefined;
@@ -23036,7 +23038,51 @@ test "mutable tagged union slice from a factory field" {
         \\    if (writeRead(&buf.items) != 40) return 0;
         \\    const copy = buf.items;
         \\    buf.items[4] = .{ .a = 5 };
-        \\    return copy[4].b + buf.count;
+        \\    return read(copy) + buf.count;
+        \\}
+    };
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Tag = enum { a, b };
+        \\pub const Item = union(Tag) { a: u32, b: u8 };
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "optional imported tagged union keeps the previous loop value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn run(items: []const Item) u8 {
+        \\    var last: ?Item = null;
+        \\    var sum: u8 = 0;
+        \\    for (items) |item| {
+        \\        const prev = last;
+        \\        last = item;
+        \\        if (prev) |v| sum += v.b;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(&.{ .{ .b = 2 }, .{ .b = 40 }, .{ .b = 11 } }); }
+    };
+    const item: Session.Source = .{ .path = "item.zig", .bytes =
+        \\pub const Tag = enum { a, b };
+        \\pub const Item = union(Tag) { a: u32, b: u8 };
+    };
+    try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "anonymous record array holds slices of imported tagged unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { name: []const u8, nodes: []const Item, check: bool = true }{
+        \\        .{ .name = "a", .nodes = &.{ .{ .b = 42 } } },
+        \\    };
+        \\    for (cases) |case| { if (case.check) return case.nodes[0].b; }
+        \\    return 0;
         \\}
     };
     const item: Session.Source = .{ .path = "item.zig", .bytes =

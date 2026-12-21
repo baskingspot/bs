@@ -31,6 +31,39 @@ test "small slice copies after a large inline expansion" {
     , "start"));
 }
 
+test "undefined context in a nested default does not replace the supplied record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { ptr: *anyopaque, n: u8 };
+        \\const Outer = struct { child: State = .{ .ptr = undefined, .n = 1 } };
+        \\fn wrap(x: State) Outer { return .{ .child = x }; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    return wrap(.{ .ptr = &n, .n = 42 }).child.n;
+        \\}
+    , "start", 42);
+}
+
+test "a nested record overrides the default pointer to a file constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct { n: u8 };
+        \\const one = Box{ .n = 1 };
+        \\const Handle = struct { ptr: *const Box };
+        \\const Envelope = struct { handle: Handle = .{ .ptr = &one } };
+        \\fn wrap(h: Handle) Envelope { return .{ .handle = h }; }
+        \\export fn start() u8 {
+        \\    const initial: Envelope = .{};
+        \\    if (initial.handle.ptr.n != 1) return 0;
+        \\    const b = Box{ .n = 42 };
+        \\    const result = wrap(.{ .ptr = &b });
+        \\    return result.handle.ptr.n;
+        \\}
+    , "start", 42);
+}
+
 test "undefined callback leaves the neighboring table entry callable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

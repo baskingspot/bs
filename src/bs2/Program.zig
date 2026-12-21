@@ -849,7 +849,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     const name = try p.declName(ptr.elem);
                     switch (try names.lookup(&p.zir, &p.decls, .{ .owner = container, .scope = .local }, name)) {
                         .sibling => |member| _ = try p.recordDecl(p.zir.getDeclaration(member)),
-                        .file => |index| _ = try p.recordDecl(p.decls.values()[index]),
+                        .file => |index| _ = p.recordDecl(p.decls.values()[index]) catch |err| {
+                            if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.file.program and alignment == null) {
+                                if (try resolver.taggedResult(ptr.elem)) |tagged|
+                                    return .{ .slice = .{ .elem = try resolver.taggedElement(tagged), .writable = ptr.passing == .mutable_slice } };
+                            }
+                            return err;
+                        },
                         .missing => {
                             const outer = try namespace.lexicalScope(&p.zir, &p.decls, container, .decl(name)) orelse return error.UnsupportedSignature;
                             const member = (try namespace.siblingDecl(&p.zir, outer, .decl(name))).?;

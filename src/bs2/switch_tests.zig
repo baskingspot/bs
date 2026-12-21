@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try propagates errors before assigning a tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { empty, value: u8 };
+        \\fn read(fail: bool) error{Bad}!U {
+        \\    if (fail) return error.Bad;
+        \\    return .{ .value = 42 };
+        \\}
+        \\fn run(fail: bool) error{Bad}!U {
+        \\    var result: U = undefined;
+        \\    result = try read(fail);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(true)) |_| return 1 else |_| {}
+        \\    const r = run(false) catch return 2;
+        \\    return r.value;
+        \\}
+    , "start", 42);
+}
+
 test "returned union switch borrows a captured record or its field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -9116,4 +9138,24 @@ test "a switch initializes a tagged union field from tag literals" {
         \\    return run(11) + 10;
         \\}
     , "start", 42);
+}
+
+test "conditional breaks in switch arms skip the enclosing label tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(x: u8, y: u8) u8 {
+        \\    var sum: u8 = 1;
+        \\    l: {
+        \\        switch (x) {
+        \\            1 => { if (y == 2) break :l; sum += 2; },
+        \\            2 => if (y == 3) break :l,
+        \\            else => {},
+        \\        }
+        \\        sum += 8;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(1,2) + run(2,3) + run(1,1) + run(3,2); }
+    , "start", 22);
 }

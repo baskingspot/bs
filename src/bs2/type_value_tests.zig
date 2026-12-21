@@ -77,7 +77,12 @@ test "frozen record retains a literal array pointer and its sentinel" {
         \\};
         \\const Types = struct { const first = Chunk.init("IHDR"); };
         \\fn read(c: Chunk) u8 { return c.name[3] + c.name[4]; }
-        \\export fn start() u8 { return Types.first.id + read(Types.first); }
+        \\export fn start() u8 {
+        \\    return switch (@as(u8, 68)) {
+        \\        Types.first.id => Types.first.id + read(Types.first),
+        \\        else => 0,
+        \\    };
+        \\}
     , "start", 150);
 }
 
@@ -143,6 +148,23 @@ test "reflected optional fields retain the identity of an enum with methods" {
         \\}
         \\export fn start() u8 { return read(R{}); }
     , "start", 42);
+}
+
+test "a contextual constructor returns a record with an imported field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct {
+        \\    data: @import("data.zig").Data,
+        \\    fn init(n: u8) error{Bad}!R { return .{ .data = .{ .n = n } }; }
+        \\};
+        \\fn read() !u8 { const r: R = try .init(42); return r.data.n; }
+        \\export fn start() u8 { return read() catch 0; }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "data.zig", .bytes = "pub const Data = struct { n: u8 };" },
+    }, "start", 42);
 }
 
 test "a generic reflects nested anonymous string constants on a local type" {
@@ -15355,6 +15377,54 @@ test "a local record method forwards @This() to the same reflected generic" {
         \\    return read(Local, false).value;
         \\}
     , "start", 42);
+}
+
+test "a mutable slice uses an imported factory alias as its element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const pair = @import("pair.zig");
+        \\export fn start() u8 {
+        \\    var items: []pair.Wide = &[_]pair.Wide{};
+        \\    items = items[0..];
+        \\    return @intCast(items.len + 42);
+        \\}
+        },
+        .{ .path = "pair.zig", .bytes =
+        \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
+        \\pub const Wide = Pair(u64);
+        },
+    }, "start", 42);
+}
+
+test "an imported extern slice keeps the alignment of captured fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const pair = @import("pair.zig");
+        \\fn count(a: []pair.Wide) u8 { return @intCast(a.len + 42); }
+        \\fn size(comptime T: type) u8 { return @sizeOf(T) + @alignOf(T); }
+        \\export fn start() u8 {
+        \\    var items: []pair.Wide = &[_]pair.Wide{};
+        \\    items = items[0..];
+        \\    return count(items) + size(pair.Wide);
+        \\}
+        },
+        .{ .path = "pair.zig", .bytes =
+        \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const Word = [2]Elem;
+        \\    return packed struct(u0) {
+        \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
+        \\    };
+        \\}
+        \\fn Pair(comptime T: type) type {
+        \\    return extern struct { methods: Methods(@This(), T) = .{}, a: T align(1), b: T align(1) };
+        \\}
+        \\pub const Wide = Pair(u16);
+        },
+    }, "start", 47);
 }
 
 test "an undefined by-value record can be passed but not read at comptime" {

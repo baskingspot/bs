@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a bare error and fallible slice retain the slice payload type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get() error{Bad}![]const u8 { return error.Bad; }
+        \\export fn start() u8 {
+        \\    const T = @TypeOf(error.Bad, get());
+        \\    return if (@typeInfo(T).error_union.payload == []const u8) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "inline generic arguments pass both a captured error and a fallible slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(ok: bool) error{Bad}![]const u8 { if (!ok) return error.Bad; return "*"; }
+        \\fn read(comptime T: type, v: T) u8 { const bytes = v catch return 2; return bytes[0]; }
+        \\inline fn pair(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return read(T, a) + read(T, b);
+        \\}
+        \\export fn start() u8 { return pair(error.Bad, get(true)); }
+    , "start", 44);
+}
+
 test "a callback type factory specializes its error set per call" {
     var s = Session.init(gpa);
     defer s.deinit();
