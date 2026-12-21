@@ -90,15 +90,29 @@ test "an imported factory re-exports a captured integer wider than the scalar re
         \\const Options = struct { Schema: type, size: comptime_int };
         \\pub fn Make(comptime opts: Options) type {
         \\    const Schema = opts.Schema;
-        \\    return struct { item: Schema.Data, pub const size = opts.size; };
+        \\    return struct { item: Schema.Data, pub const size = opts.size; const hidden = opts.size; };
         \\}
         },
     };
-    try tests.checkFiles(&s, &files, "start", 42);
-    files[1].bytes = head ++ "11" ++ tail ++ "size;";
-    try tests.checkFiles(&s, &files, "start", 17);
-    files[1].bytes = head ++ "11" ++ tail ++ "absent;";
-    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    const generic =
+        \\const Catalog = struct { pub const items = @import("items.zig"); };
+        \\fn read(comptime T: type) u8 {
+        \\    const n: u256 = T.items.size;
+        \\    return @truncate(n >> 192);
+        \\}
+        \\export fn start() u8 { return read(Catalog); }
+    ;
+    for ([_][:0]const u8{ files[0].bytes, generic }) |source| {
+        files[0].bytes = source;
+        files[1].bytes = head ++ "2a" ++ tail ++ "size;";
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[1].bytes = head ++ "11" ++ tail ++ "size;";
+        try tests.checkFiles(&s, &files, "start", 17);
+        files[1].bytes = head ++ "11" ++ tail ++ "absent;";
+        try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+        files[1].bytes = head ++ "11" ++ tail ++ "hidden;";
+        try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    }
 }
 
 test "a nested field alias selects a namespace by switch then if" {

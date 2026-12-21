@@ -18183,23 +18183,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
     }
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
-    // A re-export of a captured option can exceed the scalar reader's i130.
-    // Resolve the specialization in the alias's file, just as for a direct read.
-    if (bound.index != null and bound.field == null and bound.receiver == null and bound.decl.kind == .@"const" and bound.decl.type_body == null) alias: {
-        const owner = &bound.file.program;
-        const body = bound.decl.value_body orelse break :alias;
-        if (body.len != 3 or owner.tag(body[0]) != .decl_ref or owner.tag(body[1]) != .field_ptr_load or try owner.result(body) != body[1].toRef()) break :alias;
-        const field = owner.zir.extraData(Inst.Field, owner.data(body[1]).pl_node.payload_index).data;
-        if (field.lhs != body[0].toRef()) break :alias;
-        const name = try owner.declName(field.lhs);
-        const index = owner.decls.getIndex(name) orelse break :alias;
-        const scope = try s.memberFactory(bound.file, null, .decl(name), .{ .file = index }) orelse break :alias;
-        const decl = try factoryMemberDecl(bound.file, scope.factory_file.?, scope.factory.?, owner.zir.nullTerminatedString(field.field_name_start));
-        if (try s.capturedMember(i, scope.*, decl)) |value| {
-            try s.visit(walk.reached.items);
-            return value;
-        }
-    }
+    if (try s.capturedAlias(i, bound, walk.reached.items)) |value| return value;
     if (bound.receiver) |r| {
         var origin: Files.Origin = .empty;
         return s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin);
@@ -94923,9 +94907,29 @@ fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name
     return .{ .nominal_type = .{ .file = ty.file, .index = child } };
 }
 
-fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {
+// Resolve Item.size in the alias's file before the scalar reader narrows
+// the captured option to i130, including when a type parameter names the file.
+fn capturedAlias(s: *Sema, site: Inst.Index, bound: Files.ScalarDecl, reached: Target) !?Local {
+    if (bound.index == null or bound.field != null or bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.type_body != null) return null;
+    const owner = &bound.file.program;
+    const body = bound.decl.value_body orelse return null;
+    if (body.len != 3 or owner.tag(body[0]) != .decl_ref or owner.tag(body[1]) != .field_ptr_load or try owner.result(body) != body[1].toRef()) return null;
+    const field = owner.zir.extraData(Inst.Field, owner.data(body[1]).pl_node.payload_index).data;
+    if (field.lhs != body[0].toRef()) return null;
+    const name = try owner.declName(field.lhs);
+    const index = owner.decls.getIndex(name) orelse return null;
+    const scope = try s.memberFactory(bound.file, null, .decl(name), .{ .file = index }) orelse return null;
+    const decl = try factoryMemberDecl(bound.file, scope.factory_file.?, scope.factory.?, owner.zir.nullTerminatedString(field.field_name_start));
+    const value = try s.capturedMember(site, scope.*, decl) orelse return null;
+    try s.visit(reached);
+    return value;
+}
+
+fn scalarMember(s: *Sema, site: Inst.Index, t: NominalType, decl: Program.Decl) !Local {
     var walk: ScalarWalk = .{};
     try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(t.file.path).?, t.index, null));
+    const bound = nominalBinding(t, decl);
+    if (try s.capturedAlias(site, bound, walk.reached.items)) |value| return value;
     if (decl.kind == .@"const" and decl.type_body == null) if (decl.value_body) |body| {
         const types: LayoutQuery = .{ .sema = s, .file = t.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
         if (try types.optionalSliceType(try t.file.program.result(body), 0)) |slice| {
@@ -94933,21 +94937,21 @@ fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {
             return .{ .optional_pointer_type = slice };
         }
     };
-    const value = try s.resolveScalar(nominalBinding(t, decl), &walk, 0);
+    const value = try s.resolveScalar(bound, &walk, 0);
     try s.visit(walk.reached.items);
     return s.scalarLocal(value);
 }
 
 // A type parameter can expose both types and values through the same alias
 // syntax. Resolve the namespace before interpreting the initializer as data.
-fn memberAlias(s: *Sema, t: NominalType, name: []const u8, decl: Program.Decl) !Local {
+fn memberAlias(s: *Sema, site: Inst.Index, t: NominalType, name: []const u8, decl: Program.Decl) !Local {
     return s.nestedNamespace(s.file, t, name) catch |err| switch (err) {
-        error.ExpectedNamespace => s.scalarMember(t, decl),
+        error.ExpectedNamespace => s.scalarMember(site, t, decl),
         else => err,
     };
 }
 
-fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
+fn nominalMember(s: *Sema, site: Inst.Index, t: NominalType, name: []const u8) !Local {
     const p = &t.file.program;
     const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(t.index), name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
@@ -94955,16 +94959,16 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     if (namespace.method(&p.zir, index) != null) return s.nominalMethod(try s.containerMethodScope(t.file.path, t.index), name);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
-    if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return s.scalarMember(t, decl);
+    if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return s.scalarMember(site, t, decl);
     try s.checkConstantError(t.file, decl);
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
     if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .field_ptr_load, .decl_val, .import => return s.memberAlias(t, name, decl),
+        .field_ptr_load, .decl_val, .import => return s.memberAlias(site, t, name, decl),
         .extended => if (t.file != s.file and namespace.containerIndex(&p.zir, ref) != null) return s.nestedNamespace(s.file, t, name),
-        .array_type, .array_type_sentinel => return s.scalarMember(t, decl),
-        .block => if (decl.type_body == null and p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(decl.src_node)) != null) return s.scalarMember(t, decl),
-        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (decl.type_body == null) return s.scalarMember(t, decl),
+        .array_type, .array_type_sentinel => return s.scalarMember(site, t, decl),
+        .block => if (decl.type_body == null and p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(decl.src_node)) != null) return s.scalarMember(site, t, decl),
+        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (decl.type_body == null) return s.scalarMember(site, t, decl),
         else => {},
     };
     const scope: names.Container = .{ .owner = t.index, .scope = .file };
@@ -95539,17 +95543,17 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             .struct_init, .struct_init_empty, .struct_init_anon => if (record.inst != .main_struct_inst) {
                 if (try s.nominalRecordMember(nominalBinding(t, decl))) |value| return value;
             },
-            .field_ptr_load, .decl_val, .import => return s.memberAlias(t, name, decl),
+            .field_ptr_load, .decl_val, .import => return s.memberAlias(i, t, name, decl),
             .extended => if (namespace.containerIndex(zir, ref.toRef()) != null) return s.nestedNamespace(s.file, t, name),
             else => {},
         };
-        return s.scalarMember(t, decl);
+        return s.scalarMember(i, t, decl);
     }
     if (obj == .struct_type and obj.struct_type == .declared) {
         const d = obj.struct_type.declared;
-        return s.nominalMember(.{ .file = d.file, .index = d.inst }, name);
+        return s.nominalMember(i, .{ .file = d.file, .index = d.inst }, name);
     }
-    if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(obj.nominal_type, name);
+    if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(i, obj.nominal_type, name);
     if (obj == .enum_info) return s.enumInfoField(obj.enum_info, name);
     if (reflectedSlice(obj) != null and std.mem.eql(u8, name, "ptr")) {
         const storage_list = try s.arena.create(ReflectedList);
