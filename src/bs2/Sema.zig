@@ -80534,6 +80534,9 @@ fn selectedCapture(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     if (scope.factory == null or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const binding = try s.caller.lookup(try p.declName(ref));
     if (binding != .sibling) return null;
+    if (try Program.Factory.memberInitializer(p, binding.sibling)) |init_inst| {
+        if (Program.generic.captureSlot(p.zir, init_inst) != null) return init_inst.toRef();
+    }
     return s.selectedCaptureDecl(p.zir.getDeclaration(binding.sibling));
 }
 

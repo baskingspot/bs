@@ -98,6 +98,22 @@ test "factory method borrows an empty slice of a nested record" {
     , "start", 42);
 }
 
+test "hasField follows a captured type alias in each factory specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Loop(comptime T: type) type {
+        \\    return struct {
+        \\        const Event = T;
+        \\        fn check() u8 { if (@hasField(Event, "winsize")) return 19; return 4; }
+        \\    };
+        \\}
+        \\const A = union(enum) { winsize: u8, key };
+        \\const B = union(enum) { key, other };
+        \\export fn start() u8 { return Loop(A).check() + Loop(B).check(); }
+    , "start", 23);
+}
+
 test "empty initializer of an imported factory alias with two integer arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
