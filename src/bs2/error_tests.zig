@@ -6335,6 +6335,27 @@ test "a mutable optional record returns through an error union without reading a
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "start"));
 }
 
+test "narrowing try shares the scalar helper and remaps its single inferred failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) !u8 {
+        \\    if (n == 0) return error.Zero;
+        \\    return n;
+        \\}
+        \\fn sum(n: u8) error{Other, Zero}!u8 {
+        \\    const a = try read(n);
+        \\    const b = try read(n - 1);
+        \\    return a + b;
+        \\}
+        \\export fn start() u8 {
+        \\    if (sum(1) != error.Zero) return 0;
+        \\    return sum(22) catch 0;
+        \\}
+    , "start", 43);
+    try testing.expect(s.committed.?.units.contains("root.zig:read"));
+}
+
 test "recursive try forwards a record, null and distinct ranked failures" {
     var s = Session.init(gpa);
     defer s.deinit();

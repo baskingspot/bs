@@ -4194,3 +4194,23 @@ test "a nested field address needs only the undefined packed host's type" {
         \\}
     , "start", 1);
 }
+
+test "a nested packed field resolves sibling aliases and runs its layout check" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Call = struct {
+        \\    const Flags = packed struct {
+        \\        const Bits = u7;
+        \\        x: Bits,
+        \\        b: bool,
+        \\        comptime { if (@sizeOf(Flags) != expected) @compileError("bad flags"); }
+        \\    };
+        \\};
+        \\const Field = struct { flags: Call.Flags, next: u32 };
+        \\fn read(f: *const Field) u8 { return f.flags.x; }
+        \\export fn start() u8 { return read(&.{ .flags = .{ .x = 42, .b = false }, .next = 1 }); }
+    ;
+    try tests.checkSource(&s, "const expected = 1;" ++ source, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin("const expected = 2;" ++ source, "start"));
+}

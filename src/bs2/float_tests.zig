@@ -2670,3 +2670,19 @@ test "float arrays preserve row stride across return and argument passing" {
         \\export fn start() u8 { return @intFromFloat(apply(matrix(19))); }
     , "start", 42);
 }
+
+test "float arrays shrink by a comptime parameter subtraction" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn reduce(comptime n: comptime_int, vals: [n]f32) [n - 1]f32 {
+        \\    var result: [n - 1]f32 = undefined;
+        \\    for (&result, 0..) |*r, i| r.* = vals[i] + vals[i + 1];
+        \\    return result;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = reduce(3, .{ 2, 10, 20 });
+        \\    return @intFromFloat(reduce(2, a)[0]);
+        \\}
+    , "start", 42);
+}

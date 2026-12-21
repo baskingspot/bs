@@ -16913,3 +16913,42 @@ test "a forwarded builtin target remains a method receiver" {
     };
     try tests.checkFiles(&s, &files, "start", 42);
 }
+
+test "computed slice results match empty arrays of nested explicitly tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\const Path = struct {
+        \\    const Tag = enum { value, empty };
+        \\    pub const Node = union(Tag) { value: u32, empty };
+        \\};
+        \\fn View(comptime T: type) type {
+        \\    return @Pointer(.slice, @typeInfo([]u8).pointer.attrs, T, null);
+        \\}
+        \\fn view(comptime T: type) View(T) { return &[0]T{}; }
+        \\export fn start() u32 {
+        \\    const ns = view(Path.Node);
+        \\    return @intCast(42 + ns.len);
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "computed slice results use the tagged union stride through a reflected many pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\const Node = union(enum) { value: u32, empty };
+        \\fn Ptr(comptime B: type, comptime T: type) type { return @Pointer(.many, @typeInfo(B).pointer.attrs, T, null); }
+        \\fn view(bytes: []align(4) u8) []const Node {
+        \\    const P = Ptr(@TypeOf(bytes), Node);
+        \\    return @as(P, @ptrCast(bytes))[0..@divExact(bytes.len, @sizeOf(Node))];
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes: [16]u8 align(4) = undefined;
+        \\    const nodes = view(&bytes);
+        \\    return 40 + @as(u32, @intCast(nodes.len));
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}

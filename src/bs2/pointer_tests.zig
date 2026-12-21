@@ -23491,3 +23491,24 @@ test "nested slice assignment preserves the declared record element and writabil
         \\}
     , "start", 42);
 }
+
+test "slice assignment through loop capture resolves an aliased record element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lib = struct { pub const Point = struct { x: u32 }; };
+        \\const Path = struct {
+        \\    const Point = Lib.Point;
+        \\    const Segment = struct { commands: []const Point };
+        \\};
+        \\fn fill(segments: []Path.Segment, points: []Path.Point) void {
+        \\    for (segments) |*segment| segment.commands = points;
+        \\}
+        \\export fn start() u32 {
+        \\    var points = [_]Path.Point{.{ .x = 42 }};
+        \\    var segments: [1]Path.Segment = undefined;
+        \\    fill(&segments, &points);
+        \\    return segments[0].commands[0].x;
+        \\}
+    , "start", 42);
+}

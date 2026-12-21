@@ -679,6 +679,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                     n += 1;
                     continue;
                 }
+                if (aggregateConst(tree, zir, baseline, body[pos..], statements[n..])) |ptr| {
+                    pos += ptr + 1;
+                    n += 1;
+                    continue;
+                }
                 if (scope == .inline_body) continue;
                 if (assignedSwitch(tree, zir, baseline, body[pos..], statements[n..])) {
                     n += 1;
@@ -703,9 +708,6 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         pos += 1;
                         if (pos >= body.len or z.tag(body[pos]) != .dbg_var_ptr) return error.UnsupportedBody;
                     }
-                    n += 1;
-                } else if (aggregateConst(tree, zir, baseline, body[pos..], statements[n..])) |ptr| {
-                    pos += ptr + 1;
                     n += 1;
                 } else if (tag == .block) {
                     if (discardedFallback(tree, node, statements[n..])) n += 1;

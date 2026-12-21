@@ -1140,7 +1140,6 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
 
 fn optionalField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     const payload = try p.optionalPayload(ref) orelse return null;
-    if (payload == .float) return error.UnsupportedSignature;
     return .{ .optional = payload };
 }
 
@@ -5822,6 +5821,14 @@ pub const StructFields = union(enum) {
     declared: Declaration,
     reified: *const Reified,
 
+    pub fn recordIdentity(fields: StructFields) ?*const Record {
+        return switch (fields) {
+            .record => |r| r.ty,
+            .reified => |r| if (r.storage == .record) r.storage.record else null,
+            else => null,
+        };
+    }
+
     pub const Reified = struct {
         site: Declaration,
         fields: []const Field,
@@ -8879,11 +8886,12 @@ pub const Signature = struct {
                 const shift = try resolvedDimension(instance, p, params, count, depth + 1, resolver);
                 return std.math.shlExact(u64, lhs, std.math.cast(u6, shift) orelse return error.Overflow);
             },
-            .div, .div_exact, .div_ceil, .add, .mul => {
+            .div, .div_exact, .div_ceil, .add, .sub, .mul => {
                 const bin = p.storeOperands(i);
                 const lhs = try resolvedDimension(instance, p, params, bin.lhs, depth + 1, resolver);
                 const rhs = try resolvedDimension(instance, p, params, bin.rhs, depth + 1, resolver);
                 if (p.tag(i) == .add) return std.math.add(u64, lhs, rhs);
+                if (p.tag(i) == .sub) return std.math.sub(u64, lhs, rhs);
                 if (p.tag(i) == .mul) return std.math.mul(u64, lhs, rhs);
                 if (rhs == 0 or (p.tag(i) == .div_exact and lhs % rhs != 0)) return error.UnsupportedSignature;
                 if (p.tag(i) == .div_ceil) return @divCeil(lhs, rhs);
@@ -10046,7 +10054,7 @@ pub const Signature = struct {
     fn boundRecord(arg: Argument) ?*const Record {
         return switch (arg) {
             .record_type => |r| r.record,
-            .inline_struct => |fields| if (fields == .record) fields.record.ty else null,
+            .inline_struct => |fields| fields.recordIdentity(),
             else => null,
         };
     }
@@ -11150,6 +11158,11 @@ fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
 pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
         if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
+            if (ptr.passing.isSlice()) {
+                var elem = try Element.sliceElement(p, ptr);
+                elem.slice.optional = true;
+                return elem;
+            }
             const single = ptr.passing == .writable or ptr.passing == .read_only;
             if ((ptr.passing.isMany() and !ptr.passing.acceptsZero()) or (single and ptr.elem != .anyopaque_type)) {
                 var address = try Element.Address.decode(ptr);

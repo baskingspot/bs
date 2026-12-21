@@ -7727,6 +7727,19 @@ test "orelse destructures an optional tuple only on the live edge" {
     , "start"));
 }
 
+test "a named tuple result preserves field order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { u32, u32 };
+        \\fn make(n: u32) Pair { return .{ n - 1, n }; }
+        \\export fn start() u32 {
+        \\    const p = make(15);
+        \\    return p[0] * 3 + p[1];
+        \\}
+    , "start", 57);
+}
+
 test "generic tuple results preserve scalar field widths and order" {
     var s = Session.init(gpa);
     defer s.deinit();

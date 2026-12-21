@@ -275,6 +275,50 @@ test "union slice elements select a factory branch by bit width" {
     , "start", 42);
 }
 
+test "a returned union copies a projected record borrowing the caller's slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Command = union(enum) {
+        \\    data: Data, empty,
+        \\    const Data = struct { bytes: []u8 };
+        \\};
+        \\const Header = struct { data: Command.Data };
+        \\fn make(bytes: []u8) Command {
+        \\    const h = Header{ .data = .{ .bytes = bytes } };
+        \\    return Command{ .data = h.data };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{42};
+        \\    return switch (make(&bytes)) { .data => |d| d.bytes[0], .empty => 0 };
+        \\}
+    , "start", 42);
+}
+
+test "a union payload factory and its qualified constructor share record type arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32 };
+        \\const Node = union(enum) {
+        \\    point: Data(Point),
+        \\    empty,
+        \\    fn Data(comptime T: type) type {
+        \\        return struct {
+        \\            data: T,
+        \\            fn init(p: T) @This() { return .{ .data = p }; }
+        \\        };
+        \\    }
+        \\};
+        \\fn make(n: u32) Node {
+        \\    return Node{ .point = Node.Data(Point).init(.{ .x = n }) };
+        \\}
+        \\export fn start() u32 {
+        \\    return switch (make(42)) { .point => |p| p.data.x, .empty => 1 };
+        \\}
+    , "start", 42);
+}
+
 test "a union payload factory declared inside an explicitly tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -9788,6 +9832,32 @@ test "switch assignment follows try through casts into distinct record fields" {
     , "start", 42);
 }
 
+test "inlined enum switch joins each try before leaving its prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Unit = enum(i32) { _ };
+        \\fn read(n: i8) error{Bad}!i8 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\inline fn decode(flag: bool, n: i8) error{Bad}!i32 {
+        \\    const unit: Unit = switch (flag) {
+        \\        true => @fromBackingInt(@intCast(try read(n))),
+        \\        false => @fromBackingInt(@intCast(try read(-2))),
+        \\    };
+        \\    return @backingInt(unit);
+        \\}
+        \\fn sample(flag: bool, n: i8) u32 {
+        \\    const a = decode(flag, n) catch return 1;
+        \\    const b = decode(!flag, 0) catch return 2;
+        \\    _ = decode(flag, 0) catch return @intCast(a - b);
+        \\    return 3;
+        \\}
+        \\export fn start() u32 { return sample(true, 40); }
+    , "start", 42);
+}
+
 test "switch assignment follows try through a signed backing integer conversion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -9828,6 +9898,71 @@ test "grouped prongs capture the same qualified enum through distinct type instr
         \\export fn start() u32 {
         \\    const val = read(.{ .second = @fromBackingInt(42) }) catch return 0;
         \\    return @backingInt(val.?);
+        \\}
+    , "start", 42);
+}
+
+test "a local break bypasses switch redispatch at the end of a labeled capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: ?u8) u8 {
+        \\    var n: u8 = 1;
+        \\    again: switch (@as(u8, 0)) {
+        \\        0 => {
+        \\            if (x) |v| inner: {
+        \\                if (v > 1) {
+        \\                    if (v == 2) {
+        \\                        n = 20;
+        \\                        break :inner;
+        \\                    }
+        \\                }
+        \\                continue :again 1;
+        \\            } else continue :again 1;
+        \\            n += 1;
+        \\        },
+        \\        else => n += 6,
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return pick(null) + pick(1) + pick(2) + pick(3); }
+    , "start", 42);
+}
+
+test "a tagged field switch destructures into a union and an enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a, b, c: u32 };
+        \\const S = struct { u: U };
+        \\const E = enum { yes, no };
+        \\fn pick(s: S) u8 {
+        \\    const x: U, const y: E = switch (s.u) {
+        \\        .a, .b => .{ .b, .yes },
+        \\        else => .{ .a, .no },
+        \\    };
+        \\    if (x == .b and y == .yes) return 20;
+        \\    if (x == .a and y == .no) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return pick(.{ .u = .a }) + pick(.{ .u = .b }) + pick(.{ .u = .{ .c = 3 } }); }
+    , "start", 42);
+}
+
+test "a tagged union captures a slice of slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { none, paths: []const []const u8 };
+        \\fn read(mode: Mode) u8 {
+        \\    switch (mode) {
+        \\        .paths => |paths| return paths[1][0],
+        \\        .none => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const paths = [_][]const u8{ "a", "*" };
+        \\    return read(.{ .paths = &paths });
         \\}
     , "start", 42);
 }

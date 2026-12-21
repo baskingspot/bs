@@ -10803,6 +10803,10 @@ test "contextual comptime string lists retain order and edited bytes through for
         \\export fn start() u8 { return forward(&.{ "x", "abc" }); }
     , "start", 111);
     try tests.checkSource(&s, source ++
+        \\fn explicit(comptime name: []const u8) u8 { return forward(&[_][]const u8{ "abcd", name }); }
+        \\export fn start() u8 { return explicit("x\x00"); }
+    , "start", 42);
+    try tests.checkSource(&s, source ++
         \\export fn start() u8 { return forward(&.{ "x", "azc" }); }
     , "start", 135);
     try tests.checkSource(&s, source ++
@@ -26970,5 +26974,56 @@ test "a comptime switch selects the layout of a mutable loop local" {
         \\    return result;
         \\}
         \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
+    , "start", 42);
+}
+
+test "inline iterations bind the selected aggregate branch to a typed constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\fn run(comptime yes: bool, a: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..2) |i| {
+        \\        const r: R = if (yes) .{ .x = a + @as(u8, i) } else .{ .x = 1 };
+        \\        n += r.x;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(true, 19) + run(false, 2) + 1; }
+    , "start", 42);
+}
+
+test "a generic parameter uses the storage of a reified record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = @Struct(.auto, null, &.{"x"}, &.{@Vector(4, u8)}, &.{.{}});
+        \\fn sum(comptime T: type, a: T, b: T) u8 { return a.x[1] + b.x[3]; }
+        \\export fn start() u8 {
+        \\    var a: R = undefined;
+        \\    a.x = .{ 1, 40, 3, 4 };
+        \\    var b: R = undefined;
+        \\    b.x = .{ 5, 6, 7, 2 };
+        \\    return sum(R, a, b);
+        \\}
+    , "start", 42);
+}
+
+test "a factory member supplies a reified layout to a typed literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn V(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{@Vector(4, T)}, &.{.{}});
+        \\}
+        \\fn Family(comptime T: type) type {
+        \\    return struct { const Vec = V(T); };
+        \\}
+        \\const A = Family(u8);
+        \\export fn start() u8 {
+        \\    const a: A.Vec = .{ .x = @splat(42) };
+        \\    return a.x[1];
+        \\}
     , "start", 42);
 }

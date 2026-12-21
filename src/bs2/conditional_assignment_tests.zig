@@ -170,6 +170,26 @@ test "guarded labeled breaks copy record values from either arm" {
     }, "start", 42);
 }
 
+test "a labeled union initializer uses the optional capture after try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { _, };
+        \\const U = union(enum) { none, some: E };
+        \\fn get(n: u32) !?E {
+        \\    if (n == 0) return null;
+        \\    return @fromBackingInt(n);
+        \\}
+        \\fn run(n: u32) !u32 {
+        \\    const u: U = if (try get(n)) |e| blk: {
+        \\        break :blk .{ .some = e };
+        \\    } else .none;
+        \\    return switch (u) { .none => 7, .some => |v| @backingInt(v) };
+        \\}
+        \\export fn start() u32 { return (run(35) catch 0) + (run(0) catch 0); }
+    , "start", 42);
+}
+
 test "labeled break initializes a tagged union or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3903,5 +3923,53 @@ test "an optional break value survives an assignment and deferred write" {
         \\    var n: u8 = 0;
         \\    return run(40, &n);
         \\}
+    , "start", 42);
+}
+
+test "local breaks skip the outer result in a labeled capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u32) { a = 2, b = 10 };
+        \\fn pick(x: ?u8) error{Bad}!u8 {
+        \\    const value = outer: {
+        \\        if (x) |v| inner: {
+        \\            if (v == 1) break :inner;
+    ;
+    const suffix =
+        \\            break :outer try get(n);
+        \\        }
+        \\        break :outer try get(0);
+        \\    };
+        \\    return @intCast(@intFromEnum(value));
+        \\}
+        \\fn get(x: u8) error{Bad}!E { if (x == 5) return error.Bad; if (x == 0) return .b; return .a; }
+        \\export fn start() u8 {
+        \\    return (pick(null) catch 0) + (pick(1) catch 0) + (pick(2) catch 0) + (pick(3) catch 0) + (pick(4) catch 10);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const n = v + 1; if (n == 3) break :inner;" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "const n = if (v != 2) token: { break :token v + 1; } else break :inner;" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "const n = if (v == 2) break :inner else v + 1;" ++ suffix, "start", 42);
+}
+
+test "else-if captures initialize the same labeled record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u8, b: u8 };
+        \\fn pick(x: ?u8, y: ?u8) u8 {
+        \\    const v: R = c: {
+        \\        if (x) |n| {
+        \\            break :c .{ .a = n, .b = 2 };
+        \\        } else if (y) |n| {
+        \\            break :c .{ .a = 3, .b = n };
+        \\        } else {
+        \\            break :c .{ .a = 5, .b = 6 };
+        \\        }
+        \\    };
+        \\    return v.a + v.b;
+        \\}
+        \\export fn start() u8 { return pick(10, 0) + pick(null, 16) + pick(null, null); }
     , "start", 42);
 }

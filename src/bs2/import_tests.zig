@@ -31,6 +31,54 @@ test "an imported block constructs a method receiver in its own file" {
     }, "start", 42);
 }
 
+test "a file field can use a union tag returned by a type function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    var item: api.Item = .init(40);
+        \\    item.n += 2;
+        \\    return if (item.tag == .ok) item.n else 0;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Item = @import(\"Item.zig\");" },
+        .{ .path = "Item.zig", .bytes =
+        \\const meta = @import("meta.zig");
+        \\const U = union(enum) { bad: u32, ok };
+        \\tag: meta.Tag(U),
+        \\n: u8,
+        \\pub fn init(n: u8) @This() { return .{ .n = n, .tag = .ok }; }
+        },
+        .{ .path = "meta.zig", .bytes =
+        \\pub fn Tag(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        },
+    }, "start", 42);
+}
+
+test "a generic calls methods on distinct inline union fields of an imported struct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pair = @import("lib.zig").Pair;
+        \\fn read(value: anytype) u8 { return value.get(); }
+        \\fn sum(p: *const Pair) u8 { return read(p.left) + read(p.right); }
+        \\export fn start() u8 {
+        \\    const pair: Pair = .{ .left = .{ .n = 7 }, .right = .{ .n = 5 } };
+        \\    return sum(&pair);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Pair = struct {
+        \\    left: union(enum) { n: u8, pub fn get(self: @This()) u8 { return self.n; } },
+        \\    right: union(enum) { n: u8, pub fn get(self: @This()) u8 { return self.n + 30; } },
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "an imported inline union payload has its own method scope" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -7820,6 +7820,28 @@ test "wide numeric optional casts keep the payload for unwrapping" {
     , "start", 42);
 }
 
+test "optional float fields distinguish null and zero across factory method returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Data(comptime T: type) type {
+        \\    return struct {
+        \\        width: ?f32 = null,
+        \\        data: T,
+        \\        fn init(width: ?f32, data: T) @This() {
+        \\            return .{ .width = width, .data = data };
+        \\        }
+        \\    };
+        \\}
+        \\fn read(d: Data(u32)) u32 {
+        \\    return d.data + @as(u32, @intFromFloat(d.width orelse 7));
+        \\}
+        \\export fn start() u32 {
+        \\    return read(Data(u32).init(null, 2)) + read(Data(u32).init(0, 4)) + read(Data(u32).init(25, 4));
+        \\}
+    , "start", 42);
+}
+
 test "optional floats preserve every payload bit and distinguish zero from null" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9443,6 +9465,36 @@ test "an argument tuple preserves a nullable wide integer in expansion" {
         \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
         \\    @memset(bytes, 0);
         \\    return run(&r);
+        \\}
+    , "start", 42);
+}
+
+test "a typed enum initializer only calls its orelse fallback on null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn stop() noreturn { unreachable; }
+        \\fn detect(n: u8) ?E { return if (n == 1) .b else null; }
+        \\fn run(n: u8) u8 {
+        \\    const t: E = switch (n) { 0 => .a, else => detect(n) orelse stop() };
+        \\    return if (t == .b) 42 else 0;
+        \\}
+        \\export fn start() u8 { return run(1); }
+    , "start", 42);
+}
+
+test "optional slice array elements distinguish an empty slice from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const items = [_]?[]const u8{ null, "", "ok" };
+        \\    var total: usize = 0;
+        \\    for (items) |item| if (item) |value| {
+        \\        total += 20 + value.len;
+        \\    };
+        \\    return total;
         \\}
     , "start", 42);
 }
