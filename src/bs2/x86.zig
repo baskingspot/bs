@@ -175,6 +175,18 @@ fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
     return false;
 }
 
+fn compareImmediate(v: ir.Value) ?x86.Instruction {
+    if (v.kind != .constant) return null;
+    const n = v.kind.constant;
+    return switch (v.width) {
+        .byte => .{ .cmp_al = @intCast(n) },
+        .word => .{ .cmp_ax = @intCast(n) },
+        .dword => .{ .cmp_eax = @intCast(n) },
+        // CMP sign-extends its immediate to 64 bits, even for unsigned tests.
+        .qword => .{ .cmp_rax = std.math.cast(i32, @as(i64, @bitCast(n))) orelse return null },
+    };
+}
+
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first clobber.
 // Scalar arithmetic uses RDX, RCX and XMM0/1; packed dwords also use XMM2–4.
@@ -371,7 +383,7 @@ const Frame = struct {
                     },
                     inline .store, .atomic_store, .atomic_rmw, .cmpxchg => |s, tag| {
                         try f.use(s.value, false);
-                        try f.reserve(s.ptr);
+                        if (tag != .store or f.rax != s.ptr) try f.reserve(s.ptr);
                         if (tag == .cmpxchg) try f.use(s.expected, true);
                     },
                     .bounds => |b| {
@@ -477,10 +489,14 @@ const Frame = struct {
                     for (input.arguments[j.value..][0..j.len]) |ref| try f.use(ref, false);
                 },
                 .enter, .repeat => |t| {
-                    if (block.exit == .enter and f.limit_slot == 0 and loopLimit(input, t.target) != null) {
-                        f.size += 8;
-                        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
-                        f.limit_slot = -@as(i32, @intCast(f.size));
+                    if (block.exit == .enter and loopLimit(input, t.target) != null) {
+                        // The minimum on entry and the exit check both read stop in RCX.
+                        try f.reserve(input.blocks[t.target].exit.branch.rhs);
+                        if (f.limit_slot == 0) {
+                            f.size += 8;
+                            if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+                            f.limit_slot = -@as(i32, @intCast(f.size));
+                        }
                     }
                     // Parallel copies can load their sources in any order.
                     const refs = input.arguments[t.start..][0..t.len];
@@ -490,7 +506,7 @@ const Frame = struct {
                 },
                 .branch => |b| {
                     try f.use(b.lhs, false);
-                    try f.reserve(b.rhs);
+                    if (f.rax != b.rhs and compareImmediate(f.values[b.rhs]) == null) try f.reserve(b.rhs);
                 },
             }
             start = block.end;
@@ -544,14 +560,20 @@ const Emitter = struct {
     }
 
     fn compare(e: *Emitter, b: ir.Branch, invert: bool) !x86.Condition {
-        try e.load(b.lhs);
-        try e.loadRcx(b.rhs);
-        try e.put(switch (e.frame.values[b.lhs].width) {
-            .byte => .cmp_al_cl,
-            .word => .cmp_ax_cx,
-            .dword => .cmp_eax_ecx,
-            .qword => .cmp_rax_rcx,
-        });
+        if (compareImmediate(e.frame.values[b.rhs])) |inst| {
+            try e.load(b.lhs);
+            try e.put(inst);
+        } else {
+            // A slotless rhs is still in RAX. Save it before loading lhs.
+            if (e.frame.slots[b.rhs] == 0) try e.put(.mov_rcx_rax) else try e.loadRcx(b.rhs);
+            try e.load(b.lhs);
+            try e.put(switch (e.frame.values[b.lhs].width) {
+                .byte => .cmp_al_cl,
+                .word => .cmp_ax_cx,
+                .dword => .cmp_eax_ecx,
+                .qword => .cmp_rax_rcx,
+            });
+        }
         const op = if (invert) inverse(b.op) else b.op;
         return switch (op) {
             .eq => .eq,
@@ -1959,8 +1981,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                 },
                 inline .store, .atomic_store => |s, tag| {
+                    // Preserve a just-computed address before loading the value.
+                    const live_ptr = e.frame.slots[s.ptr] == 0;
+                    if (live_ptr) try e.put(.mov_rcx_rax);
                     try e.load(s.value);
-                    try e.loadRcx(s.ptr);
+                    if (!live_ptr) try e.loadRcx(s.ptr);
                     const offset: i32 = if (tag == .store) @intCast(s.offset) else 0;
                     try e.storeScalar(v.width, offset);
                     // Aligned MOV suffices on TSO except for StoreLoad ordering.
@@ -2495,6 +2520,51 @@ test "native boolean merges match Debug Zig for both polarities and preserve dis
             for (edges) |a| for (edges) |b| {
                 const result = if (signed) std.math.compare(@as(i8, @bitCast(a)), op, @as(i8, @bitCast(b))) else std.math.compare(a, op, b);
                 try testing.expectEqual(@as(u8, @intFromBool(result != invert)), run(a, b));
+            };
+        };
+    }
+}
+
+test "native branches compare either operand in RAX or an immediate at its declared width" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (std.enums.values(ir.Width)) |width| {
+        const mask = width.mask();
+        const sign = mask / 2 + 1;
+        const edges = [_]u64{ 0, 1, 127, 128, sign - 1, sign, mask - 128, mask - 127, mask, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0xffff_ffff_7fff_ffff, 0xffff_ffff_8000_0000 };
+        for (0..edges.len + 1) |i| for ([_]bool{ false, true }) |signed| for ([_]bool{ false, true }) |swap| {
+            const live = i == edges.len;
+            if (!live and edges[i] > mask) continue;
+            const input: ir.Function = .{
+                .values = &.{
+                    .{ .width = width, .kind = .{ .parameter = 0 } },
+                    .{ .width = width, .kind = .{ .parameter = 1 } },
+                    .{ .width = width, .kind = if (live) .{ .copy = 1 } else .{ .constant = edges[i] } },
+                    .{ .width = .byte, .kind = .{ .constant = 1 } },
+                    .{ .width = .byte, .kind = .{ .constant = 0 } },
+                },
+                .arguments = &.{},
+                .blocks = &.{
+                    .{ .end = 3, .exit = .{ .branch = .{ .lhs = if (swap) 2 else 0, .rhs = if (swap) 0 else 2, .op = .lt, .signed = signed, .yes = 1, .no = 2 } } },
+                    .{ .end = 4, .exit = .{ .ret = 3 } },
+                    .{ .end = 5, .exit = .{ .ret = 4 } },
+                },
+                .result = .byte,
+            };
+            try input.validate();
+            const code = try emit(arena.allocator(), input);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u64, u64) callconv(.c) u8 = @ptrCast(page.ptr);
+            // Flipping the sign bit maps signed order to unsigned order.
+            const bias = if (signed) sign else 0;
+            for (edges) |a| for (edges) |b| {
+                const x = (a & mask) ^ bias;
+                const y = (if (live) b & mask else edges[i]) ^ bias;
+                try std.testing.expectEqual(@as(u8, @intFromBool(if (swap) y < x else x < y)), run(a, b));
             };
         };
     }
@@ -3352,14 +3422,19 @@ test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
         .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 7 } }},
         .result = .qword,
     };
-    const Case = enum { forward, repeat, other_ptr, other_field, volatile_store, volatile_load, atomic, partial };
+    const Case = enum { forward, repeat, other_ptr, live_ptr, other_field, volatile_store, volatile_load, atomic, partial };
     for (std.enums.values(Case)) |case| {
+        values[5] = load;
         values[6] = store;
         values[7] = load;
         switch (case) {
             .forward => {},
             .repeat => values[6] = load,
             .other_ptr => values[6].kind.store.ptr = 1,
+            .live_ptr => {
+                values[5].kind = .{ .copy = 1 };
+                values[6].kind.store.ptr = 5;
+            },
             .other_field => values[6].kind.store.offset = 8,
             .volatile_store => values[6].kind.store.is_volatile = true,
             .volatile_load => values[7].kind.load.is_volatile = true,
@@ -3380,14 +3455,14 @@ test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
             switch (case) {
                 .repeat, .partial => {},
                 .other_field => expected[1] = 99,
-                .other_ptr => expected[@intFromBool(!alias)] = 99,
+                .other_ptr, .live_ptr => expected[@intFromBool(!alias)] = 99,
                 else => expected[0] = 99,
             }
             try testing.expectEqual(expected[0], result);
             try testing.expectEqual(expected, words);
         }
         // mov (%rax),%rax: both sides of the call must read memory.
-        const reads: usize = if (case == .forward or case == .repeat) 2 else 3;
+        const reads: usize = if (case == .forward or case == .repeat or case == .live_ptr) 2 else 3;
         try testing.expectEqual(reads, std.mem.count(u8, code.bytes, "\x48\x8b\x00"));
     }
 }
