@@ -7954,11 +7954,16 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const data = if (initializer) |literal| blk: {
         const site = if (p.tree.fullVarDecl(decl.src_node)) |v| v.ast.init_node.unwrap() else null;
         var array = query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null, site) catch |err| {
-            if (err != error.UnsupportedSignature or decl.kind != .@"const" or literal.pointer or bound.enclosing != null) return err;
+            if (err != error.UnsupportedSignature and err != error.ExpectedName) return err;
+            if (decl.kind != .@"const" or literal.pointer or bound.enclosing != null) return err;
             const root = (try p.result(decl.value_body.?)).toIndex() orelse return err;
             if (p.tag(root) != .array_init or decl.type_body != null) return err;
             // Freeze record rows that need the declaring file's field resolver.
             const ty = p.arrayType(try p.typeOperand(literal.init.ty)) catch return err;
+            if (err == error.ExpectedName) {
+                if (p.tag(ty.elem_type.toIndex() orelse return err) != .field_ptr_load) return err;
+                break :blk try s.blockArray(bound, root, query);
+            }
             const name = p.declName(ty.elem_type) catch return err;
             const row = namespace.container(&p.zir, p.decls.get(name) orelse return err) orelse return err;
             if (p.data(row).extended.opcode != .struct_decl) return err;

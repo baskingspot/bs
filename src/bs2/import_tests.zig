@@ -9,6 +9,25 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "constant array with an imported element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\pub const Item = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    for (@import("data.zig").items) |item| sum += item.n;
+        \\    return sum;
+        \\}
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const items = [_]@import("root.zig").Item{ .{ .n = 40 }, .{ .n = 2 } };
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
 test "a result factory captures a computed record slice and function table" {
     var s = Session.init(gpa);
     defer s.deinit();
