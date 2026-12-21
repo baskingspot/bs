@@ -11238,6 +11238,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
                 const rhs = if (store) |assignment| assignment.rhs else components.take(alloc.toRef()) catch blk: {
                     const selected = try s.collectSelected(&components, body[0..index], init_node, depth, alloc.toRef(), ty);
+                    if (selected == .terminated) return true;
                     if (selected == .local) {
                         var value = selected.local;
                         if (mutable) switch (value) {
@@ -51036,7 +51037,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     .target = i,
                     .slot = .{ .record = .{ .ptr = dst, .ty = child, .local_borrow = null } },
                 };
-                try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth);
+                if (try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth)) return error.UnsupportedBody;
                 continue;
             };
             if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
@@ -57824,7 +57825,7 @@ fn bindConstAggregate(s: *Sema, inst: Inst.Index, rest: []const Inst.Index, stor
 
 // Result-pointer arms break with void. Known arms supply stores, local
 // aggregates join addresses, and a return switch writes on each exit edge.
-const SelectedInit = union(enum) { stores, local: Local, runtime_switch: Inst.Index };
+const SelectedInit = union(enum) { stores, local: Local, runtime_switch: Inst.Index, terminated };
 
 // AstGen writes through ret_ptr and breaks with void. The loop itself
 // owns the record exits that a labeled block would otherwise collect.
@@ -57966,7 +57967,7 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                         .slot = .{ .ty = .{ .record = record }, .offset = 0 },
                     };
                     const target: SwitchDestination = .{ .dest = dest, .target = i, .slot = .{ .bits = slot } };
-                    try target.dispatch(s, i, result, depth);
+                    if (try target.dispatch(s, i, result, depth)) return .terminated;
                     return .{ .local = try slot.load(s) };
                 };
                 const elem = try s.recordElement(ty);
@@ -57979,7 +57980,7 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 };
                 if (catching) {
                     if (try s.capturedCatch(node, i.toRef(), result, depth, .{ .destination = target })) return error.UnsupportedBody;
-                } else try target.dispatch(s, i, result, depth);
+                } else if (try target.dispatch(s, i, result, depth)) return .terminated;
                 return .{ .local = .{ .record = local } };
             };
             // A folded return consumes the stores after selection, while
@@ -72463,7 +72464,7 @@ fn bindSwitchUnion(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Prog
 fn switchUnionSlot(s: *Sema, inst: Inst.Index, dest: Inst.Ref, result: Program.Result, ty: *const UnionType, depth: u32) !UnionSlot {
     const slot = try s.unionSlot(ty, null);
     const target: SwitchDestination = .{ .dest = dest, .slot = .{ .tagged = slot }, .target = inst };
-    try target.dispatch(s, inst, result, depth);
+    if (try target.dispatch(s, inst, result, depth)) return error.UnsupportedBody;
     return slot;
 }
 
@@ -72491,7 +72492,7 @@ const SwitchDestination = struct {
         return dest;
     }
 
-    fn dispatch(d: SwitchDestination, s: *Sema, inst: Inst.Index, result: Program.Result, depth: u32) anyerror!void {
+    fn dispatch(d: SwitchDestination, s: *Sema, inst: Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
         if (depth >= 63) return error.ExpressionTooDeep;
         const p = &s.file.program;
         const expr = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
@@ -72501,7 +72502,7 @@ const SwitchDestination = struct {
             break :blk StatementSwitch{ .node = expr, .key = key, .cases = sw };
         };
         selection.destination = d;
-        if (try s.dispatchStatements(inst, selection, result, depth)) return error.UnsupportedBody;
+        return s.dispatchStatements(inst, selection, result, depth);
     }
 
     fn initialize(d: SwitchDestination, s: *Sema, body: []const Inst.Index, result: Program.Result, depth: u32) !void {
@@ -72540,7 +72541,8 @@ const SwitchDestination = struct {
                     if (try s.statementsBeforeReturn(prefix, inner[0..pos], result, depth + 1, null)) return error.UnsupportedBody;
                     var nested = d;
                     nested.target = label;
-                    return nested.dispatch(s, step, result, depth + 1);
+                    if (try nested.dispatch(s, step, result, depth + 1)) return error.UnsupportedBody;
+                    return;
                 }
                 return error.UnsupportedBody;
             }
@@ -104319,7 +104321,10 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
     if (dispatch.destination) |dest| switch (switch_cases.armEnd(zir, dest.target, arm.body)) {
         .live => return s.lowerArm(block, .{ .destination = dest }, arm.body, result, depth, null),
         .transfer => return error.UnsupportedBody,
-        .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
+        .terminal => {
+            const end = s.file.program.tag(arm.body[arm.body.len - 1]);
+            if (end != .ret_load and !exitsFunction(end)) return error.UnsupportedBody;
+        },
     };
     if (dispatch.value) |slot| {
         if (switch_cases.directExit(zir, arm.body, .@"unreachable")) |exit| {

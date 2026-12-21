@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record switch initializer joins live arms and returns from terminal arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = struct { code: u8, extra: u8 = 1 };
+        \\const Result = struct { n: u8 };
+        \\inline fn parse(c: u8) Result {
+        \\    const key: Key = switch (c) {
+        \\        0 => return .{ .n = 2 },
+        \\        1 => .{ .code = 10 },
+        \\        2 => .{ .code = 20 },
+        \\        else => { return .{ .n = 8 }; },
+        \\    };
+        \\    return .{ .n = key.code + key.extra };
+        \\}
+        \\fn run(c: u8) u8 { return parse(c).n; }
+        \\export fn start() u8 {
+        \\    if (run(0) != 2 or run(3) != 8) return 1;
+        \\    if (run(1) != 11 or run(2) != 21) return 2;
+        \\    return parse(0).n + parse(1).n + parse(2).n + parse(3).n;
+        \\}
+    , "start", 42);
+}
+
 test "catch switch in an argument can skip the call and break to a value label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
