@@ -39476,10 +39476,22 @@ fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     const ptr: @FieldType(Local, "incomplete_pointer") = switch (base) {
         .incomplete_pointer => |ptr| ptr,
         .record => |r| blk: {
-            if (r.field_alignment != null or !r.ty.fileOwned()) return null;
+            if (r.field_alignment != null or (!r.ty.fileOwned() and r.ty.factory == null)) return null;
             const member = r.ty.fields[try r.ty.fieldIndex(name)];
             if (member.ty != .optional_storage or member.fixed) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(r.ty.file).?, r.ty.inst, r.ty.name);
+            if (r.ty.factory) |factory| {
+                if (member.ty.optional_storage.array != null) return null;
+                const layout = try PointerLayout.factoryFields(s, ns, factory, null);
+                const f = try s.layoutField(ns, layout, name);
+                if (f.value != .optional_storage or f.field.tagged_union == null or f.field.underaligned) return null;
+                return .{ .field = f, .base = .{
+                    .identity = null,
+                    .ptr = r.ptr,
+                    .writable = r.writable(field.lhs),
+                    .local = r.local_projection or r.borrows_local,
+                } };
+            }
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
             break :blk .{
                 .identity = (try params.incompleteType(ns)).incomplete,
@@ -63135,7 +63147,10 @@ const PointerField = struct {
 
 fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !PointerField {
     const ns = s.incomplete_types.get(identity orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
-    const layout = try PointerLayout.resolve(s, ns, 0);
+    return s.layoutField(ns, try PointerLayout.resolve(s, ns, 0), name);
+}
+
+fn layoutField(s: *Sema, ns: Files.Namespace, layout: PointerLayout, name: []const u8) !PointerField {
     try s.visit(layout.reached);
     for (layout.fields, 0..) |field, index| {
         if (!std.mem.eql(u8, field.raw.name, name)) continue;
