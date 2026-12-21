@@ -2038,7 +2038,9 @@ test "comptime field lookup follows an imported anonymous factory table" {
         \\const tables = data.tables;
         \\fn Item(comptime name: []const u8) type { return @FieldType(@TypeOf(tables), name); }
         \\fn get(comptime name: []const u8) Item(name) { return @field(tables, name); }
-        \\export fn start() u8 { const item = comptime get("second"); return @intCast(item.value[1] - item.value[0]); }
+        \\fn Child(comptime T: type) type { return @typeInfo(@FieldType(T, "value")).pointer.child; }
+        \\fn read(comptime item: anytype, i: usize) Child(@TypeOf(item)) { return item.value[i]; }
+        \\export fn start() u8 { const item = comptime get("second"); return @intCast(read(item, 1) - read(item, 0)); }
         },
         .{ .path = "data.zig", .bytes =
         \\fn Box(comptime T: type) type { return struct { value: T }; }

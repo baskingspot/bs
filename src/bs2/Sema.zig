@@ -25099,6 +25099,7 @@ pub const NamedParams = struct {
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
+                if (value == .record and value.record.frozen != null and value.record.borrow == .none) return child.recordValueShape(value.record.ty);
                 if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot or value == .pointer_word or value == .immutable_ptr)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (InlineArrayType.deferred(params.sema, value)) |ty| return ty;
@@ -89085,6 +89086,7 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (param.is_comptime and value != .tuple) {
+            if (value == .record and value.record.borrow == .none) return named.comptimeRecord(index, value.record);
             if (value == .sequence and value.sequence.constString() and !value.sequence.array and !value.sequence.array_ptr) {
                 _ = try s.knownBytes(value.sequence);
                 return named.inlineLocal(index, value);
