@@ -14336,6 +14336,35 @@ test "a scoped future rechecks completion and task publication on replay" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = local ++ "saved = @intFromPtr(&job);" ++ array;
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
+    const concurrent =
+        \\const Item = struct { n: u32 };
+        \\var saved: usize = 0;
+        \\export fn start() u32 { return run() catch 1; }
+        \\fn pause(_: @import("std").Io, _: u32, stop: bool) error{Stop}!void { if (stop) return error.Stop; }
+        \\fn run() !u32 {
+        \\    var token: u8 = 0;
+        \\    const io = @import("std").Pool.io(&token);
+        \\    var item = Item{ .n = 40 };
+        \\    var job = io.concurrent(add, .{&item}) catch return 3;
+    ;
+    const finish = "try pause(io, 1, false); try job.await(io);";
+    const complete = concurrent ++ "defer job.await(io) catch {};" ++ finish ++ tail;
+    files[0].bytes = complete ++ "}";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = complete ++ "saved = @intFromPtr(item); }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ threaded ++ io ++ methods ++
+        "pub fn finished() Future(error{Bad}!void) { return .{ .handle = null, .result = error.Bad }; }";
+    const second = concurrent ++ "var other = @import(\"std\").Io.finished(); defer other.await(io) catch {};";
+    files[0].bytes = second ++ "defer job.await(io) catch {};" ++ finish ++ tail ++ "}";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = second ++ finish ++ tail ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = concurrent ++ finish ++ tail ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = complete ++ "}";
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "expanded stderr loan ends on every success path with the same receiver" {

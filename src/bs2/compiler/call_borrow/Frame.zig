@@ -308,19 +308,21 @@ pub const Future = struct {
             return true;
         }
 
-        // A concurrent submission may also pass its Io to a wait method.
+        // Calls between submission and completion may take the same Io by
+        // value. Check the lowered argument slot, not the source arity.
         fn byValueUses(f: ir.Function, bindings: anytype, io: Ref) bool {
             var uses: usize = 0;
             for (f.values, 0..) |v, i| {
                 if (v.kind != .call) continue;
                 const c = v.kind.call;
-                if (c.len != 2 or f.arguments[c.start + 1] != io or c.target != null) continue;
-                const binding = borrow.bindingIndex(bindings, @intCast(i)) orelse return false;
-                const dep = &bindings[binding].dependency;
-                if (dep.kind != .call) return false;
-                const sig = &dep.kind.call;
-                if (sig.passing.len != 2 or sig.passing[1] != .value or !sig.runtime(1) or sig.callbacks.isSet(1) or sig.named_params.isSet(1) or sig.parameter(1).elem != .record) return false;
-                uses += 1;
+                if (c.target != null) continue;
+                for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
+                    if (arg != io) continue;
+                    const binding = borrow.bindingIndex(bindings, @intCast(i)) orelse return false;
+                    const dep = &bindings[binding].dependency;
+                    if (dep.kind != .call or !dep.kind.call.recordValueSlot(slot)) return false;
+                    uses += 1;
+                }
             }
             return uses == std.mem.countScalar(Ref, f.arguments, io);
         }
@@ -409,9 +411,8 @@ pub const Future = struct {
             if (f.values[method.handle].kind == .alloc) {
                 if (l.method == .async or !initializedPair(f, method.handle, l.slot, .io)) return null;
                 if (!privateSlot(f, method.handle, method.handle + 5, true)) return null;
-                if (l.method == .concurrent and !byValueUses(f, bindings, method.handle)) return null;
             } else if (local_io) {
-                if (l.method == .concurrent or method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
+                if (method.handle >= l.slot or f.values[method.handle].kind != .call) return null;
                 const binding = borrow.bindingIndex(bindings, method.handle) orelse return null;
                 if (!std.mem.eql(u8, bindings[binding].decl.symbol, "std:Io/Threaded.zig:io")) return null;
                 // The aggregate return aliases its hidden result slot. Only
@@ -422,6 +423,7 @@ pub const Future = struct {
                 if (storage + 1 != method.handle or f.values[storage].kind != .alloc or std.mem.countScalar(Ref, f.arguments, storage) != 1) return null;
                 if (!privateSlot(f, storage, method.handle, true) or !privateSlot(f, method.handle, method.handle + 1, true)) return null;
             }
+            if (local_io and l.method == .concurrent and !byValueUses(f, bindings, method.handle)) return null;
             const call = f.values[producer].kind.call;
             if (call.len != @as(u8, if (group) 6 else 8)) return null;
             // concurrent has a hidden handle output after the entry point.

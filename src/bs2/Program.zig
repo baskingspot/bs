@@ -9990,6 +9990,17 @@ pub const Signature = struct {
         return layout.place(sig.parameter(index).shape());
     }
 
+    pub fn recordValueSlot(sig: *const Signature, slot: usize) bool {
+        var layout: CallLayout = .empty;
+        for (sig.passing, 0..) |passing, i| {
+            if (sig.named_params.isSet(i)) return false;
+            const span = sig.place(&layout, i) catch return false;
+            if (span.start != slot or span.len != 1) continue;
+            return passing == .value and sig.runtime(i) and !sig.callbacks.isSet(i) and sig.parameter(i).elem == .record;
+        }
+        return false;
+    }
+
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
