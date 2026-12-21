@@ -105181,6 +105181,25 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         if (second.ref == .null_value) first = .typed(.{ .optional = .void_value }, try s.optionalOperand(.void_value, first));
         if (second.ref == .undef) second.ref = .void_value;
     }
+    // An anyerror peer needs the full identity on both edges. A private
+    // status byte cannot represent an error outside a closed set.
+    const peer = if (first == .error_literal or first == .captured_error) s.locals.get(s.armOperand(second.ref)) else null;
+    if (first == .error_identity or (peer != null and peer.? == .error_identity)) {
+        const left = s.variables;
+        const a = try s.errorIdentity(first);
+        const yes = try s.endArm(a);
+        if (scoped) s.variables = try incoming.clone(s.arena);
+        try second.beginElse(s, split);
+        const b = try s.errorIdentity(try s.conditionalOperand(second.ref, depth + 1, null, null));
+        if (s.early_returns.items.len != pending) return error.UnsupportedBody;
+        const no = try s.endArm(b);
+        if (scoped) {
+            var plan = try assignment_join.plan(incoming, left, s.variables);
+            s.variables = incoming;
+            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ a, b }});
+        }
+        return .{ .error_identity = try s.merge(split, yes, no, .qword) };
+    }
     // A block can change an outer binding as well as supply the condition's
     // value. Its definitions do not dominate the other arm or the join.
     if (scoped and first == .boolean and second.ref != .null_value and second.ref != .undef) {

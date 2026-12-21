@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional argument joins anyerror and a named error by identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn code(err: anyerror) u8 {
+        \\    return if (err == error.Closed) 31 else if (err == error.Other) 12 else 0;
+        \\}
+        \\fn map(err: anyerror) u8 {
+        \\    return code(if (err == error.Canceled) error.Closed else err);
+        \\}
+        \\export fn start() u8 { return map(error.Canceled) + map(error.Other); }
+    , "start", 43);
+}
+
 test "assign a narrowed switch capture to a void error union" {
     var s = Session.init(gpa);
     defer s.deinit();
