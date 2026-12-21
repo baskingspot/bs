@@ -4438,6 +4438,35 @@ test "typed mutable try follows edits to the constructor's imported field" {
     }
 }
 
+test "try in a record literal selects a nested factory field's constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Family(comptime n: usize) type {
+        \\    return struct {
+        \\        pub const Part = struct {
+        \\            data: [n]u8,
+        \\            pub fn make(data: [n]u8) error{Bad}!Part {
+        \\                if (data[0] == 0) return error.Bad;
+        \\                return .{ .data = data };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const Pair = Family(2);
+        \\const Whole = struct {
+        \\    part: Pair.Part,
+        \\    fn make(data: *const [4]u8) error{Bad}!Whole {
+        \\        return .{ .part = try .make(data[1..3].*) };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const p = Whole.make(&.{ 1, 2, 42, 4 }) catch return 0;
+        \\    return p.part.data[1];
+        \\}
+    , "start", 42);
+}
+
 test "try in a Self literal selects the field's constructor over the enclosing one" {
     var s = Session.init(gpa);
     defer s.deinit();

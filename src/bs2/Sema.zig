@@ -88314,7 +88314,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 scope = try s.recordMethodScope(record.?);
             } else if (record != null and record.?.factory.?.origin == .file and borrowsScope(record.?.factory.?)) {
                 scope = try s.borrowedMethod(s.files.by_path.get(record.?.file).?, record.?.factory.?, i);
-            } else if (record != null and record.?.factory.?.origin == .file and record.?.factory.?.parent == null) {
+            } else if (record != null and record.?.factory.?.origin == .file) {
                 scope = try s.constantMethodScope(record.?);
             } else if (try s.localUnion(field.lhs)) |u| {
                 scope = try s.containerMethodScope(u.file.path, u.owner);
