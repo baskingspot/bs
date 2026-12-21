@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory captures distinct byte arrays across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Tables = struct {
+        \\    fn Lookup(comptime alphabet: [64]u8) type {
+        \\        return struct {
+        \\            const bytes = alphabet;
+        \\            pub fn at(i: usize) u8 { return bytes[i]; }
+        \\            pub fn initial() u8 { return alphabet[0]; }
+        \\        };
+        \\    }
+        \\    const first = Lookup("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".*);
+        \\    const second = Lookup("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-
+    ;
+    const tail =
+        \\".*);
+        \\    fn read() u8 { return first.initial() + first.at(63); }
+        \\};
+        \\export fn start() u8 { return Tables.read() + Tables.second.at(63); }
+    ;
+    try tests.checkSource(&s, head ++ "_" ++ tail, "start", 'A' + '/' + '_');
+    try tests.checkSource(&s, head ++ "!" ++ tail, "start", 'A' + '/' + '!');
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ tail, "start"));
+}
+
 test "folded record arrays release the graph that computed their indexes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -35794,6 +35794,15 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const body = decl.value_body orelse return null;
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
+    if (found == .sibling and decl.type_body == null and Program.generic.captureSlot(p.zir, root) != null) {
+        if (s.caller.enclosing.?.factory) |factory| {
+            if (try aliasCapture(p, factory, found.sibling)) |arg| if (arg == .array_arg) {
+                const a = arg.array_arg;
+                const value = try s.frozenArray(.{ .scalar = a.ty.elem }, a.ty.len, a.bytes);
+                return value;
+            };
+        }
+    }
     const slice = arrayViewBody(p, body, root);
     if (found == .file and p.tag(root) == .array_init_ref and decl.type_body != null and decl.align_body != null) {
         if (decl.linksection_body != null or decl.addrspace_body != null or decl.lib_name != .empty) return error.UnsupportedDeclaration;
@@ -63596,7 +63605,15 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
         const c = names.setCall(&p.zir, call.inst) catch return null;
         break :blk try names.read(&p.zir, c.callee, c.field, &fields);
     } else .decl(call.name);
-    if (path.start != .decl or try names.lookup(&p.zir, &p.decls, container, path.start.decl) != .file) return null;
+    if (path.start != .decl) return null;
+    const binding = try names.lookup(&p.zir, &p.decls, container, path.start.decl);
+    if (binding == .sibling and !qualified and outer == null and !s.replaying) {
+        try p.checkDecl(decl);
+        const root = try s.receiverDecl(.{ .file = source, .decl = decl, .index = null, .owner = container.owner }, container.owner);
+        const result = try s.initializerTypeCall(root, call.inst, 0) orelse return null;
+        return if (result == .factory) result.factory.* else null;
+    }
+    if (binding != .file) return null;
     // Leave a value constructor's dependencies and diagnostics to siblingReceiver.
     var probe: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
@@ -89368,6 +89385,15 @@ const ArgumentBinding = struct {
             if (param.optional) return error.UnsupportedSignature;
             const target: Program.Result.Slice = if (param.ty == .array) array: {
                 const a = param.ty.array;
+                if (a.mode == .value and a.sentinel == null) {
+                    const root = arg.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(root) != .deref) return error.UnsupportedSignature;
+                    const literal = p.data(root).un_node.operand.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(literal) != .str) return error.UnsupportedSignature;
+                    const bytes = p.data(literal).str.get(p.zir);
+                    const ty = try Program.FixedArray.init(byte, bytes.len);
+                    break :blk .{ .array_arg = .{ .ty = ty, .bytes = try s.symbols.dupe(u8, bytes) } };
+                }
                 if (a.mode != .read_only or a.sentinel == null) return error.UnsupportedSignature;
                 break :array .{ .elem = try callee.element(a.elem), .passing = .const_array, .sentinel_bits = a.sentinel };
             } else if (param.ty == .computed_slice) computed: {

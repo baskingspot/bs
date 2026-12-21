@@ -9159,6 +9159,11 @@ pub const Signature = struct {
             return;
         }
         if (arg == .array_arg) {
+            if (param.is_comptime and !param.optional and param.ty == .array and param.ty.array.mode == .value and param.ty.array.sentinel == null) {
+                const expected = try fixedArray(sig.instance[0..index], p, param.ty.array);
+                if (!std.meta.eql(expected, arg.array_arg.ty)) return error.TypeMismatch;
+                return;
+            }
             if (@TypeOf(resolver) == @TypeOf(null) or param.optional or !namedComptime(p, param)) return error.UnsupportedSignature;
             const ty = try resolver.namedComptimeType(param.ty.ref);
             if (ty != .value or ty.value != .array or !std.meta.eql(ty.value.array, arg.array_arg.ty)) return error.TypeMismatch;
