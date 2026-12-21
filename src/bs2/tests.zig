@@ -5433,6 +5433,36 @@ test "inline ranges rebind captures and locals, carrying only outer effects" {
     }
 }
 
+test "a guarded switch can break an inline loop or return an error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Mode = enum { first, fail };
+        \\fn work(k: usize, seen: bool, mode: Mode) !u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..2) |i| {
+        \\        n += 1;
+        \\        if (k == i) {
+        \\            if (seen) {
+        \\                switch (mode) {
+        \\                    .first => { n += 10; break; },
+        \\                    .fail => return error.Bad,
+        \\                }
+        \\            }
+        \\            n += 20;
+        \\            break;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((work(0, true, .first) catch return 1) != 11) return 2;
+        \\    if ((work(1, false, .fail) catch return 3) != 22) return 4;
+        \\    return work(0, true, .fail) catch 42;
+        \\}
+    , "start", 42);
+}
+
 test "nested breaks to the same inline for join before the next iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

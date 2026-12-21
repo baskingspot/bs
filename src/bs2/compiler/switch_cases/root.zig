@@ -237,7 +237,7 @@ pub const ArmEnd = union(enum) {
 /// labeled destination rather than the switch that contains the arm.
 pub fn armEnd(zir: Zir, target: Inst.Index, body: []const Inst.Index) ArmEnd {
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (end.tag != .@"break" and end.tag != .switch_continue) return .terminal;
+    if (end.tag != .@"break" and end.tag != .break_inline and end.tag != .switch_continue) return .terminal;
     const br = end.data.@"break";
     const local = zir.extraData(Inst.Break, br.payload_index).data.block_inst == target;
     if (end.tag == .switch_continue) return .{ .transfer = if (local) .repeat else .outer_continue };
