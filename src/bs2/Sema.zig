@@ -28757,9 +28757,15 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     // contextual literal and its field operands belong to the caller.
     if (owner.file != s.file) if (namespace.ownerIndex(zir, ty)) |inst| {
         if (owner.file.program.data(inst).extended.opcode == .union_decl) {
-            const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
-            if (!isUnionFieldType(p, items[0], literal.ty)) return error.TypeMismatch;
-            payload.* = try s.unionInit(try s.namedUnion(owner.file, inst), literal.fields, stores, depth + 1);
+            const child = try s.namedUnion(owner.file, inst);
+            const index = operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(index) == .enum_literal or p.tag(index) == .decl_literal) {
+                payload.* = try s.unionFromTag(child, .{ .enum_literal = try literalName(p, operand) }, depth + 1, expression_site.instruction(p.zir, s.baseline, operand));
+            } else {
+                const literal = try s.readStruct(p, index);
+                if (!isUnionFieldType(p, items[0], literal.ty)) return error.TypeMismatch;
+                payload.* = try s.unionInit(child, literal.fields, stores, depth + 1);
+            }
             return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
         }
     };

@@ -104,8 +104,9 @@ test "imported comptime constructor preserves nested union discriminants" {
         \\const Table = struct { pub const rows = .{
         \\    .x = lib.make(.{ .nested = .{ .kind = .low } }),
         \\    .y = lib.make(.{ .nested = .{ .kind = .high } }),
+        \\    .z = lib.make(.{ .nested = .none }),
         \\}; };
-        \\export fn start() u8 { return lib.read(Table, "y") - lib.read(Table, "x"); }
+        \\export fn start() u8 { return lib.read(Table, "y") - lib.read(Table, "x") + lib.read(Table, "z"); }
         },
         .{ .path = "lib.zig", .bytes =
         \\pub const Choice = union(enum) {
@@ -126,7 +127,7 @@ test "imported comptime constructor preserves nested union discriminants" {
         \\    }
         \\}
         },
-    }, "start", 42);
+    }, "start", 43);
 }
 
 test "a comptime method accepts a frozen record with a tagged field" {
