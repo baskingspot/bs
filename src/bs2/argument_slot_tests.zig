@@ -6,6 +6,37 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "named tuple fields forward record pointers to typed parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn set(p: *Item) void { p.n = 42; }
+        \\fn pass(args: anytype) void { set(@field(args, "0")); }
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 7 };
+        \\    const p: ?*Item = &item;
+        \\    pass(.{p.?});
+        \\    return item.n;
+        \\}
+    , "start", 42);
+}
+
+test "runtime integer arguments can initialize a field before replacement with a defined value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { addr: u64, n: u8 };
+        \\noinline fn init(p: *Item, addr: u64, n: u8) void { p.* = .{ .addr = addr, .n = n }; }
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    init(&item, undefined, 37);
+        \\    item.addr = 5;
+        \\    return item.n + @as(u8, @intCast(item.addr));
+        \\}
+    , "start", 42);
+}
+
 test "slice parameters preserve fixed row stride and constness" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

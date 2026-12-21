@@ -82603,7 +82603,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         }
         if (obj == .incomplete_pointer) {
             if (obj.incomplete_pointer.union_slot) |slot| return slot.argument(elem, writable, alignment);
-            if (p.tag(address) != .elem_ptr_node) return error.TypeMismatch;
+            if (p.tag(address) != .elem_ptr_node and p.tag(address) != .field_ptr_named_load) return error.TypeMismatch;
             return s.incompleteRecordAddress(obj.incomplete_pointer, elem, writable, false, alignment);
         }
         if (obj == .packed_ptr and p.tag(address) == .elem_ptr_node) {
@@ -84378,7 +84378,10 @@ const CallArguments = struct {
             const word = if (arg == .undef and sig.discarded.isSet(index)) blk: {
                 a.placeholders.set(index);
                 break :blk try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = 0 } });
-            } else try op.scalar(s, scalar, depth);
+            } else if (arg == .undef and op.value == null and op.inferred == .none and scalar == .integer and !sig.c_abi and s.evaluation.depth == 0)
+                try s.add(undefinedWord(scalar))
+            else
+                try op.scalar(s, scalar, depth);
             a.putWord(span, word, scalar == .integer and scalar.integer.signedness() == .signed);
         }
         return null;

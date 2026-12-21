@@ -15090,7 +15090,7 @@ test "discarded undefined scalars preserve stack arguments across edits" {
     ;
     try tests.checkSource(&s, caller ++ "_: T, y: T) T { return x * 10 + y + bias; }", "start", 45);
     // The old caller's placeholder is no longer valid after naming the parameter.
-    try testing.expectError(error.UnsupportedExpression, s.compile(caller ++ "z: T, y: T) T { return x * 10 + y + bias + z; }", "start"));
+    try tests.checkSource(&s, caller ++ "z: T, y: T) T { return x * 10 + y + bias + @sizeOf(@TypeOf(z)); }", "start", 46);
 }
 
 test "only literal undefined bypasses scalar coercion for a discard" {
@@ -15101,7 +15101,7 @@ test "only literal undefined bypasses scalar coercion for a discard" {
     const pad = "noinline fn pad(_: u8, x: u8) u8 { return x; }";
     const call = "export fn start() u8 { return pad(undefined, 71); }";
     try tests.checkSource(&s, pad ++ call, "start", 71);
-    try testing.expectError(error.UnsupportedExpression, s.compile("noinline fn pad(y: u8, x: u8) u8 { return x + y; }" ++ call, "start"));
+    try tests.checkSource(&s, "noinline fn pad(y: u8, x: u8) u8 { return x + @sizeOf(@TypeOf(y)); }" ++ call, "start", 72);
     try testing.expectError(error.UnsupportedExpression, s.compile("extern fn pad(u8, u8) u8;" ++ call, "start"));
     try testing.expectError(error.ArgumentOutOfRange, s.compile(pad ++ "export fn start() u8 { return pad(256, 71); }", "start"));
 }
