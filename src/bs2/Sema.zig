@@ -21619,7 +21619,10 @@ pub const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const sibling = if (enclosing != null and path.start == .decl and path.fields.len == 0) blk: {
             const scope = enclosing.?.container();
-            break :blk try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), path.start.decl);
+            if (try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), path.start.decl)) |index| break :blk index;
+            if (enclosing.?.source != null or enclosing.?.factory != null) break :blk null;
+            const outer = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path);
+            break :blk try namespace.siblingDecl(&p.zir, outer, path);
         } else null;
         if (captured != null and sibling == null) return error.MissingMember;
         const def: TypeDefinition = if (sibling) |index| blk: {

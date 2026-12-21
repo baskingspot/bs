@@ -8,6 +8,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method on a try payload resolves its comptime packed parameter in the outer namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Codec = struct {
+        \\    const Variant = packed struct {
+        \\        flag: bool,
+        \\        pub const standard: Variant = .{ .flag = true };
+        \\    };
+        \\    const Decoder = struct {
+        \\        n: u8,
+        \\        pub fn decode(self: Decoder, comptime variant: Variant) error{Bad}!u8 {
+        \\            return if (variant.flag) self.n else error.Bad;
+        \\        }
+        \\    };
+        \\    fn make(n: u8) error{Bad}!Decoder {
+        \\        if (n == 0) return error.Bad;
+        \\        return .{ .n = n };
+        \\    }
+        \\};
+        \\fn read() error{Bad}!u8 {
+        \\    return (try Codec.make(42)).decode(
+    ;
+    const tail = "); }\nexport fn start() u8 { return read() catch 0; }";
+    try tests.checkSource(&s, head ++ ".standard" ++ tail, "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(head ++ ".missing" ++ tail, "start"));
+}
+
 test "conditional packed literals inherit the declared type and defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
