@@ -1229,7 +1229,11 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             .record => if (global == null and field.default_body != null) return error.UnsupportedSignature,
             .array => |a| if (global == null and a.elem != .vector) return error.UnsupportedSignature,
             .slice => if (global == null and strings == null) return error.UnsupportedSignature,
-            .packed_record, .record_pointer, .context, .optional_context, .optional_storage, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .record_pointer => |ptr| if (global == null) {
+                const elem = ptr.array_scalar orelse return error.UnsupportedSignature;
+                if (strings == null or ptr.writable or ptr.optional or !std.meta.eql(elem, Program.Element.byte.scalar)) return error.UnsupportedSignature;
+            },
+            .packed_record, .context, .optional_context, .optional_storage, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -1384,6 +1388,12 @@ fn writeRecordRow(scratch: Allocator, p: *const Program, defaults: *const Progra
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {
             if (field.ty != .optional_context and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
+        } else if (field.ty == .record_pointer and strings != null) {
+            const i = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .str) return error.UnsupportedExpression;
+            const bytes = p.data(i).str.get(p.zir);
+            if (bytes.len != field.ty.record_pointer.array_len.?) return error.TypeMismatch;
+            try strings.?.append(scratch, .{ .offset = field.offset, .bytes = bytes });
         } else {
             const writer = global orelse return error.UnsupportedSignature;
             const addresses = writer.addresses;

@@ -1089,6 +1089,7 @@ const Snapshot = struct {
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
                     .literal_aggregate => |t| t.symbol,
+                    .data => binding.decl.symbol,
                     .string => |str| blk: {
                         if (str != .literal) break :blk null;
                         const location = queue.literals.get(str.literal) orelse break :blk null;

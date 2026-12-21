@@ -5718,6 +5718,25 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
         } else return error.MissingMember;
         errdefer s.expressionFailure(file, root.decl.src_node, ref);
         value = ref.toIndex() orelse return error.TypeMismatch;
+        if (index + 1 == path.len and (p.tag(value) == .array_init_ref or p.tag(value) == .ref)) {
+            const ptr = try pointer.decode(&p.zir, ty) orelse return error.TypeMismatch;
+            if (ptr.passing != .slice) return error.UnsupportedSignature;
+            const record = try p.siblingRecord(owner, ptr.elem) orelse
+                try p.recordType(ptr.elem.toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
+            if (p.tag(value) == .ref) value = (try LiteralTree.pointee(p, ref)).toIndex() orelse return error.TypeMismatch;
+            var walk: ScalarWalk = .{};
+            const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = root.decl.src_node, .owner = &root } };
+            const array = try q.array(try p.arrayInit(value), null, null);
+            if (array.elem != .record or !array.elem.record.sameType(record)) return error.TypeMismatch;
+            try s.visit(reached.items);
+            try s.visit(walk.reached.items);
+            var binding = s.inlineData(.{ .data = array });
+            binding.decl = root;
+            // Each backing array has one address, including across callers.
+            binding.decl.symbol = try s.symbols.print(":field-array:{d}:{s}:{d}", .{ root.symbol.len, root.symbol, @backingInt(value) });
+            binding.dependency.sequence_form = .slice;
+            return s.dataLocal(binding);
+        }
         if (index + 1 == path.len and p.tag(value) == .str) {
             const bytes = p.data(value).str.get(p.zir);
             try s.visit(reached.items);

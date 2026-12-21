@@ -2796,6 +2796,34 @@ test "a returned view resolves its slice element in the enclosing record" {
     , "start", 3);
 }
 
+test "iteration projects a constant record slice with fixed string pointers across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Card = struct { items: []const Item };
+        \\const Item = struct { id: usize, code: *const [3]u8 };
+        \\const card = Card{ .items = &[_]Item{
+        \\    .{ .id = 2, .code = "abc" },
+        \\    .{ .id = 5, .code =
+    ;
+    const tail =
+        \\    },
+        \\} };
+        \\fn score(id: usize, code: [3]u8) usize { return id * code[1]; }
+        \\export fn start() usize {
+        \\    const a = card.items;
+        \\    const b = card.items;
+        \\    if (a.ptr != b.ptr) return 0;
+        \\    var total: usize = 0;
+        \\    for (card.items) |item| total += score(item.id, item.code.*);
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "\"def\"" ++ tail, "start", 701);
+    try tests.checkSource(&s, head ++ "\"d!f\"" ++ tail, "start", 361);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "\"de\"" ++ tail, "start"));
+}
+
 test "iteration reads a record slice through a fallible pointer result" {
     var s = Session.init(gpa);
     defer s.deinit();
