@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed return applies defaults in both inferred if arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u8) { active: bool = false, code: u7 = 21 };
+        \\fn choose(n: u8) Flags {
+        \\    return if (n == 0) .{ .active = true } else .{};
+        \\}
+        \\export fn start() u8 {
+        \\    const a: u8 = @bitCast(choose(0));
+        \\    const b: u8 = @bitCast(choose(1));
+        \\    return if (a == 43) b else 0;
+        \\}
+    , "start", 42);
+}
+
 test "nested packed method compares a sibling constant across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

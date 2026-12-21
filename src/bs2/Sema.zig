@@ -10419,7 +10419,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (p.tree.nodeTag(node) != .@"return") return unsupported;
                     const expr = ungroup(p.tree, p.tree.nodeData(node).opt_node.unwrap() orelse return unsupported);
                     // Each conditional arm initializes its own payload through ret_ptr.
-                    if (s.return_ptr != null and (result.taggedPayload() != null or result.recordPayload() != null) and components.values.count() == 0 and p.tree.fullIf(expr) != null) {
+                    if (s.hasReturnInitializer(result) and components.values.count() == 0 and p.tree.fullIf(expr) != null) {
                         for (body[0..index]) |b| if (p.tag(b) == .block and p.data(b).pl_node.src_node.toAbsolute(s.baseline) == expr) {
                             try s.returnExpr(b.toRef(), result, expr, depth + 1);
                             return true;
@@ -73139,6 +73139,12 @@ fn returnOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {
     return if (p.tag(ptr) == .ret_ptr) cast.operand else ref;
 }
 
+// A packed record has a ZIR ret_ptr even when the ABI returns its bits in a register.
+fn hasReturnInitializer(s: *const Sema, result: Program.Result) bool {
+    if (s.return_packed) |ty| return ty.* == .record and (result == .wide or result == .error_scalar or (result == .scalar and result.scalar == .integer));
+    return s.return_ptr != null and (result.taggedPayload() != null or result.recordPayload() != null);
+}
+
 fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
     const p = &s.file.program;
     const last = body[body.len - 1];
@@ -73162,7 +73168,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     }
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (ref == .void_value and body.len >= 2 and s.return_ptr != null and (result.taggedPayload() != null or result.recordPayload() != null)) {
+    if (ref == .void_value and body.len >= 2 and s.hasReturnInitializer(result)) {
         const validation = body[body.len - 2];
         if (p.tag(validation) == .block) return s.returnExpr(validation.toRef(), result, node, depth);
         if (p.tag(validation) == .store_node) {
@@ -73175,6 +73181,11 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
         if (p.tag(dest.toIndex() orelse return error.UnsupportedBody) != .ret_ptr) return error.UnsupportedBody;
         var stores: aggregate.Stores = .empty;
         try s.collectComponents(&stores, body[0 .. body.len - 2]);
+        if (s.return_packed) |ty| {
+            const bits = try s.packedInput(ty.record, validation.toRef(), &stores, depth + 1, null);
+            if (stores.values.count() != 0) return error.UnsupportedBody;
+            return s.returnPacked(result, bits);
+        }
         if (result.taggedPayload()) |tagged| {
             if (try s.initVariant(s.return_ptr.?, 0, tagged, validation.toRef(), &stores, depth, null)) return error.UnsupportedBody;
         } else {
