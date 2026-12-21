@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a by-value array copies the records but shares their pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8, p: *u8 };
+        \\fn change(copy: [1]Row, original: *Row) u8 {
+        \\    original.n = 99;
+        \\    copy[0].p.* += 2;
+        \\    return copy[0].n;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 10;
+        \\    var rows = [1]Row{.{ .n = 30, .p = &x }};
+        \\    const n = change(rows, &rows[0]);
+        \\    return if (rows[0].n == 99) n + x else 0;
+        \\}
+    , "start", 42);
+}
+
 test "a fixed array parameter resolves its sibling element as an input" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
