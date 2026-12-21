@@ -9083,6 +9083,30 @@ test "comptime record slices check the nominal element even when empty" {
     , "start"));
 }
 
+test "comptime record slice captures call methods across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("schema.zig").Row;
+        \\fn get(comptime row: Row) type {
+        \\    if (row.large()) return u32;
+        \\    return u8;
+        \\}
+        \\fn read(comptime rows: []const Row) u8 {
+        \\    return @sizeOf(get(rows[0])) * 10 + @sizeOf(get(rows[1]));
+        \\}
+        \\export fn start() u8 { return read(&.{ .{ .T = u64 }, .{ .T = u8 } }); }
+        },
+        .{ .path = "schema.zig", .bytes =
+        \\pub const Row = struct {
+        \\    T: type,
+        \\    pub inline fn large(self: Row) bool { return @sizeOf(self.T) > 1; }
+        \\};
+        },
+    }, "start", 41);
+}
+
 test "comptime record slices resolve defaults and type operands in their own files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

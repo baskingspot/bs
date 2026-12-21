@@ -86940,6 +86940,13 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
             if (obj == .function_record or obj == .mixed_record or (obj == .anonymous and obj.anonymous.scope == null and obj.anonymous.ty.site != null and !obj.anonymous.inferred)) {
+                if (obj == .anonymous and (obj.anonymous.ty.index(member) catch null) == null) {
+                    const site = obj.anonymous.ty.site.?;
+                    scope = try s.containerMethodScope(site.file.path, site.inst);
+                    namespace_receiver = obj;
+                    target = .decl(member);
+                    break :field try p.arguments(call.end, call.data.flags.args_len, buf);
+                }
                 const value = try s.loadLocalMember(i, call.data.obj_ptr, obj, member);
                 if (value != .function) return error.ExpectedFunction;
                 selected = value.function;
@@ -87908,6 +87915,12 @@ const ArgumentBinding = struct {
                 break :blk try named.inlineLocal(index, .{ .packed_value = .{ .ty = ty, .ref = bits } });
             }
             if (!param.optional and (expected == .record or expected == .file_record)) {
+                if (expected == .file_record) if (try named.comptimeRowType(param.ty.ref)) |ty| {
+                    const row = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                    const site: Program.StructFields.Declaration = .{ .file = ty.file, .inst = ty.index };
+                    if (row != .anonymous or !std.meta.eql(row.anonymous.ty.site, site)) return error.TypeMismatch;
+                    break :blk try named.inlineLocal(index, row);
+                };
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                 const operand, const level = try s.comptimeIfOperand(arg, depth + 1);
                 // Counting stores can't distinguish a union's active payload from
@@ -89248,7 +89261,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
         if (obj == .anonymous) {
             const param = spec.?.params[0];
-            if (param.optional or param.ty != .ref or !names.isThis(&callee.zir, param.ty.ref)) return error.TypeMismatch;
+            if (param.optional or param.ty != .ref) return error.TypeMismatch;
+            if (!names.isThis(&callee.zir, param.ty.ref)) {
+                const owner = obj.anonymous.ty.site orelse return error.TypeMismatch;
+                if (owner.file != decl.file or callee.comptimeRecordOwner(param.ty.ref, decl.enclosing) != owner.inst) return error.TypeMismatch;
+            }
             instance[0] = try named.inlineLocal(0, obj);
             inline_only = true;
         } else if (obj == .tagged_field) {
