@@ -12711,7 +12711,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (namespace.structIndex(&p.zir, ref) != null) break :blk try resolver.resolve(&sig, index, ref, &passing);
-            if (p.tag(i) == .call or p.tag(i) == .field_call) {
+            if (p.callBodies(i)) |call| {
+                // Unary factories can defer layout for recursive pointees. Other
+                // arities need the full call evaluated in the declaration's scope.
+                if (call.count != 1) {
+                    if (c_abi or param_body.len < 2 or param_body[param_body.len - 2].toRef() != try p.result(param_body)) return error.UnsupportedSignature;
+                    const record = try p.factoryRecordExpr(decl, param_body[0 .. param_body.len - 2], ref, resolver) orelse return error.UnsupportedSignature;
+                    break :blk .{ .record = record };
+                }
                 if (!try generic.Callback.factoryPointer(&p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body))) return error.UnsupportedSignature;
                 break :blk try resolver.factoryPointee(i);
             }

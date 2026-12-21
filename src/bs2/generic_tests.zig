@@ -1830,6 +1830,23 @@ test "comptime scratch array of captured records" {
     , "start", 43);
 }
 
+test "pointer parameter instantiates a record with multiple type arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Source = struct { value: u8 };
+        \\fn Reader(comptime T: type, comptime S: type) type {
+        \\    return struct { offset: T, source: *S };
+        \\}
+        \\fn read(r: *Reader(u8, Source)) u8 { return r.source.value + r.offset; }
+        \\export fn start() u8 {
+        \\    var src = Source{ .value = 37 };
+        \\    var r = Reader(u8, Source){ .offset = 5, .source = &src };
+        \\    return read(&r);
+        \\}
+    , "start", 42);
+}
+
 test "factory array default captures a record element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
