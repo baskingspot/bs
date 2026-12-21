@@ -25480,7 +25480,10 @@ pub const NamedParams = struct {
     fn thisRecord(params: *NamedParams, owner: Inst.Index) !?*const Program.Record {
         if (params.enclosing) |scope| if (scope.source != null) {
             if (scope.local_record) |record| return record;
-            if (params.file == params.sema.file) return params.sema.bodyRecord(owner);
+            if (params.file == params.sema.file) if (try params.sema.bodyRecord(owner)) |record| return record;
+            const p = &params.file.program;
+            if (namespace.structIndex(&p.zir, owner.toRef()) != null and p.zir.getStructDecl(owner).captures.len == 0 and !isPacked(p, owner.toRef()))
+                return (try params.capturedStruct(params.file, owner)).record;
         };
         return params.file.program.recordType(owner);
     }
@@ -65842,17 +65845,24 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return s.storeOptionalRecord(try s.fieldPtr(field.ptr, field.offset), value, try s.optionalCompare(.neq, .{ .optional_record = value }));
             }
             if (field.direct_index == null) return error.UnsupportedBody;
-            if (field.ty.optional_storage.array) |array| {
+            const fixed = field.ty.optional_storage.array;
+            const member = if (fixed == null) try PointerLayout.recordMember(s, field.record.?, field.direct_index.?) else null;
+            const shape: ?@FieldType(Program.Record.FieldType, "array") = if (fixed) |a|
+                .{ .elem = .{ .scalar = a.elem }, .len = a.len }
+            else
+                try member.?.optionalArray(&s.files.by_path.get(field.record.?.file).?.program);
+            if (shape) |array| {
+                if (array.elem != .scalar) return error.UnsupportedBody;
                 const dst = try s.fieldPtr(field.ptr, field.offset);
-                const elem: Program.Element = .{ .scalar = array.elem };
-                const src = try s.arraySource(null, store.rhs, elem, array.len, null, 0);
+                const src = try s.arrayOperand(null, store.rhs, array.elem, array.len, null, 0);
                 if (try src.fixedLen(s) != array.len) return error.ArrayLengthMismatch;
-                try s.snapshotStorage(dst, src.ptr, try elem.layout().array(array.len));
-                return s.storeScalar(dst, field.ty.optional_storage.presence.?, .{ .integer = byte }, .one, 0);
+                const layout = try array.elem.layout().array(array.len);
+                const present: Edge = if (src.present) |tag| try s.compare(.neq, tag, try s.coerce(.{ .literal = 0 }, byte), byte) else .{ .known = true };
+                if (present == .runtime or present.known) try s.snapshotStorage(dst, src.ptr, layout);
+                return s.storePresence(dst, layout, present);
             }
-            const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
-            if (member.tagged_union) |u| {
-                if (member.underaligned) return error.UnsupportedUnionAlignment;
+            if (member.?.tagged_union) |u| {
+                if (member.?.underaligned) return error.UnsupportedUnionAlignment;
                 const dst = try s.fieldPtr(field.ptr, field.offset);
                 try s.assignUnion(.{
                     .ptr = dst,
@@ -65861,7 +65871,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 }, store.rhs);
                 return s.storePresence(dst, u.storage.layout, .{ .known = true });
             }
-            const ty = try member.optionalPayload(s, .alias);
+            const ty = try member.?.optionalPayload(s, .alias);
             try s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty, store.rhs, null);
             return;
         }
@@ -76025,7 +76035,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth, null);
                 }
             }
-            if (tail_switch and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
+            if (tail_switch and (result.recordPayload() != null or result.taggedPayload() != null or (result == .error_array and result.error_array.wrapper == .optional) or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);
@@ -81202,6 +81212,7 @@ fn optionalScalarType(ty: Program.TypeValue) !?Program.TypeValue {
     if (ty == .layout_int) return .{ .optional_wide = .{ .layout_int = ty.layout_int } };
     if (ty.extendedFloat()) return .{ .optional_wide = .{ .ref = ty.ref } };
     if (ty == .vector) return .{ .optional_wide = .{ .vector = ty.vector } };
+    if (ty == .array and ty.array.sentinel == null) return .{ .optional_wide = .{ .array = ty.array } };
     if (ty.is(.noreturn_type)) return .{ .optional = .never };
     if (ty.is(.comptime_int_type)) return .optional_comptime_int;
     if (ty.is(.void_type)) return .{ .optional = .void_value };
@@ -93731,6 +93742,14 @@ fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Elemen
         var seq = value.optional_array.payload;
         if (!seq.elem.same(elem)) return error.TypeMismatch;
         seq.present = value.optional_array.present;
+        return seq;
+    }
+    if (value == .optional_union and value.optional_union.ty == .error_array) {
+        const result = value.optional_union;
+        if (result.ty.error_array.wrapper != .optional) return error.TypeMismatch;
+        var seq = (try result.arrayValue(s)).sequence;
+        if (!seq.elem.same(elem) or seq.sentinel != sentinel) return error.TypeMismatch;
+        seq.present = try s.edgeValue(try s.optionalCompare(.neq, value));
         return seq;
     }
     if (value == .undefined_value and sentinel == null) return s.arrayStorage(elem, len, null);

@@ -7315,6 +7315,53 @@ test "comptime optional slice casts retain the descriptor in a nested evaluation
     , "start", 97);
 }
 
+test "local method resolves the same receiver as a reflected fallible result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) error{Bad}!T {
+        \\    var r: T = undefined;
+        \\    r.items = null;
+        \\    r.other = null;
+        \\    r.x = 42;
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    const R = struct {
+        \\        items: ?[]const struct { code: u16 } = null,
+        \\        other: ?struct { ok: bool = true } = null,
+        \\        x: u8,
+        \\        fn read(self: *const @This()) u8 {
+        \\            return if (self.items == null) self.x else 1;
+        \\        }
+        \\    };
+        \\    const r = make(R) catch return 3;
+        \\    return r.read();
+        \\}
+    , "start", 42);
+}
+
+test "try stores a reflected optional array field only when present" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { items: ?[3]u8 = null };
+        \\fn get(comptime T: type, absent: bool) error{Bad}!T {
+        \\    return switch (absent) { true => null, false => try bytes() };
+        \\}
+        \\fn bytes() error{Bad}![3]u8 {
+        \\    return [3]u8{ 7, 9, 40 };
+        \\}
+        \\fn run(absent: bool) error{Bad}!u8 {
+        \\    var r: R = undefined;
+        \\    const A = @typeInfo(R).@"struct".field_types[0];
+        \\    r.items = try get(A, absent);
+        \\    return if (r.items) |a| a[2] else 2;
+        \\}
+        \\export fn start() u8 { return (run(false) catch 0) + (run(true) catch 0); }
+    , "start", 42);
+}
+
 test "fallible factory slice return resolves the reflected record declaration" {
     var s = Session.init(gpa);
     defer s.deinit();
