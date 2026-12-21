@@ -217,6 +217,7 @@ test "nested union field addresses retain the enclosing factory's array length" 
         \\    @memset(@as(*[@sizeOf(Item)]u8, @ptrCast(&item)), 0);
         \\    switch (item) {
         \\        inline else => |*p| {
+        \\            p.choice = .{ .small = .{ .x = undefined } };
         \\            const ptr = &p.choice.small;
         \\            const C = @TypeOf(p.*).Config;
         \\            if (ptr.x.len != C.size) return 0;

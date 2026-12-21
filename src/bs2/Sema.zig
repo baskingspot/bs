@@ -62756,7 +62756,7 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
             return s.writeSliceField(slot.ptr, slot.storage.payload_offset, seq);
         }
     }
-    const member = try s.unionMemberType(slot.ty, field.name);
+    const member = try slot.activeType(s, field.name);
     if (member == .bare_error) return s.storeField(slot.ptr, slot.storage.payload_offset, null, member, field.operand, 0);
     if (member == .scalar and member.scalar == .integer) return s.storeScalar(slot.ptr, slot.storage.payload_offset, member.scalar, field.operand, 0);
     if (member != .record) return error.UnsupportedUnionType;
