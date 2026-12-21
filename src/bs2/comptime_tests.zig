@@ -49,15 +49,18 @@ test "a comptime method accepts a frozen record with a tagged field" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\const Choice = union(enum) { other: void, n: u8, T: type };
-        \\const Row = struct {
-        \\    choice: Choice,
-        \\    fn answer(comptime self: Row) u8 {
-        \\        switch (comptime self.choice) {
+        \\const Choice = union(enum) {
+        \\    other: void, n: u8, T: type,
+        \\    fn get(comptime self: Choice) u8 {
+        \\        switch (comptime self) {
         \\            .n => |n| return n,
         \\            else => return 0,
         \\        }
         \\    }
+        \\};
+        \\const Row = struct {
+        \\    choice: Choice,
+        \\    fn answer(comptime self: Row) u8 { return self.choice.get(); }
         \\};
         \\fn make(comptime choice: Choice) Row { return Row{ .choice = choice }; }
         \\const Table = struct { const rows = .{ .x = make(.{ .n = 42 }) }; };

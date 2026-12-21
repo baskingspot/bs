@@ -86563,11 +86563,16 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const file = s.files.by_path.get(field.ty.file).?;
                 const ty = try s.namedUnion(file, field.ty.inst);
                 if (ty.fields.contains(member)) return error.ExpectedFunction;
-                var slot = try s.unionSlot(ty, try s.fieldPtr(field.ptr, field.offset));
-                try slot.checkSource(field);
-                slot.writable = field.writable;
+                if (field.frozen != null and ty.comptime_payload) {
+                    // A type-valued payload has no runtime union slot.
+                    namespace_receiver = obj;
+                } else {
+                    var slot = try s.unionSlot(ty, try s.fieldPtr(field.ptr, field.offset));
+                    try slot.checkSource(field);
+                    slot.writable = field.writable;
+                    namespace_receiver = .{ .union_slot = slot };
+                }
                 scope = try s.containerMethodScope(ty.file.path, ty.owner);
-                namespace_receiver = .{ .union_slot = slot };
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
@@ -88724,6 +88729,17 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (!names.isThis(&callee.zir, param.ty.ref)) {
                 const owner = obj.anonymous.ty.site orelse return error.TypeMismatch;
                 if (owner.file != decl.file or callee.comptimeRecordOwner(param.ty.ref, decl.enclosing) != owner.inst) return error.TypeMismatch;
+            }
+            instance[0] = try named.inlineLocal(0, obj);
+            inline_only = true;
+        } else if (obj == .tagged_field and obj.tagged_field.ty.factory == null and obj.tagged_field.frozen != null and spec != null and spec.?.params[0].is_comptime) {
+            const param = spec.?.params[0];
+            if (param.optional or param.ty != .ref) return error.TypeMismatch;
+            if (!names.isThis(&callee.zir, param.ty.ref)) {
+                const expected = try named.namedComptimeType(param.ty.ref);
+                if (expected != .value or expected.value != .union_type) return error.TypeMismatch;
+                const ty = expected.value.union_type;
+                if (ty.owner != obj.tagged_field.ty.inst or !std.mem.eql(u8, ty.file.path, obj.tagged_field.ty.file)) return error.TypeMismatch;
             }
             instance[0] = try named.inlineLocal(0, obj);
             inline_only = true;
