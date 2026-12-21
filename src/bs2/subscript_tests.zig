@@ -9703,6 +9703,36 @@ test "inline for sizes buffers from constant record slices" {
     , "start", 204);
 }
 
+test "inline for keeps slice lengths beside nested records across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() usize { return size(2); }
+        \\fn size(n: usize) usize {
+        \\    const Meta = struct { a: u8, b: u32 };
+        \\    const Row = struct { meta: Meta, bytes: []const u8 };
+        \\    const rows = [_]Row{
+        \\        .{ .meta = .{ .a = 1, .b = 5 }, .bytes = "hi" },
+        \\        .{ .meta = .{ .a = 3, .b = 6 }, .bytes =
+    ;
+    const tail =
+        \\        },
+        \\    };
+        \\    var result: usize = 0;
+        \\    inline for (rows) |row| {
+        \\        var buffer: [row.bytes.len]u8 = undefined;
+        \\        _ = &buffer;
+        \\        result = result * 10 + buffer.len;
+        \\    }
+        \\    return result + n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "\"there\"" ++ tail, "start", 27);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "\"there\"[0..n]" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "\"x\"" ++ tail, "start", 23);
+    try tests.checkSource(&s, head ++ "&([_]u8{ 'a', 'b', 'c' })" ++ tail, "start", 25);
+}
+
 test "inline for rejects runtime record lengths in buffer types" {
     var s = Session.init(gpa);
     defer s.deinit();

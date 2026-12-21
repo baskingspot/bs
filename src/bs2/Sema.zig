@@ -357,23 +357,29 @@ const Sequence = struct {
         return seq.array and seq.writer == .none and seq.elem == .record;
     }
 
+    fn recordWords(record: *const Program.Record, mode: enum { flat, inline_row }) ?usize {
+        var words: usize = 0;
+        for (record.fields) |field| {
+            if (field.fixed) return null;
+            words += switch (field.ty) {
+                .scalar => |ty| if (ty.zeroBit() or ty.layout().size > 8) return null else @as(usize, 1),
+                .tag => 1,
+                .slice => |slice| if (slice.writable or slice.optional or !slice.elem.same(.byte)) return null else @as(usize, 2),
+                .sentinel_slice => |slice| if (slice.passing.isMutableSlice() or slice.optional or slice.end != .zero_byte) return null else @as(usize, 2),
+                .record => |child| blk: {
+                    if (mode == .flat or child.layout.size == 0) return null;
+                    break :blk recordWords(child, mode) orelse return null;
+                },
+                else => return null,
+            };
+        }
+        return words;
+    }
+
     // Check the coerced stores, including values folded from layout queries.
     fn knownArrayStores(seq: Sequence, s: *const Sema) !bool {
         if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return false;
-        var words: usize = 1;
-        if (seq.elem == .record) {
-            words = 0;
-            for (seq.elem.record.fields) |field| {
-                if (field.fixed) return false;
-                words += switch (field.ty) {
-                    .scalar => |ty| if (ty.zeroBit() or ty.layout().size > 8) return false else @as(usize, 1),
-                    .tag => 1,
-                    .slice => |slice| if (slice.writable or slice.optional or !slice.elem.same(.byte)) return false else @as(usize, 2),
-                    .sentinel_slice => |slice| if (slice.passing.isMutableSlice() or slice.optional or slice.end != .zero_byte) return false else @as(usize, 2),
-                    else => return false,
-                };
-            }
-        }
+        const words = if (seq.elem == .record) recordWords(seq.elem.record, .flat) orelse return false else 1;
         var count: usize = 0;
         for (s.values.items[seq.ptr..seq.len]) |v| {
             if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
@@ -69723,8 +69729,13 @@ const ForInputs = struct {
     // The original array still supplies the address when the body borrows a row.
     fn literalRecords(s: *Sema, seq: Sequence) !?[]const Comptime.RecordOutput {
         const ty = seq.elem.record;
-        if (ty.kind == .tuple or ty.layout.size == 0 or seq.sentinel != null or !try seq.knownArrayStores(s)) return null;
-        const outputs = try s.arena.alloc(Comptime.RecordOutput, try seq.fixedLen(s));
+        if (ty.kind == .tuple or ty.layout.size == 0 or seq.sentinel != null) return null;
+        if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return null;
+        // Nested initializers store their words at offsets in the enclosing row.
+        const words = Sequence.recordWords(ty, .inline_row) orelse return null;
+        const count = try seq.fixedLen(s);
+        if (words * count > seq.len - seq.ptr) return null;
+        const outputs = try s.arena.alloc(Comptime.RecordOutput, count);
         for (outputs) |*out| out.* = .{ .ty = ty, .words = .empty };
         for (s.values.items[seq.ptr..seq.len], seq.ptr..) |v, i| {
             if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
@@ -69733,15 +69744,22 @@ const ForInputs = struct {
             const input = s.values.items[store.value].kind;
             var word = Comptime.RecordOutput.Word.scalar(offset, v.width, 0);
             if (input == .data) {
-                const bytes = s.bindings.items[input.data].dependency.kind.string.literal;
+                const bytes = switch (s.bindings.items[input.data].dependency.kind) {
+                    .string => |str| if (str == .literal) str.literal else return null,
+                    .literal_aggregate => |data| if (data.slots.len == 0) data.bytes else return null,
+                    else => return null,
+                };
                 const next = s.values.items[i + 1].kind;
                 if (next != .store or next.store.ptr != seq.ptr or next.store.offset != store.offset + 8) return null;
                 const len = s.values.items[next.store.value].kind;
                 if (len != .constant or len.constant != bytes.len) return null;
                 word.bytes = bytes;
-            } else word.bits = input.constant;
-            try outputs[store.offset / ty.layout.size].words.append(s.arena, word);
+            } else if (input == .constant) word.bits = input.constant else return null;
+            const row = store.offset / ty.layout.size;
+            if (row >= count) return null;
+            try outputs[row].words.append(s.arena, word);
         }
+        for (outputs) |out| if (out.words.items.len != words) return null;
         return outputs;
     }
 
