@@ -3507,7 +3507,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             for (s.caller.instance, 0..) |arg, index| switch (arg) {
                 .inline_local => if (dimensions) |params| {
                     const local = params.inline_locals[index].*;
-                    if (local == .inline_array_type or local == .factory or local == .indirect_type) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
+                    if (local == .inline_array_type or local == .factory or local == .indirect_type or local == .nominal_type) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
                 },
                 .tuple, .inline_tuple => {
                     const tuples = (dimensions orelse return error.UnsupportedSignature).dimension_tuples;
@@ -24973,6 +24973,14 @@ pub const NamedParams = struct {
     pub fn inlinePointerResult(params: *NamedParams, slot: usize, passing: pointer.Passing) !Program.Result.Single {
         const binding = params.inline_locals[slot].*;
         if (binding == .indirect_type) return binding.indirect_type.recordSlot(passing);
+        if (binding == .nominal_type) {
+            const t = binding.nominal_type;
+            const p = &t.file.program;
+            if (t.pointer_mutable != null or t.factory != null or p.data(t.index).extended.opcode != .union_decl or
+                namespace.captures(&p.zir, t.index).len != 0) return error.UnsupportedSignature;
+            const file = params.sema.files.by_path.getIndex(t.file.path).?;
+            return .init(try params.incompleteType(.init(file, t.index, null)), passing);
+        }
         if (binding != .inline_array_type) return error.UnsupportedSignature;
         const a = binding.inline_array_type;
         if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
@@ -28323,7 +28331,7 @@ fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionS
     const file = s.files.by_path.values()[ns.file];
     if (file.program.data(ns.container).extended.opcode != .union_decl) return null;
     if (ptr.optional) return error.TypeMismatch;
-    const ty = if (file != s.file or ns.parent != .main_struct_inst) blk: {
+    const ty = if (file != s.file or ns.parent != .main_struct_inst or ns.name == null) blk: {
         if (isPacked(&file.program, ns.container.toRef())) return null;
         try s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
         break :blk try s.namedUnion(file, ns.container);
@@ -88489,6 +88497,13 @@ const ArgumentBinding = struct {
                 var one = Program.Result.Single.init(.{ .incomplete = null }, .forSingle(ptr.writable, false));
                 one.alignment = ptr.alignment;
                 return .{ .inferred_single = .{ .ty = one } };
+            }
+            if (ptr.union_slot == null and !ptr.optional and ptr.captured == null) {
+                if (try s.pointedUnion(ptr.*)) |u| {
+                    const slot = try s.arena.create(UnionSlot);
+                    slot.* = u;
+                    ptr.union_slot = slot;
+                }
             }
             if (ptr.union_slot == null and !ptr.optional and ptr.captured == null and ptr.alignment == null) record: {
                 if (s.inline_parent) |parent| if (parent.forwardedRecord(.{ .incomplete = ptr.identity })) |r| {

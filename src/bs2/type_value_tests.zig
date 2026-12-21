@@ -7645,6 +7645,26 @@ test "local tagged union argument reaches a nested factory field" {
     , "start", 41);
 }
 
+test "a reflected union pointer keeps its alignment and payload layout through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(T: type) error{Missing}!*align(@alignOf(T)) T {
+        \\    return @ptrFromInt(256);
+        \\}
+        \\fn inspect(p: anytype) usize {
+        \\    return @sizeOf(@TypeOf(p.*)) + @intFromPtr(p);
+        \\}
+        \\fn check(T: type) u16 {
+        \\    const opt = @typeInfo(T).pointer.child;
+        \\    const U = @typeInfo(@typeInfo(opt).optional.child).pointer.child;
+        \\    const p = make(U) catch return 1;
+        \\    return @intCast(inspect(p));
+        \\}
+        \\export fn start() u16 { return check(*const ?*const union { x: u32, y: u8 }); }
+    , "start", 264);
+}
+
 test "a queued union slice lends its address to local entries" {
     var s = Session.init(gpa);
     defer s.deinit();
