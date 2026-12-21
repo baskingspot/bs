@@ -8814,7 +8814,11 @@ pub const Signature = struct {
                     .file_record => try resolver.fileRecord(child, .value) orelse return error.UnsupportedSignature,
                     else => return error.UnsupportedSignature,
                 };
-                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                // An inline-local argument forces expansion in the caller's
+                // frame, so the returned array keeps its backing storage.
+                if (record.hasBorrow(.any)) for (instance) |arg| {
+                    if (arg == .inline_local) break;
+                } else return error.UnsupportedSignature;
                 return .{ .record = record };
             }
         };

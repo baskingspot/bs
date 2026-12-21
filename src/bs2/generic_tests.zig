@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "expanded generic returns an array of records with slice fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u32 };
+        \\fn List(comptime T: type) type { return struct { const Slice = []T; items: Slice, capacity: usize }; }
+        \\const Box = struct { const Item = struct { n: u32, list: List(Row) }; };
+        \\fn build(comptime rows: []const Row) [rows.len]Box.Item {
+        \\    var result: [rows.len]Box.Item = undefined;
+        \\    for (rows, 0..) |row, i| result[i] = .{ .n = row.n, .list = .{ .items = &.{}, .capacity = 0 } };
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = build(&[_]Row{ .{ .n = 4 }, .{ .n = 2 } });
+        \\    return @intCast(r[0].n * 10 + r[1].n);
+        \\}
+    , "start", 42);
+}
+
 test "comptime record slice freezes nested fields of a typed array literal" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
