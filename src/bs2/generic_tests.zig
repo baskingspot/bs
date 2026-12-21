@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflected slice peer resolves a record containing a factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return struct { const Slice = []T; items: Slice, capacity: usize }; }
+        \\const Box = struct { list: List(S), const S = struct { n: u64 }; };
+        \\fn length(comptime T: type, actual: T) usize { return actual.len; }
+        \\inline fn read(a: anytype, b: anytype) usize { return length(@TypeOf(a, b), b); }
+        \\export fn start() u8 {
+        \\    var a: [2]Box = undefined;
+        \\    const s: []Box = &a;
+        \\    return @intCast(40 + read(&a, s));
+        \\}
+    , "start", 42);
+}
+
 test "factory method borrows an empty slice of a nested record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

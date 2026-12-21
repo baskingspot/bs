@@ -41903,7 +41903,7 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
             break :blk element;
         }
         if (ptr.child.tuple_record.factory) |factory| break :blk .{ .record = factory.record orelse return error.UnsupportedSignature };
-        break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
+        break :blk .{ .record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(ty.file.path).?, ty.index, null)) };
     } else if (ptr.child.extendedFloat()) .{ .extended = ptr.child.ref } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.valueScalar() };
     return .{
         .elem = elem,
