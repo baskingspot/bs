@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "while discards a void success payload and stops polling on break" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn poll(n: u8) error{Done}!void { if (n == 2) return error.Done; }
+        \\fn count(stop: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    while (poll(n)) |_| {
+        \\        n += 1;
+        \\        if (n == stop) break;
+        \\    } else |_| { n += 39; }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return count(1) + count(3); }
+    , "start", 42);
+}
+
 test "forward a captured optional error from a fallible tagged union function" {
     var s = Session.init(gpa);
     defer s.deinit();

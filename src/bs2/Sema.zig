@@ -49264,7 +49264,7 @@ fn typeView(s: *Sema, operand: Inst.Ref, passing: pointer.Passing, depth: u32) !
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !struct { local: bool, literal: ?[]const aggregate.InitField } {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_unsafe) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_safe or p.tag(i) == .optional_payload_unsafe) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return .{ .local = value.borrows_local, .literal = null };
@@ -59625,7 +59625,7 @@ const PointerLayout = struct {
             const file = s.files.by_path.values()[ns.file];
             const array = try file.program.arrayType(f.raw.ty);
             const elem: Program.Element = if (try sequencePointer(&file.program, array.elem_type)) |ptr| blk: {
-                if (ptr.passing != .slice) return null;
+                if (ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
                 break :blk try Program.Element.sliceType(ptr);
             } else try namedElement(s, ns, array.elem_type, use) orelse return null;
             if (!std.meta.eql(try elem.layout().array(f.array_len), f.value.array_storage.layout)) return error.TypeMismatch;
@@ -69389,7 +69389,7 @@ fn pollErrorUnion(s: *Sema, node: Ast.Node.Index, poll: iteration.ErrorLoop, act
         try s.savedWithErrorNames(poll.call);
     if (poll.payload == .none) {
         try s.requireVoidPayload(node, call.ty);
-    } else if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
+    } else if (call.ty != .error_void and !call.ty.hasErrorPayload()) return error.TypeMismatch;
     if (guard) |split| {
         // A break skips the call. Join with a failing status and an unused
         // pointer so neither the payload nor the handler runs on that path.

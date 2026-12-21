@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "replace a mutable slice in an array field through a pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Context = struct { vec: [1][]u8 };
+        \\fn write(c: *Context, bytes: []u8) void {
+        \\    c.vec[0] = bytes[1..];
+        \\    c.vec[0][0] = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var c: Context = undefined;
+        \\    var bytes = [_]u8{ 1, 2 };
+        \\    write(&c, &bytes);
+        \\    return bytes[1];
+        \\}
+    , "start", 42);
+}
+
 test "return a tagged union from an indexed array field after advancing the index" {
     var s = Session.init(gpa);
     defer s.deinit();

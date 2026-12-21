@@ -9,6 +9,18 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "slice literal copies checked optional record payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Pair = struct { a: ?Item, b: ?Item };
+        \\fn read(items: []const Item) u8 { return items[0].n * 2 + items[1].n; }
+        \\fn sum(pair: Pair) u8 { return read(&.{ pair.a.?, pair.b.? }); }
+        \\export fn start() u8 { return sum(.{ .a = .{ .n = 16 }, .b = .{ .n = 10 } }); }
+    , "start", 42);
+}
+
 test "pointer capture of an optional record field through a receiver" {
     var s = Session.init(gpa);
     defer s.deinit();
