@@ -9,6 +9,34 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "typed empty record defaults preserve borrows through optional output pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\fn save(out: ?*lib.Info) void {
+    ;
+    const tail =
+        \\    if (out) |p| p.* = .{ .name = name };
+        \\}
+        \\export fn start() u8 {
+        \\    var info = lib.Info{};
+        \\    save(&info);
+        \\    return info.name.long.?[0];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "const name = lib.Name{ .long = \"*\" };" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Name = struct { long: ?[]const u8 = null };
+        \\pub const Info = struct { name: Name = Name{} };
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "var buf = [_]u8{42}; const name = lib.Name{ .long = &buf };" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+}
+
 test "slice pointer comparisons reconcile incomplete imported elements in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

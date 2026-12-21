@@ -58257,6 +58257,13 @@ const PointerLayout = struct {
                             .block, .struct_init_empty_result, .decl_literal => if (body.len != 2) {
                                 ty = .layout_only;
                             },
+                            // A typed empty default `field: T = T{}` must preserve the child's borrows.
+                            .struct_init_empty => if (body.len != 3 or p.tag(body[0]) != .decl_val or
+                                p.data(body[1]).un_node.operand != body[0].toRef() or
+                                !std.mem.eql(u8, try p.declName(body[0].toRef()), p.declName(f.raw.ty) catch ""))
+                            {
+                                ty = .layout_only;
+                            },
                             .struct_init => for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
                                 .validate_struct_init_result_ty, .struct_init_field_type, .int, .negate => {},
                                 else => ty = .layout_only,
