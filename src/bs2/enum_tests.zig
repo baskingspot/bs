@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a guarded enum payload is initialized only for its own iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u32) { empty, item, _ };
+        \\fn pick(xs: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (xs) |x| {
+        \\        var tag: E = .empty;
+        \\        var payload: E = undefined;
+        \\        if (x != 0) {
+        \\            tag = .item;
+        \\            payload = if (x == 3) @enumFromInt(3) else @enumFromInt(39);
+        \\        }
+        \\        if (tag != .empty or x == bad) total += @intCast(@intFromEnum(payload));
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return pick(&.{ 3, 0, 39 }); }
+    ;
+    try tests.checkSource(&s, source ++ "const bad = 1;", "start", 42);
+    try tests.checkSource(&s, source ++ "const bad = 0;", "start", error.ReachedUnreachable);
+}
+
 test "a nested union resolves its qualified tag in the enclosing container" {
     var s = Session.init(gpa);
     defer s.deinit();

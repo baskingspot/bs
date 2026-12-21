@@ -227,6 +227,31 @@ test "pointer capture of an optional record field through a receiver" {
     , "start", 42);
 }
 
+test "an active optional record with a slice survives a containing union copy" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    const Item = struct { n: u8, name: ?[]const u8 = null };
+        \\    a: ?Item,
+        \\    other,
+        \\};
+        \\const Box = struct { value: U };
+        \\fn read(box: Box) u8 {
+        \\    switch (box.value) {
+        \\        .a => |opt| if (opt) |p| return p.n,
+        \\        .other => return 0,
+        \\    }
+        \\    return 11;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Box = .{ .value = .{ .a = .{ .n = 31 } } };
+        \\    const b: Box = .{ .value = .{ .a = null } };
+        \\    return read(a) + read(b);
+        \\}
+    , "start", 42);
+}
+
 test "an inactive optional record with a slice contributes to imported union storage" {
     var s = Session.init(gpa);
     defer s.deinit();

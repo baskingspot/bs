@@ -1038,6 +1038,32 @@ test "a caught sibling constructor keeps an imported factory's type option" {
     }, "start", 42);
 }
 
+test "error union result field factory accepts an optional enum literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Page = struct {
+        \\    data: @import("types.zig").Box(u16, .wide),
+        \\    fn init() error{Empty}!Page { return .{ .data = .{ .n = 300 } }; }
+        \\};
+        \\export fn start() u16 {
+        \\    const page = Page.init() catch return 0;
+        \\    return page.data.n - 258;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes =
+        \\const Width = enum { narrow, wide };
+        \\pub fn Box(comptime T: type, comptime width: ?Width) type {
+        \\    if (width) |w| {
+        \\        if (w == .wide) return struct { n: T };
+        \\    }
+        \\    return struct { n: u8 };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "error union result field factory takes a literal and a sibling integer bound" {
     var s = Session.init(gpa);
     defer s.deinit();

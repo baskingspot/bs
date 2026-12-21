@@ -10,6 +10,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an array of tuples keeps the resolved union and the adjacent slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, other };
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { U, []const u8 }{
+        \\        .{ .{ .n = 37 }, "abc" },
+        \\        .{ .other, "xy" },
+        \\    };
+        \\    var total: u8 = 0;
+        \\    for (cases) |item| {
+        \\        switch (item[0]) { .n => |n| total += n, .other => {} }
+        \\        total += @intCast(item[1].len);
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 42);
+}
+
 test "an indexed union payload accepts a record assignment" {
     var s = Session.init(gpa);
     defer s.deinit();

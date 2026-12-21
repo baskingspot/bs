@@ -3715,3 +3715,77 @@ test "orelse break skips assignments before the final record pointer" {
         \\}
     , "start", 42);
 }
+
+test "a nested return and pointer break bypass the conditional binding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(x: ?u8, a: *const R, b: *const R) u8 {
+        \\    var n: u8 = 1;
+        \\    const ptr: *const R = blk: {
+        \\        const v = x orelse break :blk a;
+        \\        const tag = if (v > 1) t: {
+        \\            break :t v + 1;
+        \\        } else if (v == 0) {
+        \\            return 5;
+        \\        } else break :blk b;
+        \\        n = tag;
+        \\        break :blk b;
+        \\    };
+        \\    return ptr.n + n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 10 };
+        \\    return pick(null, &a, &b) + pick(0, &a, &b) + pick(1, &a, &b) + pick(11, &a, &b);
+        \\}
+    , "start", 42);
+}
+
+test "only the fallback pointer reaches the label when the tail returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(x: ?u8, a: *const R, b: *const R, comptime stop: bool) u8 {
+        \\    const ptr: *const R = blk: {
+        \\        const v = x orelse break :blk a;
+        \\        if (stop) return v;
+        \\        break :blk b;
+        \\    };
+        \\    return ptr.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 10 };
+        \\    return pick(null, &a, &b, true) + pick(29, &a, &b, true) + pick(1, &a, &b, false);
+        \\}
+    , "start", 42);
+}
+
+test "a loop block retains its selected record pointer after assignments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(xs: []const u8, a: *const R, b: *const R) u8 {
+        \\    var sum: u8 = 0;
+        \\    for (xs) |x| {
+        \\        var n: u8 = 1;
+        \\        const ptr: *const R = blk: {
+        \\            n = x;
+        \\            n += 1;
+        \\            break :blk if (n == 1) a else b;
+        \\        };
+        \\        sum += ptr.n + n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 10 };
+        \\    return pick(&.{ 0, 27 }, &a, &b);
+        \\}
+    , "start", 42);
+}

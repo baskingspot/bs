@@ -770,6 +770,32 @@ test "inline try in a wide optional switch distinguishes failure from null" {
     , "start", 14);
 }
 
+test "typed union switch joins a record literal, capture and call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Size = struct { w: u32, h: u32 };
+        \\const Hint = union(enum) { inherit, exact: Size, width: u32 };
+        \\fn scaled(w: u32) Size { return .{ .w = w, .h = 2 * w }; }
+        \\fn area(hint: *const Hint) u32 {
+        \\    const size: Size = switch (hint.*) {
+        \\        .inherit => Size{ .w = 2, .h = 5 },
+        \\        .exact => |s| s,
+        \\        .width => |w| scaled(w),
+        \\    };
+        \\    return size.w * size.h;
+        \\}
+        \\export fn start() u32 {
+        \\    var hint: Hint = .inherit;
+        \\    const a = area(&hint);
+        \\    hint = .{ .exact = .{ .w = 7, .h = 2 } };
+        \\    const b = area(&hint);
+        \\    hint = .{ .width = 3 };
+        \\    return a + b + area(&hint);
+        \\}
+    , "start", 42);
+}
+
 test "record switch initializer joins live arms and returns from terminal arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

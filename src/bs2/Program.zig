@@ -8734,8 +8734,11 @@ pub const Signature = struct {
                 continue;
             }
             if (sig.boundPointer(ty)) |expected| {
+                if (expected.size != .slice) return error.TypeMismatch;
                 const got = actual.parameter(i);
-                if (expected.size != .slice or got.passing != expected.passing() or got.alignment != expected.attrs.alignment or got.sequenceType().sentinel() != expected.sentinel or
+                const passing = expected.passing();
+                if (got.passing != passing and !(passing == .mutable_slice and got.passing == .slice)) return error.TypeMismatch;
+                if (got.alignment != expected.attrs.alignment or got.sequenceType().sentinel() != expected.sentinel or
                     !got.elem.same(.{ .scalar = .{ .integer = expected.child } })) return error.TypeMismatch;
                 continue;
             }
@@ -9951,6 +9954,8 @@ pub const Signature = struct {
                     sig.optional_records.set(index);
                     return sig.setElement(index, .{ .record = record });
                 };
+                if (@TypeOf(resolver) != @TypeOf(null)) if (try p.optionalName(param.ty.ref)) |child|
+                    return sig.setElement(index, try resolver.optionalParameter(index, child));
                 if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
@@ -10379,7 +10384,7 @@ pub const Signature = struct {
             const len = if (array.computed) |root| blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.resultDimension(decl, root, sig.instance);
-            } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
+            } else try arrayDimension(sig.instance, p, array, resolver);
             if (array.mode == .value) {
                 const payload = try arrayResult(sig.instance, p, array, len, resolver, decl);
                 sig.result = switch (spec.wrapper) {

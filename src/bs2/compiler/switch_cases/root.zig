@@ -1241,7 +1241,10 @@ const Reader = struct {
                 .ref => if (inst.data.un_tok.operand == ref) {
                     ref = user.toRef();
                 },
-                .field_ptr_load => if (r.zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs == ref) {
+                .field_ptr, .field_ptr_load => if (r.zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs == ref) {
+                    ref = user.toRef();
+                },
+                .field_call => if (r.zir.extraData(Inst.FieldCall, inst.data.pl_node.payload_index).data.obj_ptr == ref) {
                     ref = user.toRef();
                 },
                 .bool_br_and, .bool_br_or => if (r.zir.extraData(Inst.BoolBr, inst.data.pl_node.payload_index).data.lhs == ref) {

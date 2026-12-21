@@ -1467,6 +1467,164 @@ test "imported tagged union resolves a nested enum payload in its own file" {
     }, "start", 42);
 }
 
+test "an optional array accepts undefined followed by a whole payload store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var value: ?[3]u8 = null;
+        \\    value = undefined;
+        \\    value.? = @splat(42);
+        \\    return value.?[2];
+        \\}
+    , "start", 42);
+}
+
+test "a terminal switch breaks to the inner value block inside a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { x: u8, y: u8, z: u8 };
+        \\const R = struct { u: U };
+        \\fn read(r: *const R, len: usize) usize {
+        \\    const u = r.u;
+        \\    var count: usize = 1;
+        \\    for (0..len) |j| {
+        \\        count += done: {
+        \\            const k = len - j;
+        \\            if (k == 1) break :done 0;
+        \\            switch (u) {
+        \\                inline .x, .y => |n, t| {
+        \\                    const delta: usize = if (t == .x) 2 else 3;
+        \\                    break :done n + delta;
+        \\                },
+        \\                .z => |n| break :done n,
+        \\            }
+        \\        };
+        \\    }
+        \\    return count;
+        \\}
+        \\export fn start() usize { return read(&.{ .u = .{ .y = 38 } }, 2); }
+    , "start", 42);
+}
+
+test "a switch expression follows a captured type through a field call to the result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { pub fn get(x: u8) u8 { return x + 1; } };
+        \\const U = union(enum) { x: struct { pub const T = A; n: u8 }, none };
+        \\const R = struct { u: U };
+        \\fn read(r: *const R) u8 {
+        \\    return switch (r.u) {
+        \\        .x => |s| @TypeOf(s).T.get(s.n),
+        \\        .none => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read(&.{ .u = .{ .x = .{ .n = 41 } } }); }
+    , "start", 42);
+}
+
+test "a captured payload type alias supplies a method and integer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime I: type) type {
+        \\    return packed struct {
+        \\        a: I,
+        \\        pub const IntType = I;
+        \\        pub fn get(x: u8) @This() { return .{ .a = @truncate(x) }; }
+        \\    };
+        \\}
+        \\const A = Alpha(u4);
+        \\const U = union(enum) { x: struct { pub const T = A; n: u8 }, none };
+        \\const R = struct { u: U };
+        \\fn read(r: *const R) u8 {
+        \\    switch (r.u) {
+        \\        .x => |s| return @as(u8, @TypeOf(s).T.get(s.n).a) + 8 * @bitSizeOf(@TypeOf(s).T.IntType),
+        \\        .none => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(&.{ .u = .{ .x = .{ .n = 26 } } }); }
+    , "start", 42);
+}
+
+test "a qualified packed local accepts a field call returning that type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const rgb: lib.RGB = lib.make(42);
+        \\    return rgb.r;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const RGB = packed struct(u16) { r: u8, g: u8 };
+        \\pub fn make(x: u8) RGB { return .{ .r = x, .g = 7 }; }
+        },
+    }, "start", 42);
+}
+
+test "generic array results resolve named dimensions like parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const n: usize = 3;
+        \\fn map(a: [n]u8, comptime yes: bool) [n]u8 {
+        \\    if (yes) return a;
+        \\    return @splat(0);
+        \\}
+        \\export fn start() u8 {
+        \\    const result = map(.{ 11, 19, 42 }, true);
+        \\    return result[2];
+        \\}
+    , "start", 42);
+}
+
+test "a generic function takes an optional qualified enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("profile.zig");
+        \\fn read(p: ?lib.Profile, comptime k: bool) u8 {
+        \\    if (!k) return 0;
+        \\    return if ((p orelse .a) == .b) 42 else 1;
+        \\}
+        \\export fn start() u8 { return read(.b, true); }
+        },
+        .{ .path = "profile.zig", .bytes = "pub const Profile = enum { a, b };" },
+    }, "start", 42);
+}
+
+test "a guarded block joins tagged switch breaks after the inline prong statements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { x: u8, y: u8 };
+        \\const R = struct { u: U };
+        \\fn read(r: *const R, skip: bool) u8 {
+        \\    const u = r.u;
+        \\    const total: u8 = done: {
+        \\        const k = skip;
+        \\        if (k) break :done 0;
+        \\        switch (u) {
+        \\            inline .x, .y => |n, t| {
+        \\                const delta: u8 = if (t == .x) 2 else 3;
+        \\                break :done n + delta;
+        \\            },
+        \\        }
+        \\    };
+        \\    return 1 + total;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(&.{ .u = .{ .y = 37 } }, false) + read(&.{ .u = .{ .x = 5 } }, true);
+        \\}
+    , "start", 42);
+}
+
 test "an imported record constant aliases a sibling in its declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

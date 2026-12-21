@@ -10,6 +10,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record initializer stores all three words of an i130 field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: i130, add: u8 };
+        \\fn read(r: *const R) u8 { return @as(u8, @intCast(r.n >> 128)) + r.add; }
+        \\export fn start() u8 {
+        \\    const r: R = .{ .n = 1 << 128, .add = 41 };
+        \\    return read(&r);
+        \\}
+    , "start", 42);
+}
+
 test "a copied optional integer uses its ABI presence offset beyond two words" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

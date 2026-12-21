@@ -383,6 +383,27 @@ test "a generic local callback takes a pointer to its own specialization" {
     , "start", 42);
 }
 
+test "a generic callback can add but not remove const on a byte slice context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const apply =
+        \\fn apply(ctx: anytype, comptime f: fn (@TypeOf(ctx)) u8) u8 { return f(ctx); }
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 21, 42 };
+        \\    return run(&bytes);
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, apply ++
+        \\fn read(bytes: []const u8) u8 { return bytes[1]; }
+        \\fn run(bytes: []u8) u8 { return apply(bytes, read); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(apply ++
+        \\fn write(bytes: []u8) u8 { bytes[0] = 0; return bytes[1]; }
+        \\fn run(bytes: []const u8) u8 { return apply(bytes, write); }
+    , "start"));
+}
+
 test "a generic callback reads a mutable record slice context through a const slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
