@@ -65361,7 +65361,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         else => {},
     };
     if (store.lhs.toIndex()) |i| if (p.tag(i) == .optional_payload_safe_ptr and !s.locals.contains(store.lhs)) {
-        const dest = s.pointerLocal(p.data(i).un_node.operand) orelse return error.UnsupportedBody;
+        const base = p.data(i).un_node.operand;
+        const dest = s.pointerLocal(base) orelse try s.infer(base, 0, null);
         if (dest != .optional_slot) return error.UnsupportedBody;
         const slot = dest.optional_slot;
         if (!slot.writable) return error.TypeMismatch;

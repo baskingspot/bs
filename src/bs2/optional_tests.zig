@@ -9,6 +9,18 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "compound assignment updates an unwrapped optional integer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Iter = struct {
+        \\    index: ?usize = 37,
+        \\    fn next(self: *Iter) void { self.index.? += 4; }
+        \\};
+        \\export fn start() usize { var it: Iter = .{}; it.next(); return it.index.?; }
+    , "start", 41);
+}
+
 test "factory method returns an optional captured scalar or a dynamic failure" {
     var s = Session.init(gpa);
     defer s.deinit();
