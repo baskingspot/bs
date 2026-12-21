@@ -25568,6 +25568,14 @@ pub const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
+            if (ptr.size == .one and ptr.child == .tuple_record and ptr.child.tuple_record.factory == null and ptr.bit_range == null and ptr.sentinel == null) {
+                const ty = NominalType.fromTuple(params.sema.files, ptr.child).?;
+                const decl = ty.structDeclaration() orelse return error.UnsupportedSignature;
+                if (decl.schema().layout != .@"extern" or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
+                var single = Program.Result.Single.init(try params.capturedStruct(ty.file, ty.index), .forSingle(!ptr.attrs.is_const, false));
+                single.alignment = ptr.attrs.alignment;
+                return .{ .single = single };
+            }
             if (ptr.size == .slice and ptr.sentinel == null and ptr.child == .optional) {
                 _ = try Program.optionalScalarElement(ptr.child.optional);
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
@@ -32813,7 +32821,12 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (s.locals.get(elem)) |local| if (local == .struct_type and local.struct_type == .declared) {
                     const decl = local.struct_type.declared;
                     const a = attrs.pointer_attrs;
-                    if (decl.schema().layout != .@"packed" or a.is_volatile or a.allow_zero or try p.typeOperand(args.sentinel) != .null_value) return error.UnsupportedSignature;
+                    if (a.is_volatile or a.allow_zero or try p.typeOperand(args.sentinel) != .null_value) return error.UnsupportedSignature;
+                    if (decl.schema().layout == .@"extern" and size.pointer_size == .one) {
+                        const child: Program.TypeValue = .{ .tuple_record = .{ .file = decl.file.path, .inst = decl.inst, .layout = null } };
+                        return pointerTypeValue(try .init(child, .one, a, null));
+                    }
+                    if (decl.schema().layout != .@"packed") return error.UnsupportedSignature;
                     const passing = switch (size.pointer_size) {
                         .one => pointer.Passing.forSingle(!a.is_const, false),
                         .many => pointer.Passing.forMany(a.is_const, false),

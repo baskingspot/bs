@@ -7364,6 +7364,45 @@ test "padded shifts discard high bits and check counts against the logical width
     try testing.expectError(error.OutOfRange, session.compile("export fn start() u16 { return @as(u9, 1) << 9; }", "start"));
 }
 
+test "generic byte views preserve extern record identity, constness and alignment" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const helper =
+        \\const R = extern struct { x: u32 };
+        \\fn View(comptime T: type, comptime B: type) type {
+        \\    const ptr = @typeInfo(B).pointer;
+        \\    var attrs = ptr.attrs;
+        \\    if (attrs.@"align" == null) {
+        \\        const want = @alignOf(ptr.child);
+        \\        if (@alignOf(T) != want) attrs.@"align" = want;
+        \\    }
+        \\    return @Pointer(.one, attrs, T, null);
+        \\}
+        \\fn view(comptime T: type, b: anytype) View(T, @TypeOf(b)) { return @ptrCast(b); }
+    ;
+    try tests.checkSource(&session, helper ++
+        \\export fn start() u8 {
+        \\    const a = [4]u8{ 17, 0, 0, 0 };
+        \\    var b align(16) = [4]u8{ 0, 0, 0, 0 };
+        \\    const p = view(R, &a);
+        \\    const q = view(R, &b);
+        \\    if (@TypeOf(p) != *align(1) const R) return 1;
+        \\    if (@TypeOf(q) != *align(16) R) return 2;
+        \\    q.x = p.x + 25;
+        \\    return b[0];
+        \\}
+    , "start", 42);
+    inline for (.{ "*const R", "*align(1) R" }) |dest| {
+        try testing.expectError(error.TypeMismatch, session.begin(helper ++ "fn take(r: " ++ dest ++
+            \\) u8 { return @intCast(r.x); }
+            \\export fn start() u8 {
+            \\    const a = [4]u8{ 17, 0, 0, 0 };
+            \\    return take(view(R, &a));
+            \\}
+        , "start"));
+    }
+}
+
 test "pointer attributes in a type result retain alignment only when the child needs it" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
