@@ -7478,7 +7478,7 @@ const TypeCall = struct {
             }
         }
         var eit = s.resolved_enums.valueIterator();
-        while (eit.next()) |e| if (e.*.key.capture != null or !e.*.hasDeclarationIdentity() or e.*.large_values != null) return;
+        while (eit.next()) |e| if (!e.*.canQueue()) return;
         var uit = s.resolved_unions.iterator();
         while (uit.next()) |entry| {
             const u = entry.value_ptr.*;
@@ -14110,7 +14110,7 @@ const LayoutQuery = struct {
                 // A qualified payload in another file needs the union's scope,
                 // even when the union itself is an anonymous nested field.
                 if (q.file != q.sema.file and decl.kind == .tagged_enum and variants == null and decl.captures.len == 0) {
-                    if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import) {
+                    if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import or p.tag(i) == .decl_val) {
                         const ty = try q.sema.namedUnion(q.file, owner);
                         return .{ .storage = try q.reifiedStorage(ty, depth, shapes) };
                     };
@@ -26878,8 +26878,32 @@ pub const NamedParams = struct {
         return value;
     }
 
+    fn computedPacked(result: CallResult) ?Program.StructFields.Declaration {
+        if (result == .struct_type and result.struct_type == .declared) {
+            const d = result.struct_type.declared;
+            if (d.schema().layout == .@"packed") return d;
+        }
+        if (result == .factory) {
+            const scope = result.factory;
+            const file = scope.factory_file.?;
+            if (isPacked(&file.program, scope.owner.toRef())) return .{ .file = file, .inst = scope.owner, .packed_scope = scope };
+        }
+        return null;
+    }
+
     pub fn computedParameter(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, param: Program.generic.Parameter) !void {
         const result = try params.computedType(decl, param.ty.type_call, sig.instance[0..index]);
+        if (param.optional) {
+            if (computedPacked(result)) |d| {
+                const elem = try params.capturedPackedParameter(index, d);
+                sig.scalars[index] = .{ .optional = try Program.Payload.fromScalar(elem.scalar) };
+                return;
+            }
+            const payload = try params.typeCallResult(decl, param.ty.type_call, result);
+            if (payload != .record) return error.UnsupportedSignature;
+            sig.optional_records.set(index);
+            return sig.setElement(index, .{ .record = payload.record });
+        }
         if (result == .enum_type and param.is_comptime and !param.optional) {
             params.enums[index] = result.enum_type;
             return;
@@ -27264,12 +27288,12 @@ pub const NamedParams = struct {
 
     pub fn computedSlice(params: *NamedParams, decl: Program.Decl, slice: @FieldType(Program.generic.Type, "computed_slice"), instance: []const Program.Argument) !Program.Result.Slice {
         const child = try params.computedType(decl, slice.child, instance);
-        const elem: Program.Element = if (child == .enum_type) blk: {
+        const elem: Program.Element = if (computedPacked(child)) |d|
+            try params.capturedPackedElement(d)
+        else if (child == .enum_type) blk: {
             _ = try child.enum_type.runtimeTag();
             break :blk .{ .enumeration = child.enum_type };
-        } else if (child == .struct_type and child.struct_type == .declared and child.struct_type.declared.schema().layout == .@"packed")
-            try params.capturedPackedElement(child.struct_type.declared)
-        else if (child == .union_type)
+        } else if (child == .union_type)
             try params.sema.unionSliceElement(child.union_type)
         else if (child == .type_value and child.type_value == .pointer)
             try Program.Element.fromPointerInfo(child.type_value.pointer)
@@ -93313,6 +93337,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var inline_tags: std.bit_set.Static(ir.max_arguments) = .empty;
     const tuples = try s.arena.alloc(TupleValue, instance.len);
     var inline_only = named.union_result != null;
+    var enum_consumer = false;
     if (spec == null) if (sig.result.taggedPayload()) |ty| {
         inline_only = inline_only or ty.captured;
     };
@@ -93417,11 +93442,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (named.unions[0]) |u| {
                 if (u.optional) return error.TypeMismatch;
-                // A capture-free method can bind its own receiver. Give it
-                // a real frame so recursive calls reuse the method symbol.
+                // A top-level union can reconstruct its receiver without
+                // borrowing the caller's local or imported bindings.
+                const getter = spec == null and (sig.result == .scalar or sig.result == .optional_tagged) and decl.file == s.file and
+                    namespace.declaringName(&callee.zir, callee.zir.typeDecls(.main_struct_inst), u.fields.owner) != null;
                 const separate = ordinary and expansion == null and !inline_only and spec == null and decl.enclosing != null and
                     decl.enclosing.?.owner == u.fields.owner and u.fields.file == decl.file and
-                    sig.passing[0] == .value and (sig.result == .plain_void or sig.result == .error_void) and
+                    sig.passing[0] == .value and (getter or sig.result == .plain_void or sig.result == .error_void) and
                     u.fields.kind == .tagged and !u.fields.comptime_payload and namespace.captures(&callee.zir, u.fields.owner).len == 0 and
                     for (named.unions[1..sig.count]) |other| {
                         if (other != null) break false;
@@ -93751,11 +93778,23 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 },
                 else => {},
             };
+            // A closed packed input can be reconstructed by the callee. Factory
+            // scopes still borrow the caller's arena and must expand here.
+            if (ordinary and param.isTypeArgument() and g.wrapper == .plain and (g.result == .ref or g.result == .parameter) and
+                instance[index].packedDeclaration() and instance[index].inline_struct.declared.packed_scope == null and
+                instance[index].inline_struct.declared.schema().captures.len == 0) continue;
             if (instance[index] == .inline_enum or (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and
                 runtimePackedResult(instance[index])))
             {
                 const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
-                if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
+                if (ordinary and index == 0 and instance[index] == .inline_enum and instance[index].inline_enum.canQueue() and
+                    g.wrapper == .fallible and g.result == .ref and
+                    g.result.ref == .void_type and g.params.len > 1 and s.evaluation.frame_parent == null and
+                    for (g.params[1..]) |other| {
+                        if (other.ty != .parameter or other.ty.parameter != index or other.optional or other.is_comptime) break false;
+                    } else true)
+                    enum_consumer = true
+                else if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
                 continue;
             }
             // A consumer taking (comptime T: type, a: T, ...) needs the same
@@ -94672,23 +94711,23 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
     }
     const runtime_result = kind == .emitted and computed == null;
-    // Recursive generic calls can specialize on a smaller child type. Keep
-    // their frames separate when one status identifies every possible error.
+    // Repeated enum consumers and recursive specializations can share a
+    // frame per type when one status identifies every possible error.
     // Never start another recursive probe inside the error-set query itself.
     if (runtime_result and ordinary and !inline_only and spec != null and sig.result == .error_void and
-        s.evaluation.frame_parent == null and s.inline_depth >= 4 and codes != null and expansion != null and expansion.?.inferred_error_set)
+        s.evaluation.frame_parent == null and (enum_consumer or s.inline_depth >= 4) and codes != null and expansion != null and expansion.?.inferred_error_set)
     {
         var ancestor: ?*Sema = s;
-        while (ancestor) |parent| : (ancestor = parent.inline_parent) {
+        const recursive = while (ancestor) |parent| : (ancestor = parent.inline_parent) {
             if (parent.caller.file != decl.file or parent.caller.decl.src_node != decl.decl.src_node) continue;
-            if (std.mem.eql(u8, parent.caller.symbol, decl.symbol)) break;
-            const errors = try s.inferredFrameErrors(decl, true) orelse break;
+            break !std.mem.eql(u8, parent.caller.symbol, decl.symbol);
+        } else false;
+        if (enum_consumer or recursive) if (try s.inferredFrameErrors(decl, true)) |errors| {
             if (errors.members.len <= 1 and (!narrow or call_context.dest.?.missing(errors) == null)) {
                 infer_frame = true;
                 expansion = null;
             }
-            break;
-        }
+        };
     }
     if (s.naked_ops != null and runtime_result and !declared_inline and !forced and s.query_depth == 0) return s.rejectNakedCall(i);
     const forward = runtime_result and (sig.result.fallible() or sig.result.taggedPayload() != null or
@@ -97731,6 +97770,13 @@ fn matchElements(s: *Sema, source: *Program.Element, target: Program.Element) !P
     if (source.* == .incomplete and target == .union_storage) source.* = try s.matchUnionElement(source.incomplete, target);
     if (source.* == .packed_record and target == .incomplete) return s.sliceElement(target);
     if (source.* == .incomplete and target == .packed_record) source.* = try s.sliceElement(source.*);
+    if ((source.* == .record and target == .packed_record) or (source.* == .packed_record and target == .record)) {
+        const ty = try s.packedElementType(if (target == .packed_record) target else source.*);
+        try ty.checkRecord(if (target == .record) target.record else source.record);
+        if (!std.meta.eql(source.layout(), target.layout())) return error.TypeMismatch;
+        source.* = target;
+        return target;
+    }
     if (source.* == .packed_record and target == .packed_record and
         (source.packed_record.decl.packed_scope != null or target.packed_record.decl.packed_scope != null))
     {

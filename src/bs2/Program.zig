@@ -6464,7 +6464,7 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy, 0..) |*arg, i| if (arg.* == .inline_enum) {
             const e = arg.inline_enum;
-            if (e.key.capture != null or e.large_values != null or !e.hasDeclarationIdentity()) return error.UnsupportedSignature;
+            if (!e.canQueue()) return error.UnsupportedSignature;
             for (copy[0..i]) |prev| {
                 if (prev == .inline_enum and std.meta.eql(prev.inline_enum.key, e.key)) {
                     arg.* = prev;
@@ -9688,7 +9688,7 @@ pub const Signature = struct {
             if (@TypeOf(resolver) == @TypeOf(null) or param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             const slice = try resolver.computedSlice(decl, param.ty.computed_slice, sig.instance[0..index]);
             sig.passing[index] = slice.passing;
-            return sig.setElement(index, slice.elem);
+            return sig.sliceElement(index, p, slice.elem);
         }
         if (param.ty == .slice) {
             if (param.ty.slice.is_volatile) {
@@ -9977,14 +9977,8 @@ pub const Signature = struct {
             sig.scalars[index] = .{ .optional = try Payload.fromScalar(try child.type_arg.scalar()) };
             return;
         }
-        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
-            if (param.optional) {
-                const record = try computedRecord(decl, param.ty.type_call, sig.instance[0..index], resolver);
-                sig.optional_records.set(index);
-                return sig.setElement(index, .{ .record = record });
-            }
+        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
             return resolver.computedParameter(sig, index, decl, param);
-        }
         if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .tag_member)
             return resolver.tagMemberParameter(sig, index, param.ty.tag_member);
         sig.scalars[index] = if (param.is_comptime) blk: {
@@ -10041,6 +10035,8 @@ pub const Signature = struct {
             }
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
+                if (@TypeOf(resolver) != @TypeOf(null) and ty.packedDeclaration() and !param.optional and !param.is_comptime)
+                    return sig.setElement(index, try resolver.capturedPackedParameter(index, ty.inline_struct.declared));
                 if (@TypeOf(resolver) != @TypeOf(null) and ty == .inline_union and !param.optional and !param.is_comptime)
                     return sig.setElement(index, try resolver.inferredUnion(index, ty.inline_union.file, ty.inline_union.index));
                 if (!param.optional) if (boundRecord(ty)) |record| return sig.setElement(index, .{ .record = record });

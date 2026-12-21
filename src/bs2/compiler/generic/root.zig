@@ -333,9 +333,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     if (tags[@backingInt(child)] == .array_type or tags[@backingInt(child)] == .array_type_sentinel)
                         if (try arrayExpr(zir, expr, result, params[0..i], .parameter)) |array| break :blk .{ .array = array };
                     if (inst.tag == .param and result == last.toRef()) if (try tagMember(zir, expr, buf[0..i])) |member| break :blk member;
-                    if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
-                        const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
-                        const receiver = expr[0 .. expr.len - 2];
+                    const wrapper = zir.instructions.get(@backingInt(last));
+                    const wrapped = wrapper.tag == .optional_type or (wrapper.tag == .ptr_type and wrapper.data.ptr_type.size == .slice and
+                        zir.extraData(Inst.PtrType, wrapper.data.ptr_type.payload_index).data.elem_type == expr[expr.len - 2].toRef());
+                    const method = if (wrapped) expr[expr.len - 2] else last;
+                    const end = expr.len - @as(usize, @intFromBool(wrapped));
+                    if (end >= 3 and tags[@backingInt(method)] == .field_call and result == last.toRef() and tags[@backingInt(expr[end - 2])] == .dbg_stmt) {
+                        const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(method)].pl_node.payload_index);
+                        const receiver = expr[0 .. end - 2];
                         var query: ?usize = null;
                         const addr = receiver[receiver.len - 1];
                         if (tags[@backingInt(addr)] == .ref) {
@@ -350,7 +355,19 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                             .decl_ref, .field_ptr => {},
                             else => return error.UnsupportedSignature,
                         };
-                        break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i], .receiver_type_of = query } };
+                        const computed: Call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = method, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i], .receiver_type_of = query };
+                        if (wrapper.tag == .ptr_type) {
+                            const ptr = wrapper.data.ptr_type;
+                            var flags = ptr.flags;
+                            flags.is_mutable = false;
+                            if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+                            break :blk .{ .computed_slice = .{ .child = computed, .writable = ptr.flags.is_mutable } };
+                        }
+                        if (wrapper.tag == .optional_type) {
+                            if (wrapper.data.un_node.operand != method.toRef()) return error.UnsupportedSignature;
+                            optional = true;
+                        }
+                        break :blk .{ .type_call = computed };
                     }
                 }
                 if (body.len == 2 or body.len == 3) {

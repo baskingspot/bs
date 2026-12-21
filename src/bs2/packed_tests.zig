@@ -51,6 +51,97 @@ test "recursive record method passes a tagged snapshot beside a scalar" {
     , "probe", 42);
 }
 
+test "a recursive record constructor specializes on its packed input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u8 };
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn from(comptime T: type, src: T) R {
+        \\        if (src.a == 0) return .{ .n = 42 };
+        \\        return from(T, .{ .a = src.a - 1 });
+        \\    }
+        \\};
+        \\export fn probe() u8 { return R.from(P, .{ .a = 3 }).n; }
+    , "probe", 42);
+}
+
+test "imported nested snapshot resolves an inactive factory alias in its declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("lib.zig").U;
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn put(self: *R, k: u8, args: U.Args) void { self.n = k + args.x; }
+        \\};
+        \\export fn start() u8 { var r: R = .{.n=0}; r.put(2, .{.x=40}); return r.n; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Mode = enum { a, b };
+        \\fn F(mode: Mode) type {
+        \\    return struct { pub const kind = mode; n: u8 };
+        \\}
+        \\const A = F(.a);
+        \\pub const U = union(enum) {
+        \\    a: A, b: u8,
+        \\    pub const Args = union(enum) { x: u8, u: U };
+        \\};
+        },
+    }, "start", 42);
+}
+
+test "recursive scalar method uses a file union receiver snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    a: u8, b: u8,
+        \\    fn get(self: U, n: u8) u8 {
+        \\        if (n == 0) return self.b;
+        \\        return self.get(n-1)+1;
+        \\    }
+        \\};
+        \\export fn probe() u8 { const u: U = .{.b=41}; return u.get(1); }
+    , "probe", 42);
+}
+
+test "computed packed slice borrows matching factory record storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime T: type) type { return packed struct { a: T }; }
+        \\const A = Alpha(u8);
+        \\const F = enum { alpha, gray,
+        \\    fn Pixel(f: F) type { return switch(f) { .alpha => A, .gray => u8 }; }
+        \\};
+        \\fn Box(comptime T: type) type { return struct {
+        \\    data: []T,
+        \\    fn run(buf: []T) u8 { return buf[0].a; }
+        \\}; }
+        \\fn read(comptime f: F, buf: []f.Pixel()) u8 { return Box(A).run(buf); }
+        \\export fn probe() u8 { const f: F = .alpha; const T = f.Pixel(); var buf: [1]T = undefined; buf[0] = .{.a=42}; return read(f,&buf); }
+    , "probe", 42);
+}
+
+test "enum method selects both an optional packed argument and a packed slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { r: u8, g: u8 };
+        \\const F = enum { rgb, gray,
+        \\    fn Pixel(comptime f: F) type { return switch(f) { .rgb => P, .gray => u8 }; }
+        \\};
+        \\fn read(comptime f: F, opt: ?f.Pixel(), buf: []f.Pixel()) u8 {
+        \\    const p = opt orelse buf[0];
+        \\    return p.r;
+        \\}
+        \\export fn probe() u8 { var buf: [1]P = .{.{.r=40,.g=1}}; return read(.rgb,null,&buf) + read(.rgb,.{.r=2,.g=4},&buf); }
+    , "probe", 42);
+}
+
 test "recursive tagged result uses the declared error set with a union input" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

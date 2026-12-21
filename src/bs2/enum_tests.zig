@@ -903,6 +903,22 @@ test "enum label loop supplies a tuple field to the result dimension" {
     , "start", 42);
 }
 
+test "fallible consumers of a reified enum borrow the caller's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) !void {
+        \\    if (a != b) return error.Different;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, &.{ "a", "b" }, &.{ 5, 42 });
+        \\    check(E, E.a, E.a) catch return 1;
+        \\    check(E, E.a, E.b) catch return 42;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "reified enum consumes arrays populated in labeled argument blocks" {
     var s = Session.init(gpa);
     defer s.deinit();

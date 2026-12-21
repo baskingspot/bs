@@ -80,6 +80,11 @@ pub fn hasDeclarationIdentity(a: *const Enum) bool {
     };
 }
 
+// A queued specialization can borrow only declaration-owned field names.
+pub fn canQueue(e: *const Enum) bool {
+    return e.key.capture == null and e.large_values == null and e.hasDeclarationIdentity();
+}
+
 pub fn number(e: *const Enum, index: usize) Number {
     if (e.large_values) |values| return values[index];
     return .{ .small = e.fields.values()[index] };

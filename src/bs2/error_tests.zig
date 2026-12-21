@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "repeated enum comparisons reuse the fallible specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const E = enum { one, two };
+        \\fn check(comptime T: type, a: T, b: T) !void {
+        \\    if (a != b) return error.Bad;
+        \\}
+        \\inline fn compare(a: E,b: E) !void { try check(E,a,b); return check(E,a,b); }
+        \\export fn probe() u8 {
+        \\    inline for (0..350) |_| { compare(.one,.one) catch return 1; }
+        \\    compare(.one,.two) catch return 42;
+        \\    return 0;
+        \\}
+    , "probe");
+    s.cancel();
+}
+
 test "recursive specializations preserve the caught error beyond inline depth" {
     var s = Session.init(gpa);
     defer s.deinit();
