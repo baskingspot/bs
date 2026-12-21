@@ -8,6 +8,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "callback prototype binds an earlier enum type by identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum { a, b };
+        \\const Other = enum { a, b };
+        \\fn apply(comptime T: type, f: fn (T) u8) u8 { return f(.b); }
+        \\fn read(e: E) u8 { return if (e == .b) 42 else 0; }
+        \\export fn start() u8 { return comptime apply(
+    ;
+    try tests.checkSource(&s, source ++ "E, read); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other, read); }", "start"));
+}
+
 test "comptime slice parameter computes its record element from an earlier argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -82669,6 +82669,7 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
     for (proto.outer, args) |param, arg| switch (arg) {
         .type_arg => |ty| try child.locals.put(s.arena, param.toRef(), .{ .type_value = ty }),
         .inline_struct => |fields| try child.locals.put(s.arena, param.toRef(), .{ .struct_type = fields }),
+        .inline_enum => |ty| try child.locals.put(s.arena, param.toRef(), .{ .enum_type = ty }),
         .literal => |n| try child.locals.put(s.arena, param.toRef(), .{ .integer = .{ .literal = n } }),
         .void_value => try child.locals.put(s.arena, param.toRef(), .void_value),
         .inferred_vector => |v| try child.locals.put(s.arena, param.toRef(), .{ .undef = .{ .vector = v } }),
@@ -95047,7 +95048,11 @@ fn functionView(s: *Sema, key: *const Program.Argument.Callback, expected: *cons
     const params = try s.symbols.alloc(?Program.TypeValue, expected.params.len);
     for (expected.params, actual.params, params) |dst, src, *param| {
         if (dst.is_comptime != src.is_comptime or dst.is_noalias != src.is_noalias) return error.TypeMismatch;
-        param.* = if (dst.ty) |ty| if (ty.* == .type_value) ty.type_value else return error.UnsupportedSignature else null;
+        param.* = if (dst.ty) |ty| blk: {
+            if (ty.* == .type_value) break :blk ty.type_value;
+            if (!try FunctionType.sameSlot(s, i, src.ty, dst.ty)) return error.TypeMismatch;
+            return error.UnsupportedSignature;
+        } else null;
         if (src.ty == null or dst.ty == null or try FunctionType.sameSlot(s, i, src.ty, dst.ty)) continue;
         if (src.ty.?.* == .optional_pointer_type and param.*.? == .pointer and param.*.?.pointer.size == .c) {
             // The caller supplies a C pointer. Its zero is null, and Zig
