@@ -364,18 +364,22 @@ const Snapshot = struct {
             } else if ((try q.seen_nested.getOrPut(q.scratch, .{ index, container })).found_existing) return;
             const file = s.files.by_path.values()[index];
             const zir = &file.program.zir;
-            // A type pointer can retain only the container identity. Null
-            // means file scope to discovery, so recover the path if the
-            // container has work to schedule. Anonymous types need no path
-            // just to read a member.
-            const owner: ?[]const u8 = if (container == .main_struct_inst) null else name orelse blk: {
+            // Layouts can carry just the leaf name or a private symbol path.
+            // Test names must follow the declaration, whichever use reached it
+            // first. Computed types have no direct path, so keep their name.
+            const owner: ?[]const u8 = if (container == .main_struct_inst) null else blk: {
+                if (q.selection == null and name != null) break :blk name;
                 for (zir.typeDecls(container)) |i| {
                     const decl = zir.getDeclaration(i);
                     if (decl.linkage == .@"export" or decl.kind == .@"comptime") break;
                     if (q.selection != null and (decl.kind == .@"test" or decl.kind == .decltest or decl.kind == .unnamed_test)) break;
                 } else return;
                 var parts: [64][]const u8 = undefined;
-                const path = try namespace.containerPath(zir, container, &parts);
+                const path = namespace.containerPath(zir, container, &parts) catch |err| switch (err) {
+                    error.UnknownNamespace => break :blk name orelse return err,
+                    else => return err,
+                };
+                if (path.names.len == 1) break :blk path.names[0];
                 break :blk try std.mem.join(q.scratch, ".", path.names);
             };
             if (owner == null) {

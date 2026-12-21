@@ -2409,6 +2409,38 @@ test "file loops discover factory tests by declaration and type" {
     if (tests.native) try tests.executeOutput(one, .{ .exited = 1 }, "\x01");
 }
 
+test "nested tests reached through fields use their declaration path for filtering" {
+    const source =
+        \\const Response = struct {
+        \\    head: Head,
+        \\    const Head = struct { n: u8, fn parse() void {} test parse {} };
+        \\};
+        \\const Request = struct {
+        \\    head: Head,
+        \\    const Head = struct { n: u8, fn parse() void {} test parse {} };
+        \\};
+        \\test {
+        \\    const a = Response{ .head = .{ .n = 2 } };
+        \\    const b = Request{ .head = .{ .n = 5 } };
+        \\    if (a.head.n + b.head.n != 7) return error.Wrong;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const all = try build(&s, source, &.{});
+    defer gpa.free(all);
+    const names = [_][]const u8{ "root.test_0", "root.Response.Head.decltest.parse", "root.Request.Head.decltest.parse" };
+    try testing.expectEqual(names.len, s.committed.?.tests.?.len);
+    for (names, s.committed.?.tests.?) |name, t| try testing.expectEqualStrings(name, t.name);
+
+    const filtered = try build(&s, source, &.{"Request.Head"});
+    defer gpa.free(filtered);
+    const selected = s.committed.?.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings(names[0], selected[0].name);
+    try testing.expectEqualStrings(names[2], selected[1].name);
+}
+
 test "nested decltest resolves qualified calls through its lexical parent" {
     var s = Session.init(gpa);
     defer s.deinit();
