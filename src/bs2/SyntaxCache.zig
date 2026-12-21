@@ -21,8 +21,15 @@ pub const Slot = struct { index: usize, limit: usize };
 /// Different graphs may evict each other but never within one compilation.
 pub const Slots = struct {
     used: std.bit_set.Static(256 + 32) = .empty,
+    generated: bool = false,
 
     pub fn take(slots: *Slots, name: []const u8, size: usize) ?Slot {
+        // A generated dependency can dwarf all of std. Give it one
+        // separate slot so it cannot evict the ordinary library prefix.
+        if (size > 1 << 20 and size <= 8 << 20 and !slots.generated and import_path.named(name) != null) {
+            slots.generated = true;
+            return .{ .index = slots.used.capacity(), .limit = 64 << 20 };
+        }
         if (size < 8192 or size > 1 << 20 or import_path.stdRelative(name) == null) return null;
         const large = size >= 96 << 10;
         const count: usize = if (large) 32 else 256;
@@ -285,6 +292,9 @@ test "syntax slots are exclusive and bounded across collisions" {
     try expect(slots.take("std.zig", 8192) == null);
     try expect(slots.take("std:a", 8191) == null);
     try expect(slots.take("std:a", (1 << 20) + 1) == null);
+    try expect(slots.take("mod:a:data.zig", (8 << 20) + 1) == null);
+    try expect(slots.take("mod:a:data.zig", 8 << 20) != null);
+    try expect(slots.take("mod:b:data.zig", (1 << 20) + 1) == null);
     var seen: std.bit_set.Static(288) = .empty;
     for ([_]usize{ 8192, 1 << 20 }, [_]usize{ 256, 32 }) |size, count| {
         for (0..count) |_| {
