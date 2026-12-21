@@ -2781,6 +2781,28 @@ test "inactive union reads, calls and addresses point to the field access" {
     try expectUnionDiagnostic(head ++ "&v.b; }", "root.zig:4:34" ++ message);
 }
 
+test "a loop returns a record alongside a union with an optional byte slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: usize };
+        \\const U = union(enum) { text: ?[]const u8, none };
+        \\fn size(input: ?[]const u8) usize {
+        \\    var x: U = undefined;
+        \\    x = .{ .text = input };
+        \\    const y = while (true) {
+        \\        const r = R{ .n = 21 };
+        \\        if (r.n > 0) break r;
+        \\    };
+        \\    switch (x) {
+        \\        .text => |opt| return if (opt) |bytes| bytes.len + y.n else 18,
+        \\        .none => return 0,
+        \\    }
+        \\}
+        \\export fn start() usize { return size("abc") + size(null); }
+    , "start", 42);
+}
+
 test "discarded union addresses check the active field without loading a slice" {
     try expectUnionDiagnostic(
         \\const U = union(enum) { a: []const u8, b: []const u8 };

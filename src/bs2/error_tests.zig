@@ -4778,6 +4778,19 @@ test "a pointer receiver calls a qualified callback field with a fallible slice 
     try tests.checkSource(&s, source ++ "\"\"" ++ tail, "start", 7);
 }
 
+test "generic anyerror preserves identity directly and through an inferred union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail(x: anytype) anyerror { if (x) return error.Left; return error.Right; }
+        \\fn go(x: bool) !void { return fail(x); }
+        \\export fn start() u8 {
+        \\    go(false) catch |e| return if (e == error.Right and fail(true) == error.Left) 42 else 0;
+        \\    return 1;
+        \\}
+    , "start", 42);
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();

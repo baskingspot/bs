@@ -10004,6 +10004,10 @@ pub const Signature = struct {
             return;
         };
         if (spec.result == .ref) {
+            if (spec.wrapper == .plain and spec.result.ref == .anyerror_type) {
+                sig.result = .{ .bare_error = null };
+                return;
+            }
             if (spec.wrapper == .plain) if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl) {
                 sig.result = .{ .bare_error = try ErrorSet.literal(p, i) };
                 return;

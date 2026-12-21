@@ -1222,6 +1222,7 @@ const UnionType = struct {
     }
 
     fn slicePayload(ty: *const UnionType, s: *Sema, field: Inst.Ref) !?@FieldType(Program.Record.FieldType, "slice") {
+        if (try optionalByteSlice(&ty.file.program, field)) return .{ .elem = .byte, .writable = false, .optional = true };
         const ptr = try pointer.decode(&ty.file.program.zir, field) orelse return null;
         if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedUnionType;
         if (ptr.elem.toIndex() != null and !ty.reified()) {
@@ -1264,6 +1265,7 @@ const UnionValue = struct {
     local_snapshot: ?ir.Ref = null,
 
     fn localSlice(v: UnionValue) bool {
+        if (v.payload.* == .optional_slice) return v.payload.optional_slice.local_storage;
         return v.payload.* == .sequence and !v.payload.sequence.array and v.payload.sequence.local_storage;
     }
 
@@ -1534,7 +1536,7 @@ const UnionSlot = struct {
         if (ty == .array) return s.arrayCopyFrom(try slot.arrayView(s, ty, name), slot.localVariant(s, slot.ty.fields.getIndex(name).?));
         if (ty == .slice) return s.loadDescriptor(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
-            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false, .optional = false },
+            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false, .optional = ty.slice.optional },
             .local_storage = slot.borrows_local,
         }, .none);
         if (slot.localVariant(s, slot.ty.fields.getIndex(name).?)) |variant|
@@ -26713,6 +26715,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
             .optional_type => {
                 if (try optionalSchema(file, owner, ty) != null) return ty;
                 if (try UnionType.qualifiedOptional(p, i)) return ty;
+                if (try optionalByteSlice(p, ty)) return ty;
                 if (try variantPointerType(p, ty) == null) _ = try p.optionalPayload(ty);
                 return ty;
             },
@@ -28240,6 +28243,8 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .{ .wide = try s.wideValue(operand, depth + 1, value_type.layout_int) };
     } else if (value_type.extendedFloat()) {
         payload.* = try s.floatArm(ty, try s.infer(operand, depth + 1, null));
+    } else if (try optionalByteSlice(&owner.file.program, ty)) {
+        payload.* = .{ .optional_slice = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice }, operand, depth + 1) };
     } else if (try owner.file.program.optionalPayload(ty)) |child| {
         const scalar: Program.Scalar = .{ .optional = child };
         if (scalar.wideOptional()) return error.UnsupportedUnionType;
@@ -28535,6 +28540,7 @@ fn storeActiveUnion(s: *Sema, slot: UnionSlot, v: UnionValue) anyerror!void {
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
         .extended_pair => |v_float| try s.storePair(slot.ptr, offset, v_float.bits.lo, v_float.bits.hi),
         .packed_value => |r| _ = try s.add(.{ .width = Program.storageWidth(r.ty.carrier), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = r.ref } } }),
+        .optional_slice => |seq| try s.storePair(slot.ptr, offset, seq.ptr, seq.len),
         .sequence => |seq| if (seq.array)
             try s.copyToFreshArray(try s.fieldPtr(slot.ptr, offset), seq.ptr, (try seq.elem.layout().array(try seq.fixedLen(s))).size)
         else
@@ -67651,7 +67657,7 @@ const LoopValue = struct {
             return (try s.stackWide(local.wide)).ptr;
         }
         if (v.wide != null) return error.TypeMismatch;
-        if (local == .record and v.outer != null) {
+        if (local == .record and (v.outer != null or v.allow_descriptor)) {
             const src = local.record;
             // Only the snapshot address survives the loop, not the source's borrow metadata.
             if (src.ty.publishesBorrow() and (!src.ty.readOnlyBytes() or src.borrows_local)) return error.UnsupportedBody;
@@ -84400,12 +84406,24 @@ const CallArguments = struct {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
         if (proof.required.count() != 1) {
+            if (result != .plain_void and result != .error_void) return .none;
+            if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
+            if (a.records.items.len != a.layout.count) return .none;
+            if (!tuple) {
+                // An expanded void call may borrow several local records alongside
+                // copied handles. Check all destinations in the resolved frame.
+                if (s.in_loop) return .none;
+                for (a.records.items) |arg| {
+                    if (arg.ty == null or arg.temporary_slot != null) return .none;
+                    if (arg.value_slot != null) {
+                        if (arg.local or arg.writable) return .none;
+                    } else if (arg.address_slot == null or !arg.owned or !arg.local_address) return .none;
+                }
+                return .frame;
+            }
             // A spread tuple can pair a copied context with pointers whose
             // pointee layouts are unresolved. Each is a possible destination,
             // so check the entire expanded frame, including incoming addresses.
-            if (!tuple or (result != .plain_void and result != .error_void)) return .none;
-            if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
-            if (a.records.items.len != a.layout.count) return .none;
             var context = false;
             for (a.records.items) |arg| {
                 const slot = arg.value_slot orelse return .none;
@@ -89160,7 +89178,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // call needs the specialized body before we can interpret its status.
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
     // An open union carries a caller-local status, never a truncated address.
-    const forward_error = call_context.forward_error and spec == null and sig.result == .bare_error and sig.result.bare_error == null;
+    const forward_error = call_context.forward_error and (if (spec) |g|
+        g.wrapper == .plain and g.result == .ref and g.result.ref == .anyerror_type
+    else
+        sig.result == .bare_error and sig.result.bare_error == null);
     var codes = if (fallible or forward_error) call_context.names else null;
     // A saved result may be captured later. The ordinary inferred ABI
     // collapses failures to one status, so collect the exits before binding it.
@@ -97551,6 +97572,13 @@ fn activeVariant(s: *Sema, obj: Local, name: []const u8) !usize {
         _ = try s.checkActive(field.ptr, field.offset + pos, index, null);
     }
     return index;
+}
+
+fn optionalByteSlice(p: *const Program, ref: Inst.Ref) !bool {
+    const i = ref.toIndex() orelse return false;
+    if (p.tag(i) != .optional_type) return false;
+    const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return false;
+    return ptr.passing == .slice and ptr.elem == .u8_type;
 }
 
 fn variantPointerType(p: *const Program, ref: Inst.Ref) !?pointer.Type {
