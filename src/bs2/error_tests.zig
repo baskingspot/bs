@@ -13498,6 +13498,29 @@ test "fallible slice replay checks both the payload and the declared errors" {
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "forward a stored fallible slice after changing its backing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(buf: []u8, fail: bool) error{Bad}![]u8 {
+        \\    if (fail) return error.Bad;
+        \\    return buf[1..];
+        \\}
+        \\fn forward(buf: []u8, fail: bool) error{Another,Bad}![]const u8 {
+        \\    const result = take(buf, fail);
+        \\    buf[1] += 1;
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 3, 40, 9 };
+        \\    if (forward(&buf, true)) |_| return 1 else |e| if (e != error.Bad) return 2;
+        \\    const result = forward(&buf, false) catch return 3;
+        \\    if (result.len != 2) return 4;
+        \\    return result[0];
+        \\}
+    , "start", 42);
+}
+
 test "fallible forwarding cannot restore an erased slice sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();

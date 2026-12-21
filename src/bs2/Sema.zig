@@ -74703,7 +74703,10 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     };
     if (value == .fallible) {
         const call = value.fallible;
-        try s.checkStoredPayload(result, s.return_enum, call);
+        if (result == .error_slice)
+            try s.checkSliceReturn(result, call)
+        else
+            try s.checkStoredPayload(result, s.return_enum, call);
         try s.checkPropagation(result, call, node);
         try s.returnFallibleCall(try s.forwardLocal(call, i, result, s.error_names), result);
         return true;
@@ -74887,6 +74890,18 @@ fn sequenceReturnMismatch(s: *Sema, result: Program.Result, call: Emitted, node:
 // Interpreter and query storage cannot leave the evaluation this way.
 fn checkErrorRecordBorrow(s: *Sema, result: Program.Result) !void {
     if (result.error_record.wrapper != .plain or s.interpretedReturn()) return error.UnsupportedBody;
+}
+
+fn checkSliceReturn(s: *Sema, result: Program.Result, call: Emitted) !void {
+    if (call.ty != .error_slice or call.ty.error_slice.optional != result.error_slice.optional) return error.TypeMismatch;
+    const src = call.ty.error_slice.payload;
+    const dest = result.error_slice.payload;
+    if (src.passing.isMany() != dest.passing.isMany() or (src.passing.isC() and !dest.passing.isC())) return error.TypeMismatch;
+    if (src.passing.allowZero() and !dest.passing.allowZero() and !dest.passing.isC()) return error.TypeMismatch;
+    try checkAlignment(dest.elem, src.alignment, dest.alignment);
+    try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
+    if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
+    if (call.borrows_local and s.interpretedReturn()) return error.UnsupportedBody;
 }
 
 fn checkStoredPayload(s: *Sema, result: Program.Result, enumeration: ?*const Enum, call: Emitted) !void {
@@ -75599,15 +75614,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         try checkAlignment(dest.child, src.alignment, dest.alignment);
                         if (call.borrows_local and s.interpretedReturn()) return error.UnsupportedBody;
                     } else if (result == .error_slice) {
-                        if (call.ty.error_slice.optional != result.error_slice.optional) return error.TypeMismatch;
-                        const src = call.ty.error_slice.payload;
-                        const dest = result.error_slice.payload;
-                        if (src.passing.isMany() != dest.passing.isMany() or (src.passing.isC() and !dest.passing.isC())) return error.TypeMismatch;
-                        if (src.passing.allowZero() and !dest.passing.allowZero() and !dest.passing.isC()) return error.TypeMismatch;
-                        try checkAlignment(dest.elem, src.alignment, dest.alignment);
-                        try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
-                        if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
-                        if (call.borrows_local and s.interpretedReturn()) return error.UnsupportedBody;
+                        try s.checkSliceReturn(result, call);
                     } else return error.TypeMismatch;
                     try s.checkPropagation(result, call, node);
                     return s.returnFallibleCall(call, result);
