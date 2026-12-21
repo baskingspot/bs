@@ -149,7 +149,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
         .import, .ref => if (kind != .payload) return unsupported,
         .vector_type, .optional_type, .error_union_type => if (kind != .payload) return unsupported,
         .decl_literal, .reify_int => if (kind != .payload) return unsupported,
-        .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
+        .call, .field_call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
         .block => {
             // Forward the whole conditional, never an arbitrary block's final value.
             if (kind != .payload or body.len != 2 or br.operand != i.toRef()) return unsupported;

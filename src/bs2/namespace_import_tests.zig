@@ -86,6 +86,51 @@ test "method initializes a mutable This with an imported field" {
     }, "start", 42);
 }
 
+test "an imported inferred vector alias initializes a mutable float array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lanes = @import("lib.zig").lanes;
+        \\export fn start() u8 {
+        \\    var x: [4]f32 = lanes;
+        \\    x[1] += x[0];
+        \\    return @intFromFloat(x[1]);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn fill(comptime T: type, v: T) @Vector(4, T) { return @splat(v); }
+        \\pub const lanes = fill(f32, 21);
+        },
+    }, "start", 42);
+}
+
+test "mutable copies of an imported tagged array keep independent tags and payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const init = @import("lib.zig").init;
+        \\export fn start() u8 {
+        \\    var x: [2]lib.U = init;
+        \\    x[1] = .{ .b = 10 };
+        \\    var y: [2]lib.U = init;
+        \\    y[0] = .{ .b = 2 };
+        \\    return x[0].a + x[1].b + y[0].b + y[1].a;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const U = union(enum) { a: u8, b: u8 };
+        \\pub const init: [2]U = blk: {
+        \\    var result: [2]U = undefined;
+        \\    for (0..2) |i| result[i] = .{ .a = 15 };
+        \\    break :blk result;
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "method on an imported constant annotated with the file's @This alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

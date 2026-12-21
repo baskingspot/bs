@@ -11986,6 +11986,22 @@ test "aligned byte pointers borrow a generic record" {
     , "start", 513);
 }
 
+test "a computed field type keeps the inner record factory's captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { n: T }; }
+        \\fn Entry(comptime V: type) type { return struct { value: V }; }
+        \\fn Value(comptime E: type) type { return @FieldType(E, "value"); }
+        \\fn get(comptime E: type, e: E) Value(E) { return e.value; }
+        \\export fn start() u8 {
+        \\    const E = Entry(Box(u8));
+        \\    const e: E = .{ .value = .{ .n = 42 } };
+        \\    return get(E, e).n;
+        \\}
+    , "start", 42);
+}
+
 test "field type follows a factory's captured type through a type argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -26829,6 +26845,22 @@ test "factory Self result stores an imported optional record" {
     }, "start", 42);
 }
 
+test "computed result type checks release each statement graph" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn Result(comptime T: type) type {
+        \\    check(@sizeOf(T) == 1);
+        \\    check(@alignOf(T) == 1);
+        \\    return T;
+        \\}
+        \\fn pass(x: anytype) Result(@TypeOf(x)) { return x; }
+        \\export fn start() u8 { var x: u8 = 42;
+    ++ tests.repeat("x = pass(x);\n", 300) ++ "return x; }";
+    try s.begin(source, "start");
+}
+
 test "generic enum array layout uses the tag storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -27098,6 +27130,54 @@ test "a comptime switch selects the layout of a mutable loop local" {
         \\    return result;
         \\}
         \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
+    , "start", 42);
+}
+
+test "a generic frame takes a tagged snapshot before runtime and comptime scalars" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const Box = struct {
+        \\    n: u8,
+        \\    noinline fn read(u: U, delta: u8, comptime add: bool) Box {
+        \\        switch (u) {
+        \\            .a => |x| return .{ .n = if (add) x + delta else x - delta },
+        \\            .b => |x| return read(.{ .a = x }, delta, add),
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 { return Box.read(.{ .b = 20 }, 3, true).n + Box.read(.{ .b = 20 }, 1, false).n; }
+    , "start", 42);
+}
+
+test "a nested record field gets its generated layout from a factory member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn V(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{@Vector(4, T)}, &.{.{}});
+        \\}
+        \\fn Family(comptime T: type) type { return struct { const Vec = V(T); }; }
+        \\const A = Family(u8);
+        \\const B = struct {
+        \\    const Inner = struct {
+        \\        x: A.Vec,
+        \\        fn make() Inner { return .{ .x = .{ .x = @splat(21) } }; }
+        \\    };
+        \\};
+        \\const Mode = enum { a, b };
+        \\fn run(comptime mode: Mode, n: usize) u8 {
+        \\    const T = switch (mode) { .a => A, .b => B.Inner };
+        \\    var sum: u8 = 0;
+        \\    for (0..n) |_| {
+        \\        var v: T = undefined;
+        \\        v = T.make();
+        \\        sum += v.x.x[1];
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(.b, 2); }
     , "start", 42);
 }
 

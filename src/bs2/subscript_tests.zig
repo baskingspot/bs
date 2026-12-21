@@ -2040,6 +2040,28 @@ test "assignment diagnoses the immutable destination, not the binding of a writa
     , "start", 42);
 }
 
+test "undefined sentinel slice fields retain their type through a union pointer capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { off, on: struct { src: [:0]const u8 = undefined, n: u8 } };
+        \\const State = struct { u: U };
+        \\fn update(s: *State, src: [:0]const u8) u8 {
+        \\    switch (s.u) {
+        \\        .off => return 0,
+        \\        .on => |*p| {
+        \\            p.src = src;
+        \\            return p.src[1] + p.n;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .u = .{ .on = .{ .n = 9 } } };
+        \\    return update(&s, "a!");
+        \\}
+    , "start", 42);
+}
+
 test "undefined sentinel slice fields require a descriptor before use" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2051,6 +2073,17 @@ test "undefined sentinel slice fields require a descriptor before use" {
         \\    return v.n + v.bytes[0] + v.bytes[v.bytes.len];
         \\}
     ;
+    const default_head =
+        \\const View = struct { n: u8, bytes: [:0]const u8 = undefined };
+        \\fn read(n: u8) u8 {
+    ;
+    try tests.checkSource(&s, default_head ++
+        \\    var v = View{ .n = n };
+        \\    v.bytes = "!";
+    ++ tail ++ "export fn start() u8 { return read(9); }", "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(default_head ++
+        \\    const v = View{ .n = n };
+    ++ tail ++ "export fn start() u8 { return comptime read(9); }", "start"));
     try tests.checkSource(&s, head ++
         \\    var v = View{ .n = n, .bytes = undefined };
         \\    v.bytes = "!";

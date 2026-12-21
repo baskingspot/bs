@@ -15879,6 +15879,43 @@ test "generic bare error results preserve the declared set when forwarded" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
 }
 
+test "an inline return bypasses stores on the trapping edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn choose(n: u8, ptr: *u8) u8 {
+        \\    if (n != 0) return n + 2;
+        \\    ptr.* = 0;
+        \\    @panic("bad");
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    var x: u8 = 3;
+        \\    const result = choose(n, &x);
+        \\    return result + x;
+        \\}
+        \\export fn start() u8 { return run(37); }
+    , "start", 42);
+}
+
+test "a captured catch breaks from a value block after its side effects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) error{Bad}!void { if (!ok) return error.Bad; }
+        \\fn run(ok: bool, count: *u8) u8 {
+        \\    const v = blk: {
+        \\        check(ok) catch |err| {
+        \\            if (err == error.Bad) count.* += 1;
+        \\            break :blk false;
+        \\        };
+        \\        break :blk true;
+        \\    };
+        \\    return if (v) 39 else 2;
+        \\}
+        \\export fn start() u8 { var count: u8 = 0; return run(true, &count) + run(false, &count) + count; }
+    , "start", 42);
+}
+
 test "try switch selects the slice descriptor and propagates the chosen error" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -95,10 +95,7 @@ pub const Switch = struct {
                 try returns.append(arena, arm);
             } else {
                 if (arm.result != .void_value) return null;
-                var body = arm.body;
-                const first = zir.instructions.get(@backingInt(body[0]));
-                if (first.tag == .extended and first.data.extended.opcode == .restore_err_ret_index) body = body[1..];
-                const exit = directExit(zir, body, .@"break") orelse return null;
+                const exit = directBreak(zir, arm.body) orelse return null;
                 const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
                 if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return null;
                 resumes = true;
@@ -625,6 +622,13 @@ pub fn errorFallback(zir: Zir, block: Zir.UnwrappedSwitchBlock) ?Inst.Index {
     const other = block.else_case orelse return null;
     if (other.is_inline) return null;
     return directExit(zir, other.body, .ret_err_value);
+}
+
+fn directBreak(zir: Zir, body: []const Inst.Index) ?Inst.Index {
+    if (body.len == 0) return null;
+    const first = zir.instructions.get(@backingInt(body[0]));
+    const restore = first.tag == .extended and first.data.extended.opcode == .restore_err_ret_index;
+    return directExit(zir, body[@intFromBool(restore)..], .@"break");
 }
 
 pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index {
@@ -1414,8 +1418,11 @@ const Reader = struct {
                 return arm_value;
             }
         }
-        // A bare break may leave an enclosing loop. Keep its destination
-        // for Sema to check rather than treating void as a value peer.
+        // A break past the value label leaves the initializer. Keep its
+        // destination for Sema to check against the live loop header.
+        if (r.mode == .break_value) if (directBreak(r.zir, body)) |exit| {
+            if (!reader.breaksToTarget(body)) return .init(body, exit.toRef(), index);
+        };
         if (r.mode == .break_operand) if (directExit(r.zir, body, .@"break")) |exit| {
             const br = r.zir.instructions.items(.data)[@backingInt(exit)].@"break";
             if (br.operand == .void_value) return .init(body, exit.toRef(), index);

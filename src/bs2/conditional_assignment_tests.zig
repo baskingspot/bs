@@ -3681,6 +3681,33 @@ test "a later enum supplies the type of an earlier undefined tuple field" {
     }
 }
 
+test "a nested label distinguishes local exits from outer tuple breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { none = 1, a = 3, b = 5, c = 9 };
+        \\fn read(x: u8) u8 {
+        \\    const a: E, const b: E = pair: {
+        \\        if (x == 0) break :pair .{ .none, .none };
+        \\        inner: {
+        \\            if (x == 1) break :inner;
+        \\            if (x != 2) {
+        \\                if (x == 3) {
+        \\                    break :pair .{ .a, .c };
+        \\                } else {
+        \\                    break :pair .{ .b, .c };
+        \\                }
+        \\            }
+        \\        }
+        \\        if (x > 2) unreachable;
+        \\        break :pair .{ .a, .b };
+        \\    };
+        \\    return @intCast(@intFromEnum(a) + @intFromEnum(b));
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2) + read(3) + read(4); }
+    , "start", 44);
+}
+
 test "a guarded tuple break joins its preceding assignment with the fallthrough" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3884,6 +3911,46 @@ test "a nested guard after a capture prefix joins borrowed record pointers" {
     const head = "const R = struct { n: u8 }; ";
     try tests.checkSource(&s, head ++ source, "start", 42);
     try tests.checkSource(&s, head ++ "inline " ++ source, "start", 42);
+}
+
+test "a fallible optional capture initializes a union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { value: u8, none };
+        \\const R = struct { u: U };
+        \\fn opt(n: u8) error{Bad}!?u8 {
+        \\    if (n == 1) return error.Bad;
+        \\    return if (n == 0) null else n;
+        \\}
+        \\fn read(n: u8) error{Bad}!u8 {
+        \\    const r: R = .{ .u = if (try opt(n)) |v| .{ .value = v } else .none };
+        \\    return if (r.u == .none) 2 else r.u.value;
+        \\}
+        \\export fn start() u8 { return (read(0) catch 0) + (read(1) catch 3) + (read(37) catch 0); }
+    , "start", 42);
+}
+
+test "a switch initializes a union field on every loop iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { direct: u8, indirect: u8, discard };
+        \\const R = struct { u: U };
+        \\fn read(xs: []const U) u8 {
+        \\    var n: u8 = 0;
+        \\    for (xs) |x| {
+        \\        const r: R = .{ .u = switch (x) {
+        \\            .direct => |v| .{ .direct = v },
+        \\            .indirect => |v| .{ .direct = v + 1 },
+        \\            .discard => .discard,
+        \\        } };
+        \\        if (r.u != .discard) n += r.u.direct;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return read(&.{ .{ .direct = 40 }, .discard, .{ .indirect = 1 } }); }
+    , "start", 42);
 }
 
 test "a slice arm can fill and borrow an array after a side effect" {

@@ -677,7 +677,13 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .enum_row, .record_array, .packed_pointer, .optional_schema => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .enum_row, .record_array, .packed_pointer => return error.UnsupportedSignature,
+            .optional_schema => |schema| {
+                const zir = &schema.file.program.zir;
+                const child = namespace.structIndex(zir, schema.child) orelse return error.UnsupportedSignature;
+                if (schema.owner != null or zir.getStructDecl(child).captures.len != 0) return error.UnsupportedSignature;
+                try writer.print("?S{d}:{s}:{d};", .{ schema.file.path.len, schema.file.path, @backingInt(child) });
+            },
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),

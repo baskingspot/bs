@@ -1738,7 +1738,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk .{ .sentinel_slice = .{ .optional = true, .end = .zero_byte } };
         } else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
-                if (slice == .slice and try p.undefinedDefault(body)) break :blk slice;
+                if ((slice == .slice or slice == .sentinel_slice) and try p.undefinedDefault(body)) break :blk slice;
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
                     if (slice == .slice and body.len == 3 and p.tag(body[1]) == .field_ptr_load) {
                         try Files.checkAlias(p, body[0..2], try p.result(body));
@@ -7256,6 +7256,17 @@ pub const Factory = struct {
                 if (arg == .type_arg and field.ty == body[0].toRef() and arg.type_arg == .array) return arg.type_arg.array.asField();
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+                    if (@TypeOf(resolver) != @TypeOf(null) and arg.type_arg == .optional_schema) {
+                        const schema = arg.type_arg.optional_schema;
+                        if (schema.owner != null) return error.UnsupportedSignature;
+                        const child = namespace.structIndex(&schema.file.program.zir, schema.child) orelse return error.UnsupportedSignature;
+                        return .{ .optional_record = try resolver.declaredRecord(.{ .file = schema.file, .inst = child }) };
+                    }
+                    if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) {
+                        const ptr = arg.type_arg.pointer;
+                        if (ptr.passing() != .slice and ptr.passing() != .mutable_slice) return error.UnsupportedSignature;
+                        return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .writable = ptr.passing() == .mutable_slice, .alignment = ptr.attrs.alignment } };
+                    }
                     if (arg.type_arg == .pointer and arg.type_arg.pointer.size == .many) {
                         const ptr = arg.type_arg.pointer;
                         return .{ .many = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };

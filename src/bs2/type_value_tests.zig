@@ -204,6 +204,35 @@ test "a tagged union can carry an imported factory's nested record" {
     }, "start", 42);
 }
 
+test "a projected union sizes a qualified factory and checks its forwarded member types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { code: u16 };
+        \\const U = union(enum) { off, on: lib.Box(?Row) };
+        \\const State = struct { u: U, n: u8 };
+        \\fn init(n: u8) State { return .{ .u = .off, .n = n }; }
+        \\export fn start() u8 {
+        \\    const s = init(42);
+        \\    switch (s.u) { .on => return 0, .off => {} }
+        \\    return s.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type { return Table([]const u8, T, 3); }
+        \\fn Table(comptime K: type, comptime V: type, comptime n: usize) type {
+        \\    return struct {
+        \\        const Pair = struct { key: K, value: V };
+        \\        comptime { _ = @as(Pair, undefined); }
+        \\        data: [n]u64,
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a file-level tagged union method recurses with a by-value receiver" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -539,6 +568,27 @@ test "live union factory payload" {
         \\    a[1] = 42;
         \\    return u.data.bytes[1];
         \\}
+    , "start", 42);
+}
+
+test "an inline conditional union propagates failure before reading a nested slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { paths: []const []const u8, n: u8 };
+        \\fn get(fail: bool, paths: []const []const u8) error{Bad}![]const []const u8 {
+        \\    if (fail) return error.Bad;
+        \\    return paths;
+        \\}
+        \\inline fn read(choice: bool, fail: bool, paths: []const []const u8) error{Bad}!u8 {
+        \\    const mode: U = if (choice) .{ .n = 7 } else .{ .paths = try get(fail, paths) };
+        \\    return switch (mode) { .n => |n| n, .paths => |items| items[1][0] };
+        \\}
+        \\fn run(choice: bool, fail: bool) u8 {
+        \\    const paths = [_][]const u8{ "a", "!" };
+        \\    return read(choice, fail, &paths) catch 2;
+        \\}
+        \\export fn start() u8 { return run(false, false) + run(true, true) + run(false, true); }
     , "start", 42);
 }
 

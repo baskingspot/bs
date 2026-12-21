@@ -6925,7 +6925,7 @@ test "runtime inline bodies release explicit comptime graphs without refunding b
     try tests.checkSource(&s, source, "start", 42);
 }
 
-test "a computed result alignment charges one temporary graph" {
+test "a repeated computed result alignment reuses its graph but pays both branch charges" {
     const source =
         \\const A = enum(u6) {
         \\    word = 2, pair = 3, _,
@@ -6939,10 +6939,11 @@ test "a computed result alignment charges one temporary graph" {
         \\}
         \\export fn start() u8 {
         \\    var a: [3]u8 align(4) = @splat(42);
-        \\    return View(u32).get(&a)[0];
+        \\    const V = View(u32);
+        \\    return V.get(&a)[0] - V.get(&a)[1] + 42;
         \\}
     ;
-    try checkLowerings(source, 1, 2);
+    try checkLowerings(source, 1, 3);
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 42);
@@ -7152,6 +7153,21 @@ test "a reified file type keeps the caller location after a factory probe" {
         \\const R = Row(u8);
         \\export fn start() usize { return @sizeOf(R); }
     , "start", 1);
+}
+
+test "repeated reads of an inferred file vector share its initializer" {
+    const source =
+        \\fn fill(comptime T: type, value: T) @Vector(4, T) { return @splat(value); }
+        \\const values = fill(u16, 21);
+        \\export fn start() u16 {
+        \\    const sum = values + values;
+        \\    return sum[2];
+        \\}
+    ;
+    try checkLowerings(source, 1, 0);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "inline expansions share a file dimension but each spends a branch" {

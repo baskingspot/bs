@@ -9966,3 +9966,28 @@ test "a tagged union captures a slice of slices" {
         \\}
     , "start", 42);
 }
+
+test "a switch breaks to either its initializer or the label around the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: ?u8) bool {
+        \\    const found = found: {
+        \\        var i: u8 = 0;
+        \\        while (i < 2) : (i += 1) {
+        \\            const any = if (x) |v| blk: {
+        \\                switch (v) {
+        \\                    1 => break :blk true,
+        \\                    2 => break :found true,
+        \\                    else => unreachable,
+        \\                }
+        \\            } else false;
+        \\            if (any) return false;
+        \\        }
+        \\        break :found false;
+        \\    };
+        \\    return found;
+        \\}
+        \\export fn start() u8 { return if (!read(null) and !read(1) and read(2)) 42 else 0; }
+    , "start", 42);
+}

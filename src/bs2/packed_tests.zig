@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a recursive packed factory method takes a tagged snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn Box(comptime T: type) type {
+        \\    return packed struct {
+        \\        n: T,
+        \\        const Self = @This();
+        \\        fn read(u: U) Self {
+        \\            return switch (u) {
+        \\                .a => |x| .{ .n = x },
+        \\                .b => |x| read(.{ .a = x + 1 }),
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box(u8).read(.{ .b = 41 }).n; }
+    , "start", 42);
+}
+
 test "an imported packed constant uses its specialization for a method call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

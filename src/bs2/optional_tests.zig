@@ -31,6 +31,27 @@ test "an anytype argument keeps both the presence and high word of an optional i
     , "start", 42);
 }
 
+test "orelse block can return or update a local before breaking to the label" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn read(v: ?R, stop: bool) u8 {
+        \\    var x: u8 = 1;
+        \\    outer: {
+        \\        const r: R = v orelse {
+        \\            if (stop) return 2;
+        \\            x = 3;
+        \\            break :outer;
+        \\        };
+        \\        x = r.n;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return read(null, true) + read(null, false) + read(.{ .n = 37 }, true); }
+    , "start", 42);
+}
+
 test "assign a nested optional record with defaults in an owned return value" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -9466,6 +9487,58 @@ test "an argument tuple preserves a nullable wide integer in expansion" {
         \\    @memset(bytes, 0);
         \\    return run(&r);
         \\}
+    , "start", 42);
+}
+
+test "a conditional field initializer uses the optional child's declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Command = struct {
+        \\    child: ?Child,
+        \\    const Child = struct { path: []const u8, src: [:0]const u8 = undefined };
+        \\    fn init(name: ?[]const u8) Command {
+        \\        return .{ .child = if (name) |path| .{ .path = path } else null };
+        \\    }
+        \\};
+        \\fn read(name: ?[]const u8) u8 {
+        \\    const c = Command.init(name);
+        \\    return if (c.child != null) 40 else 2;
+        \\}
+        \\export fn start() u8 { return read("a") + read(null); }
+    , "start", 42);
+}
+
+test "optional enum locals resolve a sibling declaration in the method namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Command = struct {
+        \\    const Lang = enum { first, second };
+        \\    fn parse(n: u8) u8 {
+        \\        var choice: ?Lang = null;
+        \\        if (n != 0) choice = .second;
+        \\        const v = choice orelse return 2;
+        \\        return if (v == .second) 40 else 0;
+        \\    }
+        \\};
+        \\export fn start() u8 { return Command.parse(1) + Command.parse(0); }
+    , "start", 42);
+}
+
+test "optional enum assignment skips a terminating orelse block on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn stop() noreturn { unreachable; }
+        \\fn detect(n: u8) ?E { return if (n == 1) .b else null; }
+        \\fn run(n: u8) u8 {
+        \\    var t: ?E = null;
+        \\    t = detect(n) orelse { stop(); };
+        \\    return if (t.? == .b) 42 else 0;
+        \\}
+        \\export fn start() u8 { return run(1); }
     , "start", 42);
 }
 
