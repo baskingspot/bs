@@ -7676,8 +7676,8 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Pr
     var initialized: usize = 0;
     for (record.fields, fields) |field, *dest| {
         const body = field.default_body orelse continue;
-        if (field.ty != .scalar or body.len != 1) return error.UnsupportedSignature;
-        dest.* = .{ .name = field.name, .value = try callee.scalarOption(field.ty.scalar, try callee.result(body)) };
+        if (body.len != 1) return error.UnsupportedSignature;
+        dest.* = .{ .name = field.name, .value = try literalOption(callee, field.ty, try callee.result(body)) };
         initialized += 1;
     }
     for (literal.fields, 0..) |item, i| {
@@ -7690,7 +7690,7 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Pr
                 if (caller.tag(str) != .str) return error.TypeMismatch;
                 break :blk .{ .bytes = caller.data(str).str.get(caller.zir) };
             },
-            .scalar => |ty| try caller.scalarOption(ty, item.operand),
+            .scalar, .optional_tag => try literalOption(caller, field.ty, item.operand),
             .wide => |ty| blk: {
                 const n = try caller.integerLiteral(arena, item.operand);
                 if (!n.fits(ty)) return error.OutOfRange;
@@ -7702,6 +7702,14 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Pr
     }
     if (initialized != fields.len) return error.MissingMember;
     return .{ .options = .{ .schema = schema, .fields = fields } };
+}
+
+fn literalOption(p: *const Program, ty: Record.FieldType, ref: Inst.Ref) !Option.Value {
+    if (ty == .scalar) return p.scalarOption(ty.scalar, ref);
+    if (ty != .optional_tag or ref != .null_value) return error.UnsupportedSignature;
+    const backing = ty.optional_tag;
+    if (backing.captured != null or backing.name.len == 0) return error.UnsupportedSignature;
+    return .{ .optional_tag = .{ .file = backing.file, .owner = backing.name, .bits = null } };
 }
 
 pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value {

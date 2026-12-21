@@ -61446,8 +61446,10 @@ const PointerLayout = struct {
                 };
                 if (ref.toIndex()) |literal| if (p.tag(literal) == .struct_init) {
                     const name = try callee.declName(param.ty.ref);
-                    const record = try callee.argumentRecord(name) orelse return error.UnsupportedSignature;
-                    arg.* = try p.literalOptions(s.symbols, callee, record, call.inst, argument);
+                    var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = target.enclosing, .call = reached };
+                    const record = try callee.argumentRecord(name) orelse try resolver.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
+                    const schema = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+                    arg.* = try p.literalOptions(s.symbols, &schema.program, record, call.inst, argument);
                     continue;
                 };
                 var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };
@@ -61687,7 +61689,11 @@ const PointerLayout = struct {
                     const layout = try integerFactoryLayout(s, target.file, target.index, instance, destination.?);
                     return layout;
                 };
-                if (inner.count == 2) return null;
+                if (inner.count == 2) {
+                    const fixed = inner.argument(callee.zir, 1);
+                    const literal = (try callee.result(fixed)).toIndex() orelse return null;
+                    if (callee.tag(literal) != .struct_init) return null;
+                }
                 const forwarded_layout = try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
                 return forwarded_layout;
             };

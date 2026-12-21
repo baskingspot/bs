@@ -3840,6 +3840,29 @@ test "layout factories resolve nested list elements in the returned namespace" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "a forwarded layout factory takes a null enum option and a default flag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { entry: lib.Entry(u32) };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Entry(comptime T: type) type { return Extra(T, .{ .mode = null }); }
+        \\const Mode = enum { first, second };
+        \\const Options = struct { mode: ?Mode = null, wide: bool = true };
+        \\fn Extra(comptime T: type, comptime opts: Options) type {
+        \\    if (opts.mode) |_| return struct { x: u8 };
+        \\    if (opts.wide) return struct { a: T, b: T };
+        \\    return struct { a: T };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a forwarded layout factory borrows the enum through a conditional return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
