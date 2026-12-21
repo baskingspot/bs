@@ -46,6 +46,46 @@ test "a null factory field takes its layout from a reflected error union" {
     , "start", 42);
 }
 
+test "a borrowed callback table writes a qualified optional error into the caller's slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Table = @import("table.zig");
+        \\fn write(ctx: *anyopaque, out: *?Table.Error, item: @import("item.zig")) void {
+        \\    const p: *u8 = @ptrCast(ctx);
+        \\    p.* = item.x;
+        \\    out.* = error.Bad;
+        \\}
+        \\fn apply(t: *const Table) u8 { return t.run(); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const x = apply(&.{ .ptr = &n, .call = write });
+        \\    return n + x;
+        \\}
+    ;
+    const table =
+        \\pub const Error = error{ First, Bad };
+        \\const Item = @import("item.zig");
+        \\ptr: *anyopaque,
+        \\call: *const fn (*anyopaque, *?Error, Item) void,
+        \\pub fn run(t: *const @This()) u8 {
+        \\    var err: ?Error = null;
+        \\    t.call(t.ptr, &err, .{ .x = 35 });
+        \\    if (err) |e| return if (e == error.Bad) 7 else 1;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "table.zig", .bytes = table },
+        .{ .path = "item.zig", .bytes = "x: u8," },
+    }, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(out: *?error{Bad}) void { out.* = error.Bad; }
+        \\export fn start() u8 { var err: ?error{Other} = null; write(&err); return 0; }
+    , "start"));
+}
+
 test "an inline try in a record peer exits before the optional field is used" {
     var s = Session.init(gpa);
     defer s.deinit();

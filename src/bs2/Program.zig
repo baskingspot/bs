@@ -4426,6 +4426,13 @@ pub const ErrorSet = struct {
 
     pub const layout: Layout = .{ .size = 2, .alignment = 2 };
 
+    // An aliased optional slot stores the member index, not the name.
+    pub fn sameCodes(set: ErrorSet, members: []const []const u8) bool {
+        if (set.members.len != members.len) return false;
+        for (set.members, members) |a, b| if (!std.mem.eql(u8, a, b)) return false;
+        return true;
+    }
+
     fn copyMembers(set: *ErrorSet, arena: Allocator) !void {
         const members = try arena.dupe([]const u8, set.members);
         for (members) |*member| member.* = try arena.dupe(u8, member.*);
@@ -10717,6 +10724,9 @@ pub const Signature = struct {
                 const x = a.aggregate_info[index].error_type;
                 const y = b.aggregate_info[index].error_type;
                 if ((x == null) != (y == null) or (x != null and !x.?.same(y.?.*))) return false;
+                if (a.passing[index].isSingle() and x != null and x.?.* == .optional_error) {
+                    if (x.?.optional_error) |set| if (!set.sameCodes(y.?.optional_error.?.members)) return false;
+                }
                 continue;
             }
             if (a.callbacks.isSet(index)) {
@@ -12414,6 +12424,12 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             continue;
         }
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
+        if (!proto.c_convention and sig.passing[i] == .writable) if (try p.optionalErrorPointer(operand, resolver)) |saved| {
+            sig.scalars[i] = sig.errorParameter(i);
+            sig.aggregate_info[i] = .{ .error_type = saved };
+            _ = try sig.place(&layout, i);
+            continue;
+        };
         if (owner) |container| if (sig.passing[i].isSingle()) if (try p.siblingOpaque(container, operand)) |child| {
             sig.setElement(i, .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(child)] });
             _ = try sig.place(&layout, i);
@@ -12455,6 +12471,12 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     return saved;
 }
 
+fn optionalErrorPointer(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Result {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .optional_type) return null;
+    return p.errorParameterType(i, resolver);
+}
+
 // Only file-local types can live in the source arena. Replaying a call
 // must not allocate another descriptor in an unchanged producer's file.
 fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*const Result {
@@ -12465,7 +12487,7 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
         .decl_val, .optional_type => blk: {
             const optional = p.tag(i) == .optional_type;
             const ref = if (optional) p.data(i).un_node.operand else i.toRef();
-            if (optional and (ref.toIndex() == null or p.tag(ref.toIndex().?) != .decl_val))
+            if (optional and (ref.toIndex() == null or (p.tag(ref.toIndex().?) != .decl_val and p.tag(ref.toIndex().?) != .field_ptr_load)))
                 break :blk try p.optionalError(i, resolver) orelse return null;
             const set = (p.errorSet(ref, resolver) catch |err| switch (err) {
                 error.UnsupportedSignature => return null,
@@ -12922,18 +12944,23 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (nested == null) nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
         }
-        if (decl.linkage == .normal and !c_abi and (passing == .read_only or passing == .writable)) if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type or
-            (p.tag(i) == .optional_type and p.data(i).un_node.operand == .anyerror_type and sig.alignments[index] == null))
-        {
-            const saved = try p.errorParameterType(i, resolver) orelse return error.UnsupportedSignature;
-            if (saved.* != .optional_error and (saved.* != .error_scalar or saved.error_scalar.payload != .integer or saved.errors() != null)) return error.UnsupportedSignature;
+        if (decl.linkage == .normal and !c_abi and (passing == .read_only or passing == .writable)) error_ptr: {
+            const i = ref.toIndex() orelse break :error_ptr;
+            const saved = if (p.tag(i) == .error_union_type) blk: {
+                const err_ty = try p.errorParameterType(i, resolver) orelse return error.UnsupportedSignature;
+                if (err_ty.* != .error_scalar or err_ty.error_scalar.payload != .integer or err_ty.errors() != null) return error.UnsupportedSignature;
+                break :blk err_ty;
+            } else if (sig.alignments[index] == null)
+                try p.optionalErrorPointer(ref, resolver) orelse break :error_ptr
+            else
+                break :error_ptr;
             sig.passing[index] = passing;
             sig.scalars[index] = sig.errorParameter(index);
             sig.aggregate_info[index] = .{ .error_type = saved };
             if (ty.data.name == .empty) sig.discarded.set(index);
             _ = try sig.place(&layout, index);
             continue;
-        };
+        }
         if (nested == null and (passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
                 if (child.passing.isSlice()) {

@@ -60387,6 +60387,8 @@ const PointerLayout = struct {
                 break :blk ptr.passing();
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
+            if (field != null and child == ref and ptr.elem == .anyopaque_type and (ptr.passing == .writable or ptr.passing == .read_only))
+                field.?.value = .{ .context = ptr.passing == .writable };
             if (field != null and ptr.passing == .read_only and LayoutQuery.prototypeInst(p, ptr.elem) != null) {
                 field.?.callback_alias = .{ .program = p, .child = child.toIndex().?, .optional = child != ref };
                 break :blk ptr.passing;
@@ -73826,7 +73828,11 @@ fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) 
 
 fn decodeErrorParameter(s: *Sema, param: Program.Parameter, ty: Program.Result, word: ir.Ref) !Local {
     if (param.passing == .value) return s.decodeErrorWord(ty, word);
-    if (ty == .optional_error) return .{ .optional_error_slot = .{ .ptr = word, .codes = null, .writable = param.passing == .writable } };
+    if (ty == .optional_error) return .{ .optional_error_slot = .{
+        .ptr = word,
+        .codes = if (ty.optional_error) |set| try set.fieldCodes(s.arena) else null,
+        .writable = param.passing == .writable,
+    } };
     const status = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 0 } } });
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 8 } } });
     return .{ .error_union_pointer = .{ .status = status, .payload = .{
@@ -73841,9 +73847,14 @@ fn decodeErrorParameter(s: *Sema, param: Program.Parameter, ty: Program.Result, 
 fn errorPointerArgument(s: *Sema, param: Program.Parameter, dest: Program.Result, arg: Inst.Ref, codes: ?*ErrorNames) !ir.Ref {
     if (dest == .optional_error) {
         const local = s.locals.get(arg) orelse return error.TypeMismatch;
-        if (local != .optional_error_slot or local.optional_error_slot.codes != null) return error.TypeMismatch;
-        if (param.passing == .writable and !local.optional_error_slot.writable) return error.TypeMismatch;
-        return local.optional_error_slot.ptr;
+        if (local != .optional_error_slot) return error.TypeMismatch;
+        const slot = local.optional_error_slot;
+        if (param.passing == .writable and !slot.writable) return error.TypeMismatch;
+        if (dest.optional_error) |set| {
+            const actual = slot.codes orelse return error.TypeMismatch;
+            if (!set.sameCodes(actual.names.keys())) return error.TypeMismatch;
+        } else if (slot.codes != null) return error.TypeMismatch;
+        return slot.ptr;
     }
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const variable = s.variables.get(arg) orelse return error.TypeMismatch;
@@ -84343,7 +84354,9 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         const record = if (elem == .record) elem.record else blk: {
             const ns = s.incomplete_types.get(elem.incomplete.?) orelse return error.TypeMismatch;
             const owner = s.files.by_path.values()[ns.file];
-            const ty = try owner.program.recordType(ns.container) orelse return error.TypeMismatch;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const ty = try owner.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.TypeMismatch;
+            try s.visit(reached.items);
             _ = try s.observeRecord(ty);
             break :blk ty;
         };
