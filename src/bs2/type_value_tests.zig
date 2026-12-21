@@ -14240,6 +14240,29 @@ test "a local tuple type counts fields independently of its runtime argument" {
     , "start", 42);
 }
 
+test "a tuple return type counts frozen file records independently of runtime inputs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slot(comptime T: type) type { return struct { n: T, label: []const u8 }; }
+        \\fn make(comptime s: []const u8) [s.len]Slot(u8) {
+        \\    return .{ .{ .n = 7, .label = "first" }, .{ .n = 40, .label = "last" } };
+        \\}
+        \\const slots = make("ab");
+        \\fn Items(comptime T: type, comptime rows: []const Slot(T)) type {
+        \\    var n: usize = 0;
+        \\    for (rows) |_| n += 1;
+        \\    var types: [n]type = undefined;
+        \\    types[0] = u8;
+        \\    types[1] = u8;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn read(comptime T: type, comptime rows: []const Slot(T)) Items(T, rows) { return .{rows[1].n, rows[0].n}; }
+        \\fn add(x: u8) u8 { return x + read(u8, &slots)[0]; }
+        \\export fn start() u8 { return add(2); }
+    , "start", 42);
+}
+
 test "comptime type arrays preserve optional enum identity in a tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

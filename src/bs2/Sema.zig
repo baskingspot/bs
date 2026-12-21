@@ -2572,6 +2572,14 @@ pub const Dependency = struct {
         error_strings,
         error_name: []const u8,
         literal_aggregate: constant_data.Table,
+
+        fn frozenTable(kind: Kind) ?constant_data.Table {
+            return switch (kind) {
+                .literal_aggregate => |table| table,
+                .data => |array| if (array.storage == .frozen) array.storage.frozen.table.* else null,
+                else => null,
+            };
+        }
     };
 };
 const TableLoan = struct {
@@ -5338,7 +5346,10 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
             const base = outer.values.items[addr.base].kind;
             if (base == .data) literal: {
                 const dep = &outer.bindings.items[base.data].dependency;
-                const kind = dep.kind;
+                const kind: Dependency.Kind = if (dep.kind == .data)
+                    .{ .literal_aggregate = dep.kind.frozenTable() orelse break :literal }
+                else
+                    dep.kind;
                 if (kind == .call and local == .pointer and addr.offset == 0) {
                     var binding = outer.bindings.items[base.data];
                     binding.dependency.order = s.next_order;
@@ -25262,7 +25273,9 @@ pub const NamedParams = struct {
                 const seq = local.sequence;
                 if (seq.writer != .none or seq.present != null or seq.backing != null or seq.borrow != null or seq.sentinel_binding != null or seq.table != null) break;
                 const ptr = s.values.items[seq.ptr].kind;
-                if (ptr != .data or s.bindings.items[ptr.data].dependency.kind != .literal_aggregate or s.values.items[seq.len].kind != .constant) break;
+                if (ptr != .data or s.values.items[seq.len].kind != .constant) break;
+                const kind = s.bindings.items[ptr.data].dependency.kind;
+                if (kind != .literal_aggregate and !(kind.frozenTable() orelse break).selfContained()) break;
             },
             else => break,
         } else return true;
@@ -93469,11 +93482,7 @@ fn factoryRecords(s: *Sema, seq: Sequence) !Program.Argument {
     const ptr = s.values.items[seq.ptr].kind;
     if (ptr != .data) return error.UnsupportedSignature;
     const dep = s.bindings.items[ptr.data].dependency;
-    const table = switch (dep.kind) {
-        .literal_aggregate => |table| table,
-        .data => |array| if (array.storage == .frozen) array.storage.frozen.table.* else return error.UnsupportedSignature,
-        else => return error.UnsupportedSignature,
-    };
+    const table = dep.kind.frozenTable() orelse return error.UnsupportedSignature;
     if (!table.selfContained()) return error.UnsupportedSignature;
     const r = try s.symbols.create(Program.Argument.FrozenRecords);
     r.* = .{
