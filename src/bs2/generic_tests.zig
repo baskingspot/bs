@@ -1543,6 +1543,41 @@ test "missing ZON fields assign reflected optional defaults through a record poi
     , "probe", 42);
 }
 
+test "a reified record default retains an empty mutable slice and its sibling" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        capacity: usize,
+        \\        pub const empty: @This() = .{ .items = &.{}, .capacity = 42 };
+        \\    };
+        \\}
+        \\fn Row(comptime T: type) type {
+        \\    var attrs: [1]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    var types: [1]type = undefined;
+        \\    const empty = List(T).empty;
+        \\    types[0] = @TypeOf(empty);
+        \\    attrs[0] = .{ .default_value_ptr = @ptrCast(&empty) };
+        \\    return @Struct(.auto, null, &.{"list"}, &types, &attrs);
+        \\}
+        \\export fn start() u8 {
+        \\    const r = Row(u8){};
+        \\    return @intCast(r.list.capacity + r.list.items.len);
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "a reified nested slice retains its element type and empty default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

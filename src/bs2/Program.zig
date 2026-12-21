@@ -8096,6 +8096,10 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         name = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
         // A captured name needs only the break carrying its outer reference.
         if (body.len == 1) return .{ .object = field.lhs, .name = name };
+        // For &name AstGen can reuse the outer reference and emit only
+        // the expected slice type check. Sema coerces the name to []const u8.
+        if (body.len == 2 and p.tag(name) == .ref and p.tag(body[0]) == .validate_ref_ty and
+            p.data(body[0]).un_tok.operand == .slice_const_u8_type) return .{ .object = field.lhs, .name = name };
         if (body[body.len - 2] != name) return error.UnsupportedExpression;
         var keep_block = false;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {

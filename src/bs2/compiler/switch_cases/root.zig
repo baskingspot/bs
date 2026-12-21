@@ -197,6 +197,13 @@ pub const Arm = struct {
     pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
         return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null, .storage_capture = .none, .capture_by_ref = false };
     }
+
+    pub fn selectedResult(a: Arm, zir: Zir, target: Inst.Index) !Inst.Ref {
+        const reader: Reader = .{ .zir = zir, .target = target, .offset = 0, .mode = .return_expression };
+        const selected = try reader.arm(a.body, a.index orelse return error.UnsupportedBody, false);
+        if (!reader.breaksToTarget(a.body)) return error.UnsupportedBody;
+        return selected.result;
+    }
 };
 
 pub const ArmEnd = union(enum) {

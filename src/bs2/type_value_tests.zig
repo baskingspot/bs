@@ -14147,6 +14147,62 @@ test "a computed return type counts tuple fields inside a runtime caller" {
     , "start", 42);
 }
 
+test "a local tuple type counts fields independently of its runtime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Items(comptime items: []const u8) type {
+        \\    var n: usize = 0;
+        \\    for (items) |_| n += 1;
+        \\    var types: [n]type = undefined;
+        \\    types[0] = u8;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn make(comptime items: []const u8, x: u8) Items(items) {
+        \\    var res: Items(items) = undefined;
+        \\    res[0] = x;
+        \\    return res;
+        \\}
+        \\export fn start() u8 { return make("a", 42)[0]; }
+    , "start", 42);
+}
+
+test "comptime type arrays retain each factory specialization in a tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { x: T }; }
+        \\fn Pair() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = Box(u8);
+        \\    const v = Box(u32){ .x = 123 };
+        \\    types[1] = @TypeOf(v);
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 { return @sizeOf(Pair()); }
+    , "start", 8);
+}
+
+test "inline pointer captures update distinct reified tuple fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { x: T }; }
+        \\fn Pair() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = Box(u8);
+        \\    types[1] = Box(u8);
+        \\    return @Tuple(&types);
+        \\}
+        \\fn fill(p: anytype) void { inline for (p, 0..) |*v, i| v.x = 20 + i; }
+        \\export fn start() u8 {
+        \\    var p: Pair() = undefined;
+        \\    fill(&p);
+        \\    return p[0].x + p[1].x;
+        \\}
+    , "start", 41);
+}
+
 test "comptime type arrays preserve reified struct identity" {
     var s = Session.init(gpa);
     defer s.deinit();

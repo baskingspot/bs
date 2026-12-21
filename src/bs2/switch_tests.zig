@@ -72,6 +72,23 @@ test "inline pointer catch separates a label break from returns and fallthrough"
     , "start", 42);
 }
 
+test "record assignment checks the selected switch value across a dead continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\const Pair = struct { r: R };
+        \\fn make(comptime b: bool) u8 {
+        \\    var a: Pair = undefined;
+        \\    inline for (0..1) |_| {
+        \\        a.r = switch (b) { true => R{ .x = 42 }, false => continue };
+        \\    }
+        \\    return a.r.x;
+        \\}
+        \\export fn start() u8 { return make(true); }
+    , "start", 42);
+}
+
 test "builtin mode switch resolves legacy Optimize aliases to their tags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -63,6 +63,7 @@ pub const Result = union(enum) {
     literal: Number,
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
+    function: *const Program.Argument.Callback,
     null_value,
     undefined_value,
     optional_literal: ?Number,
@@ -577,6 +578,15 @@ pub const RecordOutput = struct {
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
             if (ty == .record_slice) ty = try parent.fieldValueType(record, ty, .access);
             if (ty == .slice) {
+                // A canonical empty slice owns no storage. Never freeze an
+                // arbitrary zero-length view's interpreter address as bits.
+                if (graph.record_argument and !sentinel and ty.slice.alignment == null and !ty.slice.optional and
+                    try mem.load(address + base + 8, 8) == 0 and try mem.load(address + base, 8) == Sema.zeroSizeAddress(ty.slice.elem.layout().alignment))
+                {
+                    try out.words.append(arena, .scalar(base, .qword, Sema.zeroSizeAddress(ty.slice.elem.layout().alignment)));
+                    try out.words.append(arena, .scalar(base + 8, .qword, 0));
+                    continue;
+                }
                 if (graph.file_initializer != null and rows_base == null and !ty.slice.writable and !ty.slice.optional and ty.slice.elem == .record) {
                     const ptr = try mem.load(address + base, 8);
                     const len = try mem.load(address + base + 8, 8);

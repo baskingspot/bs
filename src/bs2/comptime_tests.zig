@@ -2695,6 +2695,54 @@ test "comptime array rows survive subsequent calls and preserve name order" {
     try tests.checkSource(&s, body ++ "S.names(B), S.names(A)" ++ end, "start", 'z' + 'a');
 }
 
+test "labeled inline body keeps its break target and named field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u8 };
+        \\export fn start() u8 {
+        \\    var r = R{ .x = 41 };
+        \\    defer r.x = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 1) : (i += 1) {
+        \\        inline for (0..2) |j| skip: {
+        \\            if (j == 1) continue;
+        \\            if (i == 2) break :skip;
+        \\            const name = "x".*;
+        \\            @field(r, &name) +|= 1;
+        \\        }
+        \\    }
+        \\    return r.x;
+        \\}
+    , "start", 42);
+}
+
+test "inline iteration captures each frozen row for a comptime method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Entry(comptime T: type) type {
+        \\    return struct {
+        \\        name: T,
+        \\        fn size(r: *const @This()) u8 { return @intCast(r.name.len); }
+        \\    };
+        \\}
+        \\fn rows(comptime n: usize) [n]Entry([]const u8) {
+        \\    var a: [n]Entry([]const u8) = undefined;
+        \\    a[0] = .{ .name = "x" };
+        \\    a[1] = .{ .name = "abcd" };
+        \\    return a;
+        \\}
+        \\fn sum(comptime entries: []const Entry([]const u8)) u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (entries) |entry| n += comptime entry.size();
+        \\    inline for (entries) |*entry| n += comptime entry.size();
+        \\    return n;
+        \\}
+        \\export fn start() u8 { const entries = comptime rows(2); return sum(&entries); }
+    , "start", 10);
+}
+
 test "inline iteration over reflected declaration rows skips private names" {
     var s = Session.init(gpa);
     defer s.deinit();

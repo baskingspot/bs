@@ -45,6 +45,24 @@ test "a result factory captures a computed record slice and function table" {
     try helpers.checkFiles(&s, &files, "start", 42);
 }
 
+test "a comptime switch selects a function table entry for a runtime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn apply(comptime which: u8, comptime table: anytype, x: u8) u8 {
+        \\    const f = comptime switch (which) { 0 => null, else => @field(table, "inc") };
+        \\    return f(x);
+        \\}
+        \\export fn start() u8 { return apply(1, @import("ops.zig").ops, 41); }
+        },
+        .{ .path = "ops.zig", .bytes =
+        \\fn inc(x: u8) u8 { return x + 1; }
+        \\pub const ops = .{ .inc = inc };
+        },
+    }, "start", 42);
+}
+
 test "an imported comptime function table keeps each factory specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

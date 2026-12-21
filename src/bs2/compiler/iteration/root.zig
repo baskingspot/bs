@@ -200,7 +200,8 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var body = yes[prefix..end];
     if (body.len >= 2 and z.tag(body[body.len - 2]) == .dbg_stmt and z.tag(body[body.len - 1]) == .extended and z.data(body[body.len - 1]).extended.opcode == .dbg_empty_stmt) body = body[0 .. body.len - 2];
     const expr = syntax.ast.then_expr;
-    const statements = tree.blockStatements(buf, expr) orelse blk: {
+    // A labeled body owns a break target and remains one block in ZIR.
+    const statements = if (scopeStatement(tree, expr, &.{expr})) tree.blockStatements(buf, expr).? else blk: {
         buf[0] = expr;
         break :blk buf[0..1];
     };
@@ -872,9 +873,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
             if (z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
             counter = false;
-        } else if (scope == .runtime_body and tag == .ensure_result_used and tree.blockStatements(&block_buf, stmt) != null) {
+        } else if (scope != .step and tag == .ensure_result_used and tree.blockStatements(&block_buf, stmt) != null) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            if (z.tag(inner) != .block or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
+            const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+            if (z.tag(inner) != .block or z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
         } else if (scope == .runtime_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (z.tag(inner) != .block_comptime or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
