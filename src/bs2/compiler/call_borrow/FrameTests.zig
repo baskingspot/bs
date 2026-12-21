@@ -1283,6 +1283,29 @@ test "a wide switch shares repeated transfers but preserves a last-arm publicati
     try testing.expect(published.isSet(1) and published.isSet(2));
 }
 
+test "a wide recursive caller sees a publication discovered on the back edge" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields = 257;
+    var values: [fields + 3]ir.Value = undefined;
+    values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+    values[1] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    for (0..fields) |i| values[i + 2] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = @intCast(i * 8), .value = 0 } } };
+    values[fields + 2] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } };
+    const wide = try analyze(a, &values, &.{ 0, 1 }, fields + 2);
+    for ([_]ir.Ref{ 0, 1 }) |saved| {
+        const back = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = saved } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{0}, 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(wide, &.{&.{1}}), .init(back, &.{&.{0}}) });
+        try testing.expectEqual(saved == 1, actual[0].escapes);
+    }
+}
+
 test "repeated pointer fields preserve the last local escape and its caller-owned neighbor" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

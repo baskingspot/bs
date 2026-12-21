@@ -2929,10 +2929,13 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
             next.appendAssumeCapacity(caller);
         }
     }
+    // Let small summaries settle before replaying callers that already
+    // exceed a full set of paths. Several changes can share one replay.
+    var wide: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
     while (work.items.len != 0) {
         const i = work.pop().?;
         defer if (work.items.len == 0) {
-            std.mem.swap(std.ArrayList(usize), &work, &next);
+            std.mem.swap(std.ArrayList(usize), &work, if (next.items.len != 0) &next else &wide);
         };
         pending[i] = false;
         const summary = &summaries[i];
@@ -2958,7 +2961,8 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
         if (scan.changed or summary.unknown) for (users[i].items) |caller| {
             if (pending[caller]) continue;
             pending[caller] = true;
-            next.appendAssumeCapacity(caller);
+            const queue = if (summaries[caller].effects.items.len > max_paths) &wide else &next;
+            queue.appendAssumeCapacity(caller);
         };
     }
     return summaries;
