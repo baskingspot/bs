@@ -1664,6 +1664,7 @@ const TupleStorage = struct {
     fn borrowsLocal(value: Local) bool {
         return switch (value) {
             inline .sequence, .slice_ptr => |seq| seq.local_storage,
+            .optional_record => |r| r.borrows_local,
             else => false,
         };
     }
@@ -1680,6 +1681,10 @@ const TupleStorage = struct {
         const offset = t.offsets[index];
         if (t.fields[index].ty.extendedFloat()) return s.storeExtended(try s.fieldPtr(t.ptr, offset), t.fields[index].ty.ref, value);
         if (borrowsLocal(value)) try markBorrow(s, &t.local_slices[index]);
+        if (t.fields[index].ty == .tuple_optional_record) {
+            if (value != .optional_record or !value.optional_record.ty.sameType(t.fields[index].ty.tuple_optional_record)) return error.TypeMismatch;
+            return s.storeOptionalRecord(try s.fieldPtr(t.ptr, offset), value.optional_record, try s.optionalCompare(.neq, value));
+        }
         const scalar, const ref = switch (value) {
             .union_slot => |slot| {
                 if (slot.borrows_local and !slot.ty.runtimeTagged(s)) return error.UnsupportedBody;
@@ -1701,6 +1706,12 @@ const TupleStorage = struct {
         const field = t.fields[index];
         if (field.fixed == null and field.ty.extendedFloat()) return s.loadExtended(try s.fieldPtr(t.ptr, t.offsets[index]), field.ty.ref);
         if (field.fixed == null and field.ty == .tuple_enum) return s.loadTag(t.ptr, t.offsets[index], field.ty.tuple_enum);
+        if (field.fixed == null and field.ty == .tuple_optional_record) {
+            const ty = field.ty.tuple_optional_record;
+            var value = try s.loadOptionalRecord(try s.fieldPtr(t.ptr, t.offsets[index]), ty);
+            value.optional_record.borrows_local = (t.erased and ty.hasBorrow(.any)) or (t.local_slices.len != 0 and t.local_slices[index]);
+            return value;
+        }
         if (field.fixed == null and field.ty == .vector) {
             const v = field.ty.vector;
             return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
@@ -8747,6 +8758,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .tag => .{ .tuple_enum = try s.fieldEnum(record, member.ty) },
             .vector => |v| .{ .vector = v },
             .record => |r| try s.tupleRecordType(r),
+            .optional_record => |r| .{ .tuple_optional_record = r },
             .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout } },
             .single => |one| one.result().typeValue(),
             .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
@@ -81423,6 +81435,12 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
     const offsets = try s.arena.alloc(u32, a.len());
     var name: Io.Writer.Allocating = .init(s.symbols);
     try name.writer.writeAll(":tuple:");
+    // Record slots require a physical tuple. Keep reflected pointers in
+    // that same layout instead of switching to a scalar-only schema.
+    const needs_record = for (a.slots.types) |slot| {
+        const entry = slot orelse return error.Uninitialized;
+        if (entry == .record or entry == .optional_record) break true;
+    } else false;
     for (fields, layouts, a.slots.types, 0..) |*field, *layout, slot, index| {
         const ty: Program.Record.FieldType = switch (slot orelse return error.Uninitialized) {
             .value => |v| blk: {
@@ -81430,6 +81448,15 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                     try name.writer.print("{s};", .{try s.typeSpelling(v)});
                     layout.* = try v.optional.optionalLayout();
                     break :blk .{ .optional = v.optional };
+                }
+                if (needs_record and v == .tuple_pointer) {
+                    const ptr = v.tuple_pointer;
+                    if (try s.tuplePointerEnum(v) != null) return error.UnsupportedSignature;
+                    const child = try s.tupleFieldRecord(v);
+                    const key = if (ptr.specialization) |r| r.* else try s.recordTypeArgument(child) orelse return error.UnsupportedSignature;
+                    try name.writer.print("*{d}:{d}:{d}:{s}", .{ @intFromBool(ptr.mutable), if (ptr.alignment) |al| al.toByteUnits() else 0, key.symbol.len, key.symbol });
+                    layout.* = .{ .size = 8, .alignment = 8 };
+                    break :blk .{ .record_pointer = .{ .target = null, .captured = child, .writable = ptr.mutable, .alignment = ptr.alignment } };
                 }
                 // A reflected type without a ZIR operand keeps its nominal
                 // identity in the tuple schema used by @call.
@@ -81712,6 +81739,7 @@ fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
+    if (ty == .tuple_optional_record) return .{ .optional_record = try s.optionalRecordValue(ty.tuple_optional_record, ref, null) };
     if (ty == .array_pointer) {
         const value = try s.infer(ref, depth + 1, null);
         if (value != .sequence or !std.meta.eql(ty.array_pointer, try value.sequence.arrayInfo(s))) return error.TypeMismatch;
@@ -85341,6 +85369,12 @@ const CallArguments = struct {
         // the enclosing tuple's reference as an individual argument.
         const by_value_record = ty.passing == .value and ty.elem == .record and !sig.optional_records.isSet(index) and !sig.error_params.isSet(index);
         if (op.value != null and !by_value_record) {
+            if (sig.optional_records.isSet(index)) {
+                const value = op.value.?.*;
+                if (value != .optional_record or !value.optional_record.ty.sameType(ty.elem.record)) return error.TypeMismatch;
+                a.inputs[slot] = value.optional_record.ptr;
+                return;
+            }
             if (sig.error_params.isSet(index) or sig.optional_pointers.isSet(index)) return error.UnsupportedSignature;
             if (ty.elem == .scalar and ty.elem.scalar == .integer and ty.passing.isSingle()) {
                 if (op.enum_type) |expected| {

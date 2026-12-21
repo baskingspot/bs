@@ -5263,6 +5263,7 @@ pub const TypeValue = union(enum) {
     tuple_error_set: error_sets.Set,
     nested_struct: *const StructFields,
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout, factory: ?*const Factory = null },
+    tuple_optional_record: *const Record,
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment, specialization: ?*const Argument.RecordType = null },
     optional_comptime_int,
     // Reflection can inspect an optional without a runtime payload layout.
@@ -5371,7 +5372,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -5433,7 +5434,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_optional_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -5528,6 +5529,7 @@ pub const TupleField = struct {
     }
 
     fn sameType(a: TupleField, b: TupleField) bool {
+        if (a.ty == .tuple_optional_record) return b.ty == .tuple_optional_record and a.ty.tuple_optional_record.sameType(b.ty.tuple_optional_record);
         if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
         return std.meta.eql(a.ty, b.ty);
     }
@@ -5550,6 +5552,7 @@ pub const TupleField = struct {
         if (field.ty == .tuple_enum) return (Scalar{ .integer = field.ty.tuple_enum.tag }).layout();
         if (field.ty.nestedTuple()) |record| return record.layout;
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
+        if (field.ty == .tuple_optional_record) return field.ty.tuple_optional_record.layout.withPresence(true);
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
