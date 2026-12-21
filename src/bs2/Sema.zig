@@ -6245,6 +6245,11 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             },
             .missing => {
                 if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction;
+                if (e.factory) |f| if (f.origin == .local and f.origin.local.method != null) {
+                    const parent = f.origin.local.enclosing.?;
+                    if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent.owner), target.start.decl)) |index|
+                        return s.bindMethod(s.file, parent.*, index);
+                };
                 if (e.source == null and e.factory == null) lexical: {
                     // A method reached through a record layout may lack its parent.
                     const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse break :lexical).owner;
@@ -25079,6 +25084,10 @@ pub const NamedParams = struct {
     }
 
     fn computedType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
+        return params.computedTypeAt(decl, call, instance, null);
+    }
+
+    fn computedTypeAt(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument, baseline: ?Ast.Node.Index) anyerror!CallResult {
         const s = params.sema;
         const p = &params.file.program;
         // Only types and comptime constants enter the declaration's scope. The ordinary
@@ -25087,6 +25096,7 @@ pub const NamedParams = struct {
         var child = init(s.arena, s.symbols, s.files, .init(params.file, decl, p.zir.nullTerminatedString(decl.name)), s.evaluation);
         child.caller.enclosing = params.enclosing;
         child.beginFunction();
+        if (baseline) |node| child.baseline = node;
         child.inline_depth = s.inline_depth + 1;
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
@@ -25351,7 +25361,11 @@ pub const NamedParams = struct {
 
     pub fn computedField(params: *NamedParams, call: Program.generic.Call) anyerror!Program.Record.FieldType {
         const factory = params.enclosing.?.factory.?;
-        if (factory.origin == .local) return error.UnsupportedSignature;
+        const p = &params.file.program;
+        const decl = switch (factory.origin) {
+            .file => |index| p.decls.values()[index],
+            .local => |local| (local.method orelse return error.UnsupportedSignature).*,
+        };
         // The field's only inputs are factory captures. Keep the requesting
         // function's runtime parameters and open control flow out of its IR.
         const s = params.sema;
@@ -25363,7 +25377,7 @@ pub const NamedParams = struct {
             params.sema = &frame;
             defer params.sema = s;
             errdefer s.childFailure(&frame);
-            break :blk try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
+            break :blk try params.computedTypeAt(decl, call, &.{}, p.zir.getStructDecl(factory.owner).fields_baseline_src_node);
         };
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .inline_array_type) return .{ .array = result.inline_array_type };
@@ -93339,13 +93353,24 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 }
                 frozen[index] = .fixed;
             }
-            const origin: Program.Factory.Origin = if (decl.enclosing) |scope|
-                .{ .local = .{ .prefix = decl.symbol, .source = scope.source orelse return error.UnsupportedSignature } }
+            const origin: Program.Factory.Origin = if (decl.enclosing != null)
+                .{ .local = .{ .prefix = decl.symbol, .source = decl.source() } }
             else
                 .{ .file = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnsupportedSignature };
             const e = try s.symbols.create(Files.Decl.Enclosing);
             var factory: Program.Factory = .init(origin, inst, params, frozen);
-            if (decl.enclosing) |scope| factory.parent = scope.factory;
+            if (decl.enclosing) |scope| {
+                factory.parent = scope.factory;
+                if (scope.source == null) {
+                    // Field calls need the declaring namespace after expansion,
+                    // but must not retain the call frame or its argument slots.
+                    if (scope.factory != null) return error.UnsupportedSignature;
+                    const method = try s.symbols.create(struct { scope: Program.Enclosing, decl: Program.Decl });
+                    method.* = .{ .scope = scope, .decl = decl.decl };
+                    factory.origin.local.enclosing = &method.scope;
+                    factory.origin.local.method = &method.decl;
+                }
+            }
             try child.freezeNominal(&factory);
             for (factory.args, 0..) |arg, index| {
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;

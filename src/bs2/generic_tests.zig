@@ -219,6 +219,33 @@ test "inferred error union returns a direct record factory payload" {
     , "start", 42);
 }
 
+test "generic error payload captures a sibling factory length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Format = struct {
+        \\    pub fn Result(comptime n: usize) type {
+        \\        return struct { code: u6, count: u30, note: []const u8, data: BinValue(n) };
+        \\    }
+        \\    fn BinValue(comptime max_len: usize) type {
+        \\        return struct { bytes: [max_len]u8, size: usize };
+        \\    }
+        \\};
+        \\fn make(comptime T: type) !T {
+        \\    return .{ .code = 3, .count = 4, .note = "abc", .data = .{ .bytes = undefined, .size = 7 } };
+        \\}
+        \\export fn start() usize {
+        \\    const r = make(Format.Result(
+    ;
+    const tail =
+        \\)) catch return 1;
+        \\    return r.data.bytes.len + r.data.size + r.note.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "32" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "5" ++ tail, "start", 15);
+}
+
 test "record factory uses sibling record and enum defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

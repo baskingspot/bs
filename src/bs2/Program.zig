@@ -6692,6 +6692,7 @@ pub const Factory = struct {
             prefix: []const u8,
             source: []const u8,
             enclosing: ?*const Enclosing = null,
+            method: ?*const Decl = null,
             // The result follows the last parameter. Rebind by slot, not ZIR index.
             signature_slot: ?usize = null,
         },
