@@ -425,7 +425,8 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
     try fresh.generate();
     const clean = try fresh.finish();
     defer fresh.gpa.free(clean);
-    try testing.expectEqualSlices(u8, clean, image);
+    // Compare whole images in chunks. Only locate the first differing byte on failure.
+    if (!std.mem.eql(u8, clean, image)) try testing.expectEqualSlices(u8, clean, image);
 }
 
 test "private calls return records into the caller's frame" {
