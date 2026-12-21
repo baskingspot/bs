@@ -244,6 +244,29 @@ test "a slice cast resolves a qualified packed element" {
     , "start", 42);
 }
 
+test "a loop writes a packed slot without proving it initialized on the zero-trip path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u8) { n: u7, valid: bool };
+        \\fn read(values: []const u8) u8 {
+        \\    var result: P = undefined;
+        \\    var total: u8 = 0;
+        \\    for (values) |v| {
+        \\        if (v != 0) {
+        \\            result = .{ .n = @intCast(v), .valid = true };
+        \\            total += result.n;
+        \\        }
+        \\    }
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 { return read(&.{ 3, 39, 0 }); }
+    ;
+    try tests.checkSource(&s, head ++ "return total;" ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "return total + result.n;" ++ tail, "start"));
+}
+
 test "mutable local packed struct in a loop keeps its conditional initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

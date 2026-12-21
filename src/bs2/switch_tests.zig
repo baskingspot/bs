@@ -9442,3 +9442,24 @@ test "a union switch loop retains its back edge before a final unreachable arm" 
         \\export fn start() u8 { return run(.{ .again = 40 }) + run(.done); }
     , "start", 42);
 }
+
+test "both branches of a conditional prong break to the switch after local bindings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn wrap(x: u8) u8 { return x; }
+        \\fn pick(x: u8) u8 {
+        \\    const v: u8 = b: switch (x) {
+        \\        0 => { const n = wrap(2); break :b n; },
+        \\        else => if (x == 1) {
+        \\            break :b wrap(10);
+        \\        } else {
+        \\            const n = wrap(x + 1);
+        \\            break :b n;
+        \\        },
+        \\    };
+        \\    return v;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1) + pick(29); }
+    , "start", 42);
+}

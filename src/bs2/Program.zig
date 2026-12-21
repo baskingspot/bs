@@ -5656,6 +5656,7 @@ pub const TupleField = struct {
 pub const AggregatePeer = union(enum) {
     array: ArrayType,
     address_array: TypeValue.AddressArray,
+    enum_array: struct { elem: *const Enum, len: u32, sentinel: ?u64 },
     slice_array: struct { elem: Element.Slice, len: u32 },
     record_array: struct { elem: *const Record, len: u32 },
     vector: FixedArray,
@@ -5669,7 +5670,7 @@ pub const AggregatePeer = union(enum) {
         // A vector takes precedence and reconciles all non-tuple lanes.
         var merged = operands[0];
         for (operands) |operand| {
-            if (operand == .slice_array) {
+            if (operand == .slice_array or operand == .enum_array) {
                 for (operands) |peer| if (!std.meta.eql(operand, peer)) return error.TypeMismatch;
                 return operand;
             }
@@ -5711,7 +5712,7 @@ pub const AggregatePeer = union(enum) {
             var vectors: scalar_peers.VectorPeers = .{};
             for (operands) |peer| {
                 const shape = switch (peer) {
-                    .record, .exact_vector, .address_array, .record_array, .slice_array => return error.TypeMismatch,
+                    .record, .exact_vector, .address_array, .enum_array, .record_array, .slice_array => return error.TypeMismatch,
                     .tuple, .tuple_len => {
                         const count = if (peer == .tuple) peer.tuple.len else peer.tuple_len;
                         if (len != count) return error.TypeMismatch;
@@ -6352,7 +6353,15 @@ pub const Argument = union(enum) {
 
     fn sameRecordType(a: Argument, b: Argument) bool {
         if (a == .type_address) return b == .type_address and std.mem.eql(u8, a.type_address.symbol, b.type_address.symbol);
-        return b == .record_type and std.mem.eql(u8, a.record_type.symbol, b.record_type.symbol);
+        if (b != .record_type) return false;
+        if (std.mem.eql(u8, a.record_type.symbol, b.record_type.symbol)) return true;
+        // Freezing replaces a call-site prefix with a specialization symbol.
+        // Compare the enum capture itself across those two views.
+        const x = a.record_type.record.factory orelse return false;
+        const y = b.record_type.record.factory orelse return false;
+        if (x.owned_enums == y.owned_enums or x.origin != .file or y.origin != .file or x.origin.file != y.origin.file) return false;
+        if (x.args.len != 1 or x.args[0] != .inline_enum or y.args.len != 1 or y.args[0] != .inline_enum) return false;
+        return a.record_type.record.sameType(b.record_type.record);
     }
 
     fn sameFunction(a: Argument, b: Argument) bool {
@@ -6840,6 +6849,8 @@ pub const Factory = struct {
     optional_element: ?struct { index: usize, child: *const Record } = null,
     // Layout queries may own the receiver even when its arguments are stable.
     scratch_receiver: bool = false,
+    // Argument.forCall copied these enum declarations into the snapshot.
+    owned_enums: bool = false,
     origin: Origin,
     owner: Inst.Index,
     params: []const Inst.Index,

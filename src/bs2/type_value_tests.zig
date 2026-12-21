@@ -1467,6 +1467,102 @@ test "imported tagged union resolves a nested enum payload in its own file" {
     }, "start", 42);
 }
 
+test "an imported record constant aliases a sibling in its declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u16 { return lib.read(lib.Options.default); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Options = struct {
+        \\    a: u16, b: u16,
+        \\    pub const standard: Options = .{ .a = 6, .b = 7 };
+        \\    pub const default = standard;
+        \\};
+        \\pub fn read(o: Options) u16 { return o.a * o.b; }
+        },
+    }, "start", 42);
+}
+
+test "a pointer argument gives an anonymous union literal its storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { x: u8, y: u32 };
+        \\fn read(u: *const U) u32 { return u.y; }
+        \\export fn start() u32 { return read(&.{ .y = 42 }); }
+    , "start", 42);
+}
+
+test "a runtime union parameter snapshots its packed payload into a record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { lo: u8, hi: u8 };
+        \\const U = union(enum) { x: P, y: u8 };
+        \\const R = struct { item: U };
+        \\fn set(r: *R, u: U) void { r.* = .{ .item = u }; }
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    set(&r, .{ .x = .{ .lo = 7, .hi = 42 } });
+        \\    return r.item.x.hi;
+        \\}
+    , "start", 42);
+}
+
+test "a local method calls through a captured file import" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u32 {
+        \\    const Context = @import("context.zig");
+        \\    const Runner = struct { fn run() u32 { return Context.init(42); } };
+        \\    return Runner.run();
+        \\}
+        },
+        .{ .path = "context.zig", .bytes = "pub fn init(n: u32) u32 { return n; }" },
+    }, "start", 42);
+}
+
+test "local optional payload permits a nonborrowing union beside a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const File = struct { data: []const u8, num: union(enum) { single, many: u32 } };
+        \\const C = struct { f: ?struct { file: File, index: u32 } };
+        \\export fn start() u32 {
+        \\    var c = C{ .f = .{ .file = .{ .data = "x", .num = .single }, .index = 42 } };
+        \\    _ = &c;
+        \\    return c.f.?.index;
+        \\}
+    , "start", 42);
+}
+
+test "switch prongs call methods returning the imported factory result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const In = struct { u: union(enum) { n: u32, p: void } };
+        \\fn get(b: In) u32 {
+        \\    const r: lib.R = switch (b.u) { .p => lib.R.make(2), .n => |v| lib.R.make(v) };
+        \\    return r.n;
+        \\}
+        \\export fn start() u32 { return get(.{ .u = .p }) + get(.{ .u = .{ .n = 40 } }); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const R = Make(u32);
+        \\fn Make(comptime T: type) type {
+        \\    return struct { n: T, pub fn make(x: T) @This() { return .{ .n = x }; } };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a switch initializes a tagged field borrowing a local on one edge" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -16365,6 +16461,57 @@ test "an imported extern slice keeps the alignment of captured fields" {
         \\pub const Float = Pair(f32);
         },
     }, "start", 56);
+}
+
+test "an enum factory method can keep a frame with a nested enum context" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum(u8) { a = 11, b = 31 };
+        \\fn Context(comptime K: type) type {
+        \\    return struct { const T = K; };
+        \\}
+        \\fn Table(comptime K: type, comptime C: type) type {
+        \\    return struct {
+        \\        v: u8,
+        \\        noinline fn get(self: *const @This(), key: K) u8 {
+        \\            const k: C.T = key;
+        \\            return self.v + @intFromEnum(k);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x: Table(Key, Context(Key)) = .{ .v = 4 };
+        \\    const y: Table(Key, Context(Key)) = .{ .v = 6 };
+        \\    return x.get(.a) + y.get(.b);
+        \\}
+    , "start", 52);
+}
+
+test "a frozen enum receiver projects a sibling constant for its field layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime E: type) type {
+        \\    return struct { const count = @typeInfo(E).@"enum".field_names.len; };
+        \\}
+        \\fn Bits(comptime n: usize) type {
+        \\    return struct { x: [n]u8 };
+        \\}
+        \\fn Table(comptime E: type) type {
+        \\    return struct {
+        \\        const I = Index(E);
+        \\        const B = Bits(I.count);
+        \\        bits: B,
+        \\        fn get(self: *const @This()) u8 { return self.bits.x[1]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { a, b };
+        \\    const t: Table(E) = .{ .bits = .{ .x = .{ 3, 42 } } };
+        \\    return t.get();
+        \\}
+    , "start", 42);
 }
 
 test "an undefined by-value record can be passed but not read at comptime" {

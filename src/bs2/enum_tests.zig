@@ -9,6 +9,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested union resolves its qualified tag in the enclosing container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Item = packed struct(u8) {
+        \\        kind: Item.Kind, bits: u7,
+        \\        const Kind = enum(u1) { a, b };
+        \\        const U = union(Item.Kind) { a: u8, b };
+        \\        fn get(u: Item.U) u8 { return switch (u) { .a => |n| n, .b => 2 }; }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Outer.Item.get(.{ .a = 40 }) + Outer.Item.get(.b); }
+    , "start", 42);
+}
+
+test "a conditional enum array lends the selected range or singleton" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { low = 3, high = 39, _ };
+        \\const Pair = struct { E, E };
+        \\fn read(pair: Pair, fallback: E, flag: bool) u8 {
+        \\    const range: [2]E = if (flag) pair else undefined;
+        \\    const nodes: []const E = if (flag) &range else &.{fallback};
+        \\    var total: u8 = 0;
+        \\    for (nodes) |item| total += @intCast(@intFromEnum(item));
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.{ .low, .high }, .low, false) != 3) return 0;
+        \\    return read(.{ .low, .high }, .low, true);
+        \\}
+    , "start", 42);
+}
+
 test "a nested method resolves a qualified enum result from an enclosing scope" {
     var s = Session.init(gpa);
     defer s.deinit();

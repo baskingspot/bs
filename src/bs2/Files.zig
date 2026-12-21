@@ -1610,6 +1610,8 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
             if (scope) |ns| if (try names.findMember(&p.zir, ns.scope, p.zir.typeDecls(ns.owner), name)) |member| {
                 const decl = p.zir.getDeclaration(member);
                 try p.checkDecl(decl);
+                if (kind == .projection and rest == fields.len and decl.kind == .@"const" and decl.linkage == .normal)
+                    return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner };
                 if (kind == .projection and decl.type_body != null and rest + 1 == fields.len)
                     return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
                 if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;

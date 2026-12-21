@@ -3659,3 +3659,59 @@ test "a guarded tuple break joins its preceding assignment with the fallthrough"
         \\export fn start() u8 { return pick(0) + pick(1) + pick(40); }
     , "start", 42);
 }
+
+test "a known tuple branch binds only its selected inferred constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { low = 3, high = 39, _ };
+        \\fn pick(comptime flag: bool, x: E) u8 {
+        \\    const value, const other = if (flag) .{ E.high, x } else .{ x, undefined };
+        \\    return @intCast(@intFromEnum(if (flag) other else value));
+        \\}
+        \\export fn start() u8 { return pick(false, .low) + pick(true, .high); }
+    , "start", 42);
+}
+
+test "a nested branch initializes an iteration-local record before lending it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn read(values: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (values) |v| {
+        \\        var tmp: R = undefined;
+        \\        const ptr: *const R = if (v != 0) blk: {
+        \\            tmp = .{ .n = v };
+        \\            break :blk &tmp;
+        \\        } else continue;
+        \\        total += ptr.n;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return read(&.{ 3, 0, 39 }); }
+    , "start", 42);
+}
+
+test "orelse break skips assignments before the final record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(x: ?u8, a: *const R, b: *const R) u8 {
+        \\    var n: u8 = 1;
+        \\    const ptr: *const R = blk: {
+        \\        const v = x orelse break :blk a;
+        \\        n = v + 1;
+        \\        break :blk b;
+        \\    };
+        \\    return ptr.n + n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 10 };
+        \\    return pick(null, &a, &b) + pick(27, &a, &b);
+        \\}
+    , "start", 42);
+}

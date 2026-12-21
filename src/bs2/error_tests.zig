@@ -30,6 +30,43 @@ test "explicit error set wraps a factory result with a captured argument" {
     , "start", 42);
 }
 
+test "union storage round trips an anyerror and a nested optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: anyerror, other };
+        \\fn read(u: *const U) u8 {
+        \\    switch (u.*) {
+        \\        .a => |err| return if (err == error.Bad) 1 else 2,
+        \\        .other => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const u: U = .{ .a = error.Bad };
+        \\    return read(&u);
+        \\}
+    , "start", 1);
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    const Item = struct { n: u8 };
+        \\    a: ?Item,
+        \\    other,
+        \\};
+        \\fn read(u: *const U) u8 {
+        \\    switch (u.*) {
+        \\        .a => |opt| if (opt) |p| return p.n,
+        \\        .other => return 0,
+        \\    }
+        \\    return 11;
+        \\}
+        \\export fn start() u8 {
+        \\    const u: U = .{ .a = .{ .n = 31 } };
+        \\    const v: U = .{ .a = null };
+        \\    return read(&u) + read(&v);
+        \\}
+    , "start", 42);
+}
+
 test "a conditional value block updates the chosen arm's outer index" {
     var s = Session.init(gpa);
     defer s.deinit();

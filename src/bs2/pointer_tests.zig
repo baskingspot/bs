@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a copied optional integer uses its ABI presence offset beyond two words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: ?i130 = null };
+        \\fn read(p: *const R) u8 {
+        \\    const r = p.*;
+        \\    if (r.value) |v| return @intCast(v >> 128);
+        \\    return 41;
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
+        \\    @memset(bytes, 0);
+        \\    const a = read(&r);
+        \\    bytes[16] = 1;
+        \\    bytes[@sizeOf(i130)] = 1;
+        \\    return a + read(&r);
+        \\}
+    , "start", 42);
+}
+
 test "a field write through an inferred pointer variable updates the pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -11136,7 +11158,7 @@ test "default callback borrows an imported embedded receiver across layout edits
     files[2].bytes = "const Self = @This(); time: i96, pub fn count(_: Self) usize { return 0; }";
     try tests.checkFiles(&s, &files, "start", 37);
     files[2].bytes = "const Self = @This(); time: i129, pub fn count(_: Self) usize { return 0; }";
-    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 37);
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *@This()) usize { return 0; }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *const @This()) usize { @compileError(\"demanded\"); }";
@@ -23179,6 +23201,26 @@ test "anonymous record array holds slices of imported tagged unions" {
         \\pub const Item = union(Tag) { a: u32, b: u8 };
     };
     try tests.checkFiles(&s, &.{ root, item }, "start", 42);
+}
+
+test "a record snapshot preserves integer storage beyond the second word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { value: i130, bits: u16 };
+        \\fn width(p: *const R) u16 {
+        \\    const r = p.*;
+        \\    return r.bits + @as(u16, @intCast(r.value >> 128));
+        \\}
+        \\export fn start() u16 {
+        \\    var r: R = undefined;
+        \\    const bytes: *[@sizeOf(R)]u8 = @ptrCast(&r);
+        \\    @memset(bytes, 0);
+        \\    bytes[@offsetOf(R, "value") + 16] = 1;
+        \\    r.bits = 129;
+        \\    return width(&r);
+        \\}
+    , "start", 130);
 }
 
 test "a callback recovering a first field can publish different receivers" {
