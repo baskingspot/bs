@@ -411,10 +411,11 @@ pub const Future = struct {
 
         fn privateValues(values: []const ir.Value, ref: Ref, allow_load: bool, capture: ?Ref) bool {
             for (values) |v| switch (v.kind) {
-                .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address => {},
+                .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address, .overflow => {},
                 .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
                 .atomic_load => |ptr| if (ptr == ref) return false,
+                .cmpxchg => |a| if (a.ptr == ref or a.expected == ref or a.value == ref) return false,
                 .store => |a| if (a.ptr == ref or (a.value == ref and a.ptr != capture)) return false,
                 .poison => |a| if (a.dst == ref or a.bytes == ref) return false,
                 .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
@@ -502,14 +503,37 @@ pub const Future = struct {
             return b.no;
         }
 
+        // An enclosing inferred error set can renumber concurrent's single
+        // error before the try. Only accept a nonzero-to-nonzero replacement
+        // whose other arm forwards the producer status unchanged.
+        fn submissionStatus(f: ir.Function, producer: Ref, block: Ref, check: Ref) ?Ref {
+            if (block == check) return producer;
+            if (check <= block) return null;
+            const exit = f.blocks[block].exit;
+            if (exit != .branch or exit.branch.op != .eq or exit.branch.lhs != producer) return null;
+            const code = f.values[exit.branch.rhs].kind;
+            if (code != .constant or code.constant == 0) return null;
+            const yes = f.blocks[exit.branch.yes].exit;
+            const no = f.blocks[exit.branch.no].exit;
+            if (yes != .jump or no != .jump or yes.jump.target != check or no.jump.target != check or
+                yes.jump.len != 1 or no.jump.len != 1 or no.jump.value != producer) return null;
+            const replacement = f.values[yes.jump.value].kind;
+            if (replacement != .constant or replacement.constant == 0) return null;
+            const status = f.blocks[check - 1].end;
+            const mapped = f.values[status].kind;
+            if (mapped != .merge or mapped.merge.branch != block or mapped.merge.yes != exit.branch.yes or mapped.merge.no != exit.branch.no) return null;
+            return status;
+        }
+
         // concurrent returns an error union. Only the zero status edge owns
         // a task. Follow its handle through the catch and var copies, never
         // through shared storage or across another call.
         fn concurrentScope(l: Launch, f: ir.Function, producer: Ref, block: Ref) ?Scope {
             const status: Ref = @intCast(l.end - 1);
             const merge = f.values[status].kind;
-            if (merge != .merge or merge.merge.branch != block) return null;
-            if (successBlock(f, block, producer) != merge.merge.no) return null;
+            if (merge != .merge) return null;
+            const submitted = submissionStatus(f, producer, block, merge.merge.branch) orelse return null;
+            if (successBlock(f, merge.merge.branch, submitted) != merge.merge.no) return null;
             const ok = f.blocks[merge.merge.no].exit;
             if (ok != .jump or ok.jump.len != 1 or f.values[ok.jump.value].kind != .constant or f.values[ok.jump.value].kind.constant != 0) return null;
             const success = successBlock(f, ok.jump.target, status) orelse return null;
@@ -559,10 +583,11 @@ pub const Future = struct {
             return .{ .receiver = slot, .success = success, .after = next - 1, .kind = .future };
         }
 
-        // A constant Io materializes as two static addresses, a fresh group
-        // as two zero words. Neither initializer can create a slot alias.
+        // A private Io holds two static addresses or a snapshot of both
+        // words of one handle. Neither initializer can alias the new slot.
         fn initializedPair(f: ir.Function, slot: Ref, limit: Ref, comptime kind: enum { io, group }) bool {
             if (slot + 5 > limit) return false;
+            const first = f.values[slot + 1].kind;
             for (0..2) |i| {
                 const value = slot + 1 + 2 * i;
                 const v = f.values[value + 1];
@@ -570,7 +595,10 @@ pub const Future = struct {
                 if (v.kind.store.value != value) return false;
                 const word = f.values[value].kind;
                 switch (kind) {
-                    .io => if (word != .data) return false,
+                    .io => if (first == .load) {
+                        if (first.load.ptr >= slot or word != .load or word.load.ptr != first.load.ptr or word.load.offset != 8 * i or
+                            word.load.is_volatile or f.values[value].width != .qword) return false;
+                    } else if (word != .data) return false,
                     .group => if (word != .constant or word.constant != 0) return false,
                 }
             }

@@ -14714,6 +14714,45 @@ test "a scoped future rechecks completion and task publication on replay" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = complete ++ "saved = @intFromPtr(item); }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
+    // The earlier try gives Busy a different code in the caller. The
+    // unrelated atomic and overflow flag leave both private slots alone.
+    const copied =
+        \\const Io = @import("std").Io;
+        \\const Context = struct { io: Io, n: u32 };
+        \\const Item = struct { n: u32 };
+        \\fn context() Context { return .{ .io = Io.instance(), .n = 40 }; }
+        \\fn check(n: u32) error{Empty}!void { if (n == 0) return error.Empty; }
+        \\var result: u32 = 0;
+        \\export fn start() u32 {
+        \\    run() catch |err| switch (err) { error.Busy => return 3, else => return 1 };
+        \\    return result;
+        \\}
+        \\inline fn run() !void {
+        \\    const ctx = context();
+        \\    const io = ctx.io;
+        \\    var item = Item{ .n = ctx.n };
+        \\    try check(ctx.n);
+        \\    var job = try io.concurrent(add, .{&item});
+        \\    var state: u32 = 0;
+        \\    _ = @cmpxchgStrong(u32, &state, 0, ctx.n, .seq_cst, .seq_cst);
+        \\    const sum = @addWithOverflow(state, 2);
+    ;
+    const copied_tail =
+        \\    if (sum[1] == 0 and sum[0] == item.n) result = item.n;
+        \\}
+        \\fn add(item: *Item) error{Bad}!void { item.n += 2; }
+    ;
+    files[0].bytes = copied ++ "try job.await(io);" ++ copied_tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+    const submit = comptime std.mem.find(u8, pool, "const out: []u8 = &result;").?;
+    const ready = files[3].bytes;
+    files[3].bytes = pool[0..submit] ++ "if (in.len != 0) return error.Busy;" ++ pool[submit..];
+    try tests.checkFiles(&s, &files, "start", 3);
+    files[3].bytes = ready;
+    files[0].bytes = copied ++ "try job.await(ctx.io);" ++ copied_tail;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
     files[2].bytes = "const Pool = " ++ threaded ++ "const Join = " ++ threaded ++ io ++ methods ++
         "pub fn finished() Future(error{Bad}!void) { return .{ .handle = null, .result = error.Bad }; }";
     const second = concurrent ++ "var other = @import(\"std\").Io.finished(); defer other.await(io) catch {};";
