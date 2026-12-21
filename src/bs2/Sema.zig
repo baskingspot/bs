@@ -69350,7 +69350,20 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
     if (iteration.isCounter(p.zir, store)) return .ignore;
     if (tag == .alloc or tag == .alloc_mut or tag == .alloc_comptime_mut or tag == .resolve_inferred_alloc or extendedAlloc(p, store.lhs.toIndex().?)) {
         const rhs = store.rhs.toIndex() orelse return .ignore;
-        if (p.callBodies(rhs)) |call| s.seedLoopBorrow(store.lhs, call.start, call.count);
+        // A const bound to a try payload still carries the call's borrows.
+        const source = if (p.tag(rhs) == .@"try")
+            p.zir.extraData(Inst.Try, p.data(rhs).pl_node.payload_index).data.operand.toIndex() orelse return .ignore
+        else
+            rhs;
+        const call = p.callBodies(source) orelse return .ignore;
+        s.seedLoopBorrow(store.lhs, call.start, call.count);
+        if (call.receiver) |receiver| {
+            const owner = s.loopOwner(store.lhs) orelse return .ignore;
+            // A body-local receiver isn't bound yet. Its descriptors can
+            // reach the next iteration through the returned record.
+            const ptr = receiver.toIndex() orelse return .ignore;
+            if (p.tag(ptr) == .make_ptr_const and owner.ty.hasBorrow(.descriptor) and s.loopChildBorrows(receiver)) owner.borrows_local = true;
+        }
         return .ignore;
     }
     return error.UnsupportedBody;

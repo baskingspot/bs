@@ -3977,6 +3977,38 @@ test "a loop carries the backing of a replacement record across earlier reads" {
     }
 }
 
+test "a loop copies a fallible record result before the next iteration reads it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { bytes: []const u8 };
+        \\const Source = struct {
+        \\    bytes: []const u8,
+        \\    fn get(self: Source) error{Empty}!View { return parse(self.bytes); }
+        \\};
+        \\fn parse(bytes: []const u8) error{Empty}!View {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    return .{ .bytes = bytes };
+        \\}
+        \\export fn start() u8 { return (read("ab") catch return 1)[1]; }
+        \\fn read(input: []const u8) error{Empty}![]const u8 {
+        \\    var prev: View = undefined;
+        \\    var i: u8 = 0;
+    ;
+    const loop = "while (i < 2) : (i += 1) {";
+    const local = head ++ "var buf = [_]u8{ input[0], 42 };" ++ loop;
+    const lend = "if (i == 1) return prev.bytes;";
+    const end = "prev = next; } return error.Empty; }";
+    inline for (.{
+        "const source: Source = .{ .bytes = &buf }; const next = try source.get();",
+        "const next = try parse(&buf);",
+    }) |make| {
+        try tests.checkSource(&s, local ++ make ++ "if (i == 1 and prev.bytes[1] == 42) return \"a*\";" ++ end, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(local ++ make ++ lend ++ end, "start"));
+    }
+    try tests.checkSource(&s, head ++ loop ++ "const next = try parse(input);" ++ lend ++ end, "start", 'b');
+}
+
 test "a nested record assignment updates both a prior alias and the original bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
