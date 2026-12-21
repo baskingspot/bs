@@ -103583,6 +103583,16 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const peer = s.numericArm(else_ref, depth);
         if (peer == .float) arm_value = try s.floatArm(peer.float, arm_value);
     }
+    if (multiwordType(arm_value)) |int| {
+        if (second.incoming != null) return error.UnsupportedBody;
+        // Materialize each arm's words on its own edge and join their addresses.
+        const ty: PackedParam = .{ .integer = int };
+        const yes = try s.endArm(try s.wordPointer(ty, arm_value));
+        try second.beginElse(s, split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, arg_type, null);
+        const no = try s.endArm(try s.wordPointer(ty, other));
+        return ty.local(try s.merge(split, yes, no, .qword));
+    }
     if (arm_value.extendedType()) |target| {
         const a = try s.extendedOperand(target, arm_value);
         const yes = try s.endArm(a.lo);

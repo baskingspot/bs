@@ -554,6 +554,27 @@ test "private multiword calls preserve signed high bits and independent results"
     try tests.checkSource(&s, root ++ "fn check(_: i140) u8 { return 42; }", "start", 42);
 }
 
+test "a conditional multiword argument evaluates only the selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn high(n: u256) u8 { return @truncate(n >> 192); }
+        \\fn choose(flag: bool, x: u256) u8 {
+        \\    return high(if (flag) (45 << 192) - x else
+    ;
+    const tail =
+        \\);
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(true, 3 << 192) != 42) return 1;
+        \\    return choose(false, 60 << 192);
+        \\}
+    ;
+    // The subtraction would underflow on the second call.
+    try tests.checkSource(&s, head ++ " x" ++ tail, "start", 60);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " true" ++ tail, "start"));
+}
+
 test "typed multiword assignment snapshots the old value and clears padding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
