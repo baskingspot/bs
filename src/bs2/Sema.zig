@@ -100078,6 +100078,18 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             return p.selectCapturedEnum(s.arena, block, &key.file.program, key.index, name);
         };
         if (local == .type_value) {
+            if (local.type_value == .single_pointer) {
+                const ptr = local.type_value.single_pointer;
+                if (ptr.optional and !ptr.is_volatile and !ptr.allow_zero and ptr.alignment == null and ptr.child == .incomplete) {
+                    if (ptr.child.incomplete) |id| if (s.instructionOwner(id)) |owner| {
+                        return s.selectNominal(i, .{
+                            .file = owner.file,
+                            .ref = owner.index.toRef(),
+                            .wrapper = if (ptr.writable) .optional_ptr else .optional_const_ptr,
+                        });
+                    };
+                }
+            }
             const selected = try s.selectType(i, local.type_value);
             return selected;
         }

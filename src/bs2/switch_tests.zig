@@ -8,6 +8,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type switch distinguishes optional records and both pointer qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "pen.zig", .bytes = "n: u8," },
+        .{ .path = "root.zig", .bytes =
+        \\const Pen = @import("pen.zig");
+        \\const Owned = struct { pen: ?Pen };
+        \\const Borrowed = struct { pen: ?*const Pen };
+        \\const Mutable = struct { pen: ?*Pen };
+        \\inline fn kind(p: anytype) u8 {
+        \\    switch (@TypeOf(p.pen)) {
+        \\        ?Pen => return 12,
+        \\        ?*const Pen => return 20,
+        \\        ?*Pen => return 10,
+        \\        else => @compileError("wrong type"),
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Owned = .{ .pen = null };
+        \\    var b: Borrowed = .{ .pen = null };
+        \\    var c: Mutable = .{ .pen = null };
+        \\    if (kind(&a) != 12 or kind(&b) != 20 or kind(&c) != 10) return 1;
+        \\    return 42;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory integer switch returns short circuit comparisons" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
