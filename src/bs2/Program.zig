@@ -2656,9 +2656,11 @@ pub const Record = struct {
             .record => |child| {
                 if (child.scalarFields()) continue;
                 if (use == .relocate) {
-                    // An enum state word has no descriptor of its own.
-                    for (child.fields) |f| {
-                        if (f.ty != .scalar and f.ty != .tag) break;
+                    // Inline state moves with the record without publishing a descriptor.
+                    for (child.fields) |f| switch (f.ty) {
+                        .scalar, .tag => {},
+                        .tagged => |t| if (t.has_slice or t.mayBorrowPointer()) break,
+                        else => break,
                     } else continue;
                     // Move an erased handle together with its immutable dispatch table.
                     if (child.fields.len == 2 and child.fields[0].ty == .context and child.fields[1].ty == .record_pointer) {

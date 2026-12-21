@@ -20092,6 +20092,30 @@ test "aligned offsets into allocator results require the allocation method" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "a many byte pointer recovers records with nested inline union state" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Color = union(enum) { none, index: u8, other: ";
+    const body =
+        \\};
+        \\const Style = struct { fg: Color, bold: bool };
+        \\const Item = struct { bytes: []u8, style: Style };
+        \\fn fill(raw: [*]align(8) u8, data: []u8) u8 {
+        \\    const ptr: [*]Item = @ptrCast(raw);
+        \\    const items = ptr[0..2];
+        \\    items[1] = .{ .bytes = data, .style = .{ .fg = .{ .index = 7 }, .bold = true } };
+        \\    return items[1].bytes[0] + items[1].style.fg.index;
+        \\}
+        \\export fn start() u8 {
+        \\    var raw: [128]u8 align(8) = undefined;
+        \\    var data = [_]u8{35};
+        \\    return fill(&raw, &data);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[3]u8" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "*u8" ++ body, "start"));
+}
+
 test "a remapped byte range recovers records with nested writable slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
