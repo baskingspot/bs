@@ -70133,9 +70133,10 @@ const ForInputs = struct {
                         const base = s.values.items[seq.ptr].kind;
                         if (base != .data) break :blk value;
                         const kind = s.bindings.items[base.data].dependency.kind;
-                        if (kind != .literal_aggregate or !kind.literal_aggregate.selfContained()) break :blk value;
+                        const frozen = kind.frozenTable() orelse break :blk value;
+                        if (!frozen.selfContained()) break :blk value;
                         var frame = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
-                        const table = try frame.captureLiteral(seq.ptr, kind);
+                        const table = try frame.captureLiteral(seq.ptr, .{ .literal_aggregate = frozen });
                         const ty = value.record.ty;
                         const ptr = try frame.fieldPtr(table, @intCast(position.literal * ty.layout.size));
                         value.record.frozen = try s.evaluation.prefixRecord(&frame, ptr, ty);

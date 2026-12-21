@@ -14358,6 +14358,9 @@ test "inline iteration captures distinct frozen record copies at comptime" {
         \\}
         \\const slots = make("ab");
         \\fn number(n: u8) u8 { return n; }
+        \\fn Field(comptime T: type, comptime row: Slot(T)) type {
+        \\    return if (row.n == 7) u8 else u16;
+        \\}
         \\fn read(comptime T: type, comptime rows: []const Slot(T)) u8 {
         \\    var sum: u8 = 0;
         \\    inline for (rows) |row| {
@@ -14370,6 +14373,12 @@ test "inline iteration captures distinct frozen record copies at comptime" {
         \\export fn start() u8 { return read(u8, &slots); }
     ;
     try tests.checkSource(&s, head ++ "const n = comptime number(row.n);" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "const n = @sizeOf(Field(T, row));" ++ tail, "start", 3);
+    try testing.expectError(error.RuntimeArgument, s.compile(head ++
+        \\var copy = row;
+        \\copy.n += sum;
+        \\const n = @sizeOf(Field(T, copy));
+    ++ tail, "start"));
     try testing.expectError(error.RuntimeArgument, s.compile(head ++
         \\var copy = row;
         \\copy.n += sum;
