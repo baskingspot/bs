@@ -9,6 +9,34 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "an imported comptime function table keeps each factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const operations =
+        \\fn inc(x: u16) u16 { return x + 1; }
+        \\fn add(comptime T: type, comptime n: u16) fn(u16) error{Bad}!T {
+        \\    return struct { fn run(x: u16) error{Bad}!T { return x + n; } }.run;
+        \\}
+        \\pub const ops = .{ .first = inc, .second = add(u16, 3), .third = add(u16,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\fn Result(comptime nums: []const u16, comptime table: anytype) type {
+        \\    _ = nums; _ = table; return u16;
+        \\}
+        \\fn apply(comptime nums: []const u16, comptime table: anytype) Result(nums, table) {
+        \\    const x = table.second(table.first(nums[0])) catch return 0;
+        \\    return table.third(x) catch 0;
+        \\}
+        \\export fn start() u16 { return apply(&.{31}, @import("ops.zig").ops); }
+        },
+        .{ .path = "ops.zig", .bytes = operations ++ "7) };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = operations ++ "9) };";
+    try helpers.checkFiles(&s, &files, "start", 44);
+}
+
 test "a sibling factory takes a named integer and exports another specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

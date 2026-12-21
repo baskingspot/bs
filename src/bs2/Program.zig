@@ -8417,6 +8417,9 @@ pub const Signature = struct {
                         break :expected .{ .error_void = try resolver.parameterSet(slot, sig.instance[slot]) };
                     };
                 }
+                for (proto.outer, 0..) |param, slot| if (bin.rhs == param.toRef() and sig.instance[slot] == .type_arg) {
+                    break :expected try Result.errorScalar(try sig.instance[slot].type_arg.scalar(), try p.errorSet(bin.lhs, resolver));
+                };
                 break :expected try p.callbackResult(info.ret_ty_ref, resolver, null, &.{}, null);
             };
             // A comptime callback is called directly, so widening the error

@@ -17554,11 +17554,13 @@ fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Loc
     const p = &bound.file.program;
     const body = decl.value_body orelse return null;
     const ref = try p.result(body);
-    const scalar: ?Local = if (decl.type_body == null and body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .error_value)
+    const simple_value: ?Local = if (decl.type_body == null and body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .error_value)
         .{ .error_literal = .{ .name = p.data(body[0]).str_tok.get(p.zir) } }
+    else if (decl.type_body == null and bound.field == null and ref.toIndex() != null and p.tag(ref.toIndex().?) == .struct_init_anon)
+        try s.functionTable(bound.file, body, ref.toIndex().?)
     else
         try s.fileInteger(bound, ref);
-    if (scalar) |local| {
+    if (simple_value) |local| {
         try p.checkDecl(decl);
         if (bound.file == s.file and reached.len == 0)
             try s.reads.append(s.arena, .declSource(p, index))
@@ -25027,6 +25029,8 @@ pub const NamedParams = struct {
             .inline_local => {
                 const value = params.inline_locals[i].*;
                 if (value == .union_type or value == .error_set or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
+                    (p.tag(call.params[i]) == .param_anytype_comptime and value == .function_record) or
+                    (p.tag(call.params[i]) == .param_comptime and value == .sequence) or
                     (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .optional_slice or value == .null_value)) or
                     (p.tag(call.params[i]) == .param_comptime and value == .record and value.record.frozen != null) or
                     (p.tag(call.params[i]) == .param_comptime and value == .enum_value and s.knownEnumTag(value) != null))
@@ -46037,6 +46041,35 @@ const FunctionRecord = struct {
         };
     }
 };
+
+fn functionTable(s: *Sema, file: *const Files.File, body: []const Inst.Index, root: Inst.Index) !?Local {
+    const p = &file.program;
+    const n = p.zir.extraData(Inst.StructInitAnon, p.data(root).pl_node.payload_index).data.fields_len;
+    const literal = try aggregate.structInit(&p.zir, root, try s.arena.alloc(aggregate.InitField, n));
+    const labels = try s.arena.alloc([]const u8, n);
+    const values = try s.arena.alloc(FunctionRecord.Field, n);
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, .main_struct_inst, null));
+    var steps = body[0 .. body.len - 1];
+    for (literal.fields, labels, values) |field, *label, *value| {
+        const operand = field.operand.toIndex() orelse return null;
+        const end = (std.mem.findScalar(Inst.Index, steps, operand) orelse return null) + 1;
+        const call = if (end == 1 and p.tag(operand) == .decl_val)
+            null
+        else
+            Program.generic.directCall(p.zir, steps[0..end], field.operand, &.{}) catch return null;
+        steps = steps[end..];
+        const name = if (call) |c| c.name else try p.declName(field.operand);
+        const index = p.decls.getIndex(name) orelse return null;
+        if (!p.isFunctionDecl(p.decls.values()[index])) return null;
+        const method = try s.callbackAlias(file, index, call, null, &reached);
+        label.* = field.name;
+        value.* = .{ .function = .{ .returned = try s.fileCallback(method) } };
+    }
+    if (steps.len != 1 or steps[0] != root) return null;
+    try s.visit(reached.items);
+    return .{ .function_record = .{ .names = .{ .labels = labels }, .values = values } };
+}
 
 // A record with a bare function field is itself comptime-only. Check every
 // row against the declared fields before allowing a projection by name.
@@ -88769,6 +88802,7 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (reflectedSlice(value) != null) return ctx.reflectedArgument(index, param, value);
+        if (param.is_comptime and value == .function_record) return named.inlineLocal(index, value);
         if (value == .enum_literal or value == .type_info or value == .enum_info) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
         if (value == .anonymous) {
