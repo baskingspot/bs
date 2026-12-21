@@ -32,6 +32,7 @@ pub const usage =
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
     \\Main requires a .zig file. A dependency can name a binary file for @embedFile.
     \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|x86_64_v2, -O Debug
+    \\Zig module options: -fsingle-threaded or -fno-single-threaded (default)
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
     \\  -isystem dir and -idirafter dir add system and fallback include directories.
@@ -84,7 +85,7 @@ pub const Graph = struct {
 
     pub const empty: Graph = .{ .modules = .empty, .roots = .empty };
 
-    fn add(g: *Graph, arena: Allocator, spec: []const u8, deps: import_path.Deps) !void {
+    fn add(g: *Graph, arena: Allocator, spec: []const u8, deps: import_path.Deps, single_threaded: ?bool) !void {
         const id, const file = std.mem.cutScalar(u8, spec, '=') orelse return error.InvalidRoot;
         if (id.len == 0 or std.mem.findAny(u8, id, "/:") != null) return error.InvalidModule;
         const base = Io.Dir.path.basename(file);
@@ -93,13 +94,13 @@ pub const Graph = struct {
         if (!import_path.isMain(base) or !import_path.canonical(base)) return error.InvalidRoot;
         if (g.modules.contains(id)) return error.DuplicateModule;
         const logical = if (g.modules.count() == 0) base else try arena.print("mod:{s}:{s}", .{ id, base });
-        try g.modules.put(arena, id, .{ .root = logical, .deps = deps });
+        try g.modules.put(arena, id, .{ .root = logical, .deps = deps, .single_threaded = single_threaded });
         // Read the same lexical path we claim, even if a canceled directory doesn't exist.
         try g.roots.append(arena, try Io.Dir.path.resolveAllocPosix(arena, &.{file}));
     }
 
     /// Return dependency indices in the breadth-first order used by autodocs.
-    fn validate(g: *const Graph, arena: Allocator) ![]const usize {
+    fn validate(g: *Graph, arena: Allocator) ![]const usize {
         if (g.modules.count() == 0) return &.{};
         var reached: std.array_hash_map.Auto(usize, void) = .empty;
         try reached.put(arena, 0, {});
@@ -111,6 +112,23 @@ pub const Graph = struct {
             }
         }
         if (reached.count() != g.modules.count()) return error.UnusedModule;
+        // Zig creates modules depth first. The first importer supplies the
+        // inherited mode, even when a shorter path reaches the same module.
+        const modules = g.modules.values();
+        const Frame = struct { index: usize, inherited: bool };
+        var stack: std.ArrayList(Frame) = .empty;
+        var seen = try std.bit_set.Dynamic.initEmpty(arena, modules.len);
+        try stack.append(arena, .{ .index = 0, .inherited = false });
+        while (stack.pop()) |frame| {
+            if (seen.isSet(frame.index)) continue;
+            seen.set(frame.index);
+            const module = &modules[frame.index];
+            module.single_threaded = module.single_threaded orelse frame.inherited;
+            var deps = std.mem.reverseIterator(module.deps.values());
+            while (deps.next()) |name| {
+                try stack.append(arena, .{ .index = g.modules.getIndex(name).?, .inherited = module.single_threaded.? });
+            }
+        }
         return reached.keys()[1..];
     }
 
@@ -146,6 +164,7 @@ pub const Build = struct {
     emit: Emit,
     target: []const u8,
     cpu: ?*const std.Target.Cpu.Model,
+    single_threaded: bool,
     listen: ?Listen,
     run_args: []const []const u8,
 
@@ -242,6 +261,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const ModuleTarget = struct {
         triple: ?[]const u8 = null,
         cpu: ?*const std.Target.Cpu.Model = null,
+        single_threaded: ?bool = null,
     };
     var pending: ModuleTarget = .{};
     var root_target: ?ModuleTarget = null;
@@ -261,9 +281,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             break;
         }
         // Maker can spell out the Debug defaults for each module.
-        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or
-            std.mem.eql(u8, arg, "-fno-single-threaded") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
-        if (std.mem.eql(u8, arg, "-target")) {
+        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
+        if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
+            pending.single_threaded = true;
+        } else if (!translate and std.mem.eql(u8, arg, "-fno-single-threaded")) {
+            pending.single_threaded = false;
+        } else if (std.mem.eql(u8, arg, "-target")) {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
             pending.triple = args[i];
@@ -356,7 +379,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             try deps.put(arena, alias, id);
         } else if (std.mem.cutPrefix(u8, arg, "-M")) |spec| {
             if (root != null and graph.modules.count() == 0) return error.UnsupportedOption;
-            try graph.add(arena, spec, deps);
+            try graph.add(arena, spec, deps, pending.single_threaded);
             root = graph.roots.items[0];
             deps = .empty;
             // Either flag replaces the whole inherited query. A session can
@@ -462,6 +485,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .run_args = run_args,
         .target = triple,
         .cpu = platform.cpu,
+        .single_threaded = platform.single_threaded orelse false,
         .listen = listener,
     };
     if (is_test) return .{ .@"test" = build };
@@ -605,6 +629,23 @@ test "build-obj accepts a direct destination or a Maker listener but no entry" {
     const cmd = try parse(arena.allocator(), &.{ "build-obj", "-Odebug", "-Mroot=src/math.zig", "--name", "lib", "--cache-dir", "cache", "--listen=-" });
     try testing.expect(cmd == .build_obj);
     try testing.expectEqualDeep(Listen{ .name = "lib.o", .cache_dir = "cache" }, cmd.listener().?);
+}
+
+test "thread mode defaults to multi, last flag wins and modules inherit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(!(try parse(a, &.{ "run", "app.zig" })).run.single_threaded);
+    try testing.expect(!(try parse(a, &.{ "test", "-fsingle-threaded", "-fno-single-threaded", "app.zig" })).@"test".single_threaded);
+    const b = (try parse(a, &.{
+        "build-exe",  "-fno-single-threaded", "-fsingle-threaded", "--dep",                "lib",   "--dep",  "shared",            "-Mroot=app.zig",
+        "--dep",      "child",                "-Mlib=lib.zig",     "-fno-single-threaded", "--dep", "shared", "-Mchild=child.zig", "-Mshared=shared.zig",
+        "--listen=-",
+    })).build_exe;
+    try testing.expect(b.single_threaded);
+    try testing.expect(b.graph.modules.get("lib").?.single_threaded.?);
+    try testing.expect(!b.graph.modules.get("child").?.single_threaded.?);
+    try testing.expect(!b.graph.modules.get("shared").?.single_threaded.?);
 }
 
 test "Maker baseline and mixed-source CPU selection" {
@@ -817,13 +858,12 @@ test "Maker can explicitly select threaded and unstripped modules" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ "-fno-single-threaded", "-fno-strip" }) |flag| {
-        const cmd = try parse(a, &.{ "build-exe", flag, "-Mroot=app.zig" });
+    for ([_][]const u8{ "-fno-single-threaded", "-fsingle-threaded" }, [_]bool{ false, true }) |flag, single| {
+        const cmd = try parse(a, &.{ "build-exe", flag, "-fno-strip", "-Mroot=app.zig" });
         try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
+        try testing.expectEqual(single, cmd.build_exe.single_threaded);
     }
-    for ([_][]const u8{ "-fsingle-threaded", "-fstrip" }) |flag| {
-        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", flag, "app.zig" }));
-    }
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fstrip", "app.zig" }));
 }
 
 test "Maker can explicitly select the non-LLVM backend" {

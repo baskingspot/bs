@@ -76,6 +76,7 @@ gpa: Allocator,
 abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
 cpu: *const std.Target.Cpu.Model,
+single_threaded: bool = false,
 jobs: Scheduler,
 committed: ?Snapshot,
 retry: Files.Retry,
@@ -1471,7 +1472,7 @@ const Snapshot = struct {
                     .target = symbol,
                     .kind = if (binding.dependency.function_address) .code_address else switch (binding.dependency.kind) {
                         .call, .math => .call,
-                        else => if (binding.dependency.is_tls) .tpoff32 else .data,
+                        else => if (s.files.usesTls(binding.dependency.is_tls)) .tpoff32 else .data,
                     },
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
                     .trailing = 0,
@@ -1534,7 +1535,7 @@ const Snapshot = struct {
                         if (!slot.found_existing) {
                             const program = &binding.decl.file.program;
                             slot.value_ptr.* = try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, array);
-                            slot.value_ptr.is_tls = binding.dependency.is_tls;
+                            slot.value_ptr.is_tls = s.files.usesTls(binding.dependency.is_tls);
                         }
                     },
                 }
@@ -1792,6 +1793,7 @@ fn startRequest(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     d.snapshot.files.abi = s.abi;
     d.snapshot.files.linux_range = s.linux_range;
     d.snapshot.files.cpu = cpu;
+    d.snapshot.files.single_threaded = s.single_threaded;
     const arena = try Snapshot.reserve(&d.snapshot.arena);
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
@@ -1857,9 +1859,7 @@ pub fn restoreDeclarations(s: *Session, bytes: []const u8) void {
     assert(snapshot.files.observed == 0);
     if (s.committed != null) return;
     snapshot.prefix = .{};
-    if (bytes.len == 0) return;
     snapshot.seed = .split(bytes);
-    snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), snapshot.seed.declarations) catch return;
 }
 
 /// Keep bytes immutable through session deinit. On a group hit the snapshot
@@ -1880,7 +1880,8 @@ pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]co
         if (bytes.len <= limit) return bytes;
     };
     var out: Io.Writer.Allocating = .init(arena);
-    try out.writer.writeAll(&@as([header]u8, @splat(0)));
+    try out.writer.writeAll(&@as([8]u8, @splat(0)));
+    try out.writer.writeAll(&LibraryClosure.Seed.targetKey(&snapshot.files));
     if (snapshot.cached) |*hit| {
         if (hit.record.len <= limit - header) try out.writer.writeAll(hit.record);
     } else if (snapshot.boundary) |cut| {
@@ -2035,7 +2036,18 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         };
         if (files.modules.count() != 0) {
             files.root_module = try arena.dupe(u8, files.modules.keys()[0]);
+            for (files.modules.keys()[1..], files.modules.values()[1..]) |name, module| {
+                if (module.single_threaded == !files.single_threaded)
+                    try files.thread_overrides.put(arena, try arena.dupe(u8, name), {});
+            }
         } else if (files.is_test) files.root_module = "test";
+        // setModules may follow restoreDeclarations. Even an unused override
+        // can switch the whole executable from ordinary storage to TLS.
+        if (d.snapshot.seed.target) |key| {
+            if (std.mem.eql(u8, key, &LibraryClosure.Seed.targetKey(files))) {
+                d.snapshot.restored = declaration_cache.decode(d.snapshot.pending.allocator(), d.snapshot.seed.declarations) catch .empty;
+            } else d.snapshot.seed = .{};
+        }
     }
     const failure: Program.Diagnostics = .{
         .first = &s.diagnostic,

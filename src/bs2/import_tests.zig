@@ -2826,6 +2826,93 @@ test "single_threaded follows the builtin import through aliases, not its name" 
     try helpers.checkSource(&s, real, "answer", 42);
     try helpers.checkSource(&s, shadow, "answer", 17);
     try helpers.checkSource(&s, real, "answer", 42);
+    s.single_threaded = true;
+    try helpers.checkSource(&s, real, "answer", 17);
+    try helpers.checkSource(&s, real, "answer", 17);
+    try testing.expectEqual(1, s.committed.?.reused);
+    s.single_threaded = false;
+    try helpers.checkSource(&s, real, "answer", 42);
+}
+
+test "single_threaded moving between modules invalidates retained and restored code" {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    var retained = Session.init(gpa);
+    defer retained.deinit();
+    for ([_]bool{ false, true, true, false }, [_]u8{ 42, 17, 17, 42 }, [_]usize{ 0, 0, 2, 0 }) |single, expected, reused| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var modules: paths.Modules = .empty;
+        try modules.put(a, "app", .{ .root = "root.zig", .deps = .empty });
+        try modules.put(a, "lib", .{ .root = "mod:lib:lib.zig", .deps = .empty, .single_threaded = single });
+        try modules.put(a, "other", .{ .root = "mod:other:other.zig", .deps = .empty, .single_threaded = !single });
+        for ([_][]const u8{ "lib", "other" }) |name| try modules.getPtr("app").?.deps.put(a, name, name);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        var disk = Session.init(gpa);
+        defer disk.deinit();
+        for ([_]*Session{ &retained, &fresh, &disk }) |s| {
+            _ = try s.request("root.zig", "answer");
+            s.setModules(modules);
+            if (s == &disk) s.restoreDeclarations(saved);
+            try testing.expectEqualStrings("mod:lib:lib.zig", (try s.supply("export fn answer() u8 { return @import(\"lib\").pick(); }")).?);
+            try testing.expectEqual(null, try s.supply("pub fn pick() u8 { return if (@import(\"builtin\").single_threaded) 17 else 42; }"));
+        }
+        try retained.generate();
+        const image = try retained.finish();
+        defer gpa.free(image);
+        try helpers.checkScalarRevision(&fresh, image, expected, "mod:lib:lib.zig:pick");
+        try testing.expectEqual(reused, retained.committed.?.reused);
+        try disk.generate();
+        const restored = try disk.finish();
+        defer gpa.free(restored);
+        if (helpers.native) try helpers.execute(restored, .{ .exited = expected });
+        try testing.expectEqualSlices(u8, image, restored);
+        try testing.expectEqual(@as(usize, @intFromBool(reused != 0)), disk.committed.?.reused);
+        saved = try disk.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "restored library tracks target ABI and switches between ordinary storage and mixed TLS" {
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "app", .{ .root = "root.zig", .deps = .empty });
+    try modules.put(a, "lib", .{ .root = "mod:lib:lib.zig", .deps = .empty });
+    try modules.getPtr("app").?.deps.put(a, "lib", "lib");
+    var saved: []const u8 = &.{};
+    var retained = Session.init(gpa);
+    defer retained.deinit();
+    const Mode = enum { single, mixed, multi, multi_gnu };
+    var previous: ?Mode = null;
+    for ([_]Mode{ .single, .mixed, .mixed, .single, .multi, .multi_gnu, .multi_gnu, .multi, .single }) |mode| {
+        modules.getPtr("lib").?.single_threaded = mode == .single;
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        var disk = Session.init(gpa);
+        defer disk.deinit();
+        var clean: []const u8 = undefined;
+        for ([_]*Session{ &fresh, &retained, &disk }) |s| {
+            s.single_threaded = mode == .single or mode == .mixed;
+            s.abi = if (mode == .multi_gnu) .gnu else .musl;
+            _ = try s.request("root.zig", "start");
+            if (s == &disk) s.restoreDeclarations(saved);
+            s.setModules(modules);
+            try testing.expectEqualStrings("std:std.zig", (try s.supplyAndGenerate("export fn start() u8 { return @import(\"std\").read(); }")).?);
+            try testing.expectEqualStrings("std:inc.zig", (try s.supplyAndGenerate("threadlocal var n: u8 = 41; pub fn read() u8 { n += @import(\"inc.zig\").delta; return n; }")).?);
+            try testing.expectEqual(null, try s.supplyAndGenerate("pub const delta: u8 = if (@import(\"builtin\").abi == .gnu) 5 else 1;"));
+            const image = try s.finish();
+            defer gpa.free(image);
+            if (helpers.native) try helpers.execute(image, .{ .exited = if (mode == .multi_gnu) 46 else 42 });
+            if (s == &fresh) clean = try a.dupe(u8, image) else try testing.expectEqualSlices(u8, clean, image);
+        }
+        try testing.expectEqual(previous == mode, disk.committed.?.cached != null);
+        previous = mode;
+        saved = try disk.saveDeclarations(a, 4096);
+    }
 }
 
 test "Debug keeps frame pointers for unsafe stack unwinding" {

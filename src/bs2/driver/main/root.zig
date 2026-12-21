@@ -167,6 +167,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     session.abi = platform.abi;
     session.linux_range = platform.os.version_range.linux.range;
     session.cpu = opts.cpu orelse platform.cpu.model;
+    session.single_threaded = opts.single_threaded;
     defer session.deinit();
     if (command.listener() != null) {
         try serve(init, &session, command, root);
@@ -441,17 +442,19 @@ const Revision = struct {
             hash.addBytes(@tagName(command));
             hash.addBytes(opts.name);
             hash.addBytes(session.cpu.name);
-            switch (command) {
-                .build_exe, .build_obj, .build_lib => |b| {
-                    hash.addBytes(b.target);
-                    hash.addOptionalBytes(b.entry);
-                },
-                .@"test" => |t| {
-                    hash.addBytes(t.target);
-                    hash.addListOfBytes(t.filters);
-                },
+            hash.add(session.single_threaded);
+            const options = switch (command) {
+                .build_exe, .build_obj, .build_lib, .@"test" => |*b| b,
                 else => unreachable,
+            };
+            const modules = options.graph.modules;
+            hash.add(modules.count());
+            for (modules.keys(), modules.values()) |name, module| {
+                hash.addBytes(name);
+                hash.add(module.single_threaded orelse session.single_threaded);
             }
+            hash.addBytes(options.target);
+            if (command == .@"test") hash.addListOfBytes(options.filters) else hash.addOptionalBytes(options.entry);
         }
         try r.analyze(host, session, command);
         errdefer if (session.state != .idle) session.cancel();
@@ -1348,6 +1351,8 @@ test "check-only replies replace watches across failed updates and hash bytes af
         lib: enum { missing, broken, plain, embeds, named } = .embeds,
         blob: ?[]const u8 = "\x00\xff",
         cpu: *const std.Target.Cpu.Model = &std.Target.x86.cpu.x86_64,
+        single_threaded: bool = false,
+        lib_single_threaded: bool = false,
 
         fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig"))
@@ -1418,6 +1423,8 @@ test "check-only replies replace watches across failed updates and hash bytes af
         .{ .blob = null },
         .{ .blob = "\x00\xfe" },
         .{ .cpu = &std.Target.x86.cpu.x86_64_v2 },
+        .{ .single_threaded = true },
+        .{ .lib_single_threaded = true },
         .{},
     };
     const updates: [revisions.len][8]u8 = @splat(.{ 1, 0, 0, 0, 0, 0, 0, 0 });
@@ -1426,6 +1433,8 @@ test "check-only replies replace watches across failed updates and hash bytes af
     var original: ?std.Build.Cache.BinDigest = null;
     for (revisions) |host| {
         session.cpu = host.cpu;
+        session.single_threaded = host.single_threaded;
+        command.build_exe.graph.modules.getPtr("lib").?.single_threaded = host.lib_single_threaded;
         // Predict dependencies from the logical files, never from observed reads.
         const sources = "\x01src/app.zig\x00\x01vendor/lib.zig";
         const watches = switch (host.lib) {
@@ -1464,7 +1473,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
             const digest = (try reader.takeArray(std.Build.Cache.bin_digest_len)).*;
             // All successes return zero, but only identical inputs restore the digest.
             if (original == null) original = digest;
-            const same = host.cpu == revisions[0].cpu and host.lib == .embeds and std.mem.eql(u8, host.blob.?, "\x00\xff");
+            const same = !host.single_threaded and !host.lib_single_threaded and host.cpu == revisions[0].cpu and host.lib == .embeds and std.mem.eql(u8, host.blob.?, "\x00\xff");
             try testing.expectEqual(same, std.mem.eql(u8, &original.?, &digest));
         }
         const end = try client.receiveMessage();

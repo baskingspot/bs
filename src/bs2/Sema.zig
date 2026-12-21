@@ -39221,7 +39221,7 @@ fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: 
 fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     s.next_order += 1;
     const slot: u32 = @intCast(s.bindings.items.len);
-    const ptr = try s.add(.{ .width = .qword, .kind = if (binding.dependency.is_tls) .{ .tls_address = slot } else .{ .data = slot } });
+    const ptr = try s.add(.{ .width = .qword, .kind = if (s.files.usesTls(binding.dependency.is_tls)) .{ .tls_address = slot } else .{ .data = slot } });
     try s.bindings.append(s.arena, binding);
     return ptr;
 }

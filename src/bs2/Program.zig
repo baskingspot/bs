@@ -3967,6 +3967,11 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             const steps = body[0 .. body.len - 1];
             if (owner == null and steps.len != 0) {
                 const last = steps[steps.len - 1];
+                if (@TypeOf(resolver) != @TypeOf(null) and steps.len == 1 and operand == last.toRef() and p.tag(last) == .block) {
+                    const init = p.blockBody(last);
+                    if (init.len != 0 and p.tag(init[init.len - 1]) == .condbr)
+                        return p.scalarGlobal(decl, &.{}, declared, try resolver.globalConditional(last));
+                }
                 if (operand == last.toRef() and p.tag(last) == .int_from_bool) {
                     _ = try intType(declared);
                     const b = try p.globalBool(steps[0 .. steps.len - 1], p.data(last).un_node.operand);

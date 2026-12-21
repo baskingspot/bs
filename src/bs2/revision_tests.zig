@@ -515,9 +515,10 @@ test "library closure yields a short manifest to independent leaves" {
     try checkDiskImage(&seed, &.{}, &inputs, 10);
     const a = pool.allocator();
     const saved = try seed.saveDeclarations(a, 4096);
-    const end = 8 + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
-    try testing.expect(end > 8 and end < saved.len);
-    for ([_]usize{ 0, 1, 3, 4, 7, 8, end - 1, end, saved.len }) |limit| {
+    const header = @import("LibraryClosure.zig").Seed.header_size;
+    const end = header + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
+    try testing.expect(end > header and end < saved.len);
+    for ([_]usize{ 0, 1, 3, 4, 7, 8, header - 1, header, end - 1, end, saved.len }) |limit| {
         const limited = try seed.saveDeclarations(a, limit);
         try testing.expect(limited.len <= limit);
         var s = Session.init(testing.allocator);

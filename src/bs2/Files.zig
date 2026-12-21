@@ -37,6 +37,9 @@ linux_range: std.SemanticVersion.Range,
 active_selector: ?*Selector,
 cpu: *const std.Target.Cpu,
 is_test: bool,
+single_threaded: bool = false,
+/// Snapshot-owned names of modules whose mode differs from the root's.
+thread_overrides: std.array_hash_map.String(void) = .empty,
 output_mode: std.lang.OutputMode,
 reads_output_mode: bool = false,
 observations: Observations = .{},
@@ -244,6 +247,8 @@ pub const Need = struct {
 };
 
 pub fn sameTarget(files: *const Files, other: *const Files) bool {
+    if (files.single_threaded != other.single_threaded or files.thread_overrides.count() != other.thread_overrides.count()) return false;
+    for (files.thread_overrides.keys()) |name| if (!other.thread_overrides.contains(name)) return false;
     return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and
         files.linux_range.min.order(other.linux_range.min) == .eq and files.linux_range.max.order(other.linux_range.max) == .eq;
 }
@@ -854,14 +859,24 @@ pub const Namespace = struct {
     }
 };
 
+/// The ELF storage class is shared across modules. Keep threadlocal's
+/// comptime address restrictions even when no runtime TLS is needed.
+pub fn usesTls(files: *const Files, is_threadlocal: bool) bool {
+    return is_threadlocal and (!files.single_threaded or files.thread_overrides.count() != 0);
+}
+
 pub fn platform(files: *Files) backend.Platform {
-    return .{ .abi = files.abi, .is_test = files.is_test, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
+    return .{ .abi = files.abi, .is_test = files.is_test, .single_threaded = files.single_threaded, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
 }
 
 pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
     var query = backend.query(&p.zir, i) orelse return null;
     query.subject = p.unalias(query.subject, aliases) catch return null;
-    const comparison = query.bind(&p.zir, files.platform()) orelse return null;
+    var target = files.platform();
+    if (import_path.named(p.file_path)) |n| {
+        if (files.thread_overrides.contains(n.module)) target.single_threaded = !target.single_threaded;
+    }
+    const comparison = query.bind(&p.zir, target) orelse return null;
     if (!p.builtinNamespace(comparison.namespace)) return null;
     return comparison;
 }

@@ -1711,6 +1711,18 @@ test "TLS permits type queries but no static or comptime addresses" {
     try testing.expectEqual(0, s.committed.?.units.values()[0].relocations.len);
 }
 
+test "single_threaded lowers threadlocal to ordinary storage without making its address comptime-known" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const builtin = @import(\"builtin\"); threadlocal var x: i32 = if (!builtin.single_threaded) 4 else 9;";
+    for ([_]bool{ false, true, false }) |single| {
+        s.single_threaded = single;
+        try tests.checkSource(&s, prefix ++ "export fn start() i32 { x += 3; return x; }", "start", if (single) 12 else 7);
+        try testing.expectEqual(!single, s.committed.?.data.values()[0].is_tls);
+        try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const p: *i32 = &x; export fn start() i32 { return p.*; }", "start"));
+    }
+}
+
 test "TLS storage cannot be emitted in objects or archives" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -48,6 +48,7 @@ pub fn x86Feature(cpu: *const std.Target.Cpu, name: []const u8) !bool {
 pub const Platform = struct {
     abi: std.Target.Abi,
     is_test: bool,
+    single_threaded: bool = false,
     output_mode: std.lang.OutputMode,
     reads_output_mode: *bool,
 };
@@ -150,6 +151,7 @@ pub const Query = struct {
             var scratch: [1][]const u8 = undefined;
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, (platform orelse return null).is_test);
+            if (pathIs(path.fields, &.{"single_threaded"})) return Comparison.boolean(path.start, (platform orelse return null).single_threaded);
             if (pathIs(path.fields, &.{"have_error_return_tracing"})) return Comparison.boolean(path.start, true);
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
@@ -157,7 +159,7 @@ pub const Query = struct {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
-            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "single_threaded", "omit_frame_pointer" }) |flag| {
+            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "omit_frame_pointer" }) |flag| {
                 if (pathIs(path.fields, &.{flag})) return Comparison.boolean(path.start, false);
             }
             return null;

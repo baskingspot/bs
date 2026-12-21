@@ -175,7 +175,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             const pointers = try arena.alloc(Pointer, 1);
             pointers[0] = .{ .offset = 0, .target = address.symbol, .target_offset = address.offset, .encoding = .abs64 };
             slot.value_ptr.* = .initialized(symbol, kind, &@as([8]u8, @splat(0)), 8, pointers);
-            slot.value_ptr.is_tls = current.decl.decl.is_threadlocal;
+            slot.value_ptr.is_tls = files.usesTls(current.decl.decl.is_threadlocal);
             try slot.value_ptr.validate();
             const target = try atoms.getOrPut(arena, address.symbol);
             if (!target.found_existing) {
@@ -198,7 +198,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             },
         };
         var data = try storage(arena, scratch, files, initializer, symbol, kind, &addresses, tables);
-        data.is_tls = current.decl.decl.is_threadlocal;
+        data.is_tls = files.usesTls(current.decl.decl.is_threadlocal);
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |entry, *ptr| {
@@ -412,7 +412,7 @@ pub fn linkedArray(s: *Sema, addresses: *std.ArrayList(Address), tables: *std.Ar
     const writer: GlobalWriter = .{ .files = s.files, .decl = decl, .sema = s, .addresses = addresses, .tables = tables, .tags = .{ .nested = array.owner }, .source = .array };
     const kind: Data.Kind = if (decl.decl.kind == .@"var") .data else .rodata;
     var data = try encodeArray(s.symbols, s.arena, &decl.file.program, decl.symbol, kind, array, writer);
-    data.is_tls = decl.decl.is_threadlocal;
+    data.is_tls = s.files.usesTls(decl.decl.is_threadlocal);
     return data;
 }
 

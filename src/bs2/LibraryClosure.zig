@@ -66,12 +66,26 @@ fn digest(bytes: []const u8) Cache.BinDigest {
 /// Two lengths separate the library group and the startup requests from
 /// independent declarations. A lookup can miss without losing the others.
 pub const Seed = struct {
+    target: ?*const Cache.BinDigest = null,
     record: []const u8 = &.{},
     declarations: []const u8 = &.{},
     persistent: ?[]const u8 = null,
     startup: []const u8 = &.{},
 
-    pub const header_size = 8;
+    pub const header_size = 8 + @sizeOf(Cache.BinDigest);
+
+    pub fn targetKey(files: *const Files) Cache.BinDigest {
+        var h: Cache.HashHelper = .{};
+        h.addBytes(files.cpu.model.name);
+        h.add(files.abi);
+        h.add(files.linux_range.min);
+        h.add(files.linux_range.max);
+        h.add(files.is_test);
+        h.add(files.output_mode);
+        h.add(files.single_threaded);
+        h.addListOfBytes(files.thread_overrides.keys());
+        return h.peekBin();
+    }
 
     pub fn split(bytes: []const u8) Seed {
         if (bytes.len < header_size) return .{};
@@ -80,6 +94,7 @@ pub const Seed = struct {
         const payload = bytes[header_size..];
         if (len > payload.len or startup > payload.len - len) return .{};
         return .{
+            .target = bytes[8..header_size],
             .record = payload[0..len],
             .startup = payload[len..][0..startup],
             .declarations = payload[len + startup ..],

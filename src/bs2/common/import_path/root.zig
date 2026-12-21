@@ -52,6 +52,7 @@ pub const Deps = std.array_hash_map.String([]const u8);
 pub const Modules = std.array_hash_map.String(struct {
     root: []const u8,
     deps: Deps,
+    single_threaded: ?bool = null,
     /// Shared source tree location. Null for isolated in-memory packages.
     directory: ?[]const u8 = null,
 });
