@@ -165,6 +165,10 @@ pub const Transcript = struct {
         const seen: Files.Observations = .{ .membership = t.membership };
         if (!seen.validRoot(files)) return null;
         for (t.visits) |v| {
+            if (import_path.isMain(v.file)) {
+                if (v.container != @backingInt(Inst.Index.main_struct_inst) or !files.by_path.contains(v.file)) return null;
+                continue;
+            }
             const file = library(files, v.file) orelse return null;
             const zir = &file.program.zir;
             if (v.container >= zir.instructions.len) return null;
@@ -210,15 +214,17 @@ pub const Recorder = struct {
     seen: std.AutoHashMapUnmanaged(struct { usize, Inst.Index }, void) = .empty,
     failed: bool = false,
     named: bool = false,
-    application: ?*const Files.File = null,
+    application: bool = false,
 
     fn covered(r: *const Recorder, path: []const u8) bool {
+        if (r.application) return import_path.isMain(path);
         return import_path.stdRelative(path) != null or (r.named and import_path.named(path) != null);
     }
 
     pub fn start(id: Cache.BinDigest, sema: *const Sema) ?Recorder {
         const o = sema.files.observations;
-        if (sema.files.embeds.count() != 0 or o.sibling or o.error_codes or sema.evaluation.reads_error_codes or sema.export_aliases.count() != 0 or
+        const application = import_path.isMain(sema.caller.file.path);
+        if (sema.files.embeds.count() != 0 or (o.sibling and !application) or o.error_codes or sema.evaluation.reads_error_codes or sema.export_aliases.count() != 0 or
             sema.bindings.items.len > Writer.limit / @sizeOf(Reference) or
             !std.meta.eql(sema.output_facts, Sema.OutputFacts.empty)) return null;
         for (sema.bindings.items) |b| {
@@ -238,14 +244,14 @@ pub const Recorder = struct {
             .arena = sema.arena,
             .files = sema.files,
             .named = import_path.named(file.path) != null,
-            .application = if (import_path.isMain(file.path)) file else null,
+            .application = application,
         };
     }
 
     pub fn visit(r: *Recorder, index: usize, container: Inst.Index, name: ?[]const u8) void {
         if (r.failed or (index == 0 and container == .main_struct_inst)) return;
         const file = r.files.by_path.values()[index];
-        if (!r.covered(file.path) or r.seen.count() >= Writer.limit / @sizeOf(Visit)) {
+        if (!r.covered(file.path) or (r.application and container != .main_struct_inst) or r.seen.count() >= Writer.limit / @sizeOf(Visit)) {
             r.failed = true;
             return;
         }
@@ -263,7 +269,7 @@ pub const Recorder = struct {
 
     pub fn demand(r: *Recorder, decl: Files.Decl, quota: u32) void {
         if (r.failed) return;
-        const valid = if (r.application) |file| file == decl.file and decl.instance.len == 0 and decl.enclosing == null else r.covered(decl.file.path);
+        const valid = r.covered(decl.file.path) and (!r.application or (decl.instance.len == 0 and decl.enclosing == null));
         if (!valid or r.demands.items.len >= Writer.limit / @sizeOf(Demand)) {
             r.failed = true;
             return;
@@ -276,14 +282,14 @@ pub const Recorder = struct {
             .symbol = decl.symbol,
             .quota = quota,
             // The graph permits application declarations to change slots.
-            .target = if (r.application != null) null else Locator.Target.capture(r.arena, r.files, decl),
+            .target = if (r.application) null else Locator.Target.capture(r.arena, r.files, decl),
         }) catch {
             r.failed = true;
         };
     }
 
     pub fn save(r: *const Recorder, arena: Allocator, sema: *const Sema, relocations: []const TextReloc, prefix: *Prefix) ?Saved {
-        if (r.failed or r.files.observations.sibling or r.files.observations.error_codes) return null;
+        if (r.failed or (r.files.observations.sibling and !r.application) or r.files.observations.error_codes) return null;
         const references = r.arena.alloc(Reference, relocations.len) catch return null;
         for (references, relocations, sema.bindings.items) |*ref, rel, *b| {
             const kind = &b.dependency.kind;
@@ -307,7 +313,9 @@ pub const Recorder = struct {
             };
         }
         const trace: Transcript = .{
-            .root = if (r.files.observations.root) prefix.rootKey(r.files) orelse return null else null,
+            // ApplicationGraph guards individual application reads, even
+            // across relative imports. Library bodies need the whole root.
+            .root = if (!r.application and r.files.observations.root) prefix.rootKey(r.files) orelse return null else null,
             .membership = r.files.observations.membership,
             .visits = r.visits.items,
             .demands = r.demands.items,

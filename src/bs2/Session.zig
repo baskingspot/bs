@@ -656,7 +656,7 @@ const Snapshot = struct {
                 for (trace.demands, targets) |d, *target| {
                     const file = s.files.by_path.get(d.file).?;
                     if (import_path.isMain(d.file)) {
-                        if (file != caller.file) return false;
+                        if (!import_path.isMain(caller.file.path)) return false;
                         const name = std.mem.cutPrefix(u8, d.symbol, file.path) orelse return false;
                         const index = file.program.decls.getIndex(std.mem.cutPrefix(u8, name, ":") orelse return false) orelse return false;
                         target.* = file.declaration(index);

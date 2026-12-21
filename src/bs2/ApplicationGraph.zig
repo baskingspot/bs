@@ -9,13 +9,14 @@ const Allocator = std.mem.Allocator;
 const Graph = @import("dependency_graph").Graph;
 const Ast = @import("frontend").Ast;
 const import_path = @import("import_path");
+const names = @import("names");
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
 const ApplicationGraph = @This();
-const Kind = enum { body, prototype, value };
+const Kind = enum { body, prototype, value, literal, namespace };
 
 current: Graph = .{},
 prior: Graph = .{},
@@ -42,7 +43,8 @@ fn primitive(tree: *const Ast, node: Ast.Node.Index) bool {
 
 /// Do not infer that a prototype is closed just because a particular call
 /// had no type arguments. An error set or a named type can read other code.
-fn prototype(tree: *const Ast, node: Ast.Node.Index) ?Graph.Digest {
+fn prototype(tree: *const Ast, decl: Program.Decl) ?Graph.Digest {
+    const node = decl.src_node;
     if (tree.nodeTag(node) != .fn_decl) return null;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, node).?;
@@ -52,6 +54,7 @@ fn prototype(tree: *const Ast, node: Ast.Node.Index) ?Graph.Digest {
         proto.ast.callconv_expr != .none or proto.ast.section_expr != .none) return null;
     // Parameter names belong to the body, not the calling convention.
     var h: Cache.HashHelper = .{};
+    h.add(decl.is_pub);
     h.addBytes(tree.getNodeSource(result));
     var it = proto.iterate(tree);
     while (it.next()) |param| {
@@ -84,19 +87,34 @@ fn scalar(file: *const Files.File, decl: Program.Decl) ?[]const u8 {
     };
 }
 
+fn imported(file: *const Files.File, decl: Program.Decl) ?[]const u8 {
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or
+        decl.linksection_body != null or decl.align_body != null or decl.addrspace_body != null) return null;
+    const p = &file.program;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .import or (p.result(body) catch return null) != body[0].toRef()) return null;
+    const path = names.read(&p.zir, body[0].toRef(), null, &.{}) catch return null;
+    return file.imports.get(path.start.import);
+}
+
 pub fn init(arena: Allocator, files: *const Files, saved: []const u8) !ApplicationGraph {
     var app: ApplicationGraph = .{};
     const g = &app.current;
     for (files.by_path.values()[0..files.observed]) |file| {
         if (!import_path.isMain(file.path)) continue;
         const p = &file.program;
+        for (file.imports.keys(), file.imports.values()) |literal, path| {
+            _ = try g.add(arena, identity(.literal, file, literal), digest(path));
+        }
         for (p.decls.keys(), p.decls.values()) |name, decl| {
-            if (prototype(&p.tree, decl.src_node)) |proto| {
+            if (prototype(&p.tree, decl)) |proto| {
                 _ = try g.add(arena, identity(.body, file, name), digest(p.tree.getNodeSource(decl.src_node)));
                 if (decl.linkage == .normal and p.inlineBody(decl) == null)
                     _ = try g.add(arena, identity(.prototype, file, name), proto);
             } else if (scalar(file, decl) != null) {
                 _ = try g.add(arena, identity(.value, file, name), digest(p.tree.getNodeSource(decl.src_node)));
+            } else if (imported(file, decl)) |path| {
+                _ = try g.add(arena, identity(.namespace, file, name), digest(path));
             }
         }
         for (p.decls.keys(), p.decls.values()) |name, decl| {
@@ -117,28 +135,45 @@ pub fn key(app: *const ApplicationGraph, caller: Files.Decl) ?Graph.Digest {
     return if (app.current.index(id) != null) id else null;
 }
 
+const Target = struct { file: *const Files.File, name: []const u8 };
+
+/// A selector reads the import binding as well as the selected declaration.
+/// Rebinding an alias can leave both old and new files in the source set.
+fn resolve(g: *Graph, arena: Allocator, reader: u32, sema: *const Sema, path: names.Path) !?Target {
+    if (path.explicit_container) return null;
+    const caller = sema.caller.file;
+    if (path.fields.len == 0 and path.start == .decl) return .{ .file = caller, .name = path.start.decl };
+    if (path.fields.len != 1) return null;
+    const dep, const target = switch (path.start) {
+        .decl => |name| .{ identity(.namespace, caller, name), imported(caller, caller.program.decls.get(name) orelse return null) orelse return null },
+        .import => |literal| .{ identity(.literal, caller, literal), caller.imports.get(literal) orelse return null },
+    };
+    const file = sema.files.by_path.get(target) orelse return null;
+    if (!(file.program.decls.get(path.fields[0]) orelse return null).is_pub) return null;
+    try g.depend(arena, reader, g.index(dep) orelse return null);
+    return .{ .file = file, .name = path.fields[0] };
+}
+
 pub fn record(app: *ApplicationGraph, arena: Allocator, id: Graph.Digest, sema: *const Sema) !bool {
     if (sema.observed_position or sema.files.reads_output_mode or sema.queries.items.len != 0 or
         sema.evaluation.queries.items.len != 0 or sema.evaluations.items.len != 0 or
         sema.imports.items.len != 0 or sema.reads.items.len != 0) return false;
-    const file = sema.caller.file;
     const g = &app.current;
     const reader = g.index(id).?;
     for (sema.bindings.items) |binding| {
         const dep = &binding.dependency;
         if (dep.kind != .call or dep.inferred_source != null or dep.scope != .lexical or
-            binding.decl.file != file or binding.decl.enclosing != null or binding.decl.instance.len != 0) return false;
-        const path = dep.target orelse return false;
-        if (path.start != .decl or path.fields.len != 0 or path.explicit_container) return false;
-        const name = path.start.decl;
-        if (!std.mem.eql(u8, name, file.program.zir.nullTerminatedString(binding.decl.decl.name))) return false;
-        const fact = g.index(identity(.prototype, file, name)) orelse return false;
+            binding.decl.enclosing != null or binding.decl.instance.len != 0) return false;
+        const target = try resolve(g, arena, reader, sema, dep.target orelse return false) orelse return false;
+        if (binding.decl.file != target.file or !std.mem.eql(u8, target.name, target.file.program.zir.nullTerminatedString(binding.decl.decl.name))) return false;
+        const fact = g.index(identity(.prototype, target.file, target.name)) orelse return false;
         try g.depend(arena, reader, fact);
     }
     for (sema.scalars.items) |obs| {
-        const path = obs.read.target;
-        if (obs.read.source != .constant or path.start != .decl or path.fields.len != 0 or path.explicit_container) return false;
-        var name = path.start.decl;
+        if (obs.read.source != .constant) return false;
+        const target = try resolve(g, arena, reader, sema, obs.read.target) orelse return false;
+        const file = target.file;
+        var name = target.name;
         const fact = g.index(identity(.value, file, name)) orelse return false;
         for (0..Program.alias_limit) |_| {
             const decl = file.program.decls.get(name) orelse return false;

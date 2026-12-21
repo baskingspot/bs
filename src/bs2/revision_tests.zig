@@ -154,6 +154,39 @@ test "disk graph matches aliases by decoded declaration name" {
     try testing.expectError(error.OutOfRange, s.supplyAndGenerate(source ++ "300;"));
 }
 
+test "disk graph separates imported bodies, signatures, values and import bindings" {
+    const entry = "export fn start() u8 { return values.read(7) + @import(\"a.zig\").bias; }";
+    const left = "const values = @import(\"a.zig\"); const other = @import(\"b.zig\"); " ++ entry;
+    const right = "const other = @import(\"a.zig\"); const values = @import(\"b.zig\"); " ++ entry;
+    const a = "pub fn read(n: u8) u8 { return n + 2; } ";
+    const b = "pub fn read(n: u8) u8 { return n + 9; } ";
+    const bias = "pub const bias = extra; const extra: u8 = ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, [:0]const u8, u8, usize }{
+        .{ left, a ++ bias ++ "1;", a, 10, 0 },
+        .{ left, b ++ bias ++ "1;", a, 17, 1 },
+        .{ left, b ++ bias ++ "4;", a, 20, 1 },
+        .{ right, b ++ bias ++ "4;", a, 13, 0 },
+        .{ right, bias ++ "4;" ++ a, a, 13, 2 },
+        .{ right, bias ++ "4;" ++ a, "pub fn read(n: u16) u8 { return @intCast(n * 2); }", 18, 0 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "a.zig", .bytes = step[1] },
+            .{ .path = "b.zig", .bytes = step[2] },
+        }, step[3], step[4]);
+    }
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "start");
+    s.restoreDeclarations(saved);
+    _ = try s.supplyAndGenerate(right);
+    _ = try s.supplyAndGenerate(bias ++ "4;" ++ a);
+    try testing.expectError(error.PrivateFunction, s.supplyAndGenerate("fn read(n: u16) u8 { return @intCast(n * 2); }"));
+}
+
 test "application imports resume only for unavailable library inputs" {
     const inputs = [_]Session.Source{
         .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").a + @import(\"std\").b; }" },
@@ -1239,8 +1272,9 @@ test "library replay guards root options for generic calls with byte string tupl
     var saved: []const u8 = &.{};
     for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
         .{ root ++ "7;", app ++ "1; }", 14, 0 },
-        .{ root ++ "7;", app ++ "2; }", 15, 1 },
-        .{ root ++ "9;", app ++ "2; }", 17, 0 },
+        // The entry reads only run's prototype. The formatter reads depth.
+        .{ root ++ "7;", app ++ "2; }", 15, 2 },
+        .{ root ++ "9;", app ++ "2; }", 17, 1 },
     }) |step| {
         saved = try diskRevision(pool.allocator(), saved, &.{
             .{ .path = "root.zig", .bytes = step[0] },
