@@ -20930,7 +20930,9 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             }
             // Keep the reflection payload in this analysis. The interpreter
             // has no scalar representation for a type or its metadata.
-            if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .type_info) {
+            if (body.len >= 2 and body[body.len - 2].toRef() == result and
+                (p.tag(body[body.len - 2]) == .type_info or p.tag(body[body.len - 2]) == .field_type_ref))
+            {
                 for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
                     .decl_val, .typeof_builtin, .ref, .field_ptr_load, .ptr_type => {},
                     else => return error.UnsupportedBody,

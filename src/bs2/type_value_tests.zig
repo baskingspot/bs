@@ -11,6 +11,23 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "explicit comptime field type uses each inline name capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u16, y: u32 };
+        \\fn size(comptime T: type) usize {
+        \\    var out: usize = 0;
+        \\    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        \\        const F = comptime @FieldType(T, name);
+        \\        out += @sizeOf(F);
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() usize { return size(Pair); }
+    , "start", 6);
+}
+
 test "a generic reflects nested anonymous string constants on a local type" {
     var s = Session.init(gpa);
     defer s.deinit();
