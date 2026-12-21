@@ -99264,6 +99264,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         };
         if (f.value == .vector) return s.loadVector(try s.vectorSlots(try s.fieldPtr(ptr.ptr, f.offset), f.value.vector));
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array, null);
+        if (f.value == .array_storage) if (try f.arrayAddress(s, ptr, i.toRef())) |array| {
+            return s.arrayCopy(array.sequence);
+        };
         if (f.value == .optional_records) {
             const a = f.value.optional_records;
             const copy = try s.stackSpace(a.layout);

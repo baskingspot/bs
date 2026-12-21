@@ -5891,6 +5891,38 @@ test "record array field addresses check bounds and use the padded stride" {
     , "start"));
 }
 
+test "named array fields copied through pointers snapshot packed values and check borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const container = "const Format = struct { slots: [2]Slot };";
+    try tests.checkSource(&s, container ++
+        \\const Slot = packed struct { x: u8, y: u8 };
+        \\fn read(format: *const Format) u8 {
+        \\    var slots = format.slots;
+        \\    slots[1].x += 5;
+        \\    return slots[1].x + format.slots[1].x;
+        \\}
+        \\export fn start() u8 {
+        \\    const f: Format = .{ .slots = .{ .{ .x = 3, .y = 4 }, .{ .x = 9, .y = 6 } } };
+        \\    return read(&f);
+        \\}
+    , "start", 23);
+    try testing.expectError(error.UnsupportedBody, s.begin(container ++
+        \\const Slot = struct { x: *u8 };
+        \\var saved: usize = 0;
+        \\fn read(format: *const Format) void {
+        \\    const slots = format.slots;
+        \\    saved = @intFromPtr(slots[1].x);
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 4;
+        \\    const f: Format = .{ .slots = .{ .{ .x = &x }, .{ .x = &x } } };
+        \\    read(&f);
+        \\    return @intFromBool(saved == 0);
+        \\}
+    , "start"));
+}
+
 test "array field borrows keep nominal element, length and mutability without storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
