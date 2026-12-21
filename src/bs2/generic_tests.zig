@@ -9023,6 +9023,36 @@ test "comptime record slices keep distinct type fields across edits" {
     try tests.checkSource(&s, prefix ++ " u16" ++ suffix, "start", 12);
 }
 
+test "comptime record result arrays keep the selected types across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { name: [:0]const u8, T: type };
+        \\const rows: []const Row = &.{ .{ .name = "a", .T = u8 }, .{ .name = "bb", .T = u32 } };
+        \\fn indexes(comptime rs: []const Row, comptime names: []const []const u8) [names.len]usize {
+        \\    var out: [names.len]usize = undefined;
+        \\    for (names, 0..) |name, i| out[i] = @intFromBool(name.len == rs[1].name.len);
+        \\    return out;
+        \\}
+        \\fn select(comptime rs: []const Row, comptime names: []const []const u8) [names.len]Row {
+        \\    var out: [names.len]Row = undefined;
+        \\    const ids = indexes(rs, names);
+        \\    for (ids, 0..) |id, i| out[i] = rs[id];
+        \\    return out;
+        \\}
+        \\fn sizes(comptime rs: []const Row) u8 { return @sizeOf(rs[0].T) * 10 + @sizeOf(rs[1].T); }
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return sizes(&select(rows, &.{ "bb", "a" })); }
+    , "start", 41);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return sizes(&select(rows, &.{ "a", "bb" })); }
+    , "start", 14);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++
+        \\export fn start() u8 { return sizes(select(rows, &.{ "a", "bb" })); }
+    , "start"));
+}
+
 test "comptime record slices check the nominal element even when empty" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

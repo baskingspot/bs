@@ -2065,7 +2065,7 @@ const Local = union(enum) {
     tuple_ref: []const Local,
     tuple_pointer: Sequence,
     type_list: struct { values: []const Local, kind: enum { array, pointer, slice, many } },
-    record_list: struct { values: []const Local, owner: ?NominalType = null },
+    record_list: struct { values: []const Local, owner: ?NominalType = null, array: bool = false },
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     extern_snapshot: *ComptimeArray,
     empty_tuple_ptr: ir.Ref,
@@ -5134,7 +5134,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .inline_array_type or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
-    if (local == .tuple or local == .anonymous or local == .tuple_ref) {
+    if (local == .tuple or local == .anonymous or local == .tuple_ref or local == .record_list) {
         var remaining: usize = Comptime.max_values;
         return s.captureTuple(outer, local, &remaining, 0);
     }
@@ -5385,7 +5385,7 @@ fn captureFrozen(s: *Sema, local: Local) !?Local {
 fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const source = switch (local) {
-        inline .tuple, .anonymous => |v| v.values,
+        inline .tuple, .anonymous, .record_list => |v| v.values,
         .tuple_ref => |values| values,
         else => unreachable,
     };
@@ -5421,10 +5421,12 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
         if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info or field.* == .enum_literal) continue;
         if (field.* == .record_attrs or field.* == .union_attrs or field.* == .reified_attrs or field.* == .tuple_attrs) continue;
         if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .nominal_type or field.* == .void_value) continue;
+        if (field.* == .enum_type or field.* == .struct_type or field.* == .reflected_pointer or field.* == .record_type or field.* == .union_type or field.* == .error_set) continue;
         const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
         field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
     }
     if (local == .tuple_ref) return .{ .tuple_ref = values };
+    if (local == .record_list) return .{ .record_list = .{ .values = values, .owner = local.record_list.owner, .array = local.record_list.array } };
     if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
     return .{ .tuple = .{ .values = values, .fields = local.tuple.fields, .types_only = local.tuple.types_only } };
 }
@@ -11043,6 +11045,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = rhs }, &components);
                     continue;
                 };
+                if (mutable and aligned == null and rhs == .undef and s.return_aggregate != null and try s.bindRecordArray(ref, try p.typeOperand(ty))) {
+                    store = null;
+                    continue;
+                }
                 if (mutable and aligned == null and rhs == .undef and s.folded_record_owner != null and try MixedRecord.bind(s, ref, try p.typeOperand(ty))) {
                     store = null;
                     continue;
@@ -31746,6 +31752,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     return .{ .immutable_ptr = .{ .ptr = ptr, .child = child, .layout = layout, .local_storage = true } };
                 }
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
+                if (base == .record_list and base.record_list.array and p.tag(i) == .ref) return .{ .record_list = .{ .values = base.record_list.values, .owner = base.record_list.owner } };
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
                 if (literalNumber(base)) |n| {
                     const values = try s.arena.alloc(Number, 1);
@@ -35231,7 +35238,9 @@ fn stringDescriptors(s: *Sema, strings: []const []const u8) !Local {
     var tree: LiteralTree = .{};
     _ = try tree.reserve(s.arena, @max(1, strings.len * 16), 8);
     for (strings, 0..) |str, i| try tree.stringDescriptor(s.arena, @intCast(i * 16), str);
-    return .{ .sequence = .{ .elem = string_element, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = strings.len }, usize_type), .array = false } };
+    const ptr = try tree.address(s);
+    s.bindings.items[s.values.items[ptr].kind.data].string_descriptors = true;
+    return .{ .sequence = .{ .elem = string_element, .ptr = ptr, .len = try s.coerce(.{ .literal = strings.len }, usize_type), .array = false } };
 }
 
 // Literal and embedded data rebind through bindData. Computed names and
@@ -44727,7 +44736,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             }
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const dest = aggregate.Stores.destination(&p.zir, i);
-            if (p.tag(dest.toIndex().?) == .alloc) {
+            if (p.tag(dest.toIndex().?) == .alloc or s.return_aggregate == ty) {
                 if (try s.comptimeRows(type_ref, operands, stores, 0)) |rows| return rows;
             }
             const array = try query.arrayValue(ty, operands, node);
@@ -45534,10 +45543,13 @@ fn comptimeRows(s: *Sema, ty: Inst.Ref, operands: []const Inst.Ref, stores: ?*ag
     const rows = try s.arena.alloc(Local, operands.len);
     for (rows, operands) |*row, operand| {
         const i = operand.toIndex() orelse return error.TypeMismatch;
-        const items = if (stores) |st| blk: {
-            if (p.tag(i) != .validate_ptr_struct_init) return error.UnsupportedExpression;
-            break :blk try st.record(&p.zir, i, fields);
-        } else blk: {
+        if (stores != null and p.tag(i) != .validate_ptr_struct_init) {
+            row.* = try s.infer(operand, depth + 1, null);
+            const site: Program.StructFields.Declaration = .{ .file = s.file, .inst = owner };
+            if (row.* != .anonymous or !std.meta.eql(row.anonymous.ty.site, site)) return error.TypeMismatch;
+            continue;
+        }
+        const items = if (stores) |st| try st.record(&p.zir, i, fields) else blk: {
             const literal = try aggregate.structInit(&p.zir, i, fields);
             const actual = try p.typeOperand(literal.ty);
             if (actual != elem and p.tag(actual.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
@@ -45545,7 +45557,7 @@ fn comptimeRows(s: *Sema, ty: Inst.Ref, operands: []const Inst.Ref, stores: ?*ag
         };
         row.* = try s.typeRecord(p, owner, items, depth + 1);
     }
-    return .{ .record_list = .{ .values = rows, .owner = .{ .file = s.file, .index = owner } } };
+    return .{ .record_list = .{ .values = rows, .owner = .{ .file = s.file, .index = owner }, .array = true } };
 }
 
 fn functionArray(s: *Sema, literal: aggregate.ArrayInit) anyerror!?Local {
@@ -67904,7 +67916,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
             };
         };
     }
-    if (s.locals.get(ref)) |local| if (local == .record_list) return local;
+    if (s.locals.get(ref)) |local| if (local == .record_list or (local.arrayValue() and s.return_aggregate != null)) return local;
     if (unroll and s.evaluation.depth != 0 and !elem.by_ref) {
         if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
             // Unrolling needs the returned elements before the loop body is lowered.
@@ -87624,7 +87636,7 @@ const ArgumentBinding = struct {
                     try s.recordSliceLiteral(ty, refs, depth)
                 else
                     try s.infer(arg, depth + 1, null);
-                if (rows != .record_list or !std.meta.eql(rows.record_list.owner orelse return error.TypeMismatch, ty)) return error.TypeMismatch;
+                if (rows != .record_list or rows.record_list.array or !std.meta.eql(rows.record_list.owner orelse return error.TypeMismatch, ty)) return error.TypeMismatch;
                 break :blk try named.inlineLocal(index, rows);
             }
             const value = try s.infer(arg, depth + 1, null);
@@ -89000,6 +89012,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const context = decl.context(s.symbols);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
     var spec = callee.genericSignature(decl.decl, s.arena, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err);
+    // A folded aggregate can consume an integer array before returning. Run
+    // its producer once in the interpreter, without emitting its stores here.
+    if (s.folded_return != null and s.return_aggregate != null and s.evaluation.depth != 0 and p.tag(i) == .call) if (spec) |g| {
+        if (g.wrapper == .plain and g.result == .array and g.result.array.mode == .value and (Program.intType(g.result.array.elem) catch null) != null) {
+            s.next_order = order;
+            const result = try s.comptimeResult(i);
+            return result;
+        }
+    };
     // Named and captured vector results use the same expansion as literal
     // vectors. The source prototype resolves aliases in the callback's scope.
     var vector_proto: ?*const FunctionType = null;
@@ -90126,6 +90147,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
             }
         }
+        if (g.result == .array and g.result.array.mode == .value and g.result.array.sentinel == null and callee.comptimeRecordOwner(g.result.array.elem, decl.enclosing) != null) break :result .comptime_record;
         if (g.result == .ref and callee.comptimeRecord(g.result.ref, decl.enclosing)) break :result .comptime_record;
         if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (callee.tag(v) == .switch_block) {
             const key = callee.zir.getSwitchBlock(v).main_operand.toIndex() orelse return error.UnsupportedSignature;
@@ -90380,7 +90402,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .constant => {},
                 .data => |slot| {
                     const dep = s.bindings.items[slot].dependency;
-                    if (kind != .type_value or dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
+                    if (kind != .type_value and kind != .comptime_record) return error.RuntimeArgument;
+                    if (s.bindings.items[slot].string_descriptors) continue;
+                    if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
                 },
                 .alloc => {
                     if (kind != .type_value) return error.RuntimeArgument;
@@ -90576,7 +90600,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!inline_tags.isSet(slot)) input.* = try s.runtimeValue(input.*);
             }
         }
-        const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or (kind == .literal and fallible) or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
+        const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or (kind == .literal and fallible) or kind == .vector or kind == .inline_optional or kind == .packed_value or kind == .comptime_record) &spec.? else computed;
         // Expanded calls have no binding for checkPropagation to inspect.
         // Check inferred exits against the destination during expansion.
         if (expansion.?.inferred_error_set) switch (sig.result) {
@@ -91498,7 +91522,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             // The helper shares its caller's comptime slots even when a
             // selected comptime arm runs in the caller's runtime frame.
             if (local == .comptime_array or local == .comptime_element) child.comptime_argument = named.sema.comptime_argument;
-            if (local == .anonymous and local.anonymous.scope != null) child.borrows_comptime_record = true;
+            if (local == .record_list or (local == .anonymous and local.anonymous.scope != null)) child.borrows_comptime_record = true;
             try child.locals.put(child.arena, param.toRef(), local);
             continue;
         }
@@ -91836,6 +91860,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     if (kind == .inline_tuple) child.return_aggregate = try p.result(info.ret_ty_body);
     if (kind == .comptime_record) {
         const ref = try p.result(info.ret_ty_body);
+        if (payload != null and payload.?.result == .array) child.return_aggregate = ref;
         child.folded_record_owner = namespace.structIndex(&p.zir, ref) orelse p.comptimeRecordOwner(ref, decl.enclosing);
         if (ref.toIndex()) |sw| if (p.tag(sw) == .switch_block) {
             const sel = try child.typeSwitch(sw) orelse return error.UnsupportedSignature;
@@ -91988,6 +92013,25 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         }
         if (kind != .inline_optional) {
             const ret = child.return_aggregate orelse try p.result(info.ret_ty_body);
+            if (kind == .comptime_record and payload != null and payload.?.result == .array) {
+                const array = payload.?.result.array;
+                const owner = p.comptimeRecordOwner(array.elem, decl.enclosing).?;
+                const query: LayoutQuery = .{ .sema = child, .file = child.file };
+                const len = try query.length(array.len, 0);
+                const value = if (p.tag(last) == .ret_load) child.locals.get(operand) orelse return error.UnsupportedBody else try child.infer(operand, 0, null);
+                const ty: NominalType = .{ .file = child.file, .index = owner };
+                try child.checkFold(s, body_start);
+                if (value == .record_list) {
+                    if (!value.record_list.array or !std.meta.eql(value.record_list.owner, ty) or value.record_list.values.len != len) return error.TypeMismatch;
+                    return .{ .comptime_record = value };
+                }
+                if (value != .comptime_array or value.comptime_array.slots != .records) return error.TypeMismatch;
+                const records = value.comptime_array.slots.records;
+                if (records.owner.file != child.file or records.owner.inst != owner or records.values.len != len) return error.TypeMismatch;
+                const rows = try child.arena.alloc(Local, records.values.len);
+                for (rows, 0..) |*row, i| row.* = try records.read(child, i);
+                return .{ .comptime_record = .{ .record_list = .{ .values = rows, .owner = ty, .array = true } } };
+            }
             if (child.folded_record_owner) |owner| if (operand.toIndex()) |i| if (p.tag(i) == .load) {
                 if (child.locals.get(p.data(i).un_node.operand)) |obj| if (obj == .mixed_record) {
                     if (obj.mixed_record.ty.site.?.inst != owner) return error.TypeMismatch;
