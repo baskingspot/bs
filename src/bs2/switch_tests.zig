@@ -9001,6 +9001,22 @@ test "returned union switches capture runtime payloads for optional records" {
     , "start", 42);
 }
 
+test "a selected switch initializer returns an error before binding the local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const os = @import("builtin").os.tag;
+        \\fn check() !void {
+        \\    const err = switch (os) { .wasi => error.BadPath, else => return error.Skip };
+        \\    return err;
+        \\}
+        \\export fn start() u8 {
+        \\    check() catch |err| return if (err == error.Skip) 42 else 1;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "returned switches forward record slots and fallible status from the selected call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

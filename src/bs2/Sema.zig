@@ -108557,7 +108557,11 @@ fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_
             return null;
         };
     }
-    if (sel.body.len == 0 or p.tag(sel.body[sel.body.len - 1]) != .ret_node) {
+    const returns = sel.body.len != 0 and switch (p.tag(sel.body[sel.body.len - 1])) {
+        .ret_node, .ret_err_value, .ret_load => true,
+        else => false,
+    };
+    if (!returns) {
         const ref = try sel.expression(p.zir, i);
         if (ref.toIndex()) |inner| if (p.tag(inner) == .switch_block) {
             const operand = p.zir.getSwitchBlock(inner).main_operand;
