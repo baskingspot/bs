@@ -512,6 +512,22 @@ test "optional pointer parameter borrows a factory record" {
     , "start", 42);
 }
 
+test "generic function takes an optional pointer to a factory result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn read(comptime T: type, box: ?*Box(u8)) T {
+        \\    if (box) |b| return b.value;
+        \\    return 5;
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box(u8) = .{ .value = 37 };
+        \\    return read(u8, null) + read(u8, &box);
+        \\}
+    , "start", 42);
+}
+
 test "optional factory parameter carries null and array payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

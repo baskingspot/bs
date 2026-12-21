@@ -9523,7 +9523,8 @@ pub const Signature = struct {
                 break :blk try p.parameterAlignment(decl, inst, a, sig.instance[0..index], resolver);
             };
             if (ptr.child == .computed) {
-                if (@TypeOf(resolver) == @TypeOf(null) or param.optional) return error.UnsupportedSignature;
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                if (param.optional) sig.optional_pointers.set(index);
                 const ty = try resolver.computedResult(decl, ptr.child.computed, sig.instance[0..index]);
                 if (ty != .record) return error.UnsupportedSignature;
                 return sig.setElement(index, .{ .record = ty.record });
