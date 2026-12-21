@@ -49992,6 +49992,15 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             }
         }
         const child = (try s.pointee(record, field, .value)).record;
+        // A context may point into this frame. Build its table in the same
+        // frame and propagate the local borrow to the containing record.
+        if (!field.writable and field.alignment == null and child.hasBorrow(.context)) {
+            if (literalAddressIndex(p, operand)) |literal| {
+                const table = try s.literalAddress(literal, child, depth + 1);
+                try s.storeAddress(ptr, offset, table.record.ptr);
+                return true;
+            }
+        }
         if (!field.optional) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.ptr == ptr and obj.record.borrow != .none) {
             const r = obj.record;
             if (!r.ty.sameType(child) or (field.writable and r.borrow != .writable)) return error.TypeMismatch;

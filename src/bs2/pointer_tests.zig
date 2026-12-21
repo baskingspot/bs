@@ -26,6 +26,33 @@ test "factory array pointer parameter has a captured float child" {
     , "start", 42);
 }
 
+test "nested callback table borrows the enclosing local context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Table = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
+        \\const Holder = struct { t: *const Table };
+        \\fn write(ctx: *anyopaque) void { const p: *u8 = @ptrCast(ctx); p.* = 42; }
+        \\fn run(h: *const Holder) void { h.t.call(h.t.ptr); }
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    var h: Holder = .{ .t = &.{ .ptr = &n, .call = write } };
+        \\    run(&h);
+        \\    return n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn leak() Holder {
+        \\    var n: u8 = 0;
+        \\    const h: Holder = .{ .t = &.{ .ptr = &n, .call = write } };
+        \\    return h;
+        \\}
+        \\export fn start() u8 { const h = comptime leak(); run(&h); return 42; }
+    , "start"));
+}
+
 test "a dereferenced record pointer argument retains const and can forward a local address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
