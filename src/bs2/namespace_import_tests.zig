@@ -36,13 +36,17 @@ test "a nested factory member aliases a parent scalar in each specialization" {
     try tests.checkSource(&s,
         \\fn Outer(comptime T: type) type {
         \\    return struct {
+        \\        const Self = @This();
         \\        const width = T.size;
-        \\        pub const Inner = struct { pub const count = width; };
+        \\        pub const Inner = struct {
+        \\            pub const count = width;
+        \\            pub const qualified = Self.width;
+        \\        };
         \\    };
         \\}
         \\const A = Outer(struct { pub const size = 17; });
         \\const B = Outer(struct { pub const size = 8; });
-        \\export fn start() u8 { return 2 * A.Inner.count + B.Inner.count; }
+        \\export fn start() u8 { return A.Inner.count + A.Inner.qualified + B.Inner.qualified; }
     , "start", 42);
 }
 
