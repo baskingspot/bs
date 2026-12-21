@@ -94509,17 +94509,21 @@ fn nestedNamespace(s: *Sema, caller: *const Files.File, t: NominalType, name: []
         // An intermediate selector can supply a value receiver, as in T.initial.add().
         if (err != error.ExpectedNamespace or t.factory != null) return err;
         const bound = try nominalDeclaration(caller, t, name);
-        const p = &t.file.program;
-        const initializer = (try p.result(bound.decl.value_body orelse return err)).toIndex() orelse return err;
-        if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty) return err;
-        const scope = try s.containerMethodScope(t.file.path, t.index);
-        if (scope != .file_namespace) return err;
-        var walk: ScalarWalk = .{};
-        try walk.reached.append(s.arena, scope.file_namespace);
-        return try s.recordConstant(bound, &walk) orelse err;
+        return try s.nominalRecordMember(bound) orelse err;
     };
     try s.visit(reached.items);
     return .{ .nominal_type = child };
+}
+
+fn nominalRecordMember(s: *Sema, bound: Files.ScalarDecl) !?Local {
+    const p = &bound.file.program;
+    const initializer = (try p.result(bound.decl.value_body orelse return null)).toIndex() orelse return null;
+    if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty) return null;
+    const scope = try s.containerMethodScope(bound.file.path, bound.owner orelse .main_struct_inst);
+    if (scope != .file_namespace) return null;
+    var walk: ScalarWalk = .{};
+    try walk.reached.append(s.arena, scope.file_namespace);
+    return s.recordConstant(bound, &walk);
 }
 
 fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !NominalType {
@@ -95140,6 +95144,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             const method = try s.resolve(.decl(name), try s.constantMethodScope(record), &walk.reached, &origin, null);
             try s.visit(walk.reached.items);
             return .{ .function = .{ .returned = try s.fileCallback(method) } };
+        }
+        if (record.inst != .main_struct_inst) {
+            if (try s.nominalRecordMember(.{ .file = file, .decl = decl, .index = null, .owner = record.inst })) |value| return value;
         }
         return s.scalarMember(.{ .file = file, .index = record.inst }, decl);
     }

@@ -21525,6 +21525,33 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "a nested method passes a record constant through a captured type alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Other = struct { n: u8 };
+        \\const Row = struct {
+        \\    n: u8,
+        \\    pub const first =
+    ;
+    const tail =
+        \\};
+        \\fn read(row: Row) u8 { return row.n; }
+        \\fn Table(comptime R: type) type {
+        \\    return struct {
+        \\        const Entry = R;
+        \\        const Cursor = struct {
+        \\            fn get() u8 { return read(Entry.first); }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(Row).Cursor.get(); }
+    ;
+    try tests.checkSource(&s, head ++ " Row{ .n = 42 };" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " Row{ .n = 17 };" ++ tail, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other{ .n = 17 };" ++ tail, "start"));
+}
+
 test "record initializer reads a constant of a projected factory type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
