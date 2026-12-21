@@ -82246,22 +82246,29 @@ fn comptimeIfOperand(s: *Sema, arg: Inst.Ref, depth: u32) !struct { Inst.Ref, u3
     return .{ operand, level };
 }
 
-fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const UnionType, depth: u32) !Program.Argument {
+fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const UnionType, depth: u32, named: *NamedParams, index: usize) !Program.Argument {
     const start = s.values.items.len;
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
     const input = try s.unionArgument(call, arg, expected, depth, false);
     if (input != .union_value) return error.RuntimeArgument;
-    return s.comptimeUnionValue(call, input.union_value, start);
+    return s.comptimeUnionValue(call, input.union_value, start, named, index);
 }
 
-fn comptimeUnionValue(s: *Sema, call: Inst.Index, value: UnionValue, start: usize) !Program.Argument {
+fn comptimeUnionValue(s: *Sema, call: Inst.Index, value: UnionValue, start: usize, named: *NamedParams, index: usize) !Program.Argument {
     var u = value;
     var root: Program.Argument.UnionArg = undefined;
     var result = &root;
     while (true) {
         if (u.runtime_parameter) return error.RuntimeArgument;
+        if (u.payload.* == .field_address) {
+            // A global's address is known, but its relocation belongs to this frame.
+            const ptr = u.payload.field_address.ptr;
+            if (s.values.items[ptr].kind != .data) return error.RuntimeArgument;
+            for (s.values.items[start..], start..) |v, i| if (i != ptr and v.kind != .constant) return error.RuntimeArgument;
+            return named.inlineLocal(index, .{ .union_value = value });
+        }
         result.* = .{ .member = u.ty.fields.keys()[u.active], .payload = .empty };
         if (u.payload.* != .union_value) break;
         const child = try s.arena.create(Program.Argument.UnionArg);
@@ -87331,8 +87338,8 @@ const ArgumentBinding = struct {
                 try s.localUnionDecl(owner)
             else
                 try s.namedUnion(decl.file, owner);
-            var value = try s.comptimeUnion(i, arg, union_ty, depth + 1);
-            value.union_arg.self_owner = owner;
+            var value = try s.comptimeUnion(i, arg, union_ty, depth + 1, named, index);
+            if (value == .union_arg) value.union_arg.self_owner = owner;
             break :blk value;
         } else if (Program.Signature.namedComptime(callee, param) or (param.is_comptime and param.ty == .ref and named.parentName(param.ty.ref) != null)) blk: {
             if (try named.comptimeMemberInteger(param)) |ty| {
@@ -87380,7 +87387,7 @@ const ArgumentBinding = struct {
                 _ = try s.optionalBits(value);
                 break :blk try named.inlineLocal(index, .{ .optional = value });
             }
-            if (!param.optional and expected == .union_type) break :blk try s.comptimeUnion(i, arg, expected.union_type, depth + 1);
+            if (!param.optional and expected == .union_type) break :blk try s.comptimeUnion(i, arg, expected.union_type, depth + 1, named, index);
             if (!param.optional and expected == .packed_type) {
                 const ty = expected.packed_type;
                 if (ty.carrier.bits() > 64) return error.UnsupportedSignature;
@@ -88717,8 +88724,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const alias = try names.findMember(&callee.zir, decl.enclosing.?.container().scope, callee.zir.typeDecls(owner), try callee.declName(param.ty.ref)) orelse return error.TypeMismatch;
                 if (!try callee.isThisAlias(alias)) return error.TypeMismatch;
             }
-            instance[0] = try s.comptimeUnionValue(i, obj.union_value, argument_start);
-            instance[0].union_arg.self_owner = owner;
+            instance[0] = try s.comptimeUnionValue(i, obj.union_value, argument_start, &named, 0);
+            if (instance[0] == .union_arg) instance[0].union_arg.self_owner = owner else inline_only = true;
         } else if (obj == .union_slot or obj == .union_value) {
             if (spec) |g| {
                 const param = g.params[0];

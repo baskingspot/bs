@@ -46,6 +46,33 @@ test "a local factory record accepts a sentinel slice in a nullable field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "comptime union receivers retain the selected global record address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Counter = struct {
+        \\    n: u8,
+        \\    fn add(self: *Counter, n: u8) void { self.n += n; }
+        \\};
+        \\var first: Counter = undefined;
+        \\var second: Counter = undefined;
+        \\const Mode = union(enum) {
+        \\    skip, collect: *Counter,
+        \\    fn put(comptime self: @This(), n: u8) void {
+        \\        switch (self) { .skip => {}, .collect => |c| c.add(n) }
+        \\    }
+        \\};
+        \\fn write(comptime mode: Mode, n: u8) void { mode.put(n); }
+        \\export fn start() u8 {
+        \\    first = .{ .n = 1 };
+        \\    second = .{ .n = 2 };
+        \\    write(.{ .collect = &first }, 11);
+        \\    write(.{ .collect = &second }, 16);
+        \\    return 2 * first.n + second.n;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime union receiver keeps its selected tag and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
