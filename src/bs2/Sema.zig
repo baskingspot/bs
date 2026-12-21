@@ -76633,6 +76633,16 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
         return s.returnPair(value);
     }
     if (result.arrayPayload()) |array| {
+        if (array.optional) {
+            if (ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+            if (ref.toIndex()) |idx| if (!s.locals.contains(ref) and error_flow.isCall(p.tag(idx))) {
+                const returned = try s.callResult(idx, depth + 1, .{ .payload = s.return_ptr });
+                if (returned != .emitted) return error.UnsupportedBody;
+                const call = returned.emitted;
+                if (call.ty != .array or !array.same(call.ty.array) or call.result_ptr != s.return_ptr) return error.TypeMismatch;
+                return s.endReturn(call.value);
+            };
+        }
         if (result == .error_array and result.error_array.wrapper == .optional_union and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
         if (result == .error_array and result.error_array.wrapper == .optional) {
             if (ref.toIndex()) |idx| if (p.tag(idx) == .load) {
@@ -82086,7 +82096,13 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
         const ty = call.ty.optional_wide;
         return s.runtimeOptionalWide(ty.child(), try s.loadWidePayload(call.result_ptr.?, ty), call.value);
     }
-    if (call.ty == .array) return call.arrayValue(s);
+    if (call.ty == .array) {
+        const value = try call.arrayValue(s);
+        if (!call.ty.array.optional) return value;
+        const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+        const present = try s.edgeValue(try s.runtimeCompare(.neq, call.value, zero, usize_type));
+        return .{ .optional_array = .{ .ty = .none, .payload = value.sequence, .present = present } };
+    }
     if (call.ty == .tagged) return s.taggedCallValue(call);
     if (call.ty == .optional_tagged) return .{ .optional_tagged = call };
     if (call.ty == .record) return .{ .record = call.recordValue() };
@@ -91031,7 +91047,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     const runtime_result = kind == .emitted and computed == null;
     if (s.naked_ops != null and runtime_result and !declared_inline and !forced and s.query_depth == 0) return s.rejectNakedCall(i);
-    const forward = runtime_result and (sig.result.fallible() or sig.result.taggedPayload() != null or (sig.result.recordPayload() != null and call_context.record != null));
+    const forward = runtime_result and (sig.result.fallible() or sig.result.taggedPayload() != null or
+        (sig.result == .array and sig.result.array.optional) or (sig.result.recordPayload() != null and call_context.record != null));
     const result_ptr = frame.finish(s, if (runtime_result) sig.result else null, if (forward) call_context.payload else null) catch |err| {
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;
@@ -105295,7 +105312,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             if (!iteration.assignment(p.tree, effect)) return error.UnsupportedExpression;
             const value = try s.scopedValueBlock(i, all, depth);
             if (s.body_result == null and value == .integer) return value;
-            if (value == .enum_value or (value == .record and value.record.borrow == .none)) return value;
+            if (value.arrayValue() or value == .enum_value or (value == .record and value.record.borrow == .none)) return value;
             return error.UnsupportedBody;
         }
         for (body, 0..) |inst, pos| {
@@ -105917,10 +105934,19 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const peer = (try s.aggregatePeer(arm_value)).?;
         const operand = s.armOperand(else_ref);
         var j = try AggregateJoin.resolve(s, if (else_ref == .undef or AggregateJoin.deferredArray(s, operand)) &.{peer} else &.{ peer, try s.boundPeer(operand) });
-        const yes = try s.endArm(try j.arm(s, arm_value));
+        const left = s.variables;
+        const lhs = try j.arm(s, arm_value);
+        const yes = try s.endArm(lhs);
+        if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
         try second.beginElse(s, split);
         const other: Local = if (else_ref == .undef) .undefined_value else try s.conditionalOperand(else_ref, depth + 1, null, null);
-        const no = try s.endArm(try j.checkedArm(s, operand, other));
+        const rhs = try j.checkedArm(s, operand, other);
+        const no = try s.endArm(rhs);
+        if (second.incoming) |incoming| {
+            var plan = try assignment_join.plan(incoming.*, left, s.variables);
+            s.variables = incoming.*;
+            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ lhs, rhs }});
+        }
         return j.finish(s, try s.merge(split, yes, no, .qword));
     }
     var success_set: ?error_sets.Set = null;

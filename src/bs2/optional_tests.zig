@@ -9,6 +9,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forward a captured optional array result through a factory method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        data: V,
+        \\        fn get(self: @This(), ok: bool) ?V {
+        \\            if (ok) return self.data;
+        \\            return null;
+        \\        }
+        \\        fn forward(self: @This(), ok: bool) ?V { return self.get(ok); }
+        \\    };
+        \\}
+        \\fn read(ok: bool) u8 {
+        \\    const b = Box([2]u8){ .data = .{ 6, 41 } };
+        \\    var n: u8 = 0;
+        \\    const a = b.forward(ok) orelse blk: {
+        \\        const other = [2]u8{ 5, 1 };
+        \\        n += 1;
+        \\        n += 2;
+        \\        break :blk other;
+        \\    };
+        \\    return a[1] + n;
+        \\}
+        \\export fn start() u8 { return read(false) + read(true); }
+    , "start", 45);
+}
+
 test "pointer capture of an optional record call evaluates it once" {
     var s = Session.init(gpa);
     defer s.deinit();

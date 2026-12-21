@@ -5062,6 +5062,7 @@ pub const Result = union(enum) {
         elem: Element,
         len: u32,
         sentinel: ?u64 = null,
+        optional: bool = false,
 
         pub fn fixed(a: FixedArray) ArrayPayload {
             return .{ .elem = a.element(), .len = a.len };
@@ -5074,7 +5075,7 @@ pub const Result = union(enum) {
         }
 
         pub fn same(a: ArrayPayload, b: ArrayPayload) bool {
-            return a.len == b.len and a.sentinel == b.sentinel and a.elem.same(b.elem);
+            return a.optional == b.optional and a.len == b.len and a.sentinel == b.sentinel and a.elem.same(b.elem);
         }
 
         fn layout(a: ArrayPayload) Layout {
@@ -11395,6 +11396,10 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 }
 
 fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
+    if (arg == .type_arg and arg.type_arg == .array) {
+        const a = arg.type_arg.array;
+        return .{ .array = .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel, .optional = true } };
+    }
     if (arg == .type_arg and arg.type_arg == .optional) {
         const optional_scalar = try Result.optionalScalar(try arg.type_arg.scalar());
         return optional_scalar;
