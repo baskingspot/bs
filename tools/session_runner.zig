@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var len: usize = 0;
     for (all) |test_fn| {
         // Fixed seed chosen to balance measured execution time across four shards.
-        if (std.hash.Wyhash.hash(9, test_fn.name) % count != number - 1) continue;
+        if (std.hash.Wyhash.hash(310, test_fn.name) % count != number - 1) continue;
         tests[len] = test_fn;
         len += 1;
     }
