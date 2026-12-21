@@ -2180,6 +2180,7 @@ const Snapshot = struct {
             if (u.retention.check_frame orelse u.retention.check_loans) |site| {
                 if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                 const frame = frames.?[index];
+                if (u.retention.check_packet and !frame.consumesPacket()) return s.rejectRetention(session, name, site);
                 const lent = u.retention.lent_inputs;
                 const joined = s.joinedThread(u, frame, frames.?);
                 if (!joined) if (u.retention.joined) |proof| if (proof.output) |read| {

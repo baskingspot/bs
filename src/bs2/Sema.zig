@@ -2423,6 +2423,7 @@ pub const Retention = struct {
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
     check_input_words: bool = false,
+    check_packet: bool = false,
     check_loans: ?Location,
     loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
@@ -84604,6 +84605,20 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
+    // consumesPacket follows the first parameter, including transfers
+    // between its fields. Every word of the spread must come from it.
+    fn loadsPacket(a: *const CallArguments, s: *const Sema, result: Program.Result) bool {
+        if (result != .plain_void and result != .error_void) return false;
+        if (a.local.table or a.local.writable_table) return false;
+        for (a.inputs[0..a.layout.count]) |input| {
+            const word = s.values.items[input].kind;
+            if (word != .load) return false;
+            const base = s.values.items[word.load.ptr].kind;
+            if (base != .parameter or base.parameter != 0) return false;
+        }
+        return true;
+    }
+
     fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion, tuple: bool) enum { none, bytes, frame, records } {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
@@ -86771,6 +86786,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 // Check expanded loans across loop back edges as well.
                 s.retention.lent_inputs = .full;
                 checked_storage = true;
+            } else if (args.tuple != null and frame.loadsPacket(s, sig.result)) {
+                s.retention.check_packet = true;
+                s.retention.lent_inputs = .full;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
                 s.retention.lent_inputs.set(input);

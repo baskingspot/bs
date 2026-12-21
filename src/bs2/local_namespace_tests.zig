@@ -405,6 +405,49 @@ test "a nested method returns an iterator pointing back to its declaring record"
     , "start", 42);
 }
 
+test "an erased tuple lends a context pointer, bytes and an enum pointer only for the call" {
+    const head =
+        \\const Item = struct { n: u8, ptr: ?*anyopaque = null, word: usize = 0 };
+        \\const Flag = enum(u8) { no, yes };
+        \\var saved: usize = 0;
+        \\fn Params(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn run(function: anytype, args: Params(@TypeOf(function))) void {
+        \\    const Args = @TypeOf(args);
+        \\    const Handler = struct {
+        \\        fn invoke(ctx: *const anyopaque) void {
+        \\            const in: *const Args = @ptrCast(@alignCast(ctx));
+        \\            @call(.auto, function, in.*);
+        \\        }
+        \\    };
+        \\    Handler.invoke(&args);
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        inline fn check(a: *Item, path: []const u8, b: *Flag) void {
+        \\            b.* = .yes;
+        \\            a.n += path[0];
+    ;
+    const tail =
+        \\        }
+        \\    };
+        \\    var a = Item{ .n = 9 };
+        \\    var b: Flag = .no;
+        \\    run(S.check, .{ &a, "!", &b });
+        \\    return a.n + @intFromEnum(b);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 43);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(b);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "a.word = @intFromPtr(b);" ++ tail, "start"));
+}
+
 test "an erased callback captures slice and enum parameter types across equal layout edits" {
     const head =
         \\fn ArgsTuple(comptime F: type) type {
