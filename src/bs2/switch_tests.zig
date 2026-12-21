@@ -8088,3 +8088,35 @@ test "a terminal switch can break its enclosing void label or return" {
         \\export fn start() u8 { return run(.first, false) + run(.second, false) + run(.first, true); }
     , "start", 42);
 }
+
+test "a switch break skips the enclosing arm's tail without returning" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum { live, skip, stop };
+        \\fn run(x: E, enabled: bool) u8 {
+        \\    var n: u8 = 5;
+        \\    switch (enabled) {
+        \\        true => done: {
+        \\            switch (x) {
+        \\                .live => {},
+    ;
+    const suffix =
+        \\            }
+        \\            n = 19;
+        \\        },
+        \\        false => {},
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.live, true) != 19) return 1;
+        \\    if (run(.skip, true) != 5) return 2;
+        \\    if (run(.stop, true) != 13) return 3;
+        \\    return run(.live, false);
+        \\}
+    ;
+    inline for (.{ ".skip => break :done, else => return 13,", ".stop => return 13, else => break :done," }) |arms| {
+        try tests.checkSource(&s, prefix ++ arms ++ suffix, "start", 5);
+    }
+}

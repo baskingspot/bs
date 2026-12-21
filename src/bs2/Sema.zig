@@ -10630,6 +10630,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
                         continue;
                     }
+                    if (label) |scope| if (s.catch_label) |outer| {
+                        if (count < statements.len and scope.target == outer.target and scope.continue_block == null and switch_cases.exitArm(p.zir, dispatch, scope.target) != null) {
+                            const key, var sw = try s.decodeSwitch(block, depth, .loop_statement);
+                            scope.ends_break = try outer.splitSwitchExits(s, key, &sw, stmt, result, depth, .statement);
+                            const tail = if (scope.ends_break) scope.target else null;
+                            if (try s.dispatchStatements(block, .{ .node = stmt, .key = key, .cases = sw, .tail_label = tail }, result, depth)) return true;
+                            if (scope.ends_break) return false;
+                            continue;
+                        }
+                    };
                     if (s.loop_continue != null or s.inline_loop != null or s.switch_loop != null) {
                         const mode: switch_cases.Mode = if (s.inline_loop) |loop|
                             if (loop.target == s.value_block and switch_cases.exitArm(p.zir, dispatch, loop.target) != null) .known_statement else .inline_loop
@@ -65594,44 +65604,13 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             // A loop crossing this label handles its own transfers instead.
             if (s.catch_label) |label| split_exits: {
                 if (s.runtime_depth != label.depth + label.pending.items.len) break :split_exits;
-                if (s.knownInt(key)) |known| {
-                    const arm = cases.select(known).?;
-                    if (valueTarget(p, arm.body) != @backingInt(label.target)) break :split_exits;
-                    cases.cases = &.{};
-                    cases.fallback = arm;
-                }
-                var live: std.ArrayList(switch_cases.Case) = try .initCapacity(s.arena, cases.cases.len);
-                for (0..cases.cases.len + 1) |index| {
-                    const fallback = index == cases.cases.len;
-                    const arm = if (fallback) cases.fallback else cases.cases[index].arm;
-                    if (valueTarget(p, arm.body) != @backingInt(label.target)) {
-                        if (!fallback) live.appendAssumeCapacity(cases.cases[index]);
-                        continue;
+                if (try label.splitSwitchExits(s, key, &cases, handler, result, depth, .recovery)) {
+                    if (labeled_binding or labeled_return) {
+                        if (s.armOperand(try p.result(success.body)) != ref) return error.UnsupportedBody;
+                        try s.bindPayload(ref, call);
                     }
-                    const split = if (!fallback) try s.switchBranch(key.value, cases.cases[index].ranges) else if (live.items.len == 0)
-                        (try s.runtimeCompare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime
-                    else blk: {
-                        var skipped: std.ArrayList(switch_cases.Range) = .empty;
-                        try skipped.append(s.arena, .{ .first = 0, .last = 0 });
-                        for (live.items) |case| try skipped.appendSlice(s.arena, case.ranges);
-                        const edge = try s.switchBranch(key.value, skipped.items);
-                        s.invertBranch(edge);
-                        break :blk edge;
-                    };
-                    try s.bindSwitchCapture(key, cases, arm);
-                    try label.breakArm(s, split, try switch_cases.statement(arm.index, p.tree, handler), arm.body, result, depth);
-                    if (fallback) {
-                        const remaining = live.pop() orelse {
-                            if (labeled_binding or labeled_return) {
-                                if (s.armOperand(try p.result(success.body)) != ref) return error.UnsupportedBody;
-                                try s.bindPayload(ref, call);
-                            }
-                            return false;
-                        };
-                        cases.fallback = remaining.arm;
-                    }
+                    return false;
                 }
-                cases.cases = live.items;
             }
             // Only the remaining errors and the success payload return.
             if (labeled_return) break :dispatch;
@@ -71161,6 +71140,48 @@ const CatchLabel = struct {
         const edge = label.pending.pop().?;
         const no = try s.endArm(s.blocks.items[edge.split].exit.branch.lhs);
         try s.joinAssignments(edge.split, edge.yes, no, edge.left, s.variables);
+    }
+
+    // Save breaks before joining the arms that execute the label's tail.
+    // If all arms break, a statement takes its last break unconditionally;
+    // a catch still needs a branch around the success value (status zero).
+    fn splitSwitchExits(label: *CatchLabel, s: *Sema, key: Operand, sw: *switch_cases.Switch, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: enum { statement, recovery }) !bool {
+        const p = &s.file.program;
+        if (s.knownInt(key)) |known| {
+            const arm = sw.select(known).?;
+            if (valueTarget(p, arm.body) != @backingInt(label.target)) return false;
+            sw.cases = &.{};
+            sw.fallback = arm;
+        }
+        var live: std.ArrayList(switch_cases.Case) = try .initCapacity(s.arena, sw.cases.len);
+        for (0..sw.cases.len + 1) |i| {
+            const fallback = i == sw.cases.len;
+            const arm = if (fallback) sw.fallback else sw.cases[i].arm;
+            if (valueTarget(p, arm.body) != @backingInt(label.target)) {
+                if (!fallback) live.appendAssumeCapacity(sw.cases[i]);
+                continue;
+            }
+            const split = if (!fallback) try s.switchBranch(key.value, sw.cases[i].ranges) else blk: {
+                if (live.items.len == 0) {
+                    if (mode == .statement) {
+                        sw.cases = &.{};
+                        return true;
+                    }
+                    break :blk (try s.runtimeCompare(.neq, key.value.ref, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+                }
+                var skipped: std.ArrayList(switch_cases.Range) = .empty;
+                if (mode == .recovery) try skipped.append(s.arena, .{ .first = 0, .last = 0 });
+                for (live.items) |case| try skipped.appendSlice(s.arena, case.ranges);
+                const edge = try s.switchBranch(key.value, skipped.items);
+                s.invertBranch(edge);
+                break :blk edge;
+            };
+            try s.bindSwitchCapture(key, sw.*, arm);
+            try label.breakArm(s, split, try switch_cases.statement(arm.index, p.tree, node), arm.body, result, depth);
+            if (fallback) sw.fallback = (live.pop() orelse return true).arm;
+        }
+        sw.cases = live.items;
+        return false;
     }
 
     fn breakArm(label: *CatchLabel, s: *Sema, split: ir.Ref, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !void {
