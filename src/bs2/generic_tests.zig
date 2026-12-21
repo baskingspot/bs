@@ -145,6 +145,26 @@ test "factory method returns another specialization of its factory" {
     , "start", 42);
 }
 
+test "conditional null initializes an optional union selected by a type factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { a: u8, b: bool };
+        \\fn Result(comptime T: ?type) type {
+        \\    return struct { value: if (T) |V| ?V else void, n: u8 };
+        \\}
+        \\fn make(comptime T: ?type, n: u8) !Result(T) {
+        \\    return Result(T){ .value = if (T != null) null else {}, .n = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(Choice, 13) catch unreachable;
+        \\    const b = make(null, 6) catch unreachable;
+        \\    if (a.value != null) return 1;
+        \\    return a.n + b.n;
+        \\}
+    , "start", 19);
+}
+
 test "factory field matches a constructor through a sibling alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

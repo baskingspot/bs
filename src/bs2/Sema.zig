@@ -23253,8 +23253,7 @@ pub const NamedParams = struct {
 
     // A captured ?type has no runtime representation. Resolve only the selected
     // arm of `if (T) |Child| ?Child else void` from the factory's argument.
-    fn optionalCaptureField(params: *NamedParams, f: *const Program.Factory, block: Inst.Index) !?Program.Record.FieldType {
-        const p = &params.file.program;
+    fn optionalCapture(p: *const Program, f: *const Program.Factory, block: Inst.Index) !?Program.Argument {
         if (p.tag(block) != .block) return null;
         const cond = try p.conditional(block);
         const test_inst = cond.condition.toIndex() orelse return null;
@@ -23278,7 +23277,12 @@ pub const NamedParams = struct {
         if (!present or p.tag(opt) != .optional_type) return error.UnsupportedSignature;
         const payload = p.data(opt).un_node.operand.toIndex() orelse return error.UnsupportedSignature;
         if (p.tag(payload) != .optional_payload_unsafe or p.data(payload).un_node.operand != operand) return error.UnsupportedSignature;
-        return switch (binding.arg) {
+        return binding.arg;
+    }
+
+    fn optionalCaptureField(params: *NamedParams, f: *const Program.Factory, block: Inst.Index) !?Program.Record.FieldType {
+        return switch (try optionalCapture(&params.file.program, f, block) orelse return null) {
+            .void_value => .void_value,
             .type_arg => |t| .{ .optional = try Program.Payload.fromScalar(try t.scalar()) },
             .record_type => |r| .{ .optional_record = r.record },
             .inline_union => |u| blk: {
@@ -62426,6 +62430,16 @@ const PointerLayout = struct {
             if (factory) |fac| walk = .specialization(file, fac);
             var q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
             const original = f.ty;
+            if (factory) |fac| if (order == .auto and !f.fixed and f.default_body == null and f.align_body == null) {
+                if (original.toIndex()) |block| if (try NamedParams.optionalCapture(p, fac, block)) |arg| {
+                    if (arg == .inline_union) {
+                        field.* = .{ .raw = f };
+                        const u = arg.inline_union;
+                        layout.* = try optionalUnionStorage(s, u.file, u.index, field, depth, &reached);
+                        continue;
+                    }
+                };
+            };
             f.ty = try fieldType(&q, f.*, depth);
             if (f.fixed) return error.UnsupportedDeclaration;
             field.* = .{ .raw = f };
@@ -64076,6 +64090,7 @@ fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, ki
         break :blk try s.infer(operand, depth + 1, null);
     };
     if (kind == .optional) {
+        if (value == .null_value) return s.storePresence(ptr, slot.storage.layout, .{ .known = false });
         // An optional snapshot uses a null pointer for absence. Only the
         // present arm can copy its payload into the inline field.
         if (value == .optional_union_slot) {
