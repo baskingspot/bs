@@ -58677,7 +58677,10 @@ const PointerLayout = struct {
             // fieldType already checked the selector. A null or empty slice
             // needs the selected element's identity, not its recursive layout.
             _ = try p.scalarBody(f.type_body);
-            const elem = try q.globalPointee(ptr.elem, owner);
+            const elem = if (try pointer.decode(&p.zir, ptr.elem)) |inner|
+                try Program.Element.sliceType(inner)
+            else
+                try q.globalPointee(ptr.elem, owner);
             return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice, .optional = true } };
         }
         for (f.type_body) |i| switch (p.tag(i)) {
@@ -58873,7 +58876,7 @@ const PointerLayout = struct {
                             else => ty = .layout_only,
                         }
                     },
-                    .optional_error, .optional_anyerror, .optional_storage, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
+                    .optional_error, .optional_anyerror, .optional_storage, .optional_record, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
                     .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
@@ -59608,6 +59611,20 @@ const PointerLayout = struct {
             if (path.fields.len != 0 and sibling == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
                 if (try reflectedTag(s, bound, true, field)) |layout| return layout;
+                // @Struct has no namespace for recordFieldStorage. Resolve its
+                // initializer in the declaring scope before adding presence.
+                const source = &bound.file.program;
+                if (bound.decl.value_body) |body| if ((try source.result(body)).toIndex()) |root| {
+                    if (try initializerOpcode(source, root) == .reify_struct) {
+                        const def = try s.typeDefinition(file, path, reached);
+                        const owner = def.initializer orelse return error.UnsupportedSignature;
+                        const value = try s.computedContainer(owner, def.ref.toIndex().?) orelse return error.UnsupportedSignature;
+                        const record = recordIdentity(value) orelse return error.UnsupportedSignature;
+                        if (record.publishesBorrow()) return error.UnsupportedSignature;
+                        if (field) |f| f.value = .{ .optional_record = record };
+                        return record.layout.withPresence(true);
+                    }
+                };
             }
             // Only proven error sets use the reserved zero error code for null.
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {

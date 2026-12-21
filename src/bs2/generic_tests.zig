@@ -1383,6 +1383,27 @@ test "qualified literal reads a reified member block's default" {
     try tests.checkSource(&s, source, "probe", 35);
 }
 
+test "generic error result retains optional slice and reified member fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Kind = enum { first,
+        \\    const Values = blk: {
+        \\        break :blk @Struct(.auto, null, &.{"count"}, &.{u16}, &.{.{}});
+        \\    };
+        \\};
+        \\const Options = struct { paths: ?[]const []const u8 = null, values: ?Kind.Values = null };
+        \\fn make(T: type) error{Failed}!T { return .{ .values = .{ .count = 37 } }; }
+        \\export fn probe() u8 {
+        \\    const opts = make(Options) catch return 1;
+        \\    if (opts.paths) |paths| return @intCast(paths.len);
+        \\    if (opts.values) |values| return @intCast(values.count);
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "probe", 37);
+}
+
 test "factory method parameter resolves a reified sibling block in its specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
