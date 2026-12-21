@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory captures the same packed row for its array and setter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum { a, b, c };
+        \\const State = packed struct {
+        \\    n: u7 = 21,
+        \\    inline fn index(self: State) usize { return self.n % 2; }
+        \\};
+        \\fn Table(comptime T: type) type {
+        \\    const len = @typeInfo(T).@"enum".field_values.len;
+        \\    const Row = packed struct { flag: bool, state: State };
+        \\    return struct {
+        \\        data: [len]Row,
+        \\        fn set(self: *@This(), state: State, row: Row) void { self.data[state.index()] = row; }
+        \\        fn get(self: @This(), i: usize) Row { return self.data[i]; }
+        \\    };
+        \\}
+        \\fn build(comptime T: type) Table(T) {
+        \\    var table: Table(T) = undefined;
+        \\    table.data[0] = .{ .flag = true, .state = .{} };
+        \\    table.set(.{}, .{ .flag = false, .state = .{} });
+        \\    return table;
+        \\}
+        \\export fn start() u8 {
+        \\    const t = comptime build(Key);
+        \\    const row = t.get(1);
+        \\    if (!t.data[0].flag or row.flag) return 0;
+        \\    return t.data[0].state.n + row.state.n;
+        \\}
+    , "start", 42);
+}
+
 test "packed return applies defaults in both inferred if arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

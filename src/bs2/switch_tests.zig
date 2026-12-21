@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "builtin mode switch resolves legacy Optimize aliases to their tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const builtin = @import("builtin");
+        \\fn good() u8 { return 42; }
+        \\fn bad() u8 { return 1; }
+        \\export fn start() u8 { return pick(); }
+        \\const pick = switch (builtin.mode) {
+        \\    .Debug => good,
+    ;
+    try tests.checkSource(&s, source ++ ".ReleaseFast, .ReleaseSafe, .ReleaseSmall => bad };", "start", 42);
+    try testing.expectError(error.UnsupportedExpression, s.compile(source ++ ".debug, .safe, .fast, .small => bad };", "start"));
+}
+
 test "inline pointer capture preserves ordinary union specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

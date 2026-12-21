@@ -4013,6 +4013,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         // Factory layouts can belong to the evaluation graph. Check the
         // constructor here and freeze the result with the caller's layout.
         const layout = request.record_default orelse if (struct_field) record else if (record.factory != null and parent.file == s.file and error_flow.isCall(p.tag(root))) blk: {
+            const f = record.factory.?;
+            // Rebind borrowed enums instead of expanding the constructor a
+            // second time as a type query, which would queue its inline calls.
+            if (f.origin == .file and f.parent == null and borrowsEnum(f.args)) {
+                const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+                break :blk try parent.factoryLayout(try parent.cloneEnumScope(file, f, root));
+            }
             const shape = try parent.typeQuery(root, .{ .operands = &.{root.toRef()} });
             if (shape != .struct_type or shape.struct_type != .record) return error.UnsupportedSignature;
             break :blk shape.struct_type.record.ty;
@@ -5931,6 +5938,11 @@ fn cloneResultFactory(s: *Sema, f: *const Program.Factory, depth: u32) anyerror!
     return factory;
 }
 
+fn cloneEnumScope(s: *Sema, file: *const Files.File, f: *const Program.Factory, site: Inst.Index) !*const Program.Enclosing {
+    const factory = try s.cloneResultFactory(f, 0);
+    return (try s.borrowedMethod(file, factory, site)).factory;
+}
+
 // RecordOutput resolves each view against sealed arrays or literal input.
 // Other slice shapes still need the initializer's own ownership checks.
 fn snapshotViews(record: *const Program.Record) bool {
@@ -6021,10 +6033,7 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
                 const factory = try parent.cloneResultFactory(f, 0);
                 const origin = factory.origin.local;
                 break :local .{ .source = origin.source, .prefix = origin.prefix, .owner = f.owner, .factory = factory, .factory_file = file };
-            } else if (!initializer.local and borrowsEnum(f.args)) borrowed: {
-                const factory = try parent.cloneResultFactory(f, 0);
-                break :borrowed (try parent.borrowedMethod(file, factory, value)).factory.*;
-            } else cloned: {
+            } else if (!initializer.local and borrowsEnum(f.args)) (try parent.cloneEnumScope(file, f, value)).* else cloned: {
                 const params = try parent.symbols.dupe(Inst.Index, f.params);
                 const args = Program.Argument.clone(parent.symbols, f.args) catch |err| {
                     // Type-valued options cannot be cloned out of the graph.
@@ -22537,9 +22546,7 @@ pub const NamedParams = struct {
             if (params.records[index] == null) {
                 const fields = instance[index].inline_struct;
                 if (fields != .declared or fields.declared.schema().layout != .@"packed") return null;
-                var walk: ScalarWalk = .{};
-                const def: TypeDefinition = .{ .file = fields.declared.file, .ref = fields.declared.inst.toRef() };
-                params.records[index] = try PackedParam.save(params.sema, .{ .record = try params.sema.packedType(def, &walk) });
+                params.records[index] = try PackedParam.save(params.sema, .{ .record = try params.capturedPacked(fields.declared) });
             }
             return params.records[index];
         }
@@ -23420,6 +23427,10 @@ pub const NamedParams = struct {
                 const decl = p.decls.values()[f.origin.file];
                 break :blk .{ .record = try params.generatedRecord(decl, i.?, f, null) };
             }
+            if (i) |inst| if (Program.generic.captureSlot(p.zir, inst)) |slot| {
+                const arg = try f.capture(p, slot);
+                if (arg.packedDeclaration()) break :blk try params.packedStorage(try params.capturedPacked(arg.inline_struct.declared));
+            };
             if (i != null and p.tag(i.?) == .array_type) break :blk try query.element(array.elem_type);
             const element_type = try query.resolveType(array.elem_type, 0);
             if (element_type == .array) {
@@ -25772,6 +25783,24 @@ pub const NamedParams = struct {
         }
         if (ty != .union_type) return error.UnsupportedSignature;
         return params.unionParameter(index, ty.union_type, false);
+    }
+
+    fn capturedPacked(params: *NamedParams, decl: Program.StructFields.Declaration) !PackedType {
+        var walk: ScalarWalk = .{};
+        return params.sema.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
+    }
+
+    pub fn capturedPackedResult(params: *NamedParams, decl: Program.StructFields.Declaration) !Program.Result {
+        const ty = try params.capturedPacked(decl);
+        if (ty.carrier.bits() > 64) return error.UnsupportedSignature;
+        params.packed_result = .{ .record = ty };
+        return .{ .scalar = .{ .integer = ty.carrier } };
+    }
+
+    pub fn capturedPackedParameter(params: *NamedParams, index: usize, decl: Program.StructFields.Declaration) !Program.Element {
+        const ty = try params.capturedPacked(decl);
+        params.records[index] = try PackedParam.save(params.sema, .{ .record = ty });
+        return .{ .scalar = .{ .integer = params.records[index].?.carrier() } };
     }
 
     pub fn capturedStruct(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
@@ -47191,7 +47220,7 @@ const PackedPointer = struct {
             for (fields[1..]) |field| {
                 const i = field.operand.toIndex() orelse continue;
                 switch (s.file.program.tag(i)) {
-                    .int, .int_big, .float, .enum_literal, .param => {},
+                    .int, .int_big, .float, .enum_literal, .param, .struct_init_empty_result => {},
                     else => break :whole,
                 }
             }

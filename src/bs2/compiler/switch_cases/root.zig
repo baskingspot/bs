@@ -475,9 +475,19 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
         const arm = zir.bodySlice(offset, info.body_len);
         offset += info.body_len;
         for (c.item_infos) |item| {
-            const index = if (item.kind == .enum_literal)
-                members.getIndex(zir.nullTerminatedString(item.unwrap().enum_literal)) orelse return error.UnsupportedExpression
-            else blk: {
+            const index = if (item.kind == .enum_literal) blk: {
+                const name = zir.nullTerminatedString(item.unwrap().enum_literal);
+                if (members.getIndex(name)) |index| break :blk index;
+                // Optimize's legacy declarations and their tags share a coverage bit.
+                if (@TypeOf(key) == std.lang.Optimize) {
+                    inline for (@typeInfo(std.lang.Optimize).@"enum".decl_names) |decl| {
+                        const alias = @field(std.lang.Optimize, decl);
+                        if (@TypeOf(alias) == std.lang.Optimize and std.mem.eql(u8, name, decl))
+                            break :blk members.getIndex(@tagName(alias)).?;
+                    }
+                }
+                return error.UnsupportedExpression;
+            } else blk: {
                 if (@TypeOf(labels) == @TypeOf(null) or item.kind != .body_len) return error.UnsupportedExpression;
                 if (info.capture != .none and c.item_infos.len != 1) return error.UnsupportedExpression;
                 var reader: Reader = .{ .zir = zir, .target = labels.owner, .offset = offset };

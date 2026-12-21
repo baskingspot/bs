@@ -7513,7 +7513,7 @@ pub const Factory = struct {
         const ty = selected.toIndex().?;
         if (generic.captureSlot(p.zir, ty)) |slot| {
             const arg = try f.capture(p, slot);
-            if (arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout != .@"packed") return arg;
+            if (arg == .inline_struct and arg.inline_struct == .declared) return arg;
             if (arg == .tuple_layout and arg.tuple_layout.record != null) return arg;
             if (arg == .explicit_error_record) return arg;
             if (arg != .type_arg and arg != .record_type and arg != .factory_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
@@ -11436,6 +11436,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 break :blk try f.capture(p, slot);
             };
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, false);
+            if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg.packedDeclaration()) return resolver.capturedPackedResult(arg.inline_struct.declared);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi and arg == .type_arg) if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };
@@ -12445,7 +12446,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 sig.setElement(index, switch (arg) {
                     .inline_enum => |e| try resolver.enumElement(index, e),
                     .inline_union => |u| try resolver.capturedUnionParameter(index, u.file, u.index),
-                    .inline_struct => |t| try resolver.capturedStruct(t.declared.file, t.declared.inst),
+                    .inline_struct => |t| if (arg.packedDeclaration()) try resolver.capturedPackedParameter(index, t.declared) else try resolver.capturedStruct(t.declared.file, t.declared.inst),
                     else => unreachable,
                 });
             } else if (arg == .record_type or arg == .factory_type or arg == .tuple_layout) {

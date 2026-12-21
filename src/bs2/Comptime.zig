@@ -480,7 +480,7 @@ pub const RecordOutput = struct {
             }
             if (rows_base != null) switch (ty) {
                 .scalar => if (ty.scalar == .optional_context) return error.UnsupportedBody,
-                .array => if (ty.array.elem != .wide_integer and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
+                .array => if (ty.array.elem != .wide_integer and ty.array.elem != .packed_record and try ty.array.scalar() == .optional_context) return error.UnsupportedBody,
                 .tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };
@@ -649,7 +649,10 @@ pub const RecordOutput = struct {
                 continue;
             }
             const pairs = ty == .array and ty.array.elem == .wide_integer and ty.array.elem.wide_integer.ty.isWordPair();
-            const width: ir.Width = if (pairs) .qword else if (ty == .array) (try ty.array.scalar()).storage() else try ty.storage();
+            const width: ir.Width = if (pairs) .qword else if (ty == .array) switch (ty.array.elem) {
+                .packed_record => |elem| if (elem.layout.size == 0) continue else ir.Width.forBits(@intCast(elem.layout.size * 8)) orelse return error.UnsupportedBody,
+                else => (try ty.array.scalar()).storage(),
+            } else try ty.storage();
             const count = if (pairs) ty.array.count() * 2 else if (ty == .array) ty.array.count() else 1;
             if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
             const size = @backingInt(width) / 8;
@@ -1023,7 +1026,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     // Keep the forward-work limit independent of the source quota. Cap
     // branch-paid entries too, even for @setEvalBranchQuota(maxInt(u32)).
-    const budget: ir.Budget = .{ .blocks = 32768, .branch_blocks = 32768, .branches = &ctx.budget.branches };
+    const budget: ir.Budget = .{ .blocks = 65536, .branch_blocks = 32768, .branches = &ctx.budget.branches };
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, budget, &graph.mem);
     var fold: ir.Machine.Fold = .{ .arena = a, .loans = .{
         .strings = &graph.strings,
