@@ -6519,6 +6519,40 @@ test "optional casts preserve the address and distinguish typed null from litera
     , "start", 1);
 }
 
+test "an iterator pointer capture borrows an optional field containing a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    data: []const u8,
+        \\    n: u8,
+        \\    fn bump(self: *Item) u8 { self.n += 2; return self.n; }
+        \\};
+        \\const Box = struct { item: ?Item };
+        \\fn Iter(comptime T: type) type {
+        \\    return struct {
+        \\        ptr: *T,
+        \\        fn next(self: *@This()) ?*T { return self.ptr; }
+        \\    };
+        \\}
+        \\fn check(box: *Box) u8 {
+        \\    var it: Iter(Box) = .{ .ptr = box };
+        \\    while (it.next()) |b| {
+        \\        if (b.item) |*item| return item.bump();
+        \\        return 1;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var empty: Box = .{ .item = null };
+        \\    if (check(&empty) != 1) return 4;
+        \\    var box: Box = .{ .item = .{ .data = "abc", .n = 38 } };
+        \\    if (check(&box) != 40) return 3;
+        \\    return check(&box);
+        \\}
+    , "start", 42);
+}
+
 test "an optional record pointer borrows the projected field at its original address" {
     var s = Session.init(gpa);
     defer s.deinit();

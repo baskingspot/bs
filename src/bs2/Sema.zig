@@ -38977,10 +38977,22 @@ fn optionalFieldStorage(s: *Sema, i: Inst.Index, depth: u32) !?Local {
     };
 }
 
+// A capture of ?*T can have only the tested pointer bound. Project the
+// original pointee, preserving its access and lifetime without copying T.
+fn capturedRecordPointer(s: *Sema, i: Inst.Index) ?Local {
+    const p = &s.file.program;
+    if (p.tag(i) != .optional_payload_unsafe) return null;
+    const source = s.locals.get(p.data(i).un_node.operand) orelse return null;
+    if (source != .optional_single or source.optional_single.ty.nested) return null;
+    const payload = source.optional_single.payload();
+    return if (payload == .incomplete_pointer or payload == .record) payload else null;
+}
+
 fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    const base = s.locals.get(referenceBase(p, field.lhs)) orelse return null;
+    const root = referenceBase(p, field.lhs);
+    const base = s.locals.get(root) orelse s.capturedRecordPointer(root.toIndex() orelse return null) orelse return null;
     const name = p.zir.nullTerminatedString(field.field_name_start);
     const ptr: @FieldType(Local, "incomplete_pointer") = switch (base) {
         .incomplete_pointer => |ptr| ptr,
@@ -62358,10 +62370,7 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
         return root;
     }
     if (p.tag(i) == .optional_payload_unsafe) {
-        const source = s.locals.get(p.data(i).un_node.operand) orelse return null;
-        if (source != .optional_single or source.optional_single.ty.nested) return null;
-        const payload = source.optional_single.payload();
-        if (payload != .incomplete_pointer and payload != .record) return null;
+        const payload = s.capturedRecordPointer(i) orelse return null;
         try s.locals.put(s.arena, root, payload);
         return root;
     }
