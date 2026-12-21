@@ -115,7 +115,9 @@ test "multiword abs agrees with exact negation for constants and parameters" {
 }
 
 test "two-word unary operations respect logical sign, carry and zero limbs" {
-    var s = Session.init(testing.allocator);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     inline for (.{ i65, u65, i93, u93, i127, u127, i128, u128 }) |T| {
         const signed = @typeInfo(T).int.signedness == .signed;
@@ -138,7 +140,7 @@ test "two-word unary operations respect logical sign, carry and zero limbs" {
                 \\}}
             , .{ @typeName(T), x, check });
             const image = try s.compile(source, "start");
-            defer testing.allocator.free(image);
+            defer s.gpa.free(image);
             if (native) try execute(image, .{ .exited = 0 });
         }
     }

@@ -14300,7 +14300,9 @@ test "a fallible group launch needs completion even when a later submission fail
         .{ .path = "std:Io.zig", .bytes = io },
         .{ .path = "std:Io/Threaded.zig", .bytes = pool },
     };
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
     const first = "group.concurrent(io, add, .{&item}) catch |err| switch (err) { error.Busy => return err };";
@@ -14590,7 +14592,9 @@ test "a scoped future rechecks completion and task publication on replay" {
         .{ .path = "std:Io/Threaded.zig", .bytes = pool },
         .{ .path = "std:Io/Other.zig", .bytes = pool },
     };
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     inline for (.{ "async(add, .{&item});", "concurrent(add, .{&item}) catch return 3;" }) |submit| {
         const head = prefix ++ "var" ++ launch ++ submit;
