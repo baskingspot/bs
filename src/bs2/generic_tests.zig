@@ -132,6 +132,37 @@ test "slice parameter with a direct record factory element" {
     , "start", 42);
 }
 
+test "factory method defaults use the field's declaring file and specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Holder = @import("lib.zig").Holder;
+        \\export fn start() u8 {
+        \\    const h: Holder = .{};
+        \\    return if (h.enabled.raw) h.count.raw else 0;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const cell = @import("cell.zig");
+        \\pub const Holder = struct {
+        \\    count: cell.Value(u8) = cell.Value(u8).init(42),
+        \\    enabled: cell.Value(bool) = cell.Value(bool).init(true),
+        \\};
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(v: T) Self { return .{ .raw = v }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "anytype row slices retain their byte length through a reflected view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

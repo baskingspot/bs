@@ -37,6 +37,73 @@ test "typed empty record defaults preserve borrows through optional output point
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
+test "reflection follows an imported anonymous record alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const source = @import("table.zig");
+        \\const tables = source.tables;
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(@TypeOf(tables)).@"struct";
+        \\    return @sizeOf(info.field_types[1]);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes = "pub const tables = .{ .a = @as(u8, 1), .b = @as(u16, 2) };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 2);
+    files[1].bytes = "pub const tables = .{ .a = @as(u8, 1), .b = @as(u32, 2) };";
+    try helpers.checkFiles(&s, &files, "start", 4);
+}
+
+test "a multiline forwarding factory binds qualified types, enum literals and functions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Outer = struct { inner: lib.Wrap(u8) };
+        \\fn read(obj: Outer) u8 { return obj.inner.second.x; }
+        \\export fn start() u8 { return read(.{ .inner = .{ .first = 1, .second = .{ .x = 42 } } }); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Kind = enum { left, right };
+        \\fn accept(x: u8) bool { return x != 0; }
+        \\fn Pair(comptime T: type, comptime U: type, comptime k: Kind, comptime check: fn (u8) bool) type {
+        \\    return struct {
+        \\        first: T, second: U,
+        \\        pub fn ok() bool { return k == .left and check(1); }
+        \\    };
+        \\}
+        \\pub fn Wrap(comptime T: type) type {
+        \\    return Pair(
+        \\        T,
+        \\        types.Val,
+        \\        .left,
+        \\        accept,
+        \\    );
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Val = struct { x: u8 };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Outer = struct { inner: lib.Wrap(u8) };
+        \\fn read(obj: Outer) u8 { return @backingInt(obj.inner.second); }
+        \\export fn start() u8 { return read(.{ .inner = .{ .first = 1, .second = .answer } }); }
+    ;
+    files[2].bytes = "pub const Val = enum(u8) { zero, answer = 37 };";
+    try helpers.checkFiles(&s, &files, "start", 37);
+    const edited = try gpa.dupeSentinel(u8, files[1].bytes, 0);
+    defer gpa.free(edited);
+    const member = std.mem.find(u8, edited, "left, right").?;
+    @memcpy(edited[member..][0..4], "back");
+    files[1].bytes = edited;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "slice pointer comparisons reconcile incomplete imported elements in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

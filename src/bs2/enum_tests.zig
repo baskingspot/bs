@@ -9,6 +9,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime parameter resolves a named enum built in a declaration block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = blk: {
+        \\    const Tag = u8;
+        \\    break :blk @Enum(Tag, .exhaustive, &.{ "first", "second" }, &.{ 5, 42 });
+        \\};
+        \\fn number(comptime e: E) u8 { return @backingInt(e); }
+        \\export fn start() u8 { return number(.second); }
+    , "start", 42);
+}
+
 test "loop input coerces a tuple to an enum array by length and nominal element type" {
     var s = Session.init(gpa);
     defer s.deinit();

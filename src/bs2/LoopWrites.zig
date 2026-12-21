@@ -184,6 +184,13 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             // A scoped assignment can be the only write to a loop input.
             const action = p.data(inst).@"defer";
             for (p.zir.bodySlice(action.index, action.len)) |i| {
+                if (p.tag(i) == .block or p.tag(i) == .loop or p.tag(i) == .dbg_var_ptr) {
+                    var nested = updates;
+                    nested.ends_break = false;
+                    nested.parts = .{ &.{i}, &.{} };
+                    _ = try w.walk(input, nested, bindings, depth + 1);
+                    continue;
+                }
                 if (p.tag(i) != .store_node) continue;
                 const store = p.storeOperands(i);
                 switch (p.tag(store.lhs.toIndex() orelse continue)) {

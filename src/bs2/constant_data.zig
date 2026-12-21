@@ -629,6 +629,20 @@ const GlobalWriter = struct {
         writer.scope = record;
         const file = writer.decl.file;
         const source = &file.program;
+        // In Factory(T).method(...) the inner call supplies the receiver
+        // type. It is not a second runtime initializer for the field.
+        if (child.factory != null and body.len >= 4) if ((try source.result(body)).toIndex()) |call| {
+            if (source.tag(call) == .field_call) {
+                const receiver = source.zir.extraData(Inst.FieldCall, source.data(call).pl_node.payload_index).data.obj_ptr;
+                const ref = receiver.toIndex() orelse return error.TypeMismatch;
+                if (source.tag(ref) == .ref) {
+                    const tail = try names.setPrefix(&source.zir, body, source.data(ref).un_tok.operand);
+                    if (tail.len != 4 or tail[0] != ref or source.tag(tail[1]) != .dbg_stmt or tail[2] != call) return error.UnsupportedExpression;
+                    writer.offset += offset;
+                    return writer.evaluateRecord(scratch, bytes, child, call, receiver);
+                }
+            }
+        };
         const operand = blk: {
             if (body.len == 2 and source.tag(body[0]) == .block and try source.result(body) == body[0].toRef()) {
                 const inner = source.blockBody(body[0]);

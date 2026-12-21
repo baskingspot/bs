@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method returns an optional tagged union declared inside its container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Items = struct {
+        \\    n: u8,
+        \\    const Token = union(enum) { number: u8, other: u16 };
+        \\    fn next(self: *Items) ?Token {
+        \\        if (self.n == 0) return null;
+        \\        return .{ .number = self.n };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var items: Items = .{ .n = 42 };
+        \\    const token = items.next() orelse return 0;
+        \\    return token.number;
+        \\}
+    , "start", 42);
+}
+
 test "iterator slice assignment leaves the field intact on orelse return" {
     var s = Session.init(gpa);
     defer s.deinit();

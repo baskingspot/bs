@@ -10,6 +10,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record initializer stores a writable record pointer bound by try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Box = struct { ptr: *Item, m: u8 };
+        \\var item: Item = .{ .n = 3 };
+        \\fn create(comptime T: type) error{Failed}!*T { return &item; }
+        \\fn make() !Box {
+        \\    const ptr = try create(Item);
+        \\    ptr.* = .{ .n = 41 };
+        \\    var box = Box{ .ptr = ptr, .m = 0 };
+        \\    box.m += 1;
+        \\    return box;
+        \\}
+        \\export fn start() u8 {
+        \\    const box = make() catch return 0;
+        \\    return box.ptr.n + box.m;
+        \\}
+    , "start", 42);
+}
+
+test "a nested record slice assignment recovers the defaulted field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u8 };
+        \\const Box = struct { state: struct { current: []Item = &.{}, prev: []const Item = &.{} } = .{} };
+        \\fn save(ptr: *Box) u8 {
+        \\    ptr.state.prev = ptr.state.current;
+        \\    return ptr.state.prev[0].x;
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]Item{.{ .x = 42 }};
+        \\    var box: Box = .{ .state = .{ .current = &data } };
+        \\    return save(&box);
+        \\}
+    , "start", 42);
+}
+
 test "a returned factory view points to a sibling record with methods" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

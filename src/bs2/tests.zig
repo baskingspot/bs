@@ -3939,6 +3939,74 @@ test "terminal break supplies a labeled block value after a loop retry" {
     , "start", 11);
 }
 
+test "an empty assignment restores the defaults of a local record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Link = struct { uri: []const u8 = "abc", params: []const u8 = "z" };
+        \\export fn start() u8 {
+        \\    var link: Link = .{ .uri = "", .params = "old" };
+        \\    link = .{};
+        \\    return @intCast(link.uri.len * 10 + link.params.len);
+        \\}
+    , "start", 31);
+}
+
+test "a deferred loop uses its own counter and advances the enclosing loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn count(n: u8) u8 {
+        \\    var result: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < n) {
+        \\        defer {
+        \\            var j = i;
+        \\            while (j < n) : (j += 1) { result += 1; }
+        \\            i += 1;
+        \\        }
+        \\        result += 10;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return count(3); }
+    , "start", 36);
+}
+
+test "a deferred conditional block carries scalar assignments across iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn count(bytes: []const u8) u8 {
+        \\    var result: u8 = 0;
+        \\    var col: u8 = 0;
+        \\    for (bytes) |b| {
+        \\        defer { if (b == 'x') { result += col; col = 0; } }
+        \\        col += 1;
+        \\    }
+        \\    return result * 10 + col;
+        \\}
+        \\export fn start() u8 { return count("axbxz"); }
+    , "start", 41);
+}
+
+test "a guarded break from a nested loop supplies the outer loop value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(bytes: []const u8, needle: u8) u8 {
+        \\    const answer: u8 = outer: for (bytes) |b| {
+        \\        var i = b;
+        \\        while (i != 0) : (i -= 1) {
+        \\            if (i == needle) break :outer b;
+        \\        }
+        \\    } else 3;
+        \\    return answer;
+        \\}
+        \\export fn start() u8 { return scan("\x01\x05\x07", 4) + scan("\x01\x05\x07", 8); }
+    , "start", 8);
+}
+
 test "either arm can break to the loop's value label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

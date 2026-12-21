@@ -630,6 +630,23 @@ test "memset snapshots an aliased fill and updates existing views at runtime and
     }
 }
 
+test "memset copies an immutable default record with static slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: u8 = 21, text: []const u8 = "ok" };
+        \\fn fill(rows: []Row) void {
+        \\    const base: Row = .{};
+        \\    @memset(rows, base);
+        \\}
+        \\export fn start() u8 {
+        \\    var rows: [2]Row = undefined;
+        \\    fill(&rows);
+        \\    return rows[0].n + rows[1].text[1];
+        \\}
+    , "start", 128);
+}
+
 test "memset accepts a declaration literal but not a local loan for records with slices" {
     var s = Session.init(gpa);
     defer s.deinit();
