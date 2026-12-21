@@ -9746,6 +9746,14 @@ pub const Signature = struct {
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl or p.tag(i) == .optional_type) {
                 if (p.tag(i) == .optional_type) if (p.data(i).un_node.operand.toIndex()) |child| if (p.tag(child) == .ptr_type) {
+                    if (p.data(child).ptr_type.size == .one) {
+                        const opt = try p.decodeOptionalPointer(param.ty.ref, resolver, index, &.{}) orelse return error.UnsupportedSignature;
+                        if (opt != .optional_single) return error.UnsupportedSignature;
+                        sig.optional_pointers.set(index);
+                        sig.passing[index] = opt.optional_single.passing;
+                        sig.alignments[index] = opt.optional_single.alignment;
+                        return sig.setElement(index, opt.optional_single.child);
+                    }
                     const slice = try p.optionalSlice(param.ty.ref) orelse return error.UnsupportedSignature;
                     sig.optional_pointers.set(index);
                     return sig.scalarSliceParameter(index, slice);

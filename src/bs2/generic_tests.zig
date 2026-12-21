@@ -474,6 +474,23 @@ test "conditional null initializes an optional union selected by a type factory"
     , "start", 19);
 }
 
+test "generic optional pointer parameter preserves the qualified node type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const List = struct { const Node = struct { value: u8 = 0 }; };
+        \\fn run(T: type, val: *T, node: ?*List.Node) u8 {
+        \\    if (node) |n| { n.value = val.*; return n.value; }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var val: u8 = 40;
+    ;
+    const tail = "return run(u8, &val, &n) + run(u8, &val, null); }";
+    try tests.checkSource(&s, head ++ "var n: List.Node = .{};" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const n: List.Node = .{};" ++ tail, "start"));
+}
+
 test "generic optional pointer result preserves the imported payload address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
