@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method borrows an empty slice of a nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = []T;
+        \\        items: Slice, capacity: usize,
+        \\        fn count(a: []const T) usize { return a.len; }
+        \\        fn first(self: *@This()) T { return self.items[count(&.{})]; }
+        \\    };
+        \\}
+        \\const Box = struct {
+        \\    list: List(S),
+        \\    const S = struct { n: u64 };
+        \\    fn remove(b: *@This()) S { return b.list.first(); }
+        \\};
+        \\export fn start() u8 {
+        \\    var a = [2]Box.S{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    var box = Box{ .list = .{ .items = &a, .capacity = 2 } };
+        \\    const first = box.remove();
+        \\    return @intCast(first.n * 10 + box.list.items[1].n);
+        \\}
+    , "start", 42);
+}
+
 test "empty initializer of an imported factory alias with two integer arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

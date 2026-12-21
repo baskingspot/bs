@@ -49287,12 +49287,12 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
     const elem = array.elem;
     if (elem == .incomplete) {
         // Factory slices carry only the declaration. Even a sentinel-free
-        // empty literal needs the local union's alignment for its address.
+        // empty literal needs the element's alignment for its address.
         if (array.len() != 0 or array.sentinel != null) return error.UnsupportedSignature;
         const alignment = for (s.locals.values()) |local| {
             if (local == .union_type and local.union_type.identity() == elem.incomplete)
                 break (try s.unionStorage(local.union_type)).layout.alignment;
-        } else return error.UnsupportedSignature;
+        } else (try s.incompleteRecordLayout(elem.incomplete orelse return error.UnsupportedSignature)).layout.layout.alignment;
         return .{ .sequence = .{
             .elem = elem,
             .array = true,
@@ -53018,8 +53018,9 @@ fn capturedElementStruct(s: *Sema, arg: Program.Argument, key: *const Inst.Data)
     return .init(s.files.by_path.getIndex(child.file.path).?, child.inst, null);
 }
 
-fn incompleteElementLayout(s: *Sema, seq: Sequence) !struct { ns: Files.Namespace, layout: PointerLayout } {
-    const key = seq.elem.incomplete orelse return error.UnsupportedBody;
+const ElementLayout = struct { ns: Files.Namespace, layout: PointerLayout };
+
+fn incompleteRecordLayout(s: *Sema, key: *const Inst.Data) !ElementLayout {
     const ns = s.incomplete_types.get(key) orelse blk: {
         // A separately analyzed factory method inherits the element identity,
         // not the caller's map of incomplete types.
@@ -53032,8 +53033,13 @@ fn incompleteElementLayout(s: *Sema, seq: Sequence) !struct { ns: Files.Namespac
     };
     const layout = try PointerLayout.resolve(s, ns, 1);
     try s.visit(layout.reached);
-    if (seq.alignment) |a| if (a.toByteUnits() < layout.layout.alignment) return error.TypeMismatch;
     return .{ .ns = ns, .layout = layout };
+}
+
+fn incompleteElementLayout(s: *Sema, seq: Sequence) !ElementLayout {
+    const info = try s.incompleteRecordLayout(seq.elem.incomplete orelse return error.UnsupportedBody);
+    if (seq.alignment) |a| if (a.toByteUnits() < info.layout.layout.alignment) return error.TypeMismatch;
+    return info;
 }
 
 fn optionalElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
