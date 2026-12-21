@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "layout queries follow a local factory alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Packet(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        pub const Header = extern struct { bytes: [n]u8 };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+    ;
+    const tail = "return @sizeOf(P.Header); }";
+    try tests.checkSource(&s, head ++ "const P = Packet(7);" ++ tail, "start", 7);
+    try tests.checkSource(&s, head ++ "const P = Packet(11);" ++ tail, "start", 11);
+}
+
 test "a by-value imported union preserves its factory payload through a record copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

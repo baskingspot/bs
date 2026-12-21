@@ -14010,6 +14010,8 @@ const LayoutQuery = struct {
                 return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
             },
             .field_ptr_load => if (q.scalar == null) {
+                // A local factory alias carries the specialization for its nested record.
+                if (q.file == q.sema.file) if (try q.sema.localRecord(ref)) |r| return q.recordLayout(r);
                 const imported = q.sema.tryImportRecord(ref) catch |err| {
                     // A nested extern can use parent bounds and have its own
                     // comptime checks even when it has no standalone record.
