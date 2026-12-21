@@ -284,7 +284,7 @@ pub fn create(gpa: Allocator, io: Io, m: *const Manifest, dir: Io.Dir, arch: Ato
     var path_buf: std.ArrayList(u8) = .empty;
     defer path_buf.deinit(gpa);
     const changed = &r.changed;
-    var seen = try std.bit_set.Dynamic.initEmpty(gpa, m.inputCount());
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, m.inputCount());
     defer seen.deinit(gpa);
     // Files match inputs by key (`Manifest.Input.key`), which is what the
     // nodes name them by: within a compilation keys and paths correspond,
@@ -416,7 +416,7 @@ fn assumeReached(r: *Replay) !void {
     const n = m.nodeCount();
     var reached = try m.reachedSet(gpa);
     defer reached.deinit(gpa);
-    var cone = try std.bit_set.Dynamic.initEmpty(gpa, n);
+    var cone: std.bit_set.Dynamic = try .initEmpty(gpa, n);
     defer cone.deinit(gpa);
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(gpa);
@@ -1496,7 +1496,7 @@ pub fn errorsReached(r: *Replay) !bool {
     var units = refers.keyIterator();
     while (units.next()) |u| if (try r.nodeOf(u.*)) |n| if (r.state[n] == .red) try unit_of.put(gpa, n, u.*);
 
-    var reached = try std.bit_set.Dynamic.initEmpty(gpa, m.nodeCount());
+    var reached: std.bit_set.Dynamic = try .initEmpty(gpa, m.nodeCount());
     defer reached.deinit(gpa);
     var reached_units: std.AutoHashMapUnmanaged(Zcu.AnalUnit, void) = .empty;
     defer reached_units.deinit(gpa);

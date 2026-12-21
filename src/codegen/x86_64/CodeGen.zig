@@ -857,7 +857,7 @@ pub fn resultMem(cg: *CodeGen, inst: Inst.Index, ty: Index) Error!?Mem {
         if (cg.in_place.get(@backingInt(inst))) |ptr| {
             if (ptr == .none) {
                 try cg.e.mov(.qword, .{ .reg = .r10 }, .{ .mem = Mem.at(.rbp, cg.ret_ptr_slot.?) });
-                return Mem.at(.r10, 0);
+                return .at(.r10, 0);
             }
             const result = try cg.ptrMem(ptr);
             return result;
@@ -1197,7 +1197,7 @@ fn memUses(m: Mem, r: Reg) bool {
 fn addressFree(cg: *CodeGen, m: Mem, r: Reg) Error!Mem {
     if (!memUses(m, r)) return m;
     try cg.e.lea(.qword, cg.r11(), m);
-    return Mem.at(cg.r11(), 0);
+    return .at(cg.r11(), 0);
 }
 
 /// Loads the qwords at `m` and 8 bytes after it into `lo` and `hi`. `m`
@@ -1317,7 +1317,7 @@ fn setupParams(cg: *CodeGen) Error!void {
         .stack => |off| switch (cg.homes[@backingInt(inst)]) {
             .reg => |r| try cg.loadKnown(r, Mem.at(.rbp, 16 + @as(i32, @intCast(off))), ty),
             .regs => |p| {
-                const m = Mem.at(.rbp, 16 + @as(i32, @intCast(off)));
+                const m: Mem = .at(.rbp, 16 + @as(i32, @intCast(off)));
                 try cg.e.mov(.qword, .{ .reg = p.lo }, .{ .mem = m });
                 try cg.e.mov(.qword, .{ .reg = p.hi }, .{ .mem = offsetMem(m, 8) });
             },
@@ -1453,7 +1453,7 @@ fn constLoc(cg: *CodeGen, val: Index) Error!Loc {
         } else if (o.val == .none and cg.optInGpr(ty)) return .{ .imm = 0 },
         else => {},
     }
-    return .{ .mem = Mem.sym(try cg.emit.uavKey(val, 0), 0) };
+    return .{ .mem = .sym(try cg.emit.uavKey(val, 0), 0) };
 }
 
 /// The 64-bit extended bits of an integer value.
@@ -7828,7 +7828,7 @@ fn call(cg: *CodeGen, inst: Inst.Index, data: Inst.Data) Error!void {
             .ref, .ref_stack => {
                 ref.* = try cg.argRef(arg) orelse try cg.sealedRef(arg) orelse copy: {
                     out = std.mem.alignForward(u32, out, @intCast(@min(16, @max(8, Type.abiAlignment(ip, ty)))));
-                    const m = Mem.at(.rsp, @intCast(out));
+                    const m: Mem = .at(.rsp, @intCast(out));
                     try cg.copyTo(m, arg);
                     out += @intCast(Type.abiSize(ip, ty));
                     break :copy .{ .addr = m };
@@ -8807,7 +8807,7 @@ pub fn lowerValue(emit: *Emit, val: Index, out: []u8, relocs: *Atom.RelocList, b
         } else {
             var space: [2]std.math.big.Limb = undefined;
             const big = ip.intToBig(val, &space);
-            var m = try std.math.big.int.Managed.init(gpa);
+            var m: std.math.big.int.Managed = try .init(gpa);
             defer m.deinit();
             try m.ensureTwosCompCapacity(@intCast(out.len * 8));
             var mut = m.toMutable();
@@ -10160,7 +10160,7 @@ fn genFloat(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Erro
             const bits = Type.floatBits(ip, ty);
             const ge = tag == .cmp_gt or tag == .cmp_gte;
             const name = try cg.emit.allocator().print("__{s}{s}2", .{ if (ge) "ge" else "cmp", rtFloatAbbrev(bits) });
-            const res = Mem.at(.rbp, try cg.allocSlot(4, 4));
+            const res: Mem = .at(.rbp, try cg.allocSlot(4, 4));
             try cg.rtCall("comparef.zig", name, &.{ lhs, rhs }, .i32_type, res);
             try cg.e.alu(.cmp, .dword, .{ .mem = res }, .{ .imm = 0 });
             try cg.e.setcc(switch (tag) {
@@ -10735,14 +10735,14 @@ fn genWide(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const s = info.signedness == .signed;
             // The exact result, in `n` limbs (add, sub) or `2n` (mul).
             const wide_n = if (tag == .mul_with_overflow) 2 * n else n;
-            const raw = Mem.at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
+            const raw: Mem = .at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
             const end = try e.newLabel();
             defer e.bind(end);
             if (tag == .mul_with_overflow and n == 2) try cg.wideMulFast(ty, lhs.loc.mem, rhs.loc.mem, bin.lhs, bin.rhs, dst, flag, end);
             if (tag == .mul_with_overflow) {
                 // Products of the operands extended to 2n limbs are exact.
-                const a = Mem.at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
-                const b = Mem.at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
+                const a: Mem = .at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
+                const b: Mem = .at(.rbp, try cg.allocSlot(@as(u64, wide_n) * 8, 8));
                 for (0..wide_n) |i| {
                     try cg.loadLimb(.rax, lhs, @intCast(i));
                     try e.mov(.qword, .{ .mem = limb(a, @intCast(i)) }, .{ .reg = .rax });

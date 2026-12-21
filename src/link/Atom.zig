@@ -48,7 +48,7 @@ pub const SymbolKey = enum(u128) {
     _,
 
     pub fn fromName(name: []const u8) SymbolKey {
-        var h = Hasher.init(&hash_key);
+        var h: Hasher = .init(&hash_key);
         h.update(name);
         return @fromBackingInt(@intCast(h.finalInt()));
     }
@@ -62,7 +62,7 @@ pub const SymbolKey = enum(u128) {
         targets: []const SymbolKey,
         relocs: []const Reloc,
     ) SymbolKey {
-        var h = Hasher.init(&hash_key);
+        var h: Hasher = .init(&hash_key);
         h.update(&.{ @backingInt(section), @backingInt(alignment) });
         h.update(std.mem.asBytes(&@as(u64, bytes.len)));
         h.update(bytes);

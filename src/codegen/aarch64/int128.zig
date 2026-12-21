@@ -329,7 +329,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const b0: Reg = if (imm == null) try half(cg, rhs, 0, .x13) else .zr;
             const b1 = try half(cg, rhs, 1, .x14);
             const b: Encoder.AddOperand = if (imm) |k| .{ .imm = k } else .r(b0);
-            const o = Out.pick(cg, inst, &.{ a1, b1 }, &.{});
+            const o: Out = .pick(cg, inst, &.{ a1, b1 }, &.{});
             try e.addSub(if (add) .adds else .subs, .x, o.lo, a0, b);
             try e.carry(if (add) .adc else .sbc, .x, o.hi, a1, b1);
             try o.finish(cg, inst, ty);
@@ -348,7 +348,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const a1 = try half(cg, lhs, 1, .x12);
             const b0 = try logicSrc(cg, rhs, 0, .x13);
             const b1 = try logicSrc(cg, rhs, 1, .x14);
-            const o = Out.pick(cg, inst, &.{ a1, if (b1 == .reg) b1.reg.reg else .zr }, &.{});
+            const o: Out = .pick(cg, inst, &.{ a1, if (b1 == .reg) b1.reg.reg else .zr }, &.{});
             try e.logic(op, .x, o.lo, a0, b0);
             try e.logic(op, .x, o.hi, a1, b1);
             try o.finish(cg, inst, ty);
@@ -356,7 +356,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
         .not => {
             const a0 = try half(cg, data.ty_op.operand, 0, .x11);
             const a1 = try half(cg, data.ty_op.operand, 1, .x12);
-            const o = Out.pick(cg, inst, &.{a1}, &.{});
+            const o: Out = .pick(cg, inst, &.{a1}, &.{});
             try e.mvn(.x, o.lo, a0);
             try e.mvn(.x, o.hi, a1);
             try o.finish(cg, inst, data.ty_op.ty);
@@ -369,7 +369,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
                 // A product of extended 64-bit values (`CodeGen.mulExt`).
                 const x = try half(cg, lhs, 0, .x11);
                 const y = try half(cg, rhs, 0, .x12);
-                const o = Out.pick(cg, inst, &.{}, &.{ x, y });
+                const o: Out = .pick(cg, inst, &.{}, &.{ x, y });
                 try cg.mulExt(o.lo, o.hi, x, y, fa, fb);
                 return o.finish(cg, inst, ty);
             };
@@ -379,7 +379,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const a1 = try half(cg, lhs, 1, .x12);
             const b0 = try half(cg, rhs, 0, .x13);
             const b1 = try half(cg, rhs, 1, .x14);
-            const o = Out.pick(cg, inst, &.{}, &.{ a0, a1, b0, b1 });
+            const o: Out = .pick(cg, inst, &.{}, &.{ a0, a1, b0, b1 });
             try e.mulHigh(false, o.hi, a0, b0);
             if (a1 != .zr and b0 != .zr) try e.mulAdd(.madd, .x, o.hi, a1, b0, o.hi);
             if (a0 != .zr and b1 != .zr) try e.mulAdd(.madd, .x, o.hi, a0, b1, o.hi);
@@ -393,7 +393,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const k = amount(cg, data.bin_op.rhs).?;
             const right: Encoder.Shift = if (Type.intInfo(ip, ty).signedness == .signed) .asr else .lsr;
             if (k == 0) {
-                const o = Out.pick(cg, inst, &.{a1}, &.{});
+                const o: Out = .pick(cg, inst, &.{a1}, &.{});
                 try mov(cg, o.lo, a0);
                 try mov(cg, o.hi, a1);
                 return o.finish(cg, inst, ty);
@@ -402,12 +402,12 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
                 const r: u6 = @intCast(k);
                 if (tag == .shl) {
                     // The high half first: (a1:a0) >> (64 - k).
-                    const o = Out.pick(cg, inst, &.{}, &.{a0});
+                    const o: Out = .pick(cg, inst, &.{}, &.{a0});
                     try e.extr(.x, o.hi, a1, a0, @intCast(64 - @as(u7, r)));
                     try e.shiftImm(.lsl, .x, o.lo, a0, r);
                     return o.finish(cg, inst, ty);
                 }
-                const o = Out.pick(cg, inst, &.{a1}, &.{});
+                const o: Out = .pick(cg, inst, &.{a1}, &.{});
                 try e.extr(.x, o.lo, a1, a0, r);
                 try e.shiftImm(right, .x, o.hi, a1, r);
                 return o.finish(cg, inst, ty);
@@ -415,13 +415,13 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const r: u6 = @intCast(k - 64);
             if (tag == .shl) {
                 // The low half moves up; zeros below.
-                const o = Out.pick(cg, inst, &.{}, &.{});
+                const o: Out = .pick(cg, inst, &.{}, &.{});
                 if (r == 0) try mov(cg, o.hi, a0) else try e.shiftImm(.lsl, .x, o.hi, a0, r);
                 try e.mov(.x, o.lo, .zr);
                 return o.finish(cg, inst, ty);
             }
             // The high half moves down; its sign or zeros above.
-            const o = Out.pick(cg, inst, &.{a1}, &.{});
+            const o: Out = .pick(cg, inst, &.{a1}, &.{});
             if (r == 0) try mov(cg, o.lo, a1) else try e.shiftImm(right, .x, o.lo, a1, r);
             if (right == .asr) try e.shiftImm(.asr, .x, o.hi, a1, 63) else try e.mov(.x, o.hi, .zr);
             try o.finish(cg, inst, ty);
@@ -457,7 +457,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             if (is128(ip, src_ty)) {
                 const a0 = try half(cg, src, 0, .x11);
                 const a1 = try half(cg, src, 1, .x12);
-                const o = Out.pick(cg, inst, &.{a1}, &.{});
+                const o: Out = .pick(cg, inst, &.{a1}, &.{});
                 try mov(cg, o.lo, a0);
                 try mov(cg, o.hi, a1);
                 return o.finish(cg, inst, ty);
@@ -471,7 +471,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             if (cg.homes[@backingInt(inst)] == .reg) return cg.load(cg.homes[@backingInt(inst)].reg, src);
             // Extended by the operand's signedness, as its register holds it.
             const a = try cg.use(src, .x11);
-            const o = Out.pick(cg, inst, &.{}, &.{});
+            const o: Out = .pick(cg, inst, &.{}, &.{});
             try mov(cg, o.lo, a);
             if (Type.intInfo(ip, src_ty).signedness == .signed) {
                 try e.shiftImm(.asr, .x, o.hi, o.lo, 63);

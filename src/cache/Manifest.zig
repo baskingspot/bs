@@ -859,7 +859,7 @@ fn readLog(m: *Manifest, gpa: Allocator, io: Io, dir: Io.Dir) !void {
 /// The nodes whose `Flags.reached` is set, from the base's bits and the
 /// nodes the log changed.
 pub fn reachedSet(m: *const Manifest, gpa: Allocator) !std.bit_set.Dynamic {
-    var set = try std.bit_set.Dynamic.initEmpty(gpa, m.nodeCount());
+    var set: std.bit_set.Dynamic = try .initEmpty(gpa, m.nodeCount());
     errdefer set.deinit(gpa);
     const bytes = std.mem.sliceAsBytes(m.reached_bits);
     @memcpy(std.mem.sliceAsBytes(set.masks[0 .. (set.bit_length + @bitSizeOf(std.bit_set.Dynamic.MaskInt) - 1) / @bitSizeOf(std.bit_set.Dynamic.MaskInt)])[0..bytes.len], bytes);
@@ -2782,7 +2782,7 @@ test "manifest round-trip, lookups, reverse edges, log records, and folding" {
             try m3.staleNodes(gpa, &stale);
             std.mem.sort(u32, stale.items, {}, std.sort.asc(u32));
             try t.expectEqualSlices(u32, &.{ 0, 4 }, stale.items);
-            var in1 = try std.bit_set.Dynamic.initEmpty(gpa, m3.inputCount());
+            var in1: std.bit_set.Dynamic = try .initEmpty(gpa, m3.inputCount());
             defer in1.deinit(gpa);
             in1.set(1);
             var of_in1: std.ArrayList(u32) = .empty;

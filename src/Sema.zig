@@ -4074,7 +4074,7 @@ fn minIntValue(sema: *Sema, ty: Index) !Index {
     const info = Type.intInfo(sema.ip, ty);
     if (info.signedness == .unsigned or info.bits == 0) return sema.intValue(ty, 0);
     if (info.bits <= 64) return sema.intValue(ty, @as(i64, std.math.minInt(i64)) >> @intCast(64 - info.bits));
-    var big = try BigInt.initSet(sema.arena, 1);
+    var big: BigInt = try .initSet(sema.arena, 1);
     try big.shiftLeft(&big, info.bits - 1);
     big.negate();
     return sema.bigToValue(ty, big.toConst());
@@ -4086,9 +4086,9 @@ fn maxIntValue(sema: *Sema, ty: Index) !Index {
     const value_bits = info.bits - @intFromBool(info.signedness == .signed);
     if (value_bits == 0) return sema.intValue(ty, 0);
     if (value_bits <= 64) return sema.intValue(ty, @as(u64, std.math.maxInt(u64)) >> @intCast(64 - value_bits));
-    var big = try BigInt.initSet(sema.arena, 1);
+    var big: BigInt = try .initSet(sema.arena, 1);
     try big.shiftLeft(&big, value_bits);
-    var one = try BigInt.initSet(sema.arena, 1);
+    var one: BigInt = try .initSet(sema.arena, 1);
     try big.sub(&big, &one);
     return sema.bigToValue(ty, big.toConst());
 }
@@ -7036,7 +7036,7 @@ fn analyzeBitOp(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, operand
         if (sema.isUndef(v)) return .fromInterned(try sema.undefValue(result_ty));
         var space: [2]std.math.big.Limb = undefined;
         const big = ip.intToBig(v, &space);
-        var m = try BigInt.init(sema.arena);
+        var m: BigInt = try .init(sema.arena);
         try m.ensureTwosCompCapacity(info.bits);
         var mut = m.toMutable();
         switch (tag) {
@@ -11582,8 +11582,8 @@ fn analyzeArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, un
                 const maybe_negative = !known or sema.intSign(lv.?) < 0 or sema.intSign(rv.?) < 0;
                 if (maybe_negative) {
                     const zero = known and sema.intSign(rv.?) != 0 and blk: {
-                        var q = try BigInt.init(sema.arena);
-                        var r = try BigInt.init(sema.arena);
+                        var q: BigInt = try .init(sema.arena);
+                        var r: BigInt = try .init(sema.arena);
                         try q.divTrunc(&r, &try sema.bigValue(lv.?), &try sema.bigValue(rv.?));
                         break :blk r.eqlZero();
                     };
@@ -11873,7 +11873,7 @@ fn foldArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, ty: I
     }
     var a = try sema.bigValue(lv);
     var b = try sema.bigValue(rv);
-    var r = try BigInt.init(sema.arena);
+    var r: BigInt = try .init(sema.arena);
     var wrap = false;
     switch (tag) {
         .add, .addwrap, .add_unsafe, .add_sat => try r.add(&a, &b),
@@ -11886,8 +11886,8 @@ fn foldArithmetic(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, ty: I
         .max => return if (a.order(b) == .lt) rv else lv,
         .div, .div_trunc, .div_floor, .div_ceil, .div_exact, .rem, .mod, .mod_rem => {
             if (b.eqlZero()) return sema.fail(block, src.operandSrc(1), "division by zero here causes illegal behavior", .{});
-            var q = try BigInt.init(sema.arena);
-            var rem = try BigInt.init(sema.arena);
+            var q: BigInt = try .init(sema.arena);
+            var rem: BigInt = try .init(sema.arena);
             switch (tag) {
                 .div_floor, .mod => try q.divFloor(&rem, &a, &b),
                 else => try q.divTrunc(&rem, &a, &b),
@@ -11977,7 +11977,7 @@ fn analyzeShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, lhs: Re
             return sema.fail(block, src.operandSrc(0), "use of undefined value here causes illegal behavior", .{});
         }
         const a = try sema.bigValue(lv);
-        var r = try BigInt.init(sema.arena);
+        var r: BigInt = try .init(sema.arena);
         const amount = sema.ip.intValue(u64, v) orelse std.math.maxInt(u64);
         if (sat and class == .int and (a.eqlZero() or amount >= Type.intInfo(ip, ty).bits)) {
             // Every bit shifts out: zero stays zero, the rest saturate.
@@ -11996,7 +11996,7 @@ fn analyzeShift(sema: *Sema, block: *Block, src: Src, tag: Zir.Inst.Tag, lhs: Re
             }
         }
         if (tag == .shr_exact) {
-            var back = try BigInt.init(sema.arena);
+            var back: BigInt = try .init(sema.arena);
             try back.shiftLeft(&r, @intCast(amount));
             if (!back.eql(a)) return sema.fail(block, src, "exact shift shifted out 1 bits", .{});
         }
@@ -12172,7 +12172,7 @@ fn analyzeBitNot(sema: *Sema, block: *Block, src: Src, operand: Ref) CompileErro
     if (sema.resolveValue(operand)) |v| {
         if (sema.isUndef(v)) return .fromInterned(v);
         const a = try sema.bigValue(v);
-        var r = try BigInt.init(sema.arena);
+        var r: BigInt = try .init(sema.arena);
         const info = Type.intInfo(sema.ip, ty);
         try r.bitNotWrap(&a, info.signedness, info.bits);
         return .fromInterned(try sema.bigToValue(ty, r.toConst()));
@@ -12195,7 +12195,7 @@ fn analyzeOverflowBuiltin(sema: *Sema, block: *Block, src: Src, op: Zir.Inst.Ext
         if (sema.isUndef(lv) or sema.isUndef(rv)) return .fromInterned(try sema.undefValue(tuple_ty));
         const a = try sema.bigValue(lv);
         const b = try sema.bigValue(rv);
-        var r = try BigInt.init(sema.arena);
+        var r: BigInt = try .init(sema.arena);
         switch (op) {
             .add_with_overflow => try r.add(&a, &b),
             .sub_with_overflow => try r.sub(&a, &b),
@@ -12235,7 +12235,7 @@ fn analyzeShlWithOverflow(sema: *Sema, block: *Block, src: Src, lhs: Ref, uncast
     if (sema.resolveValue(lhs)) |lv| if (rv) |v| {
         try sema.failUndefOperand(block, src, lv, v);
         const a = try sema.bigValue(lv);
-        var r = try BigInt.init(sema.arena);
+        var r: BigInt = try .init(sema.arena);
         try r.shiftLeft(&a, @intCast(ip.intValue(u64, v).?));
         const overflowed = !r.fitsInTwosComp(info.signedness, info.bits);
         try r.truncate(&r, info.signedness, info.bits);
@@ -13934,11 +13934,11 @@ fn packedInsert(sema: *Sema, block: *Block, host: Ref, bit_offset: u16, val: Ref
     const bits = Type.packedBits(ip, sema.typeOf(val)).?;
     if (bits == 0) return host;
     // host & ~(mask << bit_offset) | (val << bit_offset)
-    var mask = try BigInt.initSet(sema.arena, 1);
+    var mask: BigInt = try .initSet(sema.arena, 1);
     try mask.shiftLeft(&mask, bits);
     try mask.addScalar(&mask, -1);
     try mask.shiftLeft(&mask, bit_offset);
-    var all = try BigInt.initSet(sema.arena, 1);
+    var all: BigInt = try .initSet(sema.arena, 1);
     try all.shiftLeft(&all, host_bits);
     try all.addScalar(&all, -1);
     try mask.bitXor(&mask, &all);
@@ -18550,8 +18550,8 @@ fn switchCoversAllInts(sema: *Sema, seen: *const SwitchSeen, ty: Index) !bool {
     // lengths add up to its size.
     const info = Type.intInfo(ip, ty);
     if (info.bits > 128) {
-        var count = try BigInt.init(sema.arena);
-        var len = try BigInt.init(sema.arena);
+        var count: BigInt = try .init(sema.arena);
+        var len: BigInt = try .init(sema.arena);
         for (seen.ranges.items) |r| {
             const first = try sema.bigValue(r.first);
             const last = try sema.bigValue(r.last);
@@ -18559,7 +18559,7 @@ fn switchCoversAllInts(sema: *Sema, seen: *const SwitchSeen, ty: Index) !bool {
             try len.addScalar(&len, 1);
             try count.add(&count, &len);
         }
-        var size = try BigInt.initSet(sema.arena, 1);
+        var size: BigInt = try .initSet(sema.arena, 1);
         try size.shiftLeft(&size, info.bits);
         return count.eql(size);
     }
@@ -22618,7 +22618,7 @@ fn bcLowerLoop(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) Allocat
     defer arena_state.deinit();
     var l = create(zcu, arena_state.allocator(), sema.file, sema.owner);
     defer l.destroy();
-    var seen = try std.bit_set.Dynamic.initEmpty(l.arena, sema.code.instructions.len);
+    var seen: std.bit_set.Dynamic = try .initEmpty(l.arena, sema.code.instructions.len);
     var bc: BcLowering = .{ .osr = &seen, .osr_code = sema.code };
     l.bc = &bc;
     l.func = sema.func;
@@ -22770,8 +22770,8 @@ fn bcFinish(sema: *Sema, ok: bool, n_errors: usize, params: []const Zcu.Bytecode
     var in_frame = try bcInFrame(gpa, &ir);
     errdefer in_frame.deinit(gpa);
     // Plain reads no reachable `comptime_dep` marks.
-    var marked = try std.bit_set.Dynamic.initEmpty(sema.arena, deps.len);
-    var marked_effects = try std.bit_set.Dynamic.initEmpty(sema.arena, bc.effects.items.len);
+    var marked: std.bit_set.Dynamic = try .initEmpty(sema.arena, deps.len);
+    var marked_effects: std.bit_set.Dynamic = try .initEmpty(sema.arena, bc.effects.items.len);
     bcMarkDeps(&ir, ir.mainBody(), &marked, &marked_effects);
     var entry_deps: std.ArrayList(u32) = .empty;
     defer entry_deps.deinit(gpa);
@@ -22859,7 +22859,7 @@ fn bcMarkDeps(ir: *const Ir, body: []const Ir.Inst.Index, marked: *std.bit_set.D
 fn bcInFrame(gpa: Allocator, ir: *const Ir) Allocator.Error!std.bit_set.Dynamic {
     const tags = ir.instructions.items(.tag);
     const datas = ir.instructions.items(.data);
-    var set = try std.bit_set.Dynamic.initEmpty(gpa, tags.len);
+    var set: std.bit_set.Dynamic = try .initEmpty(gpa, tags.len);
     for (tags, datas, 0..) |tag, data, i| switch (tag) {
         .alloc => if (data.ty != .none) set.set(i),
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow => set.set(i),
@@ -23727,7 +23727,7 @@ fn bcValue(sema: *Sema, f: *BcFrame, tag: Ir.Inst.Tag, data: Ir.Inst.Data) Compi
             const amount = ip.intValue(u64, rv) orelse return abort;
             if (amount >= info.bits) return abort;
             const a = try sema.bigValue(lv);
-            var r = try BigInt.init(sema.arena);
+            var r: BigInt = try .init(sema.arena);
             if (tag == .shl) {
                 try r.shiftLeft(&a, @intCast(amount));
                 try r.truncate(&r, info.signedness, info.bits);
@@ -23895,7 +23895,7 @@ fn bcArith(sema: *Sema, tag: Ir.Inst.Tag, ty: Index, lv: Index, rv: Index) Compi
     }
     const a = try sema.bigValue(lv);
     const b = try sema.bigValue(rv);
-    var r = try BigInt.init(sema.arena);
+    var r: BigInt = try .init(sema.arena);
     switch (tag) {
         .add_wrap, .add_with_overflow => try r.add(&a, &b),
         .sub_wrap, .sub_with_overflow => try r.sub(&a, &b),

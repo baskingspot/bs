@@ -1228,7 +1228,7 @@ fn linkWithObjects(
     var export_keys: std.StringHashMapUnmanaged(Atom.SymbolKey) = .empty;
     for (exports) |x| _ = try export_keys.getOrPutValue(arena, x.name, x.key);
     var copies: std.array_hash_map.String(u64) = .empty;
-    var live = try std.bit_set.Dynamic.initEmpty(arena, m.symbolLen());
+    var live: std.bit_set.Dynamic = try .initEmpty(arena, m.symbolLen());
     for (numbered) |na| live.set(na.symbol);
     var requested_imports: std.array_hash_map.Auto(Atom.SymbolKey, void) = .empty;
     const resolver: Resolver = .{
@@ -2581,7 +2581,7 @@ pub const Keyer = struct {
 /// A resolved declaration's result: its value, and what dependents read
 /// besides it.
 fn navResultHash(ip: *const InternPool, nav: *const InternPool.Nav) Hash {
-    var h = std.hash.Wyhash.init(8);
+    var h: std.hash.Wyhash = .init(8);
     h.update(std.mem.asBytes(&ip.stableHash(nav.val)));
     h.update(&.{ @intFromBool(nav.is_const), @intFromBool(nav.is_threadlocal), @backingInt(nav.linkage) });
     h.update(std.mem.asBytes(&nav.alignment));
@@ -2601,7 +2601,7 @@ pub fn layoutResultHash(ip: *const InternPool, ty: InternPool.Index) Hash {
     if (kind == .opaque_type) return id;
     const info = ip.structInfo(ty);
     if (info.status != .have_layout) return id;
-    var h = std.hash.Wyhash.init(9);
+    var h: std.hash.Wyhash = .init(9);
     const Helper = struct {
         fn index(hh: *std.hash.Wyhash, pool: *const InternPool, i: InternPool.Index) void {
             const x: Hash = if (i == .none) 0 else pool.stableHash(i);
@@ -2640,7 +2640,7 @@ fn defaultsResultHash(ip: *const InternPool, ty: InternPool.Index) Hash {
     const id = ip.stableHash(ty);
     const info = ip.structInfo(ty);
     if (info.defaults_status != .resolved) return id;
-    var h = std.hash.Wyhash.init(10);
+    var h: std.hash.Wyhash = .init(10);
     h.update(std.mem.asBytes(&id));
     for (info.field_defaults, 0..) |d, i| {
         const x: Hash = if (d == .none or info.fieldIsComptime(i)) 0 else ip.stableHash(d);
@@ -3045,7 +3045,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     const file_inputs = try gpa.alloc(u32, fe.files.items.len);
     defer gpa.free(file_inputs);
     var n_inputs = m.inputCount();
-    var changed_input = try std.bit_set.Dynamic.initEmpty(gpa, n_inputs);
+    var changed_input: std.bit_set.Dynamic = try .initEmpty(gpa, n_inputs);
     defer changed_input.deinit(gpa);
     for (rp.changed.items) |c| changed_input.set(c.input);
     for (fe.files.items, file_inputs, 0..) |*f, *fi, i| {
@@ -3168,7 +3168,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     }
     // Which nodes are live now: those the walk reached, and those written
     // with what they depend on.
-    var live = try std.bit_set.Dynamic.initEmpty(gpa, n_prev + n_new);
+    var live: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev + n_new);
     defer live.deinit(gpa);
     {
         var it = rp.visited.iterator(.{});
@@ -3179,7 +3179,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         for (n.deps) |e| live.set(final[Manifest.Edge.nodeOf(e)]);
     };
     // The nodes this build's graph has: decided, written or not.
-    var in_graph = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var in_graph: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer in_graph.deinit(gpa);
     for (final) |f| if (f < n_prev) in_graph.set(f);
 
@@ -3189,7 +3189,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // atoms, which `BS_CACHE_CHECK` checks), so only the others, the
     // assumed ones no longer reached, and those an edit reached or the
     // build decided can change.
-    var check = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var check: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer check.deinit(gpa);
     if (rp.assumed.bit_length == 0) {
         check.setRangeValue(.{ .start = 0, .end = n_prev }, true);
@@ -3267,7 +3267,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
         if (f < n_prev) try d.update(f, init) else _ = try d.addNode(init);
         n_written += 1;
     }
-    var written = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var written: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer written.deinit(gpa);
     for (final, write) |f, w| if (w and f < n_prev) written.set(f);
     // The others' flags, and the sources and lines in changed inputs.
@@ -3286,7 +3286,7 @@ fn recordDelta(inc: *Incremental, fe: *const Frontend, zcu: *Zcu, emit: *const E
     // winning offers changed, so that a node that comes back to life
     // later has them right too.
     {
-        var rewrite = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+        var rewrite: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
         defer rewrite.deinit(gpa);
         var it = rp.refresh.iterator(.{});
         while (it.next()) |i| if (i < n_prev and !written.isSet(i) and live.isSet(i) and m.atoms(@intCast(i)).len != 0) rewrite.set(i);
@@ -3488,7 +3488,7 @@ fn checkLinkInputs(inc: *Incremental, rp: *Replay, live: *const std.bit_set.Dyna
     const arena = arena_state.allocator();
     var old: Set = .{};
     var new: Set = .{};
-    var written = try std.bit_set.Dynamic.initEmpty(arena, n_prev);
+    var written: std.bit_set.Dynamic = try .initEmpty(arena, n_prev);
     for (final, write) |f, w| if (w and f < n_prev) written.set(f);
     // Only the nodes written or whose flags may change (`check`) can
     // change the sets: without an external reference among them, and
@@ -5001,7 +5001,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
     var seed_list: std.ArrayList(u32) = .empty;
     defer seed_list.deinit(gpa);
     const t0 = now(io);
-    var changed_set = try std.bit_set.Dynamic.initEmpty(gpa, m.inputCount());
+    var changed_set: std.bit_set.Dynamic = try .initEmpty(gpa, m.inputCount());
     defer changed_set.deinit(gpa);
     for (changed.items) |c| changed_set.set(c.input);
     var changed_nodes: std.ArrayList(u32) = .empty;
@@ -5010,7 +5010,7 @@ fn checkPredictionFallible(inc: *Incremental, r: *const Recorder, fe: *const Fro
     const stats = try seeds.compute(gpa, m, fe, changed.items, changed_nodes.items, &seed_list, null);
     const seeds_ms = ms(t0, now(io));
 
-    var seen = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer seen.deinit(gpa);
     var stack: std.ArrayList(u32) = .empty;
     defer stack.deinit(gpa);
@@ -5160,7 +5160,7 @@ fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []cons
     const n_all = n_prev + n_new;
     var g: NewGraph = try .init(gpa, rp, nodes, final, write, node_refs, ref_starts, n_all);
     defer g.deinit(gpa);
-    var reached = try std.bit_set.Dynamic.initEmpty(gpa, n_all);
+    var reached: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
     errdefer reached.deinit(gpa);
     const word_bits = @bitSizeOf(std.bit_set.Dynamic.MaskInt);
     for (0..(n_prev + word_bits - 1) / word_bits) |w| reached.masks[w] = rp.visited.masks[w] & ~rp.dead.masks[w];
@@ -5189,15 +5189,15 @@ fn reachedNow(inc: *Incremental, rp: *Replay, nodes: []const Node, final: []cons
     // only from an assumed node that goes.
     const n_words = (n_all + word_bits - 1) / word_bits;
     const n_prev_words = (n_prev + word_bits - 1) / word_bits;
-    var excluded = try std.bit_set.Dynamic.initEmpty(gpa, n_all);
+    var excluded: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
     defer excluded.deinit(gpa);
-    var entered = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var entered: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer entered.deinit(gpa);
-    var walked = try std.bit_set.Dynamic.initEmpty(gpa, n_all);
+    var walked: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
     defer walked.deinit(gpa);
-    var cand = try std.bit_set.Dynamic.initEmpty(gpa, n_prev);
+    var cand: std.bit_set.Dynamic = try .initEmpty(gpa, n_prev);
     defer cand.deinit(gpa);
-    var solid = try std.bit_set.Dynamic.initEmpty(gpa, n_all);
+    var solid: std.bit_set.Dynamic = try .initEmpty(gpa, n_all);
     defer solid.deinit(gpa);
     var lost: std.ArrayList(u32) = .empty;
     defer lost.deinit(gpa);
@@ -5318,7 +5318,7 @@ fn namedByAssumed(gpa: Allocator, m: *const Manifest, assumed: *const std.bit_se
 /// The nodes a walk from the roots reaches in the graph a lazy build
 /// leaves (`NewGraph`).
 fn fullReach(gpa: Allocator, rp: *const Replay, g: *const NewGraph) !std.bit_set.Dynamic {
-    var seen = try std.bit_set.Dynamic.initEmpty(gpa, g.written_at.len);
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, g.written_at.len);
     errdefer seen.deinit(gpa);
     var stack: std.ArrayList(u32) = .empty;
     defer stack.deinit(gpa);
@@ -5379,7 +5379,7 @@ fn checkLiveReach(inc: *Incremental, rp: *const Replay, nodes: []const Node, fin
 /// returns whether every node with atoms is reached.
 fn markReached(gpa: Allocator, r: *const Recorder, roots: []const u32, b: *Manifest.Builder, check: bool) !bool {
     const nodes = r.nodes.items;
-    var seen = try std.bit_set.Dynamic.initEmpty(gpa, nodes.len);
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, nodes.len);
     defer seen.deinit(gpa);
     var stack: std.ArrayList(u32) = .empty;
     defer stack.deinit(gpa);
@@ -5641,7 +5641,7 @@ fn verifyNodes(inc: *Incremental, r: *const Recorder, b: *const Manifest.Builder
     var pack: Pack = try .open(inc.io, inc.dir);
     defer pack.close(gpa, inc.io);
     for (0..m.bases.len) |i| _ = try pack.addBase(gpa, inc.io, inc.dir, m.basePack(i));
-    var seen = try std.bit_set.Dynamic.initEmpty(gpa, m.nodeCount());
+    var seen: std.bit_set.Dynamic = try .initEmpty(gpa, m.nodeCount());
     defer seen.deinit(gpa);
     var differ: usize = 0;
     var mine: std.ArrayList([2]Hash) = .empty;

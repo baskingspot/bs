@@ -3781,7 +3781,7 @@ test "writes a dSYM that std.debug symbolizes and __unwind_info for each functio
     // functions in every debug chunk to their names and rows; the second
     // instruction of each is on line i + 2, column 5.
     const di_gpa = std.debug.getDebugInfoAllocator();
-    var mf = try std.debug.MachOFile.load(di_gpa, io, path, .aarch64);
+    var mf: std.debug.MachOFile = try .load(di_gpa, io, path, .aarch64);
     defer mf.deinit(di_gpa);
     for ([_]usize{ 0, 9, 997, 2047, 2048, 3001, dup, n - 1 }) |index| {
         const name = try arena.print("f{d}", .{index});
@@ -4122,7 +4122,7 @@ test "a dylib has its install name, exports and fixups, and no __PAGEZERO or ent
     // What an executable linking against it reads back.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const read = try MachODylib.parse(arena_state.allocator(), "libt.dylib", out);
+    const read: MachODylib = try .parse(arena_state.allocator(), "libt.dylib", out);
     try testing.expectEqualStrings("@rpath/libt.dylib", read.install_name);
     try testing.expectEqual(0x10203, read.current_version);
     try testing.expectEqual(2, read.exports.count());

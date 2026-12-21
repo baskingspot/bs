@@ -363,7 +363,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             if (inGpr(ip, data.ty_op.ty)) return toGpr(cg, inst, data.ty_op.ty, data.ty_op.operand);
             if (int128.is128(ip, data.ty_op.ty)) return toInt128(cg, inst, data.ty_op.ty, data.ty_op.operand);
             if (int128.is128(ip, cg.typeOf(data.ty_op.operand))) return fromInt128(cg, inst, data.ty_op.ty, data.ty_op.operand);
-            const dst = try Dst.of(cg, inst, data.ty_op.ty);
+            const dst: Dst = try .of(cg, inst, data.ty_op.ty);
             if (inGpr(ip, cg.typeOf(data.ty_op.operand))) {
                 const r = dst.home orelse .xmm0;
                 const size: Encoder.Size = if (Type.abiSize(ip, cg.typeOf(data.ty_op.operand)) == 8) .qword else .dword;
@@ -387,7 +387,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
                 return cg.setResult(inst, ty, d);
             }
             const s = shape(ip, ty).?;
-            const dst = try Dst.of(cg, inst, ty);
+            const dst: Dst = try .of(cg, inst, ty);
             for (0..s.chunks()) |k| {
                 const r = dst.home orelse .xmm0;
                 try loadChunk(cg, r, data.ty_op.operand, @intCast(k));
@@ -498,7 +498,7 @@ fn chunk(cg: *CodeGen, ref: Ref, k: u32) Error!Chunk {
         },
         // rbp is 16-byte aligned; a stack argument may be only 8.
         .slot => |off| {
-            const m = Mem.at(.rbp, off + @as(i32, @intCast(16 * k)));
+            const m: Mem = .at(.rbp, off + @as(i32, @intCast(16 * k)));
             return if (@mod(off, 16) == 0) .{ .mem = m } else .{ .umem = m };
         },
         // A bitcast of a load read in place: the load's memory.
@@ -550,7 +550,7 @@ fn toGpr(cg: *CodeGen, inst: Inst.Index, ty: Index, operand: Ref) Error!void {
 /// memory with one load, or from a widened value's one register.
 fn fromInt128(cg: *CodeGen, inst: Inst.Index, ty: Index, operand: Ref) Error!void {
     const e = &cg.e;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     const r = dst.home orelse .xmm0;
     const h = try int128.halves(cg, operand);
     if (h[0] == .mem and h[1] == .mem) {
@@ -662,7 +662,7 @@ fn cast(cg: *CodeGen, inst: Inst.Index, ty: Index, operand: Ref) Error!void {
     const src_ty = cg.typeOf(operand);
     const s = shape(ip, src_ty).?;
     const d = shape(ip, ty).?;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     const widen = d.lane.bytes() > s.lane.bytes();
     const ratio = if (widen) d.lane.bytes() / s.lane.bytes() else s.lane.bytes() / d.lane.bytes();
     const signed = Type.intInfo(ip, Type.childType(ip, src_ty)).signedness == .signed;
@@ -802,7 +802,7 @@ fn andImm(cg: *CodeGen, reg: Reg, mask: u64) Error!void {
 
 /// A 16-byte constant in read-only data, 16-byte aligned.
 fn constMem(cg: *CodeGen, bytes: [16]u8) Error!Mem {
-    return Mem.sym(try cg.emit.contentAtom(16, &bytes, &.{}, &.{}), 0);
+    return .sym(try cg.emit.contentAtom(16, &bytes, &.{}, &.{}), 0);
 }
 
 /// 16 bytes of `n` lanes of `lane_bytes` each, lane `i` holding `f(i)`.
@@ -939,7 +939,7 @@ fn shift(cg: *CodeGen, inst: Inst.Index, left: bool, ty: Index, lhs: Ref, rhs: R
             try e.pint(.packuswb, .xmm3, .{ .reg = .xmm3 });
         },
     };
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     for (0..s.chunks()) |kk| {
         const k: u32 = @intCast(kk);
         const r = dst.home orelse .xmm0;
@@ -982,7 +982,7 @@ fn shift(cg: *CodeGen, inst: Inst.Index, left: bool, ty: Index, lhs: Ref, rhs: R
 fn arith(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, ty: Index, lhs: Ref, rhs: Ref) Error!void {
     const s = shape(cg.ip, ty).?;
     const signed = isSigned(cg, ty);
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     const e = &cg.e;
     for (0..s.chunks()) |kk| {
         const k: u32 = @intCast(kk);
@@ -1121,7 +1121,7 @@ fn pcmpgt(cg: *CodeGen, lane: Lane, r: Xmm, src: XmmRm) Error!void {
 fn floatMinMax(cg: *CodeGen, inst: Inst.Index, max: bool, ty: Index, lhs: Ref, rhs: Ref) Error!void {
     const s = shape(cg.ip, ty).?;
     const e = &cg.e;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     for (0..s.chunks()) |kk| {
         const k: u32 = @intCast(kk);
         try loadChunk(cg, .xmm1, rhs, k);
@@ -1143,7 +1143,7 @@ fn floatUnary(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, operand: Ref) Error
     const ty = cg.typeOf(operand);
     const s = shape(cg.ip, ty).?;
     const e = &cg.e;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     var mask: ?Mem = null;
     if (tag != .sqrt) {
         const sign: u64 = if (s.lane == .f64) 1 << 63 else 1 << 31;
@@ -1523,7 +1523,7 @@ fn bitConst(lane_bytes: u32) *const fn (u32) u64 {
 fn select(cg: *CodeGen, inst: Inst.Index, ty: Index, pred: Ref, a: Ref, b: Ref) Error!void {
     const s = shape(cg.ip, ty).?;
     const e = &cg.e;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     // Both arms the same value: it is the result. (The masking below
     // writes r before reading b, and r can be their shared home.)
     if (a == b) {
@@ -1604,7 +1604,7 @@ fn shuffle(cg: *CodeGen, inst: Inst.Index, ty: Index, a: Ref, b: Ref, mask: Inde
             const dword: u32 = lane * per + @as(u32, @intCast(q % per));
             imm |= @as(u8, @intCast(dword & 3)) << @intCast(2 * q);
         }
-        const dst = try Dst.of(cg, inst, ty);
+        const dst: Dst = try .of(cg, inst, ty);
         const r = dst.home orelse .xmm0;
         try e.pshuf(.d, r, try srcChunk(cg, src, 0, .xmm1), imm);
         return dst.put(cg, r, 0);
@@ -1621,7 +1621,7 @@ fn shuffle(cg: *CodeGen, inst: Inst.Index, ty: Index, a: Ref, b: Ref, mask: Inde
             used[which] = true;
             for (0..lb) |q| masks[which][i * lb + q] = @intCast(lane * lb + q);
         }
-        const dst = try Dst.of(cg, inst, ty);
+        const dst: Dst = try .of(cg, inst, ty);
         const r = destFor(cg, dst, a, b);
         var first = true;
         for ([2]Ref{ a, b }, masks, used) |src, m, u| {
@@ -1664,7 +1664,7 @@ fn elemValue(ip: *const InternPool, val: Index, i: usize) Index {
 fn splat(cg: *CodeGen, inst: Inst.Index, ty: Index, elem: Ref) Error!void {
     const s = shape(cg.ip, ty).?;
     const e = &cg.e;
-    const dst = try Dst.of(cg, inst, ty);
+    const dst: Dst = try .of(cg, inst, ty);
     const r = dst.home orelse .xmm0;
     // A constant (once the rewrite rules fold one): its 16 bytes.
     if (elem.toInterned()) |v| if (!shared.narrow(cg.ip, ty)) if (constBits(cg, v)) |bits| {

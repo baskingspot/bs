@@ -19,8 +19,12 @@
 //! its import name, and each step's root module under the step's name.
 
 const std = @import("std");
+const Configuration = std.Build.Configuration;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const frontend = @import("frontend");
+const Ast = frontend.Ast;
 
 const Frontend = @import("Frontend.zig");
 const language = @import("language.zig");
@@ -28,10 +32,6 @@ const main = @import("main.zig");
 const toolchain = @import("toolchain.zig");
 
 const Doc = @This();
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const Ast = frontend.Ast;
-const Configuration = std.Build.Configuration;
 
 arena: Allocator,
 io: Io,
@@ -251,7 +251,7 @@ fn addBuildModules(d: *Doc, init: std.process.Init, cwd: []const u8) !void {
     const conf_path = std.mem.trim(u8, result.stdout, &std.ascii.whitespace);
     var file = try Io.Dir.cwd().openFile(io, conf_path, .{});
     defer file.close(io);
-    const c = try Configuration.loadFile(arena, io, file);
+    const c: Configuration = try .loadFile(arena, io, file);
 
     var seen: std.array_hash_map.Auto(Configuration.Module.Index, void) = .empty;
     for (c.steps) |*step| {

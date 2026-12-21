@@ -4101,7 +4101,7 @@ fn testElfFile(io: Io, elf_bytes: []const u8) !std.debug.ElfFile {
     const file = try tmp.dir.openFile(io, "exe", .{});
     defer file.close(io);
     const gpa = std.debug.getDebugInfoAllocator();
-    var ef = try std.debug.ElfFile.load(gpa, io, file, null, &.none);
+    var ef: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
     errdefer ef.deinit(gpa);
     const di = if (ef.dwarf) |*di| di else return error.MissingDebugInfo;
     try di.open(gpa, .little);

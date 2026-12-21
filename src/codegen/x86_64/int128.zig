@@ -281,7 +281,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const sf = cg.ir.extraData(Ir.StructField, data.ty_pl.payload).data;
             if (cg.homes[@backingInt(sf.operand.toIndex().?)] == .pair) return;
             const m = try cg.memOf(sf.operand);
-            const o = Out.pick(cg, inst, &.{.{ .mem = m }}, &.{});
+            const o: Out = .pick(cg, inst, &.{.{ .mem = m }}, &.{});
             try e.mov(.qword, .{ .reg = o.lo }, .{ .mem = m });
             try e.mov(.qword, .{ .reg = o.hi }, .{ .mem = offsetMem(m, 8) });
             return o.finish(cg, inst, data.ty_pl.ty);
@@ -306,7 +306,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             if (tag != .sub_wrap and b0 == .reg and !(a0 == .reg and a0.reg == b0.reg)) if (cg.pairOf(inst.toRef())) |p| if (p.lo == b0.reg) std.mem.swap(Operand, &a0, &b0);
             // b0 is read as the low half is written, unless it is a0.
             const b0_late: Operand = if (a0 == .reg and b0 == .reg and a0.reg == b0.reg) .{ .imm = 0 } else b0;
-            const o = Out.pick(cg, inst, &.{ b0_late, a[1], b1 }, &.{if (a[1] == .reg and b1 == .reg and a[1].reg == b1.reg) .{ .imm = 0 } else b1});
+            const o: Out = .pick(cg, inst, &.{ b0_late, a[1], b1 }, &.{if (a[1] == .reg and b1 == .reg and a[1].reg == b1.reg) .{ .imm = 0 } else b1});
             try Out.mov(cg, o.lo, a0);
             try e.alu(ops[0], .qword, .{ .reg = o.lo }, b0);
             try Out.mov(cg, o.hi, a[1]);
@@ -347,7 +347,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             const right_op: Encoder.ShiftOp = if (Type.intInfo(ip, ty).signedness == .signed) .sar else .shr;
             if (k < 64) {
                 // Both halves, then a double shift.
-                const o = Out.pick(cg, inst, &.{a[1]}, &.{});
+                const o: Out = .pick(cg, inst, &.{a[1]}, &.{});
                 try Out.mov(cg, o.lo, a[0]);
                 try Out.mov(cg, o.hi, a[1]);
                 if (k != 0) if (tag == .shl) {
@@ -361,14 +361,14 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             }
             if (tag == .shl) {
                 // The low half moves up; zeros below.
-                const o = Out.pick(cg, inst, &.{}, &.{a[0]});
+                const o: Out = .pick(cg, inst, &.{}, &.{a[0]});
                 try Out.mov(cg, o.hi, a[0]);
                 if (k != 64) try e.shift(.shl, .qword, .{ .reg = o.hi }, k - 64);
                 try e.alu(.xor, .dword, .{ .reg = o.lo }, .{ .reg = o.lo });
                 return o.finish(cg, inst, ty);
             }
             // The high half moves down; its sign or zeros above.
-            const o = Out.pick(cg, inst, &.{}, &.{});
+            const o: Out = .pick(cg, inst, &.{}, &.{});
             try Out.mov(cg, o.lo, a[1]);
             if (right_op == .sar) {
                 try e.mov(.qword, .{ .reg = o.hi }, .{ .reg = o.lo });
@@ -379,7 +379,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
         },
         .not => {
             const a = try halves(cg, data.ty_op.operand);
-            const o = Out.pick(cg, inst, &.{a[1]}, &.{});
+            const o: Out = .pick(cg, inst, &.{a[1]}, &.{});
             try Out.mov(cg, o.lo, a[0]);
             try Out.mov(cg, o.hi, a[1]);
             try e.unary(.not, .qword, .{ .reg = o.lo });
@@ -418,7 +418,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
             }
             if (is128(ip, src_ty)) {
                 const a = try halves(cg, src);
-                const o = Out.pick(cg, inst, &.{a[1]}, &.{});
+                const o: Out = .pick(cg, inst, &.{a[1]}, &.{});
                 try Out.mov(cg, o.lo, a[0]);
                 try Out.mov(cg, o.hi, a[1]);
                 return o.finish(cg, inst, ty);
@@ -430,7 +430,7 @@ pub fn gen(cg: *CodeGen, inst: Inst.Index, tag: Inst.Tag, data: Inst.Data) Error
                 return;
             }
             // Extended by the operand's signedness, as its register holds it.
-            const o = Out.pick(cg, inst, &.{}, &.{});
+            const o: Out = .pick(cg, inst, &.{}, &.{});
             try cg.load(o.lo, src);
             if (Type.intInfo(ip, src_ty).signedness == .signed) {
                 try e.mov(.qword, .{ .reg = o.hi }, .{ .reg = o.lo });

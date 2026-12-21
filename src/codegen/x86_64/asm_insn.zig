@@ -116,7 +116,7 @@ const Insn = struct {
     size: ?Size = null,
 };
 
-const table = std.StaticStringMap(Insn).initComptime(.{
+const table: std.StaticStringMap(Insn) = .initComptime(.{
     .{ "mfence", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0xae, 0xf0 } } },
     .{ "lfence", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0xae, 0xe8 } } },
     .{ "sfence", Insn{ .kind = .zo, .ops = &.{ 0x0f, 0xae, 0xf8 } } },
@@ -230,7 +230,7 @@ const table = std.StaticStringMap(Insn).initComptime(.{
 
 /// GNU as's names that upstream's assembler does not take, and the
 /// names it takes for them.
-const aliases = std.StaticStringMap([]const u8).initComptime(.{
+const aliases: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "movzbw", "movzx" }, .{ "movzbl", "movzx" }, .{ "movzbq", "movzx" },  .{ "movzwl", "movzx" },
     .{ "movzwq", "movzx" }, .{ "movsbw", "movsx" }, .{ "movsbl", "movsx" },  .{ "movsbq", "movsx" },
     .{ "movswl", "movsx" }, .{ "movswq", "movsx" }, .{ "movslq", "movsxd" }, .{ "cbtw", "cbw" },
@@ -240,7 +240,7 @@ const aliases = std.StaticStringMap([]const u8).initComptime(.{
 
 /// The condition named `name`, as `j`, `set` and `cmov` suffixes.
 pub fn cond(name: []const u8) ?Cond {
-    const conds = std.StaticStringMap(Cond).initComptime(.{
+    const conds: std.StaticStringMap(Cond) = .initComptime(.{
         .{ "o", .o },   .{ "no", .no }, .{ "b", .b },   .{ "c", .b },   .{ "nae", .b }, .{ "ae", .ae },
         .{ "nb", .ae }, .{ "nc", .ae }, .{ "e", .e },   .{ "z", .e },   .{ "ne", .ne }, .{ "nz", .ne },
         .{ "be", .be }, .{ "na", .be }, .{ "a", .a },   .{ "nbe", .a }, .{ "s", .s },   .{ "ns", .ns },
