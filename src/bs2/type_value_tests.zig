@@ -11,6 +11,29 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local method captures a type info switch payload per specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fields(comptime T: type) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            const S = struct {
+        \\                fn count() u8 { return info.field_names.len; }
+        \\            };
+        \\            return S.count();
+        \\        },
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const A = struct { x: u8, y: bool };
+        \\    const B = struct { z: u8 };
+        \\    return fields(A) + fields(B) * 40 + fields(u8);
+        \\}
+    , "start", 42);
+}
+
 test "a comptime call reuses a conditional type derived from a runtime argument" {
     var s = Session.init(gpa);
     defer s.deinit();

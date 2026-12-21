@@ -4896,20 +4896,33 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
             .fixed => blk: {
                 if (s.caller.decl.kind == .@"var") return error.UnsupportedExpression;
-                if (p.tag(binding.param) != .field_ptr_load) return error.UnsupportedCapture;
-                // Rebuild @typeInfo(T).tag from the specialization, without
+                // Rebuild a projected or switched @typeInfo(T) payload without
                 // retaining the enclosing call's reflection payload.
-                const field = p.zir.extraData(Inst.Field, p.data(binding.param).pl_node.payload_index).data;
-                if (Program.generic.typeInfoOperand(p.zir, field)) |operand| {
+                var name: ?[]const u8 = null;
+                const target = switch (p.tag(binding.param)) {
+                    .field_ptr_load => field: {
+                        const field = p.zir.extraData(Inst.Field, p.data(binding.param).pl_node.payload_index).data;
+                        name = p.zir.nullTerminatedString(field.field_name_start);
+                        break :field Program.generic.typeInfoOperand(p.zir, field);
+                    },
+                    .switch_block => sw: {
+                        const source = p.zir.getSwitchBlock(binding.param).main_operand.toIndex() orelse return error.UnsupportedCapture;
+                        if (p.tag(source) != .type_info) return error.UnsupportedCapture;
+                        break :sw p.data(source).un_node.operand;
+                    },
+                    else => return error.UnsupportedCapture,
+                };
+                if (target) |operand| {
                     const param = (try Program.generic.castTarget(p.zir, operand)).toIndex() orelse return error.UnsupportedCapture;
                     const index = std.mem.findScalar(Inst.Index, f.params, param) orelse return error.UnsupportedCapture;
                     const ty: Local = switch (f.args[index]) {
                         .inline_enum => |e| .{ .enum_type = e },
                         .inline_struct => |fields| .{ .struct_type = fields },
+                        .record_type => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.record.file).?, .ty = r.record } } },
                         .type_arg => |t| .{ .type_value = t },
                         else => return error.UnsupportedCapture,
                     };
-                    break :blk try s.checkedInfoPayload(ty, p.zir.nullTerminatedString(field.field_name_start));
+                    break :blk if (name) |tag| try s.checkedInfoPayload(ty, tag) else try s.infoPayload(ty);
                 }
                 // Reconstruct an imported constant in the method's IR. The
                 // enclosing function's materialized record dies with its frame.
