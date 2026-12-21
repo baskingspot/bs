@@ -13254,6 +13254,33 @@ test "forwarded local records keep distinct method namespaces through anytype" {
     , "start", 42);
 }
 
+test "forwarded local records keep their resolved layout for @This across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Bag = struct {
+        \\    bytes: lib.Bytes,
+        \\    fn find(b: Bag) u8 {
+        \\        const Adapter = struct {
+        \\            bag: Bag,
+        \\            pub fn get(a: @This()) u8 { return a.bag.bytes.data[0]; }
+        \\        };
+        \\        return lib.use(Adapter{ .bag = b });
+        \\    }
+        \\};
+        \\export fn start() u8 { const b = Bag{ .bytes = .{ .data = "*" } }; return b.find(); }
+    ;
+    const lib =
+        \\pub const Bytes = struct { data: []const u8 };
+        \\pub fn use(a: anytype) u8 { return a.get(); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    }, "start", 42);
+}
+
 test "forwarded local records bind typed parameters in their declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

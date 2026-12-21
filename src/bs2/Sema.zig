@@ -45606,6 +45606,7 @@ fn argumentMethodScope(s: *Sema, file: *const Files.File, ty: Program.Argument.R
         .source = file.program.tree.getNodeSource(decl.src_node),
         .prefix = ty.symbol,
         .owner = ty.record.inst,
+        .local_record = ty.record,
         .factory = null,
         .factory_file = file,
     };
