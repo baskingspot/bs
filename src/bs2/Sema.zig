@@ -20577,7 +20577,7 @@ fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutpu
     if (output.contains_loans) return error.RuntimeArgument;
     if (output.contains_types and s.evaluation.depth == 0) return error.RuntimeArgument;
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
-    if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+    if (output.words.items.len > Comptime.max_values / 2) return error.NoSpaceLeft;
     // Repeated receivers would emit a constant and store for every table
     // entry at every use. Copy plain data, keeping each destination private.
     const size = output.ty.layout.size;
@@ -50955,7 +50955,7 @@ fn clearVariant(s: *Sema, ptr: ir.Ref, offset: u32, layout: Layout) !void {
 
 fn zeroStorage(s: *Sema, ptr: ir.Ref, offset: u32, layout: Layout) !void {
     const stride: u32 = @min(layout.alignment, 8);
-    if (layout.size / stride >= Comptime.max_values -| s.values.items.len) return error.NoSpaceLeft;
+    if (layout.size / stride >= Comptime.max_values) return error.NoSpaceLeft;
     const width = ir.Width.forBits(@intCast(stride * 8)).?;
     const zero = try s.add(.{ .width = width, .kind = .{ .constant = 0 } });
     for (0..@divExact(layout.size, stride)) |i| {

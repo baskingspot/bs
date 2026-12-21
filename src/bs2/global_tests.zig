@@ -11,6 +11,9 @@ test "small slice copies after a large inline expansion" {
     defer s.deinit();
     // The runtime function exceeds the interpreter's scratch capacity.
     testing.allocator.free(try s.compile(
+        \\const U = union(enum) { n: u8, b: bool };
+        \\const Tagged = struct { value: U };
+        \\fn make() Tagged { return .{ .value = .{ .n = 1 } }; }
         \\const Pair = struct { a: []const u8 = "a", b: []const u8 = "b" };
         \\const Four = struct { x: Pair = .{}, y: Pair = .{} };
         \\const R = struct { buf: [80]u8, tail: []const u8, x: Four = .{}, y: Four = .{}, z: Four = .{} };
@@ -21,7 +24,8 @@ test "small slice copies after a large inline expansion" {
         \\        r.buf[1] = n;
         \\        n +%= r.buf[1] +% r.tail[0];
         \\    }
-        \\    return n;
+        \\    const t = comptime make();
+        \\    return n +% t.value.n;
         \\}
         \\export fn start() u8 { return check(&.{ .buf = undefined, .tail = "x" }); }
     , "start"));
