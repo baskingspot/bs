@@ -89,6 +89,26 @@ test "forward an optional anyerror pointer to a generic writer" {
     , "start", 37);
 }
 
+test "reflected open error union field preserves success and failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Job = struct { reason: ?anyerror };
+        \\fn work(job: *Job) !void { if (job.reason) |err| return err; }
+        \\fn Slot(comptime T: type) type { return struct {
+        \\    result: T,
+        \\    fn get(self: *@This()) T { return self.result; }
+        \\}; }
+        \\export fn start() u8 {
+        \\    var s = Slot(@typeInfo(@TypeOf(work)).@"fn".return_type.?){ .result = {} };
+        \\    s.get() catch return 1;
+        \\    s.result = error.Closed;
+        \\    s.get() catch return 42;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "borrow a factory field with a reflected error union" {
     var s = Session.init(gpa);
     defer s.deinit();

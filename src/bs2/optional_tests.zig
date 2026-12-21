@@ -29,6 +29,7 @@ test "pointer capture of an optional record field through a receiver" {
         \\const Parent = struct {
         \\    pad: usize,
         \\    child: ?Child(u8) = null,
+        \\    fn put(self: *Parent, n: u8) void { self.child = Child(u8){ .n = n }; }
         \\    fn bump(self: *Parent) u8 {
         \\        if (self.child) |*c| { c.n += 2; return c.n; }
         \\        return 0;
@@ -36,9 +37,12 @@ test "pointer capture of an optional record field through a receiver" {
         \\};
         \\export fn start() u8 {
         \\    var p = Parent{ .pad = 5 };
+        \\    if (p.bump() != 0) return 1;
+        \\    p.put(38);
+        \\    if (p.bump() != 40) return 2;
         \\    return p.bump();
         \\}
-    , "start", 0);
+    , "start", 42);
 }
 
 test "an optional record pointer field borrows the unwrapped payload or null" {

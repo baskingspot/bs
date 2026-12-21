@@ -2068,7 +2068,7 @@ const Local = union(enum) {
     cast_record: CastRecord,
     // A cast across an auto layout can name a field, but cannot read it.
     symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
-    error_void_address: struct { ptr: ir.Ref, writable: bool, local: bool, alignment: ?std.mem.Alignment, set: Program.ErrorSet },
+    error_void_address: struct { ptr: ir.Ref, writable: bool, local: bool, alignment: ?std.mem.Alignment, set: ?Program.ErrorSet },
     error_union_address: struct { dest: ErrorDestination, writable: bool, local: bool, alignment: ?std.mem.Alignment },
     packed_value: struct { ty: PackedType, ref: ir.Ref, address: ?ir.Ref = null },
     optional_packed: struct { ty: PackedType, ref: ir.Ref, status: ?ir.Ref = null },
@@ -49515,20 +49515,26 @@ fn loadAnyerror(s: *Sema, ptr: ir.Ref, offset: u32, optional: bool) !Local {
     return .{ .optional_identity = try s.wordOp(.bit_and, address, try s.nonzeroMask(code)) };
 }
 
-fn capturedVoidErrors(s: *Sema, arg: Program.Argument) !Program.ErrorSet {
+fn capturedVoidErrors(s: *Sema, arg: Program.Argument) !?Program.ErrorSet {
     if (arg == .explicit_error_void) return arg.explicit_error_void;
     if (arg != .inferred_error_void) return error.UnsupportedSignature;
     const decl = arg.inferred_error_void.decl orelse return error.UnsupportedSignature;
-    return s.frameErrors(decl.*, true);
+    return s.inferredFrameErrors(decl.*, true);
 }
 
-fn voidFieldErrors(s: *Sema, record: *const Program.Record, slot: u16) !Program.ErrorSet {
+fn voidFieldErrors(s: *Sema, record: *const Program.Record, slot: u16) !?Program.ErrorSet {
     const factory = record.factory orelse return error.UnsupportedSignature;
     const p = &s.files.by_path.get(record.file).?.program;
     return s.capturedVoidErrors(try factory.capture(p, slot));
 }
 
-fn storeVoidResult(s: *Sema, ptr: ir.Ref, offset: u32, set: Program.ErrorSet, operand: Inst.Ref, depth: u32) !void {
+fn storeVoidResult(s: *Sema, ptr: ir.Ref, offset: u32, errors: ?Program.ErrorSet, operand: Inst.Ref, depth: u32) !void {
+    const set = errors orelse {
+        if (operand != .void_value) return s.storeField(ptr, offset, null, .anyerror_value, operand, depth);
+        const zero = try s.coerce(.{ .literal = 0 }, error_int);
+        _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = zero } } });
+        return;
+    };
     const value = try s.convertUnion(.{ .ty = .{ .error_void = set } }, operand, depth, null);
     const status = try s.translateErrors(value.fallible.ty, value.fallible.value, .byte, .{ .names = try set.fieldCodes(s.arena) });
     const bits = try s.coerce(.typed(byte, status), ir.Width.word.integer());
@@ -49630,6 +49636,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             try s.storePair(ptr, offset, value.lo, value.hi);
         },
         .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), child, operand, null),
+        .error_void_storage => |slot| try s.storeVoidResult(ptr, offset, try s.voidFieldErrors(record orelse return error.UnsupportedBody, slot), operand, depth),
         .empty_error_record => {
             const p = &s.file.program;
             if (operand.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result)
@@ -74607,23 +74614,40 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
         try s.returnNamedError(value.error_literal.name, result, p.tree.nodeToSpan(node));
         return true;
     }
-    const code = if (value == .error_identity) blk: {
-        if (result.errors() != null) return error.TypeMismatch;
-        if (s.error_names != null) return error.UnsupportedBody;
-        // The uncaptured call ABI distinguishes only failure and test skips.
-        const failed = try s.coerce(.{ .literal = 1 }, byte);
-        if (!(try s.errorCodes()).names.contains("SkipZigTest")) break :blk failed;
-        const skip = try s.dataAddress(s.inlineData(.{ .error_name = "SkipZigTest" }));
-        const edge = try s.runtimeCompare(.eq, value.error_identity, skip, usize_type);
-        const yes = try s.endArm(try s.coerce(.{ .literal = 2 }, byte));
-        try s.beginElse(edge.runtime);
-        break :blk try s.merge(edge.runtime, yes, try s.endArm(failed), .byte);
-    } else if (value == .captured_error)
+    if (value == .identity_union and value.identity_union.call.ty == .error_void) {
+        if (result != .error_void) return error.TypeMismatch;
+        var call = value.identity_union.call;
+        call.value = try s.identityStatus(value.identity_union.identity, result, call.value);
+        try s.returnFallibleCall(call, result);
+        return true;
+    }
+    const code = if (value == .error_identity)
+        try s.identityStatus(value.error_identity, result, try s.coerce(.{ .literal = 1 }, byte))
+    else if (value == .captured_error)
         try s.mapCapture(value.captured_error, .{ .result = result })
     else
         return false;
     try s.endFailure(try s.coerce(.typed(byte, code), result.storage().integer()), s.error_defers orelse s.exit_defers, code, null);
     return true;
+}
+
+fn identityStatus(s: *Sema, identity: ir.Ref, result: Program.Result, status: ir.Ref) !ir.Ref {
+    if (result.errors() != null) return error.TypeMismatch;
+    if (s.error_names) |codes| {
+        // Only the frame's inference query can consume an open set. A
+        // nested catch still needs the actual identity, not a byte rank.
+        var root = s;
+        while (root.inline_parent) |parent| root = parent;
+        if (s.evaluation.frame_parent == null or root.error_names != codes) return error.UnsupportedBody;
+        codes.open = true;
+        return status;
+    }
+    if (!(try s.errorCodes()).names.contains("SkipZigTest")) return status;
+    const skip = try s.dataAddress(s.inlineData(.{ .error_name = "SkipZigTest" }));
+    const edge = try s.runtimeCompare(.eq, identity, skip, usize_type);
+    const yes = try s.endArm(try s.coerce(.{ .literal = 2 }, byte));
+    try s.beginElse(edge.runtime);
+    return s.merge(edge.runtime, yes, try s.endArm(status), .byte);
 }
 
 fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
@@ -90553,6 +90577,10 @@ fn rankedOptional(result: Program.Result) bool {
 }
 
 fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorSet {
+    return try s.inferredFrameErrors(decl, ranked) orelse error.UnsupportedSignature;
+}
+
+fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Program.ErrorSet {
     var root = s.evaluation;
     var depth: usize = 0;
     while (root.frame_parent) |parent| : (root = parent) {
@@ -90598,7 +90626,7 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
     };
     // returnStatus collapses ordinary inferred failures to one. Never
     // attribute that status to one of several possible names.
-    if ((inferred.count() orelse return error.UnsupportedSignature) > 1 and !ranked) return error.UnsupportedSignature;
+    if ((inferred.count() orelse return null) > 1 and !ranked) return error.UnsupportedSignature;
     const set: Program.ErrorSet = .{ .members = inferred.names.keys(), .owners = &.{} };
     try cache.put(scratch, decl.symbol, set);
     if (shared) |d| {
@@ -97698,7 +97726,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .indirect_optional => |elem| s.loadIndirectField(record.ptr, f.offset, elem, record.borrow == .none or record.local_projection or record.borrows_local),
         .record_storage => return error.UnsupportedBody,
         .error_void_storage => |slot| blk: {
-            const set = try s.voidFieldErrors(record.ty, slot);
+            const set = try s.voidFieldErrors(record.ty, slot) orelse {
+                const identity = (try s.loadAnyerror(record.ptr, f.offset, true)).optional_identity;
+                const failed = try s.wordOp(.bit_and, try s.nonzeroMask(identity), try s.coerce(.{ .literal = 1 }, usize_type));
+                const status = try s.intCast(.typed(usize_type, failed), byte, false);
+                break :blk .{ .identity_union = .{ .call = .{ .ty = .{ .error_void = null }, .value = status }, .identity = identity } };
+            };
             const status = try s.loadFieldError(record.ptr, f.offset, try set.fieldCodes(s.arena));
             break :blk .{ .fallible = .{ .ty = .{ .error_void = set }, .value = try s.convertCodes(status, status.ref, set, null, .implicit) } };
         },
