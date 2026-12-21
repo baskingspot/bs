@@ -5688,6 +5688,32 @@ test "an imported optional field of a mutable record supports value and pointer 
     try tests.checkFiles(&s, &files, "start", error.ReachedUnreachable);
 }
 
+test "incomplete pointer stores null and false in an optional boolean field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Storage = union { i: u32, j: u32 };
+        \\const Node = struct { pad: []Storage, flag: ?bool, guard: u8 };
+        \\const Raw = struct { pad: []u32, flag: ?bool, guard: u8 };
+        \\fn update(raw: *anyopaque, clear: bool) void {
+        \\    const n: *Node = @ptrCast(@alignCast(raw));
+        \\    change(n, clear);
+        \\}
+        \\fn change(n: *Node, clear: bool) void {
+        \\    if (clear) n.flag = null else n.flag = false;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u32{1};
+        \\    var n: Raw = .{ .pad = &buf, .flag = true, .guard = 42 };
+        \\    update(&n, true);
+        \\    if (n.flag != null) return 1;
+        \\    update(&n, false);
+        \\    if (n.flag orelse true) return 2;
+        \\    return n.guard;
+        \\}
+    , "start", 42);
+}
+
 test "incomplete pointer captures an optional record before clearing it" {
     const source =
         \\const Child = @import("child.zig");

@@ -63435,7 +63435,7 @@ const PointerField = struct {
         if (f.value == .scalar or f.value == .packed_record or f.value == .optional_error or f.value == .tagged or f.value == .optional_context) return f.value;
         const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
         if (optional) |payload| {
-            if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
+            if (payload != .integer and payload != .boolean and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
             return .{ .optional = payload };
         }
         return .{ .scalar = try Program.Scalar.fromRef(f.ty) };
