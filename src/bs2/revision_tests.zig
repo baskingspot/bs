@@ -231,6 +231,35 @@ test "conditional record copies can read a local borrow but cannot publish it" {
     }
 }
 
+test "frame proof checks a borrowed record stored through a double pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Lib = @import("lib.zig");
+        \\fn slot(raw: *usize) **Lib.Box(u32) { return @ptrCast(raw); }
+        \\fn update(raw: *usize, saved: *u32) void {
+        \\    const out = slot(raw);
+        \\    var key: u32 = 17;
+        \\    const next = lookup(&key, saved);
+        \\    out.* = next;
+        \\}
+        \\export fn start() u32 {
+        \\    var raw: usize = 0;
+        \\    var saved: u32 = 42;
+        \\    update(&raw, &saved);
+        \\    return slot(&raw).*.n;
+        \\}
+        \\fn lookup(key: *u32, saved: *u32) *Lib.Box(u32) {
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = body ++ "_ = key; return @ptrCast(saved); }" },
+        .{ .path = "lib.zig", .bytes = "pub fn Box(comptime T: type) type { return extern struct { n: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = body ++ "_ = saved; return @ptrCast(key); }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "frame proof distinguishes a fallible pointer result from its stack argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

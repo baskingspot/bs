@@ -358,6 +358,27 @@ test "ordinary optional addresses keep the optional at its declared depth" {
     , "start", 46);
 }
 
+test "generic pointer results preserve float and boolean leaves across optional slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(comptime T: type, bytes: [*]align(4) u8) error{Bad}!*T {
+        \\    const ptr: *T = @ptrCast(bytes);
+        \\    return ptr;
+        \\}
+        \\fn check(comptime T: type) error{Bad}!T { return error.Bad; }
+        \\export fn start() u32 {
+        \\    var buf: [4]u8 align(4) = .{ 0, 0, 0, 0 };
+        \\    const ptr = view(f32, &buf) catch return 1;
+        \\    ptr.* = 1.5;
+        \\    if (buf[2] != 192 or buf[3] != 63) return 2;
+        \\    if (check(*const ?*const bool)) |_| return 3 else |_| {}
+        \\    if (check(*const ?*const f32)) |_| return 4 else |_| {}
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "ordinary optional addresses retain local record identity and nested borrows" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

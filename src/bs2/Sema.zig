@@ -2247,7 +2247,7 @@ const Local = union(enum) {
         } };
     }
 
-    const nullable_string: Program.Element = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } };
+    const nullable_string: Program.Element = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = true } };
 
     fn tableSequence(value: Local) Local {
         if (value != .process or value.process.field != .slice) return value;
@@ -12297,7 +12297,7 @@ const LayoutQuery = struct {
                     if (a.elem_type != .u8_type) return error.UnsupportedSignature;
                     if (try q.sentinel(a, 0) != 0) return error.TypeMismatch;
                     return .{ .address = .{
-                        .child = byte,
+                        .child = .{ .integer = byte },
                         .passing = .const_array,
                         .optional = false,
                         .string_len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange,
@@ -38414,7 +38414,7 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         const addr = ref.toIndex() orelse return error.TypeMismatch;
         if (p.tag(addr) != .ref or s.locals.contains(ref)) return error.TypeMismatch;
         const a = ty.child.address;
-        const ptr = try s.singleArgument(referenceBase(p, ref), depth + 1, .scalar(.{ .integer = a.child orelse return error.UnsupportedSignature }, a.passing));
+        const ptr = try s.singleArgument(referenceBase(p, ref), depth + 1, .scalar(a.child orelse return error.UnsupportedSignature, a.passing));
         const slot = try s.stackScalar(.{ .integer = usize_type }, ptr.ptr, 8);
         return .{ .ty = ty, .ptr = slot, .local_storage = true };
     }
@@ -41478,7 +41478,7 @@ const PointerCast = struct {
         const float_view = child == .float or (source == .scalar_ptr and source.scalar_ptr.ty == .float);
         if (target == .single_pointer and (float_view or (byte_ptr and child == .boolean))) {
             if (target.single_pointer.is_volatile or target.single_pointer.allow_zero) return error.UnsupportedSignature;
-            if (float_view) {
+            if (float_view and !byte_ptr) {
                 const addr = try FieldAddress.fromLocal(source);
                 if (addr.elem != .scalar) return error.TypeMismatch;
                 for ([_]Program.Scalar{ addr.elem.scalar, child }) |ty| {
@@ -47831,7 +47831,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         for (array.storage.operands, 0..) |op, i| try tree.stringDescriptor(s.arena, @intCast(i * 16), p.data(op.toIndex().?).str.get(p.zir));
         return .{ .sequence = .{ .elem = elem, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
-    if (s.evaluation.depth == 0 and elem == .address and elem.address.child == byte and (elem.address.passing == .many or elem.address.passing == .many_z or elem.address.passing == .const_array)) {
+    if (s.evaluation.depth == 0 and elem == .address and elem.address.pointee().same(.byte) and (elem.address.passing == .many or elem.address.passing == .many_z or elem.address.passing == .const_array)) {
         const table = try constant_data.Table.strings(s.arena, &s.file.program, array) orelse return s.initArray(array, null, depth);
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = table }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true, .sentinel = array.sentinel } };
@@ -49906,7 +49906,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     try s.sequenceAs(init_field.operand, slice, depth + 1)
                 else if (nullableStrings(field.ty))
                     try s.sequenceAs(init_field.operand, .{
-                        .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
+                        .elem = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = true } },
                         .passing = .slice_z,
                     }, depth + 1)
                 else
@@ -56939,7 +56939,12 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         }
         if (s.locals.get(store.rhs)) |value| if (value == .record and value.record.borrow != .none) {
             const addr = try s.borrowedAddress(value, .{ .record = slot.ty }, slot.borrow == .writable, null);
-            if (addr.local) try s.requireCallerSlot(slot.ptr, store.rhs);
+            if (addr.local) {
+                // A call with a local argument may return an unrelated pointer.
+                // Check the actual borrow before publishing it through the slot.
+                if (s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
+                if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+            }
             s.retention.stores_descriptor = true;
             try s.storeAddress(slot.ptr, 0, addr.ptr);
             return true;
@@ -76603,7 +76608,9 @@ const PointerPeer = struct {
         const child: Program.TypeValue = if (peer.elem == .extended and peer.facts.len == null) .{ .ref = peer.elem.extended } else if (peer.elem == .address) blk: {
             const addr = peer.elem.address;
             if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
-            break :blk .{ .optional_many = try .fromPassing(addr.child orelse return error.UnsupportedSignature, addr.passing, null) };
+            const leaf = addr.child orelse return error.UnsupportedSignature;
+            if (leaf != .integer) return error.UnsupportedSignature;
+            break :blk .{ .optional_many = try .fromPassing(leaf.integer, addr.passing, null) };
         } else if (peer.elem == .slice) blk: {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk .{ .pointer = try peer.elem.slice.info() };
@@ -77678,7 +77685,7 @@ const IndirectType = struct {
             if (inner == .pointer_word) {
                 const word = inner.pointer_word;
                 if (word.size != .one or !word.value.integerPeer() or word.value.ty.alignment != null) return null;
-                return .{ .elem = .{ .address = .{ .child = word.value.ty.child.scalar.integer, .passing = word.value.ty.passing, .optional = word.optional } }, .layer = .payload, .outer_refs = count };
+                return .{ .elem = .{ .address = .{ .child = word.value.ty.child.scalar, .passing = word.value.ty.passing, .optional = word.optional } }, .layer = .payload, .outer_refs = count };
             }
         }
         if (child != .optional_single) return null;
@@ -85786,7 +85793,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // frame alone does not prove the callback leaves it unpublished.
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
             const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
-            const slot_result = sig.result == .error_single and sig.result.error_single.payload.child == .address;
+            const slot_result = (sig.result == .error_single and sig.result.error_single.payload.child == .address) or
+                (sig.result == .error_optional_single and sig.result.error_optional_single.payload.child == .record);
             const owned_union = if (sig.result.taggedPayload()) |u| !u.has_slice and !u.mayBorrowPointer() else false;
             const snapshots = if ((scalar or sig.result.recordPayload() != null or table_result or slot_result or owned_union) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
             if (snapshots != .none) {
@@ -92471,7 +92479,7 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if (passing.isC() and ptr.elem == .address and elem == .address and !ptr.elem.address.optional and !elem.address.optional) {
         const src = ptr.elem.address;
         const dst = elem.address;
-        if (src.child != dst.child or !src.passing.canViewSlot(dst.passing, writable)) return error.TypeMismatch;
+        if (!std.meta.eql(src.child, dst.child) or !src.passing.canViewSlot(dst.passing, writable)) return error.TypeMismatch;
         ptr.elem = elem;
     } else if (!writable and ptr.elem == .address and elem == .address and elem.address.optional) {
         // A read-only table may expose non-null addresses as optional words.
@@ -95221,7 +95229,7 @@ fn processField(obj: Local, name: []const u8) !Local {
     if (std.mem.eql(u8, name, "ptr")) switch (value.field) {
         .vector => return .{ .many_string = value.ptr },
         .slice => return .{ .slice_ptr = .{
-            .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
+            .elem = .{ .address = .{ .child = .{ .integer = byte }, .passing = .many_z, .optional = true } },
             .ptr = value.ptr,
             .writable = false,
             .sentinel = 0,
@@ -95965,7 +95973,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             const mode = a.elem.passing;
-            if (mode.isMany()) return .{ .type_value = .{ .pointer = try .fromPassing(a.elem.child.?, mode, null) } };
+            if (mode.isMany()) return .{ .type_value = .{ .pointer = try .fromPassing(a.elem.child.?.integer, mode, null) } };
             return .{ .type_value = singleAddressType(a.elem) };
         }
         if (info == .record_array_info) {

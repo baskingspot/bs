@@ -2919,7 +2919,7 @@ pub const Element = union(enum) {
     };
 
     pub const Address = struct {
-        child: ?Int, // null is anyopaque, never a named incomplete type
+        child: ?Scalar, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
         optional: bool,
         string_len: u32 = 0, // .const_array is *const [string_len:0]u8
@@ -2928,10 +2928,10 @@ pub const Element = union(enum) {
         layers: u16 = 1,
 
         pub fn fromScalar(s: Scalar, passing: pointer.Passing, optional: bool) !Address {
-            if (s == .integer) return .{ .child = s.integer, .passing = passing, .optional = optional };
+            if (s == .integer or s == .float or s == .boolean) return .{ .child = s, .passing = passing, .optional = optional };
             if (s != .optional or s.optional != .integer) return error.UnsupportedSignature;
             _ = try optionalScalarElement(s.optional);
-            return .{ .child = s.optional.integer, .passing = passing, .optional = optional, .layers = 2 };
+            return .{ .child = s.optional.scalar(), .passing = passing, .optional = optional, .layers = 2 };
         }
 
         pub fn wrap(inner: Address, passing: pointer.Passing, optional: bool) !Address {
@@ -2945,18 +2945,18 @@ pub const Element = union(enum) {
         }
 
         pub fn init(child: ?Int, passing: pointer.Passing) Address {
-            return .{ .child = child, .passing = passing, .optional = false };
+            return .{ .child = if (child) |int| .{ .integer = int } else null, .passing = passing, .optional = false };
         }
 
         pub fn pointee(a: Address) Element {
-            if (a.layers == 2) return .{ .scalar = .{ .optional = .{ .integer = a.child.? } } };
+            if (a.layers == 2) return .{ .scalar = .{ .optional = .{ .integer = a.child.?.integer } } };
             if (a.layers != 1) return .{ .address = .{
                 .child = a.child,
                 .passing = .forSingle(a.layers & 1 != 0, false),
                 .optional = a.layers & 2 != 0,
                 .layers = a.layers >> 2,
             } };
-            return if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null };
+            return if (a.child) |scalar| .{ .scalar = scalar } else .{ .incomplete = null };
         }
 
         pub fn decode(ptr: pointer.Type) !Address {
@@ -2967,8 +2967,8 @@ pub const Element = union(enum) {
 
         pub fn peer(a: Address, b: Address) !Address {
             if (a.optional or b.optional or a.layers != 1 or b.layers != 1 or a.passing.isArray() or b.passing.isArray()) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
-            if (a.child != b.child) return error.TypeMismatch;
-            return .init(a.child, try a.passing.addressPeer(b.passing));
+            if (!std.meta.eql(a.child, b.child)) return error.TypeMismatch;
+            return .{ .child = a.child, .passing = try a.passing.addressPeer(b.passing), .optional = false };
         }
     };
 
@@ -4815,7 +4815,7 @@ pub const Result = union(enum) {
         pub fn optionalMany(ptr: pointer.Info, is_const: bool, end: ?u64) !Slice {
             if (ptr.attrs.alignment != null or (ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
             return .{
-                .elem = .{ .address = .{ .child = ptr.child, .passing = ptr.passing(), .optional = true } },
+                .elem = .{ .address = .{ .child = .{ .integer = ptr.child }, .passing = ptr.passing(), .optional = true } },
                 .passing = pointer.Passing.forSlice(is_const, end != null),
                 .sentinel_bits = end,
             };
@@ -9820,7 +9820,7 @@ pub const Signature = struct {
                 else if (ty == .optional)
                     Result.Single.slot(try optionalScalarElement(ty.optional), passing)
                 else
-                    Result.Single.scalar(if (ty.is(.bool_type)) .boolean else .{ .integer = try ty.integer() }, passing),
+                    Result.Single.scalar(try ty.scalar(), passing),
                 else => return error.UnsupportedSignature,
             };
             if (ptr.aligned) |inst| {
@@ -10193,7 +10193,7 @@ pub const Signature = struct {
         }
         if (elem == .address) {
             sig.address_params.set(index);
-            if (elem.address.child) |int| sig.scalars[index] = .{ .integer = int } else sig.incomplete.set(index);
+            if (elem.address.child) |scalar| sig.scalars[index] = scalar else sig.incomplete.set(index);
             // The outer passing mode describes the table, not its entries.
             sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers, .string_len = elem.address.string_len } };
             return;
@@ -10289,7 +10289,7 @@ pub const Signature = struct {
         };
         if (sig.address_params.isSet(index)) return .{
             .elem = .{ .address = .{
-                .child = if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer,
+                .child = if (sig.incomplete.isSet(index)) null else sig.scalars[index],
                 .passing = @fromBackingInt(@intCast(info.address.passing)),
                 .optional = info.address.optional,
                 .layers = info.address.layers,
