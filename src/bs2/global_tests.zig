@@ -1112,6 +1112,30 @@ test "a nullable TLS pointer follows a qualified cell across alias edits" {
     }
 }
 
+test "nested readers share lexical optional statics only within their own scope across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn invoke(T: type) u16 { return T.read(); }
+        \\fn other() u16 {
+        \\    const State = struct { var n: ?u16 = null; };
+        \\    const Writer = struct { fn clear() void { State.n = 0; } };
+        \\    Writer.clear();
+        \\    return State.n.?;
+        \\}
+        \\export fn start() u8 {
+        \\    const State = struct { var n: ?u16 = null; };
+        \\    if (State.n != null) return 1;
+        \\    State.n = seed;
+        \\    if (other() != 0) return 2;
+        \\    const result = invoke(struct { fn read() u16 { return State.n.?; } });
+        \\    return @intCast(result - 256);
+        \\}
+    ;
+    try tests.checkSource(&s, "const seed: u16 = 298;" ++ body, "start", 42);
+    try tests.checkSource(&s, "const seed: u16 = 273;" ++ body, "start", 17);
+}
+
 test "a TLS optional integer distinguishes zero from null across calls and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

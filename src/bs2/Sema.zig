@@ -7321,9 +7321,34 @@ fn projectedArray(s: *Sema, bound: Files.Decl) !?Program.Array {
     return .{ .elem = .{ .scalar = field.ty.array.ty.elem }, .storage = .{ .evaluated = field.fixed.?.bytes }, .sentinel = null };
 }
 
+fn capturedStatic(s: *Sema, field: Inst.Field) !?Binding {
+    const p = &s.file.program;
+    const slot = Program.generic.captureSlot(p.zir, referenceBase(p, field.lhs).toIndex() orelse return null) orelse return null;
+    const enclosing = s.caller.enclosing orelse return null;
+    const factory = enclosing.factory orelse return null;
+    const arg = factory.capture(p, slot) catch return null;
+    const scope = switch (arg) {
+        .record_type => |ty| if (callerLocalRecord(ty) and std.mem.eql(u8, ty.record.file, s.file.path))
+            (try s.argumentMethodScope(s.file, ty)).factory
+        else
+            return null,
+        .factory_type => |e| if (e.factory_file == s.file and e.source != null) e else return null,
+        else => return null,
+    };
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(scope.owner), name) orelse return null;
+    if (p.zir.getDeclaration(index).kind != .@"var") return null;
+    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    const decl = try s.checkedMember(index);
+    var bound: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ scope.prefix, name }));
+    bound.enclosing = scope.*;
+    return s.dataBinding(.decl(name), .{ .factory = scope }, s.next_order, bound, .empty, scope.owner);
+}
+
 fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     const p = &s.file.program;
     if (try s.blockField(i, field)) |value| return value;
+    if (try s.capturedStatic(field)) |binding| return s.localStorageValue(i, binding, null);
     const owner = s.namespaceOwner(field.lhs) orelse nested: {
         if (s.exported_members.count() == 0) return null;
         const base = field.lhs.toIndex() orelse return null;
@@ -7438,7 +7463,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         break :blk ty;
     } else null;
     const storage = try s.bindLocalStorage(ordinal, decl, s.next_order);
-    var binding = storage.binding;
+    const binding = storage.binding;
     if (storage.packed_type) |record| {
         if (slice != null) return error.TypeMismatch;
         var target: PackedPointer = .{ .ptr = try s.dataAddress(binding), .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 } };
@@ -7461,6 +7486,12 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         }
         return if (p.tag(i) == .field_ptr) .{ .packed_ptr = target } else try target.load(s);
     }
+    return s.localStorageValue(i, binding, slice);
+}
+
+fn localStorageValue(s: *Sema, i: Inst.Index, storage: Binding, slice: ?pointer.Type) !?Local {
+    const p = &s.file.program;
+    var binding = storage;
     if (binding.dependency.kind == .global) {
         if (slice != null) return error.UnsupportedExpression;
         if (p.tag(i) == .field_ptr) {
@@ -7503,7 +7534,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         value.sequence.array = false;
         value.sequence.sentinel = null;
         if (!ty.passing.isMutableSlice()) return value;
-        if (decl.kind != .@"var") return error.TypeMismatch;
+        if (binding.decl.decl.kind != .@"var") return error.TypeMismatch;
     }
     value.sequence.writer = i.toRef();
     return value;
@@ -37767,6 +37798,7 @@ fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (try s.capturedStatic(field)) |binding| return if (binding.dependency.kind == .global) binding else null;
         if (s.namespaceOwner(field.lhs)) |owner| {
             const ordinal = try s.localOrdinal(owner);
             const decl = try s.localMember(ordinal, p.zir.nullTerminatedString(field.field_name_start));
@@ -93044,6 +93076,14 @@ fn resumeAnalysis(s: *Sema, from: *Sema) void {
     s.next_order = from.next_order;
 }
 
+// A captured namespace with mutable storage needs its declaring symbol,
+// even when its layout and all of its initializers are constant.
+fn staticNamespace(p: *const Program, i: Inst.Index) bool {
+    const owner = namespace.structIndex(&p.zir, i.toRef()) orelse return false;
+    for (p.zir.typeDecls(owner)) |member| if (p.zir.getDeclaration(member).kind == .@"var") return true;
+    return false;
+}
+
 // Freeze local constants before expansion discards its IR. Keep the formal
 // bindings first for call replay, even when the type captures only a local.
 fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
@@ -93057,6 +93097,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
         if (item != .instruction) continue;
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         if (factory.origin == .file or params.len != 0) break;
+        if (staticNamespace(p, item.instruction)) break;
         switch (p.tag(item.instruction)) {
             .decl_val, .extended, .error_set_decl, .optional_payload_unsafe => continue,
             else => if (!directLiteral(p, item.instruction)) break,
@@ -93122,6 +93163,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
         if (i == factory.owner or namespace.structIndex(&p.zir, i.toRef()) == null) return .fixed;
         const ordinal = s.localOrdinal(i) catch return .fixed;
         const scope = try s.localScope(ordinal);
+        if (scope.factory == null and staticNamespace(p, i)) return s.localRecordArgument(scope);
         if (scope.factory == null) return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = i } } };
         const saved = try s.symbols.create(Program.Enclosing);
         saved.* = scope;
