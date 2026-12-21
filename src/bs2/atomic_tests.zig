@@ -243,6 +243,23 @@ test "compare exchange retries with the observed value and breaks after a branch
     , "start", 53);
 }
 
+test "nonempty counted loop defines an output on break and exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn last(stop: usize) u8 { var value: f64 = undefined; for (3..";
+    const assign = "value = @floatFromInt(i);";
+    const exit = "if (i == stop) break;";
+    const tail =
+        \\    }
+        \\    return @intFromFloat(value);
+        \\}
+        \\export fn start() u8 { return last(5) * 7 + last(12); }
+    ;
+    try tests.checkSource(&s, head ++ "8) |i| {" ++ assign ++ exit ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "3) |i| {" ++ assign ++ exit ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "8) |i| {" ++ exit ++ assign ++ tail, "start"));
+}
+
 test "an initially undefined integer needs a definition at every loop exit" {
     var s = Session.init(gpa);
     defer s.deinit();

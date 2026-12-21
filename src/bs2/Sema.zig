@@ -70358,13 +70358,14 @@ const LoopHeader = struct {
         defined: ?bool = null,
     };
 
-    // Only breaks reach the successor. An expanded return uses repeatLoop
-    // directly and must not contribute to definite assignment here.
+    // A counted loop can also finish on its last advance. An expanded
+    // return bypasses this method and cannot prove definite assignment.
     fn repeat(loop: *const LoopHeader, s: *Sema, refs: []const *ir.Ref, edge: iteration.Flow.Edge, result: Program.Result) !ir.Ref {
         const back = try s.repeatLoop(loop.header, refs, loop.step, loop.limit, edge, result);
-        if (edge != .advance) {
+        if (edge != .advance or loop.limit != null) {
             const start = s.blocks.items[back].exit.repeat.start;
-            for (loop.outputs, loop.keys.len..) |*output, pos| {
+            const first = loop.keys.len + @as(usize, @intFromBool(loop.limit != null));
+            for (loop.outputs, first..) |*output, pos| {
                 const ref = s.variables.get(output.key).?.ref;
                 output.defined = (output.defined orelse true) and ref != null;
                 if (ref) |r| s.arguments.items[start + pos] = r;
@@ -70660,7 +70661,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // inside each iteration must still see an uninitialized local.
     var storage: [ir.max_loop_values]LoopHeader.Output = undefined;
     const reserved: usize = if (returns) 3 else 1;
-    const outputs = storage[0..if (always and writes.local_break and destination == null and len + reserved + writes.scratch.len <= carried.len) writes.scratch.len else 0];
+    const nonempty = if (limit) |n| (s.knownInt(.typed(usize_type, n)) orelse 0) > 0 else always and writes.local_break;
+    const outputs = storage[0..if (nonempty and destination == null and len + reserved + writes.scratch.len <= carried.len) writes.scratch.len else 0];
     for (outputs, writes.scratch.slice()[0..outputs.len]) |*output, key| {
         output.* = .{ .key = key, .ref = try s.add(undefinedWord(s.variables.get(key).?.ty)) };
         carried[len] = &output.ref;
