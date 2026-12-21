@@ -104,6 +104,29 @@ test "computed error payload captures a nullable type in a factory field" {
     try tests.checkSource(&s, source, "start", 37);
 }
 
+test "factory aliases select methods with the enclosing self type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime n: comptime_int, comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        const Impl = switch (n) {
+        \\            1 => struct { inline fn make(a: T) Self { return .{ .value = a }; } },
+        \\            2 => struct { inline fn make(a: T, b: T) Self { return .{ .value = a + b }; } },
+        \\            else => unreachable,
+        \\        };
+        \\        const new = Impl.make;
+        \\        fn one() Self { return Self.new(1); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Box(1, u8).one().value + Box(2, u8).new(20, 21).value;
+        \\}
+    , "start", 42);
+}
+
 test "factory method parameter holds a dependent float array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

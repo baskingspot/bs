@@ -6024,6 +6024,42 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
     return s.finish(.qword);
 }
 
+// An alias such as Impl.make belongs to the selected struct, whose captures
+// still refer to the enclosing specialization (including its Self alias).
+fn selectedMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, alias: Program.Decl) !?Files.Decl {
+    const factory = scope.factory orelse return null;
+    const p = &file.program;
+    if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
+    const ref = try p.result(alias.value_body orelse return null);
+    if (p.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.readLexical(&p.zir, ref, null, &fields) catch return null;
+    if (path.start != .decl or path.fields.len != 1) return null;
+    const idx = try names.findMember(&p.zir, factory.scope, p.zir.typeDecls(factory.owner), path.start.decl) orelse return null;
+    const impl = p.zir.getDeclaration(idx);
+    if (impl.kind != .@"const" or impl.type_body != null or impl.linkage != .normal) return null;
+    const body = impl.value_body orelse return null;
+    const sw = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(sw) != .switch_block) return null;
+    const block = p.zir.getSwitchBlock(sw);
+    const slot = Program.generic.captureSlot(p.zir, block.main_operand.toIndex() orelse return null) orelse return null;
+    const arg = try factory.capture(p, slot);
+    if (arg != .literal) return null;
+    try p.checkDecl(alias);
+    _ = try p.scalarBody(alias.value_body.?);
+    try p.checkDecl(impl);
+    _ = try p.scalarBody(body);
+    const arm = try switch_cases.selectInteger(p.zir, sw, block, std.math.cast(i128, arg.literal) orelse return error.UnsupportedExpression);
+    const owner = namespace.structIndex(&p.zir, try p.result(arm)) orelse return null;
+    for (arm[0 .. arm.len - 1]) |step| if (step != owner and p.tag(step) != .dbg_stmt) return error.UnsupportedExpression;
+    const method = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), path.fields[0]) orelse return error.MissingMember;
+    const parent = try s.arena.create(Program.Enclosing);
+    parent.* = scope;
+    const child = try s.armScope(parent, impl, owner);
+    const bound = try s.bindMethod(file, child.*, method);
+    return bound;
+}
+
 fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, member: Inst.Index, reached: *std.ArrayList(Files.Namespace)) anyerror!Files.Decl {
     const p = &file.program;
     const alias = p.zir.getDeclaration(member);
@@ -6032,6 +6068,7 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     const body = alias.value_body orelse return error.ExpectedFunction;
     const ref = try p.result(body);
     if (scope.factory != null and body.len == 2) return s.bindMethod(file, scope, member);
+    if (try s.selectedMethod(file, scope, alias)) |method| return method;
     const call = if (body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .decl_val)
         null
     else
@@ -6173,7 +6210,10 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 // A qualified function alias changes the method's lexical owner.
                 const decl = p.zir.getDeclaration(index);
                 const body = decl.value_body orelse return s.bindMethod(s.file, e, index);
-                if (target.fields.len != 0 or target.explicit_container or body.len < 3 or p.tag(body[body.len - 2]) != .field_ptr_load)
+                if (body.len < 3 or p.tag(body[body.len - 2]) != .field_ptr_load)
+                    return s.bindMethod(s.file, e, index);
+                if (try s.selectedMethod(s.file, e, decl)) |method| return method;
+                if (target.fields.len != 0 or target.explicit_container)
                     return s.bindMethod(s.file, e, index);
             },
             .missing => {
