@@ -1363,8 +1363,13 @@ test "reified field arrays retain enum types and alignment through a factory" {
         \\}
         \\export fn start() u8 { return Box(Row(true)).size(); }
         \\const Item = Row(true);
-        \\const rows: []const Item align(@max(32, @alignOf(Item))) = &.{ .{ .a = .a, .b = 3 }, .{ .b = 38, .a = .b } };
-        \\export fn read() u8 { return rows[0].b + rows[1].b + @as(u8, @intCast(@intFromEnum(rows[1].a))); }
+        \\const rows: []const Item align(@max(32, @alignOf(Item))) = &.{
+        \\    .{ .a = .a, .b = 1 }, .{ .a = .a, .b = 1 },
+        \\    .{ .a = .b, .b = 1 }, .{ .a = .b, .b = 1 }, .{ .b = 38, .a = .b },
+        \\};
+        \\export fn read() u8 {
+        \\    return rows[1].b + rows[3].b + rows[4].b + @as(u8, @intCast(@intFromEnum(rows[2].a))) + @as(u8, @intCast(@intFromEnum(rows[3].a)));
+        \\}
         \\fn Field(comptime name: []const u8) type { return @FieldType(Row(true), name); }
         \\export fn reflect() u8 { return if (Field("a") == E) 1 else 0; }
         },

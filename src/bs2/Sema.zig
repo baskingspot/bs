@@ -35718,6 +35718,22 @@ fn stringDescriptors(s: *Sema, strings: []const []const u8) !Local {
     return .{ .sequence = .{ .elem = string_element, .ptr = ptr, .len = try s.coerce(.{ .literal = strings.len }, usize_type), .array = false } };
 }
 
+// Within one literal, equal ZIR string offsets identify the same name. A
+// declaration literal gets its meaning from the field, fixed by this row type.
+fn repeatsRow(p: *const Program, previous: []const aggregate.InitField, current: []const aggregate.InitField) bool {
+    for (previous, current) |a, b| {
+        if (a.name.ptr != b.name.ptr) return false;
+        if (a.operand == b.operand) continue;
+        const x = a.operand.toIndex() orelse return false;
+        const y = b.operand.toIndex() orelse return false;
+        if (p.tag(x) != .decl_literal or p.tag(y) != .decl_literal) return false;
+        const left = p.zir.extraData(Inst.Field, p.data(x).pl_node.payload_index).data;
+        const right = p.zir.extraData(Inst.Field, p.data(y).pl_node.payload_index).data;
+        if (left.field_name_start != right.field_name_start) return false;
+    }
+    return true;
+}
+
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
 fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local {
@@ -35773,7 +35789,8 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         };
         const bytes = try s.symbols.alloc(u8, (try layout.array(@intCast(refs.len))).size);
         @memset(bytes, 0);
-        const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
+        var fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
+        var previous = try s.arena.alloc(aggregate.InitField, fields.len);
         for (refs, 0..) |ref_item, n| {
             const lane = bytes[n * layout.size ..][0..layout.size];
             if (elem == .scalar) {
@@ -35783,6 +35800,11 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
             const row = try aggregate.structInit(&p.zir, ref_item.toIndex() orelse return error.TypeMismatch, fields);
             if (p.tag(row.ty.toIndexAllowNone() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
             if (row.fields.len != fields.len) return error.MissingMember;
+            if (n != 0 and repeatsRow(p, previous, row.fields)) {
+                @memcpy(lane, bytes[(n - 1) * layout.size ..][0..layout.size]);
+                continue;
+            }
+            std.mem.swap([]aggregate.InitField, &fields, &previous);
             for (row.fields, 0..) |item, j| {
                 const field = try elem.record.initField(row.fields, j);
                 switch (field.ty) {
