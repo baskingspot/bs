@@ -5470,6 +5470,37 @@ test "expanded while try exits on a matching record, exhaustion or poll failure"
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(5); }", "start", 77);
 }
 
+test "expanded while try distinguishes empty slices, exhaustion and poll failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn next(n: *u8) error{Bad}!?[]const u8 {
+        \\    n.* += 1;
+        \\    if (n.* == 1) return "";
+        \\    if (n.* == 2) return "ab";
+        \\    if (n.* == 3) return null;
+        \\    return error.Bad;
+        \\}
+        \\fn scan(seed: u8) !u8 {
+        \\    var n = seed;
+        \\    var sum: u8 = 0;
+        \\    while (try next(&n)) |part| {
+        \\        sum += 1;
+        \\        if (part.len == 2) sum += part[1] - 'a';
+    ;
+    const end =
+        \\    }
+        \\    return sum;
+        \\}
+        \\fn check(seed: u8) u8 {
+        \\    return scan(seed) catch |err| switch (err) { error.Bad => 39 };
+        \\}
+        \\export fn start() u8 { return check(0) + check(3); }
+    ;
+    try tests.checkSource(&s, source ++ end, "start", 42);
+    try tests.checkSource(&s, source ++ "if (part.len == 0) break;" ++ end, "start", 40);
+}
+
 test "labeled record break skips the loop exhaustion error" {
     var s = Session.init(gpa);
     defer s.deinit();

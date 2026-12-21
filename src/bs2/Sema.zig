@@ -67954,15 +67954,23 @@ fn guardedOptional(s: *Sema, active: ?ir.Ref, source: Inst.Ref, failure: *?[2]ir
     var value = try s.infer(source, 1, null);
     if (pending != s.early_returns.items.len) {
         if (!capture) return error.UnsupportedBody;
+        // An empty slice is present. Only a null address skips the body,
+        // and the length must cross the same joins as that address.
         const tag = switch (value) {
             .optional_enum => &value.optional_enum.ref,
             .optional => if (value.optional.status == null) &value.optional.ref else return error.UnsupportedBody,
             .optional_union => |*u| if (u.ty == .error_record and u.ty.error_record.wrapper == .optional) &u.value else return error.UnsupportedBody,
+            .optional_slice => |*seq| if (seq.present == null) &seq.ptr else return error.UnsupportedBody,
             else => return error.UnsupportedBody,
         };
+        const payload = switch (value) {
+            .optional_union => &value.optional_union.result_ptr.?,
+            .optional_slice => &value.optional_slice.len,
+            else => null,
+        };
         const width = s.body_result.?.storage().integer();
-        var joined = try s.joinReturnArms(pending, 4, .{ taken, undefined, empty, absent_tag }, .{
-            try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width), if (value == .optional_union) value.optional_union.result_ptr.? else empty, tag.*,
+        var joined = try s.joinReturnArms(pending, 4, .{ taken, undefined, empty, if (value == .optional_slice) empty else absent_tag }, .{
+            try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width), if (payload) |word| word.* else empty, tag.*,
         }, s.variables);
         if (active) |split| {
             const yes = try s.endArm(joined[0]);
@@ -67971,12 +67979,12 @@ fn guardedOptional(s: *Sema, active: ?ir.Ref, source: Inst.Ref, failure: *?[2]ir
                 try s.coerce(.{ .literal = 0 }, byte),
                 try s.coerce(.{ .literal = 0 }, width),
                 try s.coerce(.{ .literal = 0 }, usize_type),
-                try s.coerce(.{ .literal = 1 }, usize_type),
+                try s.coerce(.{ .literal = @intFromBool(value != .optional_slice) }, usize_type),
             };
             joined = try s.mergeWords(split, yes, try s.endArm(skipped[0]), 4, joined, skipped);
         }
         failure.* = .{ joined[0], joined[1] };
-        if (value == .optional_union) value.optional_union.result_ptr = joined[2];
+        if (payload) |word| word.* = joined[2];
         tag.* = joined[3];
         try s.locals.put(s.arena, source, value);
         return s.optionalCompare(.neq, value);
