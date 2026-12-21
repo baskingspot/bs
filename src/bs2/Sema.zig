@@ -57056,7 +57056,10 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel:
     }
     if (elem == .record) {
         if (src.elem != .record or !src.elem.record.sameType(elem.record)) return error.TypeMismatch;
-        if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+        // Comptime return storage stays in the interpreter. freezeRows checks
+        // each slice's backing storage before it can leave the graph.
+        if (elem.record.hasBorrow(.any) and (dst != s.return_ptr or s.evaluation.depth == 0 or
+            !elem.record.hasBorrow(.slice) or elem.record.hasBorrow(.writable))) return error.UnsupportedBody;
     }
     const count = try Program.Array.storageCount(len, sentinel);
     // Expanded calls share their caller's frame. The returned array remains

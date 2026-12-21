@@ -4720,6 +4720,27 @@ test "a comptime buffer view supplies the exact array length at execution" {
     try testing.expectEqualStrings("expected type '[2]u8', found '[3]u8'", s.diagnostic.?.reason.lowering);
 }
 
+test "comptime record array returns freeze string slices but reject local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Row(comptime T: type) type { return struct { text: []const T }; }
+        \\fn make(comptime n: usize) [n]Row(u8) {
+    ;
+    const tail =
+        \\    const rows = [2]Row(u8){ .{ .text = "!" }, .{ .text = text } };
+        \\    return rows;
+        \\}
+        \\fn read(i: usize) usize {
+        \\    const rows = comptime make(2);
+        \\    return rows[0].text[0] + rows[i].text[1] + rows[i].text.len;
+        \\}
+        \\export fn start() usize { return read(1); }
+    ;
+    try tests.checkSource(&s, head ++ "const text = \"x\\x07\";" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf = [2]u8{ 120, 7 }; const text = &buf;" ++ tail, "start"));
+}
+
 test "an undefined comptime array receives writes through a slice before return" {
     var s = Session.init(gpa);
     defer s.deinit();
