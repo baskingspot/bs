@@ -43182,7 +43182,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     const single = target.passing == .writable or target.passing == .read_only;
     const mode: pointer.Passing = if (single) .forMany(target.passing == .read_only, false) else target.passing;
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
-    const elem = target.elem;
+    const elem = if (target.elem == .incomplete and mode.isSlice()) try s.sliceElement(target.elem) else target.elem;
     switch (elem) {
         .scalar, .extended, .row, .record, .record_address, .packed_record, .slice, .enumeration, .address => {},
         .vector => if (source != .sequence or !source.sequence.array_ptr or !source.sequence.elem.same(elem)) return error.UnsupportedExpression,
@@ -55920,7 +55920,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             }
             return s.elementValue(try many.indexed(s, lhs, start), start, i.toRef());
         }
-        const seq = base.sequence;
+        var seq = base.sequence;
+        // Outside the factory a slice alias may carry only its element identity.
+        if (seq.elem == .incomplete) if (seq.elem.incomplete) |key| {
+            if (key.extended.opcode == .struct_decl and !s.incomplete_types.contains(key) and s.caller.context(s.symbols) == null)
+                seq.elem = try s.sliceElement(seq.elem);
+        };
         try s.checkBound(start, if (seq.sentinel != null) .lte else .lt, seq.len);
         if (op == .elem_ptr_load) try seq.checkAccess(s, node, start);
         if (op == .elem_ptr_load) if (try s.constantFieldElement(lhs, start)) |item| return item;
@@ -56175,11 +56180,11 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
     if (elem != .incomplete) return elem;
     const key = elem.incomplete orelse return error.UnsupportedSignature;
     if (try s.sliceUnionElement(key)) |u| return u;
-    if (s.caller.context(s.symbols)) |ctx| for (ctx.factory.args) |arg| {
-        const ns = s.capturedElementStruct(arg, key) orelse continue;
-        return .{ .record = try s.resolveValueRecord(ns) };
-    };
-    const ns = s.incomplete_types.get(key) orelse blk: {
+    const ns = blk: {
+        if (s.caller.context(s.symbols)) |ctx| for (ctx.factory.args) |arg| {
+            if (s.capturedElementStruct(arg, key)) |ns| break :blk ns;
+        };
+        if (s.incomplete_types.get(key)) |ns| break :blk ns;
         // A generic sibling can receive a factory field without inheriting
         // the factory's bindings. Only a capture-free declaration stands alone.
         const owner = s.instructionOwner(key) orelse return error.UnsupportedSignature;
@@ -56188,6 +56193,11 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
         break :blk Files.Namespace.init(s.files.by_path.getIndex(owner.file.path).?, owner.index, null);
     };
     if (key.extended.opcode != .struct_decl) return error.UnsupportedSignature;
+    const file = s.files.by_path.values()[ns.file];
+    if (isPacked(&file.program, ns.container.toRef())) {
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        return params.packedChild(ns.container, null);
+    }
     return .{ .record = try s.resolveValueRecord(ns) };
 }
 
@@ -88913,7 +88923,7 @@ const ArgumentBinding = struct {
                 return named.inlineArray(index, value);
             }
             const row = seq.elem == .row and seq.elem.row.rows == null;
-            if ((row or aggregateSliceElement(seq.elem)) and !seq.array_ptr and !seq.array) {
+            if ((row or seq.elem == .packed_record or aggregateSliceElement(seq.elem)) and !seq.array_ptr and !seq.array) {
                 // Expansion borrows the typed slice. It does not
                 // reconstruct elements from untyped storage.
                 if (seq.recordLiteral(s)) return named.inlineLocal(index, value);

@@ -67,6 +67,31 @@ test "comptime packed parameter supplies bits to a local variable" {
     , "start", 3702);
 }
 
+test "a factory slice alias retains the packed element outside the factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(items: anytype) usize { return items.len; }
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        fn init(buf: []u8) @This() { return .{ .items = @ptrCast(buf) }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Flag = packed struct(u8) { x: bool, y: bool, spare: u6 };
+        \\    var flags = [_]u8{ 1, 2 };
+        \\    const list = List(Flag).init(&flags);
+        \\    var n: u8 = 0;
+        \\    for (0..count(list.items)) |i| {
+        \\        if (list.items[i].y) n += @intCast(i + 41);
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "packed field widths switch on the factory's captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
