@@ -70,7 +70,13 @@ pub const Command = union(enum) {
     }
 };
 
-pub const Listen = struct { name: []const u8, cache_dir: []const u8 };
+pub const Listen = struct {
+    name: []const u8,
+    cache_dir: []const u8,
+    docs: ?Docs = null,
+
+    pub const Docs = struct { root_name: []const u8, dependencies: []const usize };
+};
 
 pub const Graph = struct {
     modules: import_path.Modules,
@@ -92,8 +98,9 @@ pub const Graph = struct {
         try g.roots.append(arena, try Io.Dir.path.resolveAllocPosix(arena, &.{file}));
     }
 
-    fn validate(g: *const Graph, arena: Allocator) !void {
-        if (g.modules.count() == 0) return;
+    /// Return dependency indices in the breadth-first order used by autodocs.
+    fn validate(g: *const Graph, arena: Allocator) ![]const usize {
+        if (g.modules.count() == 0) return &.{};
         var reached: std.array_hash_map.Auto(usize, void) = .empty;
         try reached.put(arena, 0, {});
         var i: usize = 0;
@@ -104,6 +111,7 @@ pub const Graph = struct {
             }
         }
         if (reached.count() != g.modules.count()) return error.UnusedModule;
+        return reached.keys()[1..];
     }
 
     pub fn locate(g: *const Graph, arena: Allocator, cwd: []const u8) !void {
@@ -227,6 +235,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var emit: Emit = .default;
+    var docs = false;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
     const ModuleTarget = struct {
@@ -362,6 +371,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             if (entry != null) return error.DuplicateOption;
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
             entry = name;
+        } else if (std.mem.eql(u8, arg, "-femit-docs")) {
+            docs = true;
         } else if (std.mem.cutPrefix(u8, arg, "-femit-bin=")) |path| {
             emit = .{ .path = path };
         } else if (std.mem.eql(u8, arg, "-femit-bin")) {
@@ -402,7 +413,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (deps.count() != 0) return error.MissingModule;
-    try graph.validate(arena);
+    const dependencies = try graph.validate(arena);
+    if (docs and (!listen or file.len == 0)) return error.UnsupportedOption;
     // Module.addObject and linkLibrary add an include directory even for a Zig-only link.
     if (c_sources.items.len == 0) for (c_options.items) |option| {
         if (option == .include and listen and (objects.items.len != 0 or archives.items.len != 0)) continue;
@@ -419,7 +431,11 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         const basename = if (object) try arena.print("{s}.o", .{name}) else if (library) try arena.print("lib{s}.a", .{name}) else name;
         if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) return error.InvalidOutput;
         if (listen) {
-            listener = .{ .name = basename, .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache" };
+            listener = .{
+                .name = basename,
+                .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache",
+                .docs = if (docs) .{ .root_name = name, .dependencies = dependencies } else null,
+            };
         } else if (run or is_test) {
             emit = .{ .temporary = basename };
         } else {

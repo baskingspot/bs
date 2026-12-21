@@ -364,6 +364,8 @@ const Revision = struct {
         };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
+        if (opts.listen != null and opts.listen.?.docs != null and r.zig_lib_dir == null)
+            r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
         // Startup diagnostics can refer to std even for a self-contained root.
         errdefer if (session.diagnostic) |d| if (r.zig_lib_dir == null and Session.library(d.file) != null) {
             r.zig_lib_dir = host.library(r, opts.zig_lib_dir) catch null;
@@ -441,12 +443,14 @@ const Revision = struct {
                     hash.addBytes(input.bytes);
                 }
             }
+            if (opts.docs != null) return host.publishDocs(r, opts, hash.peekBin());
             return hash.peekBin();
         }
         const image = try r.emit(session);
         defer session.gpa.free(image);
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
+        if (opts.docs != null) digest = try host.publishDocs(r, opts, digest);
         const output = try cacheOutput(r.arena, opts, digest);
         // Linking committed reusable work, but Maker may only see a digest
         // after publication. Even an unchanged retry must publish again.
@@ -554,6 +558,77 @@ const Host = struct {
         try publish(h.process.io, path, image, .cache, output);
     }
 
+    /// A comment or an unimported file can change the docs without changing
+    /// the image. Hash the archive as we write it, before naming either output.
+    fn publishDocs(h: Host, r: *Revision, opts: cli.Listen, image: std.Build.Cache.BinDigest) !std.Build.Cache.BinDigest {
+        const io = h.process.io;
+        const arena = r.arena;
+        const docs = opts.docs.?;
+        const lib = r.zig_lib_dir.?;
+        const viewer = @embedFile("docs_wasm");
+        var hash: std.Build.Cache.HashHelper = .{};
+        hash.addBytes(&image);
+        hash.addBytes(viewer);
+        const names = [_][]const u8{ "index.html", "main.js" };
+        var assets: [names.len][]const u8 = undefined;
+        for (names, &assets) |name, *asset| {
+            const path = try Dir.path.join(arena, &.{ lib, "docs", name });
+            try r.watch(path);
+            asset.* = try Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 24));
+            hash.addBytes(asset.*);
+        }
+
+        var cache = try Dir.cwd().createDirPathOpen(io, opts.cache_dir, .{});
+        defer cache.close(io);
+        var nonce: [16]u8 = undefined;
+        io.random(&nonce);
+        const temp = try arena.print("docs-{x}.tmp", .{&nonce});
+        const tar = try cache.createFile(io, temp, .{ .exclusive = true });
+        errdefer cache.deleteFile(io, temp) catch {};
+        defer tar.close(io);
+        var buffer: [16384]u8 = undefined;
+        var file = tar.writer(io, &.{});
+        var stream = file.interface.hashed(hash.hasher, &buffer);
+        const standard = try Dir.path.resolveAlloc(arena, &.{ lib, "std", "std.zig" });
+        const root = try Dir.path.resolveAlloc(arena, &.{r.root});
+        if (!std.mem.eql(u8, root, standard)) try archiveModule(io, r, &stream.writer, docs.root_name, root);
+        try archiveModule(io, r, &stream.writer, "std", standard);
+        for (docs.dependencies) |i| try archiveModule(io, r, &stream.writer, r.graph.modules.keys()[i], r.graph.roots.items[i]);
+        try stream.writer.flush();
+        try file.end();
+        var digest: std.Build.Cache.BinDigest = undefined;
+        stream.hasher.final(&digest);
+        const out = try arena.print("o/{x}/{s}-docs", .{ &digest, docs.root_name });
+        const path = try Dir.path.join(arena, &.{ opts.cache_dir, out });
+        for (names, assets) |name, asset| try publish(io, try Dir.path.join(arena, &.{ path, name }), asset, .cache, .Obj);
+        try publish(io, try Dir.path.join(arena, &.{ path, "main.wasm" }), viewer, .cache, .Exe);
+        try cache.rename(temp, cache, try Dir.path.join(arena, &.{ out, "sources.tar" }), io);
+        return digest;
+    }
+
+    // Zig 0.17.1 Compilation.docsCopyModule (MIT, see LICENSE-ZIG).
+    fn archiveModule(io: Io, r: *Revision, writer: *Io.Writer, name: []const u8, root: []const u8) !void {
+        const path = Dir.path.dirname(root) orelse ".";
+        try r.watch(path);
+        var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(r.arena);
+        defer walker.deinit();
+        var archive: std.tar.Writer = .{ .underlying_writer = writer, .prefix = name };
+        var buffer: [4096]u8 = undefined;
+        while (try walker.next(io)) |entry| {
+            if (entry.kind == .directory) try r.watch(try Dir.path.join(r.arena, &.{ path, entry.path }));
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+            if (std.mem.eql(u8, entry.basename, "test.zig") or std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
+            try r.watch(try Dir.path.join(r.arena, &.{ path, entry.path }));
+            const file = try dir.openFile(io, entry.path, .{});
+            defer file.close(io);
+            const stat = try file.stat(io);
+            var reader: Io.File.Reader = .initSize(file, io, &buffer, stat.size);
+            try archive.writeFileTimestamp(entry.path, &reader, stat.mtime);
+        }
+    }
+
     fn reuse(h: Host, arena: Allocator, opts: cli.Listen, path: []const u8) !?protocol.Result {
         const io = h.process.io;
         const cwd = Dir.cwd();
@@ -625,7 +700,7 @@ fn digestFile(io: Io, file: Io.File, initial: anytype) !std.Build.Cache.BinDiges
 fn reusableExecutable(command: cli.Command) bool {
     if (command != .build_exe or command.checkOnly()) return false;
     const b = command.build_exe;
-    return b.listen != null and b.zig_lib_dir != null and b.c_sources.len + b.objects.len + b.archives.len == 0;
+    return b.listen != null and b.listen.?.docs == null and b.zig_lib_dir != null and b.c_sources.len + b.objects.len + b.archives.len == 0;
 }
 
 fn manifestPath(init: std.process.Init, session: *const Session, command: cli.Command) !?[]const u8 {
@@ -700,7 +775,7 @@ test "only Maker executables with explicit Zig inputs can reuse a manifest" {
         const command = try cli.parse(arena, &(.{cmd} ++ serve_args));
         try std.testing.expectEqual(command == .build_exe, reusableExecutable(command));
     }
-    inline for (.{ "-fno-emit-bin", "helper.c", "helper.o", "libhelper.a" }) |extra| {
+    inline for (.{ "-fno-emit-bin", "-femit-docs", "helper.c", "helper.o", "libhelper.a" }) |extra| {
         try std.testing.expect(!reusableExecutable(try cli.parse(arena, &(.{ "build-exe", extra } ++ serve_args))));
     }
     try std.testing.expect(!reusableExecutable(try cli.parse(arena, &.{ "build-exe", "app.zig", "--listen=-" })));
@@ -840,6 +915,10 @@ test "listener retries publication after an edit, independent of earlier diagnos
             }
             try testing.expectEqualStrings("src/lib.zig", path);
             return gpa.dupeSentinel(u8, h.leaf orelse return error.FileNotFound, 0);
+        }
+
+        fn publishDocs(_: *Self, _: *Revision, _: cli.Listen, _: Digest) !Digest {
+            unreachable;
         }
 
         fn publishCache(h: *Self, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
@@ -983,6 +1062,10 @@ test "check-only replies replace watches across failed updates and hash bytes af
             }, 0);
             try testing.expectEqualStrings(if (h.lib == .named) "generated/data.bin" else "vendor/assets/data.bin", path);
             return gpa.dupeSentinel(u8, h.blob orelse return error.FileNotFound, 0);
+        }
+
+        fn publishDocs(_: Self, _: *Revision, _: cli.Listen, _: std.Build.Cache.BinDigest) !std.Build.Cache.BinDigest {
+            unreachable;
         }
 
         fn publishCache(_: Self, _: []const u8, _: []const u8, _: std.builtin.OutputMode) !void {

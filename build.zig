@@ -318,6 +318,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "toolchain", .module = toolchain },
         },
     });
+    const debug_docs = if (optimize == .debug) docs_wasm else docsWasm(b, zig_lib_dir, .debug);
+    driver.addAnonymousImport("docs_wasm", .{ .root_source_file = debug_docs });
     const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
     const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
@@ -637,7 +639,13 @@ pub fn build(b: *std.Build) void {
             \\    check.dependOn(&archived.step);
             \\    check.dependOn(&linked.step);
             \\    check.dependOn(&run.step);
-            \\    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root })).step);
+            \\    const suite = b.addTest(.{ .name = "suite", .root_module = root });
+            \\    check.dependOn(&b.addRunArtifact(suite).step);
+            \\    const docs = suite.getEmittedDocs();
+            \\    check.dependOn(&b.addCheckFile(docs.path(b, "sources.tar"), .{ .expected_matches = &.{ "suite/app.zig", "std/std.zig", "lib/app.zig", "config/options.zig" } }).step);
+            \\    check.dependOn(&b.addCheckFile(docs.path(b, "main.wasm"), .{ .expected_matches = &.{"\x00asm"} }).step);
+            \\    check.dependOn(&b.addCheckFile(docs.path(b, "index.html"), .{ .expected_matches = &.{"main.js"} }).step);
+            \\    check.dependOn(&b.addCheckFile(docs.path(b, "main.js"), .{ .expected_matches = &.{"sources.tar"} }).step);
             \\}
         ));
         graph.addArg("--cache-dir");
