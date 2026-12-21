@@ -14499,6 +14499,51 @@ test "a scoped future rechecks completion and task publication on replay" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "temporary intrusive list entry must leave the same list on every return" {
+    const head =
+        \\const List = @import("std").DoublyLinkedList;
+        \\const Owner = struct { left: List = .{}, right: List = .{} };
+        \\const Item = struct { n: usize, link: List.Node = .{}, other: List.Node = .{} };
+        \\export fn start() u8 {
+        \\    var owner: Owner = .{};
+        \\    const n = run(&owner, true);
+        \\    if (owner.left.first != null) return 1;
+        \\    return n + run(&owner, false);
+        \\}
+        \\fn run(owner: *Owner, early: bool) u8 {
+        \\    var item: Item = .{ .n = 1 };
+        \\    owner.left.append(&item.link);
+    ;
+    const cleanup = "owner.left.remove(&item.link);";
+    const tail = "if (early) return 2; return 40; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "defer " ++ cleanup ++ tail },
+        .{ .path = "std:std.zig", .bytes = "pub const DoublyLinkedList = @import(\"DoublyLinkedList.zig\");" },
+        .{ .path = "std:DoublyLinkedList.zig", .bytes =
+        \\const List = @This();
+        \\first: ?*Node = null,
+        \\last: ?*Node = null,
+        \\pub const Node = struct { prev: ?*Node = null, next: ?*Node = null };
+        \\pub fn append(list: *List, node: *Node) void { list.first = node; list.last = node; }
+        \\pub fn remove(list: *List, node: *const Node) void { list.first = node.next; list.last = node.prev; }
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{
+        tail,
+        "if (early) return 2; " ++ cleanup ++ "return 40; }",
+        "defer owner.right.remove(&item.link);" ++ tail,
+        "defer owner.left.remove(&item.other);" ++ tail,
+        "defer if (item.n > 0) " ++ cleanup ++ tail,
+    }) |body| {
+        files[0].bytes = head ++ body;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+        try testing.expectEqual(12, s.diagnostic.?.location.line);
+    }
+}
+
 test "expanded stderr loan ends on every success path with the same receiver" {
     const io =
         \\const Io = @This();

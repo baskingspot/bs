@@ -2562,6 +2562,7 @@ pub const Binding = struct {
     try_split: ?ir.Ref = null,
     catch_split: ?ir.Ref = null,
     stderr_loan: ?call_borrow.Frame.Scope = null,
+    scoped_link: bool = false,
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
@@ -69876,6 +69877,37 @@ fn endTrap(s: *Sema) !void {
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .trap });
 }
 
+// In std.Io a peer pops the waiter before reducing needed, and puts it
+// back iff work remains. Under the queue lock zero therefore means detached.
+// No such inference holds for a user-defined condition on a list entry.
+fn queueCompletion(s: *Sema, link: call_borrow.Frame.Link) !?call_borrow.Frame.Link.Waiter {
+    if (!std.mem.eql(u8, s.file.path, "std:Io.zig")) return null;
+    var queue: ?*const Inst.Data = null;
+    var item: ?*const Program.Record = null;
+    for (s.locals.values()) |local| switch (local) {
+        .incomplete_pointer => |p| if (p.ptr == link.list.base and p.writable) {
+            queue = p.identity;
+        },
+        .record => |r| if (r.ptr == link.node.base and std.mem.eql(u8, r.ty.file, s.file.path)) {
+            item = r.ty;
+        },
+        else => {},
+    };
+    const q = queue orelse return null;
+    const ns = s.incomplete_types.get(q) orelse return null;
+    if (s.files.by_path.values()[ns.file] != s.file or !std.mem.eql(u8, ns.name orelse return null, "TypeErasedQueue")) return null;
+    const entry = item orelse return null;
+    const field = if (std.mem.eql(u8, entry.name, "TypeErasedQueue.Put")) "putters" else if (std.mem.eql(u8, entry.name, "TypeErasedQueue.Get")) "getters" else return null;
+    if ((try s.pointerField(q, field)).offset != link.list.offset) return null;
+    if (entry.fields[entry.fieldIndex("node") catch return null].offset != link.node.offset) return null;
+    return .{
+        .needed = entry.fields[entry.fieldIndex("needed") catch return null].offset,
+        .condition = entry.fields[entry.fieldIndex("condition") catch return null].offset,
+        .mutex = (try s.pointerField(q, "mutex")).offset,
+        .output = s.return_ptr,
+    };
+}
+
 fn finish(s: *Sema, width: ir.Width) !ir.Function {
     // A catch saves before analyzing its operand. If the operand folded
     // away, there may never have been a trace to save or restore.
@@ -69912,6 +69944,20 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
         } else binding.stderr_loan = null;
     };
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
+    for (s.bindings.items) |*binding| {
+        if (binding.dependency.check_retention == null or !std.mem.eql(u8, binding.decl.symbol, "std:DoublyLinkedList.zig:append")) continue;
+        const ref = binding.call_ref orelse continue;
+        var link = call_borrow.Frame.Link.read(f, ref) orelse continue;
+        link.waiter = try s.queueCompletion(link);
+        const block = for (f.blocks, 0..) |b, i| {
+            if (ref < b.end) break i;
+        } else unreachable;
+        const scope: call_borrow.Frame.Scope = .{ .receiver = null, .success = @intCast(block), .after = ref, .link = &link };
+        binding.scoped_link = try scope.released(s.arena, f, s.bindings.items) and link.removals.items.len != 0;
+        if (!binding.scoped_link) continue;
+        binding.dependency.check_retention = null;
+        for (link.removals.items) |index| s.bindings.items[index].dependency.check_retention = null;
+    }
     if (s.spawn_loan) |spawn| s.retention.joined = spawn.prove(f, s.bindings.items, s.retention.loan_roots.items);
     if (s.async_loans.items.len != 0) futures: {
         const launches = s.async_loans.items;

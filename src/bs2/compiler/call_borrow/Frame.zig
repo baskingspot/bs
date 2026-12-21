@@ -523,11 +523,89 @@ fn completionArity(array_allowed: bool, len: u8) bool {
     return len == 2 or (array_allowed and len == 3);
 }
 
+// A list stores the node both in the receiver and in neighboring nodes.
+// The ordinary, order-independent frame summary cannot kill those stores.
+// Compare projections, since each lowered defer computes fresh addresses.
+pub const Link = struct {
+    list: FieldAddress,
+    node: FieldAddress,
+    waiter: ?Waiter = null,
+    removals: std.ArrayList(u32) = .empty,
+
+    pub const Waiter = struct { needed: u32, condition: u32, mutex: u32, output: ?Ref };
+
+    pub fn read(f: ir.Function, ref: Ref) ?Link {
+        const value = f.values[ref].kind;
+        if (value != .call or value.call.target != null or value.call.len != 2) return null;
+        const args = f.arguments[value.call.start..][0..2];
+        const list: FieldAddress = .read(f.values, args[0], 0);
+        const node: FieldAddress = .read(f.values, args[1], 0);
+        if (f.values[list.base].kind != .parameter or f.values[node.base].kind != .alloc) return null;
+        return .{ .list = list, .node = node };
+    }
+
+    fn removes(l: *const Link, f: ir.Function, ref: Ref, symbol: []const u8) bool {
+        if (!std.mem.eql(u8, symbol, "std:DoublyLinkedList.zig:remove")) return false;
+        const other = read(f, ref) orelse return false;
+        return std.meta.eql(l.list, other.list) and std.meta.eql(l.node, other.node);
+    }
+
+    // Only the completion test immediately guarding the matching removal
+    // discharges the other arm. A loop condition alone is not cleanup.
+    fn completed(l: *const Link, f: ir.Function, b: ir.Branch, bindings: anytype) bool {
+        const offset = (l.waiter orelse return false).needed;
+        if (b.op != .gt or b.signed or f.values[b.rhs].kind != .constant or f.values[b.rhs].kind.constant != 0) return false;
+        const v = f.values[b.lhs];
+        if (v.width != .qword or v.kind != .load or v.kind.load.ptr != l.node.base or v.kind.load.offset != offset) return false;
+        const start = f.blocks[b.yes - 1].end;
+        for (f.values[start..f.blocks[b.yes].end], start..) |a, i| switch (a.kind) {
+            .constant, .binary => {},
+            .call => {
+                const index = borrow.bindingIndex(bindings, @intCast(i)) orelse return false;
+                return l.removes(f, @intCast(i), bindings[index].decl.symbol);
+            },
+            else => return false,
+        };
+        return false;
+    }
+
+    // Until removal, reject unknown observers, including loads of a link
+    // through a possible alias. A waiter may yield under its own mutex.
+    fn step(l: *Link, scratch: Allocator, f: ir.Function, ref: Ref, bindings: anytype) !enum { linked, removed, unknown } {
+        switch (f.values[ref].kind) {
+            .constant, .binary, .merge, .loop_param, .trace_save, .trace_restore, .trace_push => {},
+            .load => |load| {
+                if (load.ptr != l.node.base and load.ptr != l.list.base) return .unknown;
+                const offset = if (load.ptr == l.node.base) l.node.offset else l.list.offset;
+                if (load.offset < offset +| 16 and @as(u64, load.offset) + 8 > offset) return .unknown;
+            },
+            .store => |st| if (st.ptr != (l.waiter orelse return .unknown).output) return .unknown,
+            .call => |c| {
+                const index = borrow.bindingIndex(bindings, ref) orelse return .unknown;
+                const symbol = bindings[index].decl.symbol;
+                if (l.removes(f, ref, symbol)) {
+                    try l.removals.append(scratch, index);
+                    return .removed;
+                }
+                const w = l.waiter orelse return .unknown;
+                if (std.mem.eql(u8, symbol, "std:Io.zig:recancel") or std.mem.eql(u8, symbol, "std:debug.zig:assert")) return .linked;
+                if (c.len != 3 or !(std.mem.eql(u8, symbol, "std:Io.zig:Condition:wait") or std.mem.eql(u8, symbol, "std:Io.zig:Condition:waitUncancelable"))) return .unknown;
+                const condition = FieldAddress.read(f.values, f.arguments[c.start], 0);
+                const mutex = FieldAddress.read(f.values, f.arguments[c.start + 2], 0);
+                if (condition.base != l.node.base or condition.offset != w.condition or mutex.base != l.list.base or mutex.offset != w.mutex) return .unknown;
+            },
+            else => return .unknown,
+        }
+        return .linked;
+    }
+};
+
 pub const Scope = struct {
     receiver: ?Ref,
     success: Ref,
     after: ?Ref = null,
     kind: enum { stderr, future, group } = .stderr,
+    link: ?*Link = null,
 
     // An inline return runs its defers before carrying a flag through the
     // loop header. The post-loop test cannot take the return arm on normal
@@ -558,6 +636,11 @@ pub const Scope = struct {
             const block = f.blocks[i];
             const start = if (i == scope.success and scope.after != null) scope.after.? + 1 else if (i == 0) 0 else f.blocks[i - 1].end;
             for (f.values[start..block.end], start..) |v, ref| {
+                if (scope.link) |l| switch (try l.step(scratch, f, @intCast(ref), bindings)) {
+                    .linked => continue,
+                    .removed => continue :next,
+                    .unknown => return false,
+                };
                 if (v.kind != .call or v.kind.call.target != null) continue;
                 if (scope.kind != .stderr) {
                     const c = v.kind.call;
@@ -577,6 +660,7 @@ pub const Scope = struct {
                 .trap => {},
                 .branch => |b| {
                     if (scope.returnTest(f, i) == null) try work.append(scratch, b.yes);
+                    if (scope.link) |l| if (b.lhs >= start and l.completed(f, b, bindings)) continue;
                     try work.append(scratch, b.no);
                 },
                 .jump => |j| try work.append(scratch, j.target),
