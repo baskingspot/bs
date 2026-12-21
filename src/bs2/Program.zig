@@ -8518,8 +8518,19 @@ pub const Signature = struct {
         return resolvedDimension(instance, p, array.params, array.len, 0, resolver);
     }
 
+    fn snapshotFields(record: *const Record) bool {
+        for (record.fields) |field| switch (field.ty) {
+            .scalar, .tag => {},
+            .array => |a| if (a.elem != .scalar) return false,
+            .record => |child| if (!snapshotFields(child)) return false,
+            .slice => |view| if (view.writable or !view.elem.same(.byte)) return false,
+            else => return false,
+        };
+        return true;
+    }
+
     fn recordArrayParameter(sig: *Signature, index: usize, record: *const Record, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
-        if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+        if (record.hasBorrow(.any) and (mode != .value or !snapshotFields(record))) return error.UnsupportedSignature;
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         _ = try record.layout.array(count);
         const shape = try resolver.sema.symbols.create(NestedArray);

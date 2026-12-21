@@ -6110,9 +6110,12 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                     // A method reached through a record layout may lack its parent.
                     const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse break :lexical).owner;
                     if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent), target.start.decl)) |index| {
-                        const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), parent) orelse return error.UnknownNamespace;
-                        const prefix = s.file.symbols[p.decls.getIndex(p.zir.nullTerminatedString(name)).?];
-                        return s.bindMethod(s.file, .{ .source = null, .prefix = prefix, .owner = parent, .parent = null, .factory = null }, index);
+                        var parts: [64][]const u8 = undefined;
+                        const path = try namespace.containerPath(&p.zir, parent, &parts);
+                        parts[0] = s.file.symbols[p.decls.getIndex(parts[0]) orelse return error.UnknownNamespace];
+                        const prefix = if (path.names.len == 1) parts[0] else try std.mem.join(s.symbols, ":", path.names);
+                        const outer = if (path.parent == .main_struct_inst) null else path.parent;
+                        return s.bindMethod(s.file, .{ .source = null, .prefix = prefix, .owner = parent, .parent = outer, .factory = null }, index);
                     }
                 }
             },
@@ -6124,8 +6127,10 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     var walk: ScalarWalk = .lexical(s);
     if (!target.explicit_container and target.start == .decl and target.fields.len != 0) {
         if (s.caller.enclosing) |e| {
-            if (e.source == null and e.factory == null and try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl) == .missing)
-                walk.container = if (e.parent) |parent| .{ .owner = parent, .scope = .file } else try walk.projectionScope(p, target);
+            if (e.source == null and e.factory == null and try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl) == .missing) {
+                if (e.parent) |parent| walk.container = .{ .owner = parent, .scope = .file };
+                walk.container = try walk.projectionScope(p, target);
+            }
         }
     }
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
@@ -7433,9 +7438,11 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
             const array = try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
             return array;
         }
-        if (scope != .local and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.staticArray(decl))) return null;
+        const literal = decl.kind == .@"const" and !p.hasStorage(decl);
+        if (scope != .local and !literal and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.staticArray(decl))) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
         const int = spec.elem.scalar.integer;
+        if (int.bits() == 0 or int.bits() > 64) return error.UnsupportedSignature;
         const value = try p.integer(p.splatOperand(p.storeOperands(splat).rhs));
         if (!int.fits(value)) return error.OutOfRange;
         const layout = spec.elem.layout();
@@ -7732,7 +7739,6 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         break :blk array;
     } else if (scope == .lexical and owner == null) try s.projectedArray(bound) else null;
     const initializer = if (computed == null and str == null) try p.constantArray(decl) else null;
-    if (target.fields.len != 0 and !cell and str == null and computed == null and initializer == null) return null;
     if (initializer != null and decl.kind == .@"var") {
         if (decl.linkage != .normal) return error.UnsupportedDeclaration;
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
@@ -63201,7 +63207,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.storeOptionalSingle(try s.fieldPtr(field.ptr, field.offset), value);
         }
         if (field.ty == .packed_record) return s.storePackedField(field.ptr, field.offset, field.ty.packed_record, store.rhs, null, 0);
-        if (element != null and field.ty != .scalar and field.ty != .tag and field.ty != .many and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .optional_anyerror and field.ty != .slice) return error.UnsupportedBody;
+        if (element != null) switch (field.ty) {
+            .scalar, .tag, .many, .optional, .optional_record, .optional_error, .optional_anyerror, .slice => {},
+            .record => |child| if (child.publishesBorrow()) return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
+        };
         if (field.enumeration != null or field.ty == .tag) {
             const e = field.enumeration orelse try s.fieldEnum(field.record.?, field.ty);
             const previous = s.contextual_enum;
@@ -83196,6 +83206,22 @@ const CallOperand = struct {
         return (try s.coerceTuple(fields, input)).tuple.values;
     }
 
+    // A by-value call snapshots the descriptors before later arguments run.
+    // The call's storage loan covers the snapshot and its local backing bytes.
+    fn recordSnapshot(op: *const CallOperand, s: *Sema, ty: Program.Parameter) !?Sequence {
+        if (ty.elem != .record or !ty.elem.record.hasBorrow(.any)) return null;
+        const p = &s.file.program;
+        const i = op.ref.toIndex() orelse return null;
+        if (p.tag(i) != .load or s.locals.contains(op.ref)) return null;
+        const local = s.locals.get(p.data(i).un_node.operand) orelse return null;
+        if (local != .sequence or !local.sequence.array or !local.sequence.local_storage) return null;
+        const src = local.sequence;
+        if (!src.elem.same(ty.elem) or try src.fixedLen(s) != ty.array_len or ty.sentinel_bits != null) return error.TypeMismatch;
+        const copy = try s.arrayStorage(ty.elem, ty.array_len, null);
+        try s.copyToFreshArray(copy.ptr, src.ptr, (try ty.elem.layout().array(ty.array_len)).size);
+        return copy;
+    }
+
     fn addressedSplat(op: *const CallOperand, s: *Sema, ty: Program.Parameter, depth: u32) !?Sequence {
         if (!ty.passing.isArray()) return null;
         const p = &s.file.program;
@@ -84304,7 +84330,7 @@ const CallArguments = struct {
             const seq = if (op.inferred != .none) op.inferred.sequence else if (op.value) |v|
                 try s.coerceSequence(arg, if (v.* == .sequence) v.sequence else return error.TypeMismatch, target)
             else if (ty.passing == .array_value)
-                try s.arraySource(op.call, arg, ty.elem, ty.array_len, ty.sentinel_bits, depth + 1)
+                try op.recordSnapshot(s, ty) orelse try s.arraySource(op.call, arg, ty.elem, ty.array_len, ty.sentinel_bits, depth + 1)
             else if (try op.addressedSplat(s, ty, depth + 1)) |source|
                 try s.coerceSequence(arg, source, target)
             else
@@ -84329,7 +84355,13 @@ const CallArguments = struct {
                 }
             }
             try s.includeSequence(a, arg, seq);
-            if (ty.passing == .array_value and seq.local_storage and ty.elem == .scalar and ty.elem.scalar == .integer) a.local_array_value = true;
+            if (ty.passing == .array_value and seq.local_storage) {
+                if (ty.elem == .scalar and ty.elem.scalar == .integer) a.local_array_value = true;
+                if (ty.elem == .record and ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) {
+                    try s.lendStorage(.{ .storage = seq.ptr });
+                    a.local_array_value = true;
+                }
+            }
             if (span.len != 0) a.inputs[slot] = seq.ptr;
             if (ty.passing.isSlice()) {
                 if (ty.elem == .slice and seq.local_storage and !ty.passing.isMutableSlice()) {

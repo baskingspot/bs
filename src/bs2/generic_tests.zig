@@ -795,6 +795,75 @@ test "a generic function takes record and byte arrays of the same length by valu
     , "start", 42);
 }
 
+test "a counted record array borrows byte slices beside nested values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct {
+        \\    const Header = struct { bytes: [2]u8 };
+        \\    const Row = struct { header: Header, text: []const u8 };
+        \\    fn read(comptime count: usize, rows: [count]Row) u8 {
+        \\        return rows[0].header.bytes[1] + rows[1].text[0];
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var bytes = [2]u8{ 31, 9 };
+        \\    var rows = [_]Table.Row{
+        \\        .{ .header = .{ .bytes = .{ 2, 5 } }, .text = "abc" },
+        \\        .{ .header = .{ .bytes = .{ 3, 7 } }, .text = &bytes },
+        \\    };
+        \\    if (Table.read(2, rows) != 36) return 1;
+        \\    const next = Table.Header{ .bytes = .{ 8, 11 } };
+        \\    rows[0].header = next;
+        \\    return Table.read(rows.len, rows);
+        \\}
+    , "start", 42);
+}
+
+test "a nested method resolves its parent helper and array result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Adjust = struct { fn apply(x: u8) u8 { return x + 3; } };
+        \\    const Table = struct {
+        \\        const width = 2;
+        \\        fn row(x: u8) [width]u8 { return .{ x, x + 1 }; }
+        \\        const Reader = struct {
+        \\            fn read(x: u8) u8 {
+        \\                const values = row(x);
+        \\                return Adjust.apply(values[1]);
+        \\            }
+        \\        };
+        \\    };
+        \\};
+        \\export fn start() u8 { return Outer.Table.Reader.read(38); }
+    , "start", 42);
+}
+
+test "a method initializes a generic array result from an imported splat" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Table = struct {
+        \\    const values = @import("values.zig");
+        \\    fn read(comptime n: usize) [n]u8 {
+        \\        var result = values.initial;
+        \\        result[0] = 11;
+        \\        return result;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const row = Table.read(3);
+        \\    return row[0] + row[2];
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "values.zig", .bytes = "pub const initial: [3]u8 = @splat(31);" },
+    }, "start", 42);
+}
+
 test "a factory method takes a pointer to rows named by a sibling array alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
