@@ -59549,7 +59549,7 @@ const PointerLayout = struct {
                 if (f.factory) |factory| {
                     ty = .{ .record = factory };
                 } else if (ty == .layout_only) ty = try globalSlice(.{ .sema = s, .file = file }, if (ns.container == .main_struct_inst) null else ns.container, f.raw.*);
-            } else if (f.factory != null and !f.underaligned and f.factory.?.factory.?.params.len == 2) {
+            } else if (f.factory != null and !f.underaligned and (f.factory.?.kind == .auto or f.factory.?.factory.?.params.len == 2)) {
                 // Keep forwarded factories' descriptors visible to borrow checks
                 // as well as field-wise copies. A record assumes natural alignment.
                 ty = .{ .record = f.factory.? };
@@ -62016,19 +62016,20 @@ const PointerLayout = struct {
         const i = field.ty.toIndex().?;
         if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
         const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        const target = try bindFactory(s, file, scope, i, reached);
         // A closure slot names a type in the field owner's specialization, not a file path.
         if (outer) |f| if (f.owner == owner) {
-            const body = (try names.setCall(&p.zir, i)).argument;
+            const body = target.argument;
             if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null) {
-                const target = try bindFactory(s, file, scope, i, reached);
-                if (target.params.len != 2) return error.UnsupportedSignature;
                 const arg = try f.capturedParameter(p, body) orelse return error.UnsupportedSignature;
                 return materializeForwarded(s, target, try target.specialize(s, arg), reached);
             }
         };
-        const record = try factoryCallRecord(s, arena, file, scope, i, reached);
-        // Forwarded factories already materialized their specialized layout.
-        if (record.factory.?.params.len == 2) return record;
+        // Auto fields can call another factory with the captured argument.
+        // Resolve those calls in the returned struct's own file and scope.
+        if (target.params.len == 2 or target.file.program.zir.getStructDecl(target.owner).layout == .auto)
+            return materializeForwarded(s, target, try target.forwardedInstance(s, file, scope, i, reached), reached);
+        const record = try boundRecord(s, arena, file, scope, i, target, reached);
         if (record.kind != .@"extern") return error.UnsupportedSignature;
         for (record.fields) |f| if (f.ty != .scalar and f.ty != .layout_only) return error.UnsupportedSignature;
         return record;
@@ -62059,6 +62060,10 @@ const PointerLayout = struct {
 
     fn factoryCallRecord(s: *Sema, arena: Allocator, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const target = try bindFactory(s, file, scope, i, reached);
+        return boundRecord(s, arena, file, scope, i, target, reached);
+    }
+
+    fn boundRecord(s: *Sema, arena: Allocator, file: *const Files.File, scope: ?names.Container, i: Inst.Index, target: BoundFactory, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const callee = &target.file.program;
         if (target.params.len == 2) return materializeForwarded(s, target, try target.forwardedInstance(s, file, scope, i, reached), reached);
         const factory = try arena.create(Program.Factory);

@@ -1704,6 +1704,28 @@ test "a sibling record field follows a captured namespace alias to a public reco
     try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
 }
 
+test "a fallible record embeds a unary factory forwarding its captured type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Wrapper = @import("wrap.zig").Wrapper;
+        \\const State = struct {
+        \\    box: Wrapper(u16),
+        \\    fn init(n: u16) !State { return .{ .box = .{ .item = .{ .value = n } } }; }
+        \\};
+        \\export fn start() u16 {
+        \\    const state = State.init(513) catch return 1;
+        \\    return state.box.item.value;
+        \\}
+        },
+        .{ .path = "wrap.zig", .bytes =
+        \\fn Item(comptime T: type) type { return struct { value: T }; }
+        \\pub fn Wrapper(comptime T: type) type { return struct { item: Item(T) }; }
+        },
+    }, "start", 513);
+}
+
 test "a fallible sibling record uses an imported factory alias as a field" {
     var s = Session.init(gpa);
     defer s.deinit();
