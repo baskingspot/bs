@@ -6384,6 +6384,16 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             const bound = s.files.bindScoped(.projection, s.arena, s.file, walk.container, target, &walk.reached, &field_origin) catch |failure| switch (failure) {
                 error.OutOfMemory, error.MissingFile => return failure,
                 else => {
+                    // Resolve Alias.Child.method in the same specialization as Alias.Child.value.
+                    if (failure == error.ExpectedNamespace and target.start == .decl and target.fields.len > 1 and !target.explicit_container) {
+                        var prefix = target;
+                        const last = target.fields.len - 1;
+                        prefix.fields = target.fields[0..last];
+                        if (try s.memberFactory(s.file, walk.container, prefix, null)) |e| {
+                            origin.* = .empty;
+                            return s.resolve(.decl(target.fields[last]), .{ .factory = e }, reached, origin, null);
+                        }
+                    }
                     const out = receiver orelse return err;
                     const record = try s.projectedReceiver(target, walk.container) orelse return err;
                     out.* = record;

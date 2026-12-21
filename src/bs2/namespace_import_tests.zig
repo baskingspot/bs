@@ -5,6 +5,31 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested method follows edits to an imported factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const make =
+        \\fn Outer(comptime T: type) type {
+        \\    return struct {
+        \\        const width = T.size;
+        \\        pub const Inner = struct {
+        \\            pub fn add(x: u8) u8 { return x + width; }
+        \\        };
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Alias = @import("outer.zig").A;
+        \\export fn start() u8 { return Alias.Inner.add(25); }
+        },
+        .{ .path = "outer.zig", .bytes = make ++ "pub const A = Outer(struct { pub const size = 17; });" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = make ++ "pub const A = Outer(struct { pub const size = 8; });";
+    try tests.checkFiles(&s, &files, "start", 33);
+}
+
 test "a nested factory member aliases a parent scalar in each specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
