@@ -11,6 +11,21 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "typeOf a generic record result parameter is type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { id: u32 };
+        \\fn check(comptime T: type, value: T) T {
+        \\    switch (comptime @typeInfo(@TypeOf(T))) {
+        \\        .type => return value,
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u32 { return check(Row, .{ .id = 42 }).id; }
+    , "start", 42);
+}
+
 test "comptime pointer child reflects a named slice field" {
     var s = Session.init(gpa);
     defer s.deinit();

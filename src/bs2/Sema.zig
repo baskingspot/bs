@@ -79397,7 +79397,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return peer;
         };
-        const is_type = local == .factory or local == .function_type or local == .function_pointer_type or local == .type_value or local == .inline_array_type or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
+        const is_type = local == .factory or local == .function_type or local == .function_pointer_type or local == .type_value or local == .inline_array_type or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type or local == .record_type or local == .struct_type or local == .union_type;
         if (index == singletons and nulls == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
