@@ -70678,31 +70678,35 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
     if (tree.fullSwitch(action)) |sw| {
         for (sw.ast.cases) |case| {
             const target = tree.fullSwitchCase(case).?.ast.target_expr;
-            if (tree.nodeTag(target) != .unreachable_literal and !scopedEffect(tree, target, false)) return false;
+            if (tree.nodeTag(target) != .unreachable_literal and !scopedEffect(tree, target, .restricted)) return false;
         }
         return true;
     }
-    return scopedEffect(tree, action, tree.nodeTag(stmt) == .@"defer");
+    return scopedEffect(tree, action, if (tree.nodeTag(stmt) == .@"defer") .cleanup else .restricted);
 }
 
-fn scopedEffect(tree: Ast, action: Ast.Node.Index, loop_writes: bool) bool {
+fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cleanup, loop_body }) bool {
     // LoopWrites follows local assignments in defer bodies. Stores through
     // an alias still require a separate frame check.
-    if (loop_writes) {
+    if (scope != .restricted) {
+        if (scope == .loop_body and tree.nodeTag(action) == .@"break") {
+            const label, const value = tree.nodeData(action).opt_token_and_opt_node;
+            return label == .none and value == .none;
+        }
         if (iteration.assignment(tree, action) and tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
         if (tree.fullVarDecl(action) != null) return true;
         if (tree.fullWhile(action)) |loop| {
-            if (loop.ast.cont_expr.unwrap()) |step| if (!scopedEffect(tree, step, true)) return false;
-            return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, true);
+            if (loop.ast.cont_expr.unwrap()) |step| if (!scopedEffect(tree, step, .cleanup)) return false;
+            return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, .loop_body);
         }
     }
     if (tree.fullFor(action)) |loop| {
-        return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, loop_writes);
+        return loop.ast.else_expr == .none and scopedEffect(tree, loop.ast.then_expr, if (scope == .restricted) .restricted else .loop_body);
     }
     if (tree.fullIf(action)) |guard| {
-        if (!scopedEffect(tree, guard.ast.then_expr, loop_writes)) return false;
+        if (!scopedEffect(tree, guard.ast.then_expr, scope)) return false;
         const other = guard.ast.else_expr.unwrap() orelse return true;
-        return scopedEffect(tree, other, loop_writes);
+        return scopedEffect(tree, other, scope);
     }
     if (tree.nodeTag(action) == .@"comptime" or error_flow.callSyntax(tree, action)) return true;
     // Ending a SysV cursor has no SSA effect to publish across a scope exit.
@@ -70715,7 +70719,7 @@ fn scopedEffect(tree: Ast, action: Ast.Node.Index, loop_writes: bool) bool {
         return statements.len == 0 and error_flow.callSyntax(tree, call);
     }
     if (tree.blockStatements(&buf, action)) |statements| {
-        for (statements) |child| if (!scopedEffect(tree, child, loop_writes)) return false;
+        for (statements) |child| if (!scopedEffect(tree, child, scope)) return false;
         return true;
     }
     if (discardRhs(tree, action)) |rhs| {

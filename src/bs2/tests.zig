@@ -3992,15 +3992,19 @@ test "a deferred loop uses its own counter and advances the enclosing loop" {
         \\    while (i < n) {
         \\        defer {
         \\            var j = i;
-        \\            while (j < n) : (j += 1) { result += 1; }
+        \\            while (j < n) : (j += 1) {
+        \\                if (j >= 2) break;
+        \\                result += 1;
+        \\            }
         \\            i += 1;
         \\        }
+        \\        if (i == 1) continue;
         \\        result += 10;
         \\    }
         \\    return result;
         \\}
         \\export fn start() u8 { return count(3); }
-    , "start", 36);
+    , "start", 23);
 }
 
 test "a deferred conditional block carries scalar assignments across iterations" {
