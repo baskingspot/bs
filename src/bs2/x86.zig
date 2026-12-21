@@ -142,7 +142,17 @@ fn loopLimit(input: ir.Function, header: usize) ?ir.Ref {
     return check.len;
 }
 
+// A widened byte or a masked cursor can cover a whole fixed table.
+fn fitsTable(values: []const ir.Value, i: usize) bool {
+    const check = values[i].kind.bounds;
+    const len = values[check.len].kind;
+    if (len != .constant) return false;
+    const max = endpoints(values, check.index, false, null)[1];
+    return max < len.constant or (check.inclusive and max == len.constant);
+}
+
 fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
+    if (fitsTable(input.values, i)) return true;
     const check = input.values[i].kind.bounds;
     // A direct branch arm has one predecessor in validated IR. Never
     // infer a fact from the preceding arm of a join or a loop backedge.
@@ -366,6 +376,11 @@ const Frame = struct {
                     },
                     .bounds => |b| {
                         try f.use(b.index, false);
+                        if (fitsTable(f.values, i)) {
+                            // Either emit nothing or reload the same index for a used result.
+                            if (f.rax != b.index) f.rax = null;
+                            continue;
+                        }
                         try f.reserve(b.len);
                         // A proven check emits nothing unless its result is used.
                         f.rax = null;
@@ -2642,6 +2657,45 @@ test "index guards distinguish loop exit from the first out-of-bounds iteration"
                     else => return err,
                 };
                 try testing.expectEqual(expected, run(start, stop, len));
+            }
+        }
+    }
+}
+
+test "index guards for fixed tables distinguish the last element from the end" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var values = [_]ir.Value{
+        .{ .width = .byte, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 255 } },
+        .{ .width = .qword, .kind = .{ .constant = 256 } },
+        .{ .width = .qword, .kind = .{ .widen = 0 } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 4, .len = 3 } } },
+    };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 6, .exit = .{ .ret = 5 } }},
+        .result = .qword,
+    };
+    var scratch: [6]u64 = undefined;
+    for ([_]bool{ false, true }) |masked| {
+        if (masked) values[4].kind = .{ .binary = .{ .op = .bit_and, .lhs = 1, .rhs = 2 } };
+        for ([_]u64{ 256, 255, 254 }) |len| {
+            values[3].kind.constant = len;
+            for ([_]bool{ false, true }) |inclusive| {
+                values[5].kind.bounds.inclusive = inclusive;
+                const code = try emit(arena.allocator(), input);
+                const result = input.execute(&.{ 255, 511 }, &.{}, &scratch, 8);
+                if (len == 256 or (inclusive and len == 255)) {
+                    try testing.expectEqual(255, try result);
+                    try testing.expectEqual(0, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+                } else {
+                    try testing.expectError(error.OutOfBounds, result);
+                    try testing.expectEqual(1, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+                }
             }
         }
     }
