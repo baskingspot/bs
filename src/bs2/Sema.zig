@@ -25018,6 +25018,10 @@ pub const NamedParams = struct {
             .literal => |n| try child.locals.put(s.arena, call.params[i].toRef(), .{ .integer = .{ .literal = n } }),
             .many_payload => |ptr| try child.locals.put(s.arena, call.params[i].toRef(), try child.manyPayload(call.params[i], ptr)),
             .singleton => |kind| try child.locals.put(s.arena, call.params[i].toRef(), singletonValue(kind)),
+            .string => |str| try child.locals.put(s.arena, call.params[i].toRef(), if (p.tag(call.params[i]) == .param_anytype_comptime)
+                try child.inlineString(.{ .literal = str.view() })
+            else
+                try child.comptimeBytes(str.view())),
             .optional_bytes => |bytes| try child.locals.put(s.arena, call.params[i].toRef(), .{ .optional_bytes = bytes }),
             .enum_arg, .unnamed_enum, .null_enum => try child.locals.put(s.arena, call.params[i].toRef(), try child.parameterEnum(call.params[i], arg)),
             else => {},
@@ -25030,7 +25034,7 @@ pub const NamedParams = struct {
             if (err == error.BranchQuotaExceeded) s.childFailure(&child);
             return err;
         };
-        try child.discardComptimeArgument(start);
+        try child.finishFold(s, start);
         return result;
     }
 

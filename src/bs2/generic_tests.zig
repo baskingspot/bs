@@ -2142,6 +2142,17 @@ test "@FieldType consumes a sentinel name returned by a comptime search" {
     , "start", 12);
 }
 
+test "computed result forwards a comptime byte slice to a type function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: u8, b: u16 };
+        \\fn Child(comptime name: []const u8) type { return @FieldType(S, name); }
+        \\fn get(comptime name: []const u8) Child(name) { return 1; }
+        \\export fn start() u8 { return 10 * @sizeOf(@TypeOf(get("a"))) + @sizeOf(@TypeOf(get("b"))); }
+    , "start", 12);
+}
+
 test "factory result carries a nonstandard optional integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
