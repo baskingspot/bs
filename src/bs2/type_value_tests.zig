@@ -13370,6 +13370,25 @@ test "reflected enum slices distinguish runtime pointers from interned constants
     , "start", 42);
 }
 
+test "slice reflection preserves the specialized record child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { x: T }; }
+        \\fn inspect(memory: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(memory)).pointer;
+        \\    if (info.size != .slice or info.child != Box(u32)) return 1;
+        \\    if (info.child == Box(i32)) return 2;
+        \\    return @alignOf(info.child);
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [2]Box(u32) = undefined;
+        \\    const slice: []Box(u32) = &data;
+        \\    return inspect(slice);
+        \\}
+    , "start", 4);
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

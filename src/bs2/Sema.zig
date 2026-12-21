@@ -40700,8 +40700,11 @@ fn aggregateChild(elem: Program.Element) !Program.TypeValue {
         return .{ .tuple_record = .{ .file = tagged.file, .inst = tagged.inst, .layout = tagged.layout } };
     }
     const record = elem.record;
-    if (record.factory != null or record.reified != null) return error.UnsupportedSignature;
-    return .tupleRecord(record);
+    if (record.reified != null) return error.UnsupportedSignature;
+    if (record.factory) |factory| if (factory.record != record) return error.UnsupportedSignature;
+    var child: Program.TypeValue = .tupleRecord(record);
+    child.tuple_record.factory = record.factory;
+    return child;
 }
 
 fn aggregatePointerType(elem: Program.Element, size: pointer.Size, len: ?u32, attrs: pointer.Attributes) !Local {
@@ -40711,7 +40714,7 @@ fn aggregatePointerType(elem: Program.Element, size: pointer.Size, len: ?u32, at
             const tagged = elem.union_storage.tagged.?;
             if (!tagged.captured and tagged.factory == null) return .{ .inline_array_type = .{ .elem = elem, .len = n, .attrs = attrs } };
         }
-        if (elem != .record) return error.UnsupportedSignature;
+        if (elem != .record or elem.record.factory != null) return error.UnsupportedSignature;
         break :blk .{ .record_array = .{ .file = elem.record.file, .inst = elem.record.inst, .len = n } };
     } else ty;
     return pointerTypeValue(try .init(child, size, attrs, null));
@@ -40737,6 +40740,7 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
             if (element.union_storage.tagged.?.read_only_bytes) break :blk try params.unionElement(ty.file, ty.index);
             break :blk element;
         }
+        if (ptr.child.tuple_record.factory) |factory| break :blk .{ .record = factory.record orelse return error.UnsupportedSignature };
         break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
     } else if (ptr.child.extendedFloat()) .{ .extended = ptr.child.ref } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.valueScalar() };
     return .{
@@ -96552,7 +96556,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         return s.tupleDecl(r.inst, 0);
                     }
                     if (ptr.size == .slice and r.layout != null and namespace.structIndex(&file.program.zir, r.inst.toRef()) != null and !isPacked(&file.program, r.inst.toRef())) {
-                        if (try file.program.recordType(r.inst)) |record| return .{ .struct_type = .{ .record = .{ .file = file, .ty = record } } };
+                        const resolved = if (r.factory) |f| f.record else try file.program.recordType(r.inst);
+                        if (resolved) |record| return .{ .struct_type = .{ .record = .{ .file = file, .ty = record } } };
                     }
                     return .{ .nominal_type = .{ .file = file, .index = r.inst, .reflected_layout = r.layout, .factory = r.factory } };
                 }
