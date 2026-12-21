@@ -20382,6 +20382,19 @@ fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutpu
     if (output.contains_types and s.evaluation.depth == 0) return error.RuntimeArgument;
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+    // Repeated receivers would emit a constant and store for every table
+    // entry at every use. Copy plain data, keeping each destination private.
+    const size = output.ty.layout.size;
+    if (s.evaluation.depth == 0 and output.storage == null and output.words.items.len >= 32 and size <= Comptime.max_values) {
+        for (output.words.items) |word| {
+            if (word.poison or word.global != null or word.bytes != null or word.interior != null) break;
+        } else {
+            const bytes = try s.symbols.alloc(u8, size);
+            try writeFrozenRecord(bytes, output);
+            const src = try s.frozenArrayAddress(.{ .record = output.ty }, bytes);
+            return s.copyToFreshArray(dest, src, size);
+        }
+    }
     const table = if (output.storage) |storage| blk: {
         var binding = s.inlineData(.{ .literal_aggregate = storage });
         // Forward returned tables unchanged. A borrowed type table must

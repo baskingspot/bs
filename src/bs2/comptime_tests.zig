@@ -11,6 +11,30 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "repeated frozen receivers do not expand every array element per use" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Table = struct { bytes: [";
+    const tail =
+        \\]u8,
+        \\    tail: u8,
+        \\    fn read(t: *const Table, i: usize) u8 { return t.bytes[i] + t.tail; }
+        \\};
+        \\const table = Table{ .bytes = @splat(17), .tail = 4 };
+        \\export fn start() u8 {
+        \\    return table.read(0) + table.read(63);
+        \\}
+    ;
+    var work: [2]usize = undefined;
+    inline for (&work, .{ "64", "1024" }) |*n, len| {
+        try s.begin(head ++ len ++ tail, "start");
+        n.* = s.state.building.units.get("start").?.state.ready.values.len;
+        s.cancel();
+    }
+    try testing.expectEqual(work[0], work[1]);
+    try tests.checkSource(&s, head ++ "64" ++ tail, "start", 42);
+}
+
 test "comptime record arrays preserve overlapping string views" {
     var s = Session.init(gpa);
     defer s.deinit();
