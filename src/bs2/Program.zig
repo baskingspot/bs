@@ -3505,6 +3505,7 @@ pub const StaticPointer = struct {
     pub const Access = struct { writable: bool, optional: bool };
     access: Access,
     child: ?Element,
+    deferred_record: ?Inst.Index = null,
     address: Inst.Ref,
 };
 
@@ -3534,7 +3535,19 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     if (ptr.passing != .writable and ptr.passing != .read_only) return null;
     const elem: Element = if (named) blk: {
         if (ptr.elem != annotation[0].toRef()) return null;
-        break :blk .{ .record = try p.argumentRecord(try p.declName(ptr.elem)) orelse return null };
+        const name = try p.declName(ptr.elem);
+        if (try p.argumentRecord(name)) |record| break :blk .{ .record = record };
+        // A field can require imports. Check the nominal type against the
+        // storage once Sema has resolved its layout in the declaring file.
+        if (address == .null_value) return null;
+        const owner = namespace.container(&p.zir, p.decls.get(name) orelse return null) orelse return null;
+        if (p.data(owner).extended.opcode != .struct_decl) return null;
+        return .{
+            .access = .{ .writable = ptr.passing == .writable, .optional = false },
+            .child = null,
+            .deferred_record = owner,
+            .address = address,
+        };
     } else .{ .scalar = .{ .integer = intType(ptr.elem) catch return null } };
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
@@ -3636,14 +3649,15 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
                 if (field.ty == .scalar) continue;
                 if (field.ty == .record and kind == .field_call and p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data.flags.args_len == 0) continue;
-            } else if (kind == .call) {
-                // The whole record goes through comptime, which checks all arguments.
-                const call = p.zir.extraData(Inst.Call, p.data(i).pl_node.payload_index).data;
-                if (p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
-                continue;
+                if (field.ty != .record and kind == .call) {
+                    _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
+                    continue;
+                }
             }
             if (kind == .call) {
-                _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
+                // Both top-level and nested record constructors can go through comptime.
+                const call = p.zir.extraData(Inst.Call, p.data(i).pl_node.payload_index).data;
+                if (p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
             } else _ = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
         },
         .splat_op_result_ty => {},

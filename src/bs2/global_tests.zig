@@ -29,6 +29,64 @@ test "mutable copies of a file record constant are independent" {
     , "start", 42);
 }
 
+test "a reexported pointer to a private global is a method receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("lib.zig").api;
+        \\export fn start() u8 { return api.ptr.bump(); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const api = @import(\"api.zig\");" },
+        .{ .path = "api.zig", .bytes =
+        \\const Item = struct {
+        \\    n: u8,
+        \\    pub fn bump(self: *Item) u8 { self.n += 1; return self.n; }
+        \\};
+        \\var item: Item = .{ .n = 41 };
+        \\pub const ptr: *Item = &item;
+        },
+    }, "start", 42);
+}
+
+test "a static pointer can borrow a record with an imported field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.ptr.set(42); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct {
+        \\    cell: lib.Cell,
+        \\    pub fn set(self: *Item, n: u8) u8 { self.cell.n = n; return self.cell.n; }
+        \\};
+        \\var item: Item = undefined;
+        \\pub const ptr: *Item = &item;
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Cell = struct { n: u8 };" },
+    }, "start", 42);
+}
+
+test "a nested global field calls a constructor with multiple arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct {
+        \\    a: u8, b: u8,
+        \\    fn init(a: u8, b: u8) Pair { return .{ .a = a, .b = b }; }
+        \\};
+        \\const State = struct { prefix: u32, pair: Pair };
+        \\var state: State = .{ .prefix = 9, .pair = .init(17, 25) };
+        \\export fn start() u8 {
+        \\    if (state.prefix != 9 or state.pair.a != 17) return 1;
+        \\    return state.pair.a + state.pair.b;
+        \\}
+    , "start", 42);
+}
+
 test "an inferred constant from an imported constructor passes by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

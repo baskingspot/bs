@@ -38058,7 +38058,10 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     if (ty == .union_storage or ty == .vector) return error.UnsupportedSignature;
     if (ty == .scalar and ty.scalar != .integer) return error.UnsupportedSignature;
     if (global.storage == .pointer or underaligned(ty, global.alignment)) return error.UnsupportedSignature;
-    if (global.read_only and spec.child != null and spec.access.writable) return error.TypeMismatch;
+    if (global.read_only and (spec.child != null or spec.deferred_record != null) and spec.access.writable) return error.TypeMismatch;
+    if (spec.deferred_record) |owner| {
+        if (ty != .record or ty.record.inst != owner or !std.mem.eql(u8, ty.record.file, bound.file.path)) return error.TypeMismatch;
+    }
     if (ty == .record and spec.access.optional) return error.TypeMismatch;
     if (spec.child) |child| if (!ty.same(child)) return error.TypeMismatch;
     binding.dependency.global_pointer = spec.access;
@@ -38472,8 +38475,25 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
         const ty = try s.typeQuery(i, .{});
         return ty;
     };
-    const scope = s.caller.enclosing orelse return null;
     const i = ref.toIndex() orelse return null;
+    // A namespace can export a pointer to private storage. Load the pointer
+    // as a value so method dispatch retains the pointee's mutability.
+    if (p.tag(i) == .field_ptr) {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.readLexical(&p.zir, ref, null, &fields) catch return null;
+        var walk: ScalarWalk = .lexical(s);
+        var origin: Files.Origin = .empty;
+        const bound = s.files.bindScoped(.scalar, s.arena, s.file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
+            error.OutOfMemory, error.MissingFile => return err,
+            else => return null,
+        };
+        if (bound.field != null or bound.receiver != null) return null;
+        const spec = try bound.file.program.staticPointer(bound.decl) orelse return null;
+        if (spec.access.optional or (spec.child != null and spec.child.? != .record)) return null;
+        const value = try s.rootLocal(i);
+        return if (value == .record) value else null;
+    }
+    const scope = s.caller.enclosing orelse return null;
     if (scope.factory == null and scope.source != null) return null;
     if (p.tag(i) != .decl_ref) return null;
     const name = try p.declName(ref);

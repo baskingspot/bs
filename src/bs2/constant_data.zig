@@ -762,6 +762,8 @@ const GlobalWriter = struct {
             next.decl = fn_ref.file.declaration(fn_ref.index);
             return next.construct(scratch, bytes, child, fn_ref.file, next.decl.decl, .empty_slice);
         }
+        if (source.tag(i) == .call and source.zir.extraData(Inst.Call, source.data(i).pl_node.payload_index).data.flags.args_len > 1)
+            return next.evaluateRecord(scratch, bytes, child, i, null);
         const call = if (source.tag(i) == .call) try names.inferredCall(&source.zir, i) else null;
         const callee = if (call) |c| c.callee else i;
         if (call != null or source.tag(i) == .decl_literal) {
