@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch switch in an argument can skip the call and break to a value label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{End,Other}!u8 {
+        \\    if (n == 1) return error.End;
+        \\    if (n == 2) return error.Other;
+        \\    return n;
+        \\}
+        \\fn check(n: u8, calls: *u8) error{Invalid}!u8 {
+        \\    calls.* += 1;
+        \\    if (n == 3) return error.Invalid;
+        \\    return n;
+        \\}
+        \\fn run(n: u8, calls: *u8) error{End,Other}!bool {
+        \\    return done: {
+        \\        _ = check(read(n) catch |err| switch (err) {
+        \\            error.End => break :done false,
+        \\            else => return err,
+        \\        }, calls) catch break :done false;
+        \\        break :done true;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (!(run(0, &calls) catch return 1)) return 2;
+        \\    if (run(1, &calls) catch return 3) return 4;
+        \\    if (run(3, &calls) catch return 5) return 6;
+        \\    _ = run(2, &calls) catch return if (calls == 2) 42 else 7;
+        \\    return 8;
+        \\}
+    , "start", 42);
+}
+
 test "inline pointer catch separates a label break from returns and fallthrough" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

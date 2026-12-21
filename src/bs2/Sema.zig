@@ -9584,6 +9584,27 @@ fn breakCast(p: *const Program, ref: Inst.Ref) ?Inst.As {
     return p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
 }
 
+// An argument can break past both the call and the call's error handler.
+// AstGen puts the call inside a block when its result is caught.
+fn argumentBreak(s: *const Sema, body: []const Inst.Index, target: Inst.Index) bool {
+    const p = &s.file.program;
+    for (body) |inst| {
+        const steps = if (p.tag(inst) == .block and p.tree.nodeTag(p.data(inst).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch")
+            p.blockBody(inst)
+        else
+            &.{inst};
+        for (steps) |step| {
+            const call = p.callBodies(step) orelse continue;
+            for (0..call.count) |i| {
+                for (p.argumentBody(call.start, call.count, i)) |arg| {
+                    if (p.tag(arg) == .switch_block_err_union and switch_cases.exitArm(p.zir, p.zir.getSwitchBlock(arg), target) != null) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!?Local {
     const outer = s.value_block;
     const base = s.value_base;
@@ -9628,8 +9649,8 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             return s.valueBody(inst, statements[n..], body[pos..], result, depth + 1);
         }
     }
-    const shared_exit = statements.len >= 2 and body.len != 0 and
-        valueTarget(p, body) == @backingInt(inst) and iteration.needsBreakJoin(p.tree, statements);
+    const shared_exit = body.len != 0 and valueTarget(p, body) == @backingInt(inst) and
+        ((statements.len >= 2 and iteration.needsBreakJoin(p.tree, statements)) or s.argumentBreak(body, inst));
     if (!shared_exit) if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
         const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
@@ -67528,8 +67549,10 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                 if (use.binding) |tail| if (tail.scope.tuple != null) break :blk .{ .catch_label = tail.scope.target };
                 const loop: ?switch_cases.Loop = if (s.loop_continue) |l| l.targets else null;
                 if (record_value or call.optionalEnumPayload()) break :blk .{ .catch_record = loop };
-                if (s.inline_loop) |dest| if (dest.tuple != null and dest.runtime_depth == s.runtime_depth)
-                    break :blk .{ .catch_label = dest.target };
+                if (s.inline_loop) |dest| if (dest.runtime_depth == s.runtime_depth) {
+                    if (dest.tuple != null or (dest.value != null and dest.target == s.value_block and switch_cases.exitArm(p.zir, sw, dest.target) != null))
+                        break :blk .{ .catch_label = dest.target };
+                };
                 if (loop) |l| break :blk .{ .catch_loop = l };
                 break :blk .catch_return;
             },
