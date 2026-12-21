@@ -2411,6 +2411,38 @@ test "a comptime copy of an inferred root record owns its field stores" {
     try tests.checkSource(&s, "const original = Info{ .version = 7 };" ++ body, "start", 81);
 }
 
+test "a namespace constant infers a record from a static constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct {
+        \\    size: Size,
+        \\    ready: bool,
+        \\    kind: Kind,
+        \\    const Size = enum(u16) { small = 3, large = 19, _ };
+        \\    const Kind = enum(u2) { plain, special };
+        \\    fn make(size: Item.Size, ready: bool) Item {
+        \\        return .{ .size = size, .ready = ready, .kind = .special };
+        \\    }
+        \\};
+        \\const Shelf = struct {
+        \\    const item = Item.make(
+    ;
+    const tail =
+        \\);
+        \\};
+        \\export fn start() u8 {
+        \\    const it = Shelf.item;
+        \\    if (it.ready or it.kind != .special) return 0;
+        \\    return @intCast(@intFromEnum(it.size));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".large, false" ++ tail, "start", 19);
+    try testing.expectError(error.UnsupportedCondition, s.begin(head ++ ".large, 3" ++ tail, "start"));
+    try testing.expectEqual(36, s.diagnostic.?.location.column);
+    try tests.checkSource(&s, head ++ ".small, false" ++ tail, "start", 3);
+}
+
 test "a constant record needs every array element known to fold its flag" {
     var s = Session.init(gpa);
     defer s.deinit();

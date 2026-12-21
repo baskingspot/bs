@@ -17443,11 +17443,23 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         const initializer = (try p.result(body)).toIndex() orelse return null;
         // An unannotated call can infer a record too. Resolve its declared
         // result before choosing the scalar evaluator, which cannot freeze it.
-        if (bound.index) |index| if (p.tag(initializer) == .call) {
-            const call = p.zir.extraData(Inst.Call, p.data(initializer).pl_node.payload_index).data;
-            const func_decl = p.decls.get(p.declName(call.callee) catch return null) orelse return null;
-            if (p.tree.nodeTag(func_decl.src_node) != .fn_decl) return null;
-            const func = (try p.result(func_decl.value_body.?)).toIndex() orelse return null;
+        if (p.tag(initializer) == .call or p.tag(initializer) == .field_call) infer_call: {
+            const payload = p.data(initializer).pl_node.payload_index;
+            const func_decl = if (p.tag(initializer) == .call) blk: {
+                if (bound.index == null) return null;
+                const call = p.zir.extraData(Inst.Call, payload).data;
+                break :blk p.decls.get(p.declName(call.callee) catch return null) orelse return null;
+            } else blk: {
+                const call = p.zir.extraData(Inst.FieldCall, payload).data;
+                const receiver = p.decls.get(p.declName(call.obj_ptr) catch return null) orelse return null;
+                if (receiver.kind == .@"var") break :infer_call;
+                const container = p.recordDecl(receiver) catch return null;
+                const name = p.zir.nullTerminatedString(call.field_name_start);
+                const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(container), name) orelse return null;
+                break :blk p.zir.getDeclaration(member);
+            };
+            if (!p.isFunctionDecl(func_decl)) return null;
+            const func = (try p.result(func_decl.value_body orelse return null)).toIndex() orelse return null;
             if (!Program.generic.isRegular(p.zir, func)) return null;
             const info = p.zir.getFnInfo(func);
             if (info.ret_ty_body.len == 0 or info.inferred_error_set) return null;
@@ -17456,10 +17468,11 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             const owner = p.recordDecl(record) catch return null;
             if (p.hasComptimeField(owner)) return null;
             _ = try p.scalarBody(body);
+            if (bound.index == null) break :inferred ret;
             try s.visit(walk.reached.items);
-            const constructed = try s.constructedRecord(bound.file.declaration(index), initializer);
+            const constructed = try s.constructedRecord(bound.file.declaration(bound.index.?), initializer);
             return constructed;
-        };
+        }
         if (bound.index) |index| if (p.tag(initializer) == .block or p.tag(initializer) == .field_call) {
             var selection: ScalarWalk = .{};
             const selected = if (p.tag(initializer) == .block) blk: {
