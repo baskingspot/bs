@@ -4407,6 +4407,30 @@ test "a parallel loop writes a type subslice from optional metadata and preserve
     , "start", 42);
 }
 
+test "computed enum names and tag arguments read the current slice length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tag(comptime n: comptime_int) type { return @Int(.unsigned, n); }
+        \\inline fn tags(comptime T: type, comptime n: usize) @Vector(n, T) {
+        \\    comptime {
+        \\        var values: [n]T = undefined;
+        \\        for (&values, 0..) |*v, i| v.* = @intCast(n - i - 1);
+        \\        return @as(@Vector(n, T), values);
+        \\    }
+        \\}
+        \\fn Selected() type {
+        \\    var methods: []const [:0]const u8 = &.{};
+        \\    methods = methods ++ [1][:0]const u8{"open"};
+        \\    methods = methods ++ [1][:0]const u8{"close"};
+        \\    const names: []const []const u8 = methods ++ .{"other"};
+        \\    const T = Tag(methods.len);
+        \\    return @Enum(T, .exhaustive, names, &tags(T, methods.len + 1));
+        \\}
+        \\export fn start() u8 { return @intFromEnum(Selected().open) + @as(u8, 40); }
+    , "start", 42);
+}
+
 test "a type constructor appends sentinel strings and a tuple to a comptime slice" {
     var s = Session.init(gpa);
     defer s.deinit();

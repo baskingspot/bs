@@ -93,6 +93,33 @@ test "a byte slice can relocate a tagged record with nested const views" {
     , "start", 42);
 }
 
+test "only an external byte slice can remap a record with a recursive union borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Child = struct { text: []const u8, next: *U };
+        \\const U = union(enum) { data: Child, n: u8 };
+        \\const Row = struct { value: U, id: u8 };
+    ;
+    const view =
+        \\    const rows: []Row = @ptrCast(@alignCast(bytes));
+        \\    rows[1].id = 40;
+        \\    return @intCast(rows[1].id + rows.len);
+        \\}
+    ;
+    try tests.checkSource(&s, types ++ "fn read(bytes: []u8) u8 {" ++ view ++
+        \\export fn start() u8 {
+        \\    var data: [80]u8 align(8) = undefined;
+        \\    return read(&data);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\export fn start() u8 {
+        \\    var data: [80]u8 align(8) = undefined;
+        \\    const bytes: []u8 = &data;
+    ++ view, "start"));
+}
+
 test "a record initializer stores all three words of an i130 field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

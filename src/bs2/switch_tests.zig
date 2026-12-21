@@ -11262,3 +11262,27 @@ test "a switch on a pointed union returns an optional pointer from a capture" {
     ;
     try tests.checkSource(&s, head ++ branch ++ missing ++ tail, "start", 42);
 }
+
+test "an inferred union pointer can rebind without copying the pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, child: *U };
+        \\fn link(a: *U, b: *U) u8 {
+        \\    var root = U{ .n = 40 };
+        \\    var cursor = &root;
+        \\    a.* = cursor.*;
+        \\    cursor.* = .{ .child = a };
+        \\    cursor = a;
+        \\    b.* = cursor.*;
+        \\    cursor.* = .{ .child = b };
+        \\    if (root != .child or a.* != .child) return 0;
+        \\    return b.n + 2;
+        \\}
+        \\export fn run() u8 {
+        \\    var a: U = undefined;
+        \\    var b: U = undefined;
+        \\    return link(&a, &b);
+        \\}
+    , "run", 42);
+}

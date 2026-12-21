@@ -11,6 +11,90 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory method distinguishes reified payloads at one constructor site" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn Make(comptime T: type) type {
+        \\    const Tag = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    var types: [2]type = undefined;
+        \\    types[0] = T;
+        \\    types[1] = void;
+        \\    return @Union(.auto, Tag, &.{"a", "b"}, &types, &@splat(.{}));
+        \\}
+        \\fn Box(comptime U: type) type {
+        \\    return struct {
+        \\        pub fn size() u8 { return @sizeOf(@FieldType(U, "a")); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Box(Make(@import("small.zig").Row));
+        \\    const B = Box(Make(@import("large.zig").Row));
+        \\    return A.size() * 10 + B.size() * 4;
+        \\}
+        },
+        .{ .path = "small.zig", .bytes = "pub const Row = struct { x: u8 };" },
+        .{ .path = "large.zig", .bytes = "pub const Row = struct { x: u64 };" },
+    }, "start", 42);
+}
+
+test "two factory captures preserve a reified union and its tag identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime U: type, comptime V: type) type {
+        \\    return struct {
+        \\        item: U,
+        \\        pub fn check() u8 {
+        \\            const A = @typeInfo(U).@"union".tag_type.?;
+        \\            const B = @typeInfo(V).@"union".tag_type.?;
+        \\            return if (A == B and U == V) 42 else 1;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Tag = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    const U = @Union(.auto, Tag, &.{"a", "b"}, &.{u8,void}, &@splat(.{}));
+        \\    const P = Pair(U, U);
+        \\    if (@FieldType(P, "item") != U) return 2;
+        \\    return P.check();
+        \\}
+    , "start", 42);
+}
+
+test "reified union fields retain distinct records with the same file-local index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const A = @import("small.zig");
+        \\const B = @import("large.zig");
+        \\fn Selected() type {
+        \\    var types: [2]type = undefined;
+        \\    types[0] = A.Row;
+        \\    types[1] = B.Row;
+        \\    const Tag = @Enum(u1, .exhaustive, &.{"a", "b"}, &.{0, 1});
+        \\    var result: type = undefined;
+        \\    const ptr = &result;
+        \\    ptr.* = @Union(.auto, Tag, &.{"a", "b"}, &types, &@splat(.{}));
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const U = Selected();
+        \\    if (@typeInfo(U).@"union".field_types[1] != B.Row) return 3;
+        \\    if (@FieldType(U, "a") != A.Row or @FieldType(U, "b") != B.Row) return 1;
+        \\    if (@sizeOf(U) != 16 or @alignOf(U) != 8) return 2;
+        \\    const a = U{ .a = .{ .x = 2 } };
+        \\    const b = U{ .b = .{ .x = 296 } };
+        \\    return a.a.x + @as(u8, @truncate(b.b.x));
+        \\}
+        },
+        .{ .path = "small.zig", .bytes = "pub const Row = struct { x: u8 };" },
+        .{ .path = "large.zig", .bytes = "pub const Row = struct { x: u64 };" },
+    }, "start", 42);
+}
+
 test "an optional slice and type survive a tuple capture in a nested comptime block" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2403,6 +2487,26 @@ test "aligned byte storage casts to a generic union pointer" {
         \\    ptr.* = .{ .a = 42 };
         \\    return ptr.a;
         \\}
+    , "start", 42);
+}
+
+test "aligned bytes cast to a union child reflected from a pointer field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, next: *U };
+        \\fn read(comptime T: type, bytes: [*]align(8) u8) u8 {
+        \\    const item: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    item.* = .{ .n = 42 };
+        \\    return item.n;
+        \\}
+        \\const Row = struct { p: *U };
+        \\fn run(comptime T: type) u8 {
+        \\    var bytes: [32]u8 align(8) = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| return read(@typeInfo(F).pointer.child, &bytes);
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return run(Row); }
     , "start", 42);
 }
 
@@ -17394,5 +17498,43 @@ test "an optional field reflects its named union child" {
         \\    return 1;
         \\}
         \\export fn start() u8 { return check(Model); }
+    , "start", 42);
+}
+
+test "reflected optional slices retain their tagged union child and constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Item = union(enum) { n: u8, skip };
+        \\fn width(comptime T: type) u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        const Slice = @typeInfo(Field).optional.child;
+        \\        const ptr = @typeInfo(Slice).pointer;
+        \\        if (ptr.child != Item) return 1;
+        \\        return if (ptr.attrs.@"const") 17 else 42;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return width(Row); }
+    ;
+    try tests.checkSource(&s, "const Row = struct { items: ?[]Item };\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Row = struct { items: ?[]const Item };\n" ++ body, "start", 17);
+}
+
+test "a method passes a slice of a sibling tagged union as a type argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { value: u8, skip };
+        \\const Params = union(enum) {
+        \\    one: Item,
+        \\    many: []Item,
+        \\    fn check() u8 { return checkSlice([]Item); }
+        \\};
+        \\fn checkSlice(comptime T: type) u8 {
+        \\    if (@typeInfo(T).pointer.child != Item) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return Params.check(); }
     , "start", 42);
 }

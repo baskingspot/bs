@@ -9879,3 +9879,38 @@ test "optional slice array elements distinguish an empty slice from null" {
         \\}
     , "start", 42);
 }
+
+test "a guarded optional slice break runs the fallible arm only when selected" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn consume(n: *u8) error{Empty}!void {
+        \\    if (n.* == 0) return error.Empty;
+        \\    n.* -= 1;
+        \\}
+        \\const Item = struct { text: []const u8 };
+        \\fn peek(input: ?[]const u8) error{Empty}!?Item {
+        \\    const text = input orelse return null;
+        \\    return .{ .text = text };
+        \\}
+        \\fn read(input: ?[]const u8, n: *u8) error{Empty}!u8 {
+        \\    const out = blk: {
+        \\        const item = (try peek(input)) orelse break :blk null;
+        \\        if (item.text.len != 0) {
+        \\            try consume(n);
+        \\            break :blk item.text;
+        \\        } else {
+        \\            break :blk null;
+        \\        }
+        \\    };
+        \\    return if (out) |v| v[0] else 1;
+        \\}
+        \\export fn run() u8 {
+        \\    var n: u8 = 1;
+        \\    if ((read(null, &n) catch 0) != 1 or (read("", &n) catch 0) != 1) return 0;
+        \\    const v = read("*", &n) catch return 0;
+        \\    if (read("!", &n) != error.Empty) return 0;
+        \\    return v;
+        \\}
+    , "run", 42);
+}

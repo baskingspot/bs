@@ -10885,6 +10885,23 @@ test "runtime while preserves alignment of a local row buffer" {
     , "start", 42);
 }
 
+test "clearing a vacated tagged union element preserves both neighbours" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, text: []const u8 };
+        \\fn remove(xs: []U, index: usize) void {
+        \\    xs[index] = xs[xs.len - 1];
+        \\    xs[xs.len - 1] = undefined;
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]U{ .{ .text = "abc" }, .{ .n = 37 }, .{ .n = 5 } };
+        \\    remove(xs[0..2], 0);
+        \\    return xs[0].n + xs[2].n;
+        \\}
+    , "start", 42);
+}
+
 test "inferred mutable array copy snapshots a loaded local" {
     var s = Session.init(gpa);
     defer s.deinit();

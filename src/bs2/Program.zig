@@ -2740,7 +2740,8 @@ pub const Record = struct {
 
     // Moving whole records between external buffers copies descriptors and
     // opaque payloads without certifying their borrows as read-only bytes.
-    pub fn byteView(r: *const Record, use: enum { read_only, cast, relocate, many }) bool {
+    pub fn byteView(r: *const Record, view: enum { read_only, cast, relocate, many, external_slice }) bool {
+        const use = if (view == .external_slice) .relocate else view;
         const moving = use == .relocate or use == .cast;
         var found = false;
         for (r.fields) |field| switch (field.ty) {
@@ -2749,9 +2750,9 @@ pub const Record = struct {
             .void_value => if (use != .many) return false,
             // An optional scalar moves with the record and carries no loan.
             .optional, .optional_tag => if (use != .many and use != .relocate) return false,
-            .array => |a| switch (use) {
+            .array => |a| switch (view) {
                 .read_only => return false,
-                .relocate, .cast => if (!a.elem.same(.byte)) return false,
+                .relocate, .cast, .external_slice => if (!a.elem.same(.byte)) return false,
                 .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
             .tag => if (use == .read_only) return false,
@@ -2765,10 +2766,10 @@ pub const Record = struct {
                 if (use != .relocate) return false;
                 found = true;
             },
-            .record_pointer => |ptr| switch (use) {
+            .record_pointer => |ptr| switch (view) {
                 .read_only => return false,
                 .cast => if (!ptr.optional or ptr.writable) return false,
-                .relocate => {
+                .relocate, .external_slice => {
                     if (ptr.writable) return false;
                     if (!ptr.optional and (ptr.is_volatile or ptr.array_len != null or ptr.optional_child != null)) return false;
                 },
@@ -2806,7 +2807,10 @@ pub const Record = struct {
                 found = true;
             },
             .tagged => |tagged| {
-                if (!tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
+                // A many pointer into external storage needs the union's
+                // stride. It neither reads nor relocates an active payload.
+                const external = view == .external_slice and !tagged.bare and !tagged.captured;
+                if (use != .many and !external and !tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
                 found = true;
             },
             .slice => |slice| {
@@ -6137,7 +6141,27 @@ pub const UnionInfo = struct {
         reified: struct { layout: std.lang.Type.ContainerLayout, node: Ast.Node.Index },
     },
     types: []const Inst.Ref,
-    payload_scopes: []const ?names.Container,
+    payload_owners: []const PayloadOwner,
+
+    pub const Frozen = struct {
+        info: UnionInfo,
+        owner: Inst.Index,
+        symbol: []const u8,
+        tag_only: bool,
+        comptime_payload: bool,
+    };
+
+    // File-local refs can collide. Reified declarations occupy a field
+    // position, with generic_poison_type in types so operand probes see
+    // no instruction and cannot decode a foreign ref in the union's file.
+    pub const PayloadOwner = union(enum) {
+        scope: ?names.Container,
+        declared: StructFields.Declaration,
+
+        pub fn at(owners: []const PayloadOwner, index: usize) PayloadOwner {
+            return if (owners.len == 0) .{ .scope = null } else owners[index];
+        }
+    };
 };
 
 pub const SourceLocation = struct {
@@ -6199,6 +6223,7 @@ pub const Argument = union(enum) {
     // A factory captures the declaration. Expanded calls forwarding its
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null, scope: ?Inst.Index = null },
+    frozen_union: *const UnionInfo.Frozen,
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
@@ -6415,6 +6440,7 @@ pub const Argument = union(enum) {
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and e.sameType(b.inline_enum),
+            .frozen_union => |u| b == .frozen_union and std.mem.eql(u8, u.symbol, b.frozen_union.symbol),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),
@@ -6512,7 +6538,7 @@ pub const Argument = union(enum) {
     pub fn cloneArgs(arena: Allocator, args: []const Argument, owner: ?*const Program, snapshot_factory: bool) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .frozen_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) {
                 const r = arg.record_type.record;
                 if (r.kind != .tuple or r.factory != null or r.reified != null or r.tuple_schema != null or r.literal.len != 0) return error.UnsupportedSignature;
@@ -9135,6 +9161,7 @@ pub const Signature = struct {
             return .{ .slice = try .fromInfo(elem.pointer) };
         if (elem == .vector) return .{ .vector = elem.vector };
         if (elem == .ref) if (elem.ref.toIndex()) |i| {
+            if (p.tag(i) == .ptr_type) if (try pointer.decode(&p.zir, elem.ref)) |ptr| return Element.sliceType(ptr);
             if (p.tag(i) == .vector_type) {
                 const bin = p.storeOperands(i);
                 const count = try dimension(instance, p, params, bin.lhs, 0);
@@ -10651,6 +10678,7 @@ pub const Signature = struct {
                     .optional_slice => |slice| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
                     .slice => .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } },
                     .optional_record => |record| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional } },
+                    .optional_tagged => |tagged| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } },
                     .record => .{ .error_record = .{ .payload = payload.record, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },
                     else => return error.UnsupportedSignature,
                 },
@@ -10903,7 +10931,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .frozen_records, .function_table => false,
+            .frozen_records, .function_table, .frozen_union => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
@@ -11563,6 +11591,12 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
 
 fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Record.Tagged {
     var i = ref.toIndex() orelse return null;
+    if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.enclosing) |e| if (e.factory) |f| {
+        if (p.data(f.owner).extended.opcode == .union_decl and try f.isSelf(p, ref)) {
+            const tagged = try resolver.factoryTagged(e.prefix, f);
+            return tagged;
+        }
+    };
     if (@TypeOf(resolver) != @TypeOf(null) and names.isThis(&p.zir, ref)) if (resolver.enclosing) |e| {
         if (p.data(e.owner).extended.opcode == .union_decl and e.factory == null) {
             const tagged = try resolver.declaredTagged(resolver.file, "", e.owner);

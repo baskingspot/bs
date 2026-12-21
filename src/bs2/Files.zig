@@ -434,6 +434,7 @@ pub const Decl = struct {
                 try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) });
             },
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
+            .frozen_union => |u| try name.writer.print("R{d}:{s};", .{ u.symbol.len, u.symbol }),
             .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
             .inferred_error_void => |u| try name.writer.print("!{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.func) }),
             .explicit_error_void => |set| {

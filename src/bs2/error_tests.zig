@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible union factory method returns its specialized Self" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Result(comptime T: type) type {
+        \\    return union(enum) {
+        \\        item: T,
+        \\        none,
+        \\        const Self = @This();
+        \\        pub fn get(x: T) error{Bad}!Self {
+        \\            if (x == 0) return error.Bad;
+        \\            return .{ .item = x };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Result(u8);
+        \\    const B = Result(u32);
+        \\    if (A.get(0)) |_| return 1 else |err| if (err != error.Bad) return 2;
+        \\    const a = A.get(2) catch return 3;
+        \\    const b = B.get(296) catch return 4;
+        \\    return a.item + @as(u8, @truncate(b.item));
+        \\}
+    , "start", 42);
+}
+
 test "try in a continue condition exits the inline loop on error" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -16516,5 +16542,121 @@ test "a generic fallible result preserves an optional enum through recursive try
         \\    return if (x == .b) 40 else 1;
         \\}
         \\export fn start() u8 { return score(1) + score(0); }
+    , "start", 42);
+}
+
+test "a fallible union result can contain a slice of itself through a record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { children, empty };
+        \\const U = union(Kind) { children: Children, empty };
+        \\const Children = struct { items: []const U };
+        \\fn get() error{Failed}!U { return .empty; }
+        \\export fn start() u8 {
+        \\    const x = get() catch return 0;
+        \\    return if (x == .empty) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "fallible reflected optional union results preserve the payload, null and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { value: u8, none };
+        \\const Row = struct { item: ?Item };
+        \\fn parse(comptime T: type, n: u8) error{Failed}!T {
+        \\    if (n == 0) return error.Failed;
+        \\    if (n == 1) return null;
+        \\    return Item{ .value = n };
+        \\}
+        \\fn read(comptime T: type, n: u8) error{Failed}!u8 {
+        \\    inline for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        const v = try parse(Field, n);
+        \\        const i = v orelse return 2;
+        \\        return i.value;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(Row, 37) catch return 1;
+        \\    const b = read(Row, 1) catch return 1;
+        \\    const c = read(Row, 0) catch return a + b + 3;
+        \\    return c;
+        \\}
+    , "start", 42);
+}
+
+test "try stores a nullable union into a field of the same declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const U = union(enum) { n: u8, empty };
+        \\const Row = struct { item: ?V };
+        \\fn get(n: u8) error{Failed}!?U {
+        \\    if (n == 0) return null;
+        \\    return U{ .n = n };
+        \\}
+        \\fn read(n: u8) error{Failed}!u8 {
+        \\    var row: Row = undefined;
+        \\    row.item = try get(n);
+        \\    const item = row.item orelse return 5;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(37) catch return 1;
+        \\    const b = read(0) catch return 2;
+        \\    return a + b;
+        \\}
+    ;
+    try tests.checkSource(&s, "const V = U;\n" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile("const V = union(enum) { n: u8, empty };\n" ++ body, "start"));
+}
+
+test "a reflected null union default can be assigned and differs from a missing default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, empty };
+        \\const Row = struct { item: ?U = null, missing: ?U };
+        \\fn count(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    var n: u8 = 0;
+        \\    var row: T = undefined;
+        \\    inline for (info.field_types, info.field_attrs) |Field, attrs| {
+        \\        if (attrs.defaultValue(Field)) |v| {
+        \\            row.item = v;
+        \\            n += if (row.item == null) @as(u8, 40) else 1;
+        \\        } else n += 2;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return count(Row); }
+    , "start", 42);
+}
+
+test "a fallible generic returns a reflected pointer to a tagged union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { n: u8, other };
+        \\const Row = struct { item: *U };
+        \\fn parse(comptime T: type, ptr: *U, ok: bool) error{Failed}!T {
+        \\    if (!ok) return error.Failed;
+        \\    return ptr;
+        \\}
+        \\fn read(comptime R: type, ok: bool) error{Failed}!u8 {
+        \\    var u = U{ .n = 37 };
+        \\    inline for (@typeInfo(R).@"struct".field_types) |Field| {
+        \\        const value = try parse(Field, &u, ok);
+        \\        return value.n;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(Row, true) catch return 1;
+        \\    return read(Row, false) catch a + 5;
+        \\}
     , "start", 42);
 }

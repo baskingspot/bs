@@ -12698,20 +12698,25 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\}
     ;
     try tests.checkFiles(&s, &files, "start", 42);
-    files[0].bytes =
+    const tagged =
         \\const lib = @import("lib.zig");
         \\const Row = union(enum) { text: []const u8, empty };
-    ++ captured ++
+    ;
+    const length =
         \\export fn start() usize {
         \\    var state: State = undefined;
         \\    var data: [64]u8 align(8) = undefined;
         \\    return state.table.column(.cost, &data).len;
         \\}
     ;
-    try tests.checkFiles(&s, &files, "start", 2);
-    files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;
-    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
-    files[1].bytes = head ++ middle ++ slot ++ target ++ cast ++ tail;
+    const other = "const Other = union(enum) { text: []const u8, empty };";
+    inline for (.{ captured, other ++ state ++ "cost: Row, id: Other }) };" }) |schema| {
+        files[0].bytes = tagged ++ schema ++ length;
+        try tests.checkFiles(&s, &files, "start", 2);
+        files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+        files[1].bytes = head ++ middle ++ slot ++ target ++ cast ++ tail;
+    }
     files[0].bytes = nested ++ captured ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read;
     try tests.checkFiles(&s, &files, "start", 43);
     files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;

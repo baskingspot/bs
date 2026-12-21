@@ -953,8 +953,37 @@ pub fn prefixMetadata(ctx: *Comptime, s: *Sema, value: ir.Ref, status: ir.Ref, s
     return row;
 }
 
+fn readLabels(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) ![]const []const u8 {
+    // Reification consumes bytes, not pointers. Computed labels may
+    // still live in the interpreter's private storage.
+    if (len > max_values / 16) return error.NoSpaceLeft;
+    var remaining = max_values - len * 16;
+    const labels = try arena.alloc([]const u8, len);
+    for (labels, 0..) |*label, i| {
+        const at = ptr + i * 16;
+        const address = try mem.load(at, 8);
+        const size = try mem.load(at + 8, 8);
+        if (size > remaining) return error.NoSpaceLeft;
+        remaining -= size;
+        label.* = try readBytes(arena, mem, address, size);
+    }
+    return labels;
+}
+
+pub fn prefixLabels(ctx: *Comptime, s: *Sema, ptr: ir.Ref, len: ir.Ref) anyerror![]const []const u8 {
+    var labels: []const []const u8 = undefined;
+    _ = try ctx.runPrefix(s, s, ptr, .{ .labels = .{ .len = len, .out = &labels } });
+    return labels;
+}
+
+pub fn prefixSliceLen(ctx: *Comptime, s: *Sema, slot: ir.Ref) anyerror!u64 {
+    return ctx.runPrefix(s, s, slot, .slice_len);
+}
+
 const Prefix = union(enum) {
     word,
+    slice_len,
+    labels: struct { len: ir.Ref, out: *[]const []const u8 },
     metadata: struct { status: ir.Ref, site: Program.StructFields.Declaration, out: *?Metadata },
     bytes: []u8,
     slice: struct { len: ir.Ref, bytes: *[]const u8 },
@@ -1024,6 +1053,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const run = try execute(a, &graph, parent, wrapper, null);
     // The pointer belongs to this execution. Copy before the arena is released.
     if (mode == .bytes) try readInto(&graph.mem, run.bits, mode.bytes);
+    if (mode == .labels) mode.labels.out.* = try readLabels(s.arena, &graph.mem, run.bits, run.slots[mode.labels.len]);
     if (mode == .metadata and try graph.mem.load(run.slots[mode.metadata.status], 1) == 0) {
         mode.metadata.out.* = try ctx.metadataRow(mode.metadata.site, run.bits);
     }
@@ -1042,9 +1072,10 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
         graph.record_argument = true;
         try mode.record.read(s.arena, parent, &graph, run.bits);
     }
+    const bits = if (mode == .slice_len) try graph.mem.load(run.bits + 8, 8) else run.bits;
     // Keep the active quota on failure for the diagnostic.
     ctx.budget.restorePrefix(branches);
-    return run.bits;
+    return bits;
 }
 
 pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, request: Request) anyerror!Value {
@@ -1427,22 +1458,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk ty;
         },
         .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
-        .labels => |len| blk: {
-            // Reification consumes bytes, not pointers. Computed labels may
-            // still live in the interpreter's private storage.
-            if (len > max_values / 16) return error.NoSpaceLeft;
-            var remaining = max_values - len * 16;
-            const labels = try parent.arena.alloc([]const u8, len);
-            for (labels, 0..) |*label, i| {
-                const at = bits + i * 16;
-                const address = try graph.mem.load(at, 8);
-                const size = try graph.mem.load(at + 8, 8);
-                if (size > remaining) return error.NoSpaceLeft;
-                remaining -= size;
-                label.* = try readBytes(parent.arena, &graph.mem, address, size);
-            }
-            break :blk .{ .labels = labels };
-        },
+        .labels => |len| .{ .labels = try readLabels(parent.arena, &graph.mem, bits, len) },
         .table_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
             if (slice.elem != .record and len > max_values / 8) return error.NoSpaceLeft;
