@@ -10135,6 +10135,27 @@ test "factory record arguments retain fields and callable declarations" {
     , "start", 42);
 }
 
+test "captured union tags keep declaration queries and distinct type kinds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Other = struct { field: u32 };
+        \\fn read(v: anytype) u8 {
+        \\    const T = @TypeOf(v);
+        \\    if (T == Other) return 1;
+        \\    if (Other == T) return 2;
+        \\    if (@hasDecl(T, "missing")) return 3;
+        \\    if (!@hasDecl(T, "k")) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    const Tag = enum { none };
+        \\    const U = union(Tag) { none: struct {}, pub const k = 1; };
+        \\    return read(U{ .none = .{} });
+        \\}
+    , "start", 42);
+}
+
 test "generic union arguments retain declarations and fields" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -15203,6 +15224,29 @@ test "a labeled break initializes a mutable nested record" {
         \\    };
         \\};
         \\export fn start() u8 { const p = Box.Pair.init() catch return 0; return p.a + p.b; }
+    , "start", 42);
+}
+
+test "a local record method forwards @This() to the same reflected generic" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, skip: bool) T {
+        \\    const has = comptime @typeInfo(@TypeOf(@field(T, "make"))) == .@"fn";
+        \\    if (has and !skip) return T.make();
+        \\    return .{ .value = 41 };
+        \\}
+        \\export fn start() u8 {
+        \\    const Local = struct {
+        \\        value: u8,
+        \\        pub fn make() @This() {
+        \\            var v = read(@This(), true);
+        \\            v.value += 1;
+        \\            return v;
+        \\        }
+        \\    };
+        \\    return read(Local, false).value;
+        \\}
     , "start", 42);
 }
 

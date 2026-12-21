@@ -12471,6 +12471,11 @@ const LayoutQuery = struct {
                 }
                 return error.MissingMember;
             }
+            if (local == .union_type and !local.union_type.reified() and !local.union_type.bare and query.kind != .field_type) {
+                // Captures affect the field types, not the names declared here.
+                const u = local.union_type;
+                return s.declaredMember(.direct(u.file, u.owner.toRef()), query, walk, params, depth);
+            }
             if (local == .union_type and local.union_type.bare) {
                 const u = local.union_type;
                 if (query.kind == .declaration) return .{ .present = false };
@@ -78136,6 +78141,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
                 }
                 return .{ .known = op == .neq };
             }
+            // A captured union can lack a standalone nominal identity, but
+            // it still cannot equal a struct or another kind of declaration.
+            if (left == .union_type or right == .union_type) {
+                const peer = if (left == .union_type) right else left;
+                if (try typeId(peer) != .@"union") return .{ .known = op == .neq };
+            }
             const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
             return .{ .known = std.meta.eql(a, b) == (op == .eq) };
@@ -80946,6 +80957,11 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
     };
     if (try s.inlineDeclaration(ref)) |fields| return .{ .inline_struct = fields };
     if (names.isThis(&p.zir, ref)) {
+        // A caller-local method can forward @This() back to the generic.
+        // Its bare declaration has no path from the file namespace.
+        if (s.caller.enclosing) |scope| if (scope.local_record) |record| {
+            return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
+        };
         const owner = if (s.caller.enclosing) |scope| scope.owner else .main_struct_inst;
         if (namespace.structIndex(&p.zir, owner.toRef()) != null)
             return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
