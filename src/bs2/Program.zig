@@ -9871,6 +9871,7 @@ pub const Signature = struct {
                 break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
             } else switch (sig.instance[ptr.child.parameter]) {
                 .record_type => |ty| Result.Single.init(.{ .record = ty.record }, passing),
+                .inline_enum => |ty| Result.Single.init(.{ .enumeration = ty }, passing),
                 .inline_struct => |fields| if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else Result.Single.init(.{ .record = try resolver.runtimeStruct(fields) }, passing),
                 .inline_local => if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.inlinePointerResult(ptr.child.parameter, passing),
                 .type_arg => |ty| if (ty == .array) blk: {
@@ -9879,6 +9880,8 @@ pub const Signature = struct {
                     break :blk array;
                 } else if (ty == .single_pointer)
                     Result.Single.init(.{ .address = try ty.single_pointer.addressElement() }, passing)
+                else if (ty == .pointer and ptr.writable and spec.wrapper == .fallible and !ty.pointer.attrs.is_volatile)
+                    Result.Single.init(.{ .slice = try Element.Slice.fromInfo(ty.pointer) }, passing)
                 else if (ty == .optional)
                     Result.Single.slot(try optionalScalarElement(ty.optional), passing)
                 else
