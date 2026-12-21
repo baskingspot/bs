@@ -814,6 +814,9 @@ test "projected enum follows qualified mode default and root override" {
     try tests.checkFiles(&s, &files, "start", 0);
     files[0].bytes = root ++ override;
     try tests.checkFiles(&s, &files, "start", 3);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .level = if (@import(\"builtin\").is_test) .quiet else .verbose };";
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[0].bytes = root ++ override;
     files[2].bytes =
         \\pub const Level = enum(u8) { quiet = 3, normal = 7, verbose = 19 };
         \\const Other = enum(u8) { verbose = 19 };

@@ -15289,7 +15289,9 @@ fn projectRecord(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, walk: *
                     var number: ?Literal = null;
                     if (field.default_body) |body| number = try s.tagInitializer(def.file, ty, try source.scalarBody(body), walk, index);
                     if (input) |entry| {
-                        const actual = try s.tagInitializer(current.file, ty, entry.value, walk, current.owner);
+                        var field_depth = depth;
+                        const chosen = try s.selectedOperand(current.file, entry.value, walk, &field_depth, decl.src_node);
+                        const actual = try s.tagInitializer(current.file, ty, chosen, walk, current.owner);
                         if (field.is_comptime and number != actual) return error.TypeMismatch;
                         number = actual;
                     }
