@@ -14321,7 +14321,7 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    @memset(&packet, 0);
         \\    return @ptrFromInt(1234);
         \\}
-        \\pub fn await(_: ?*anyopaque, _: *Io.Handle, out: []u8, _: A) void { @memcpy(out, &result); }
+        \\pub fn await(_: ?*anyopaque, _: *Io.Handle, out: []u8, _: A) void { if (out.len != 0) @memcpy(out, &result); }
     ;
     const pool = pool_head ++ "var result: [2]u8 align(2) = undefined;" ++ submit_impl;
     const prefix =
@@ -14412,6 +14412,21 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    var job = io.concurrent(add, .{&item}) catch return 3;
     ;
     const finish = "try pause(io, 1, false); try job.await(io);";
+    const atomic = "if (@atomicLoad(u8, &token, .seq_cst) != 0) return 5;";
+    files[0].bytes = concurrent ++ "defer job.await(io) catch {};" ++ atomic ++ tail ++ "}";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = concurrent ++ atomic ++ "try job.await(io);" ++ tail ++ "}";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
+    const empty = prefix ++ "var" ++ launch ++ "concurrent(add, .{&item}) catch return 3; _ = other;";
+    const done = "job.await(io); return item.n; } fn add(item: *Item) void { item.n += 2; }";
+    files[0].bytes = empty ++ "_ = early;" ++ done;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = empty ++ "if (early) return 5;" ++ done;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = empty ++ "_ = early; job.handle = null;" ++ done;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+
     const complete = concurrent ++ "defer job.await(io) catch {};" ++ finish ++ tail;
     files[0].bytes = complete ++ "}";
     try tests.checkFiles(&s, &files, "start", 42);

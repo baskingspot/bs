@@ -1950,7 +1950,11 @@ const Snapshot = struct {
                         if (future.method != .concurrent or call.len != 2 or result.payload != .integer or dep.kind.call.result.indirectLayout() != null) return;
                         if (!std.mem.startsWith(u8, name, prefix ++ "!")) return;
                     },
-                    .error_void, .plain_void => {
+                    .plain_void => {
+                        const void_prefix = prefix ++ std.fmt.comptimePrint("t{d}:", .{@backingInt(frontend.Zir.Inst.Ref.void_type)});
+                        if (call.len != 2 or (!group and (future.method != .concurrent or !std.mem.startsWith(u8, name, void_prefix)))) return;
+                    },
+                    .error_void => {
                         if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
                     },
                     .array => {

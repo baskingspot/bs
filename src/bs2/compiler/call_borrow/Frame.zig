@@ -295,6 +295,7 @@ pub const Future = struct {
                 .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address => {},
                 .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
+                .atomic_load => |ptr| if (ptr == ref) return false,
                 .store => |a| if (a.ptr == ref or a.value == ref) return false,
                 .poison => |a| if (a.dst == ref or a.bytes == ref) return false,
                 .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
@@ -354,15 +355,22 @@ pub const Future = struct {
             var slot = l.slot;
             var next = f.blocks[success - 1].end;
             const end = f.blocks[success].end;
+            // A void task copies just the handle, with no result bytes.
+            const copy_len: Ref = if (size.constant == 0) 3 else 10;
             while (next < end) {
                 if (f.values[next].kind == .trace_restore) {
                     next += 1;
                     continue;
                 }
-                if (f.values[next].kind != .alloc or next + 10 > end) break;
-                const copy = f.values[next..][0..10];
+                if (f.values[next].kind != .alloc or next + copy_len > end) break;
+                const copy = f.values[next..][0..copy_len];
                 if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != 0 or copy[1].width != .qword) break;
                 if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != 0 or copy[2].width != .qword) return null;
+                if (size.constant == 0) {
+                    slot = next;
+                    next += copy_len;
+                    continue;
+                }
                 // Only the disjoint error union follows the handle. A direct
                 // integer payload and its status fit in one word.
                 for ([_]Ref{ next, slot }, 0..) |base, i| {
@@ -375,7 +383,7 @@ pub const Future = struct {
                 const dest = copy[9].kind.copy_bytes;
                 if (read.src != next + 6 or read.dst != next + 7 or dest.src != read.dst or dest.dst != next + 4 or read.bytes != size.constant or dest.bytes != size.constant) return null;
                 slot = next;
-                next += copy.len;
+                next += copy_len;
             }
             if (slot == l.slot) return null;
             return .{ .receiver = slot, .success = success, .after = next - 1, .kind = .future };
