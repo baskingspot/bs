@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch on the tag of a generic type info value through the builtin alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn classify(comptime T: type) u8 {
+        \\    return switch (@as(std.builtin.TypeId, @typeInfo(T))) {
+        \\        .int, .float => 30,
+        \\        .bool => 7,
+        \\        else => @compileError("bad type"),
+        \\    };
+        \\}
+        \\export fn start() u8 { return classify(i32) + classify(bool); }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\"); pub const builtin = lang;" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\const std = @import("std");
+        \\pub const TypeId = std.meta.Tag(Type);
+        \\pub const Type = union(enum) { int, float, bool, pointer };
+        },
+    }, "start", 37);
+}
+
 test "a local factory record accepts a sentinel slice in a nullable field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

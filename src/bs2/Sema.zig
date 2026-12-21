@@ -29704,6 +29704,10 @@ fn reflectedEnumValue(s: *Sema, value: Local, expected: ?*const Enum) !Local {
 
 fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
     const n = switch (value) {
+        .type_info => |binding| {
+            if (ty != (try s.infoUnion()).tag.?) return error.TypeMismatch;
+            return s.enumValue(site, ty, .{ .enum_literal = @tagName(try typeId(binding.*)) });
+        },
         .enum_mode, .container_layout => return s.reflectedEnumValue(value, ty),
         .tagged_field => return s.enumValue(site, ty, try s.fieldDiscriminant(value)),
         .union_slot, .union_value => blk: {
@@ -33423,13 +33427,15 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (p.tag(op) == .from_backing_int and p.storeOperands(op).lhs == cast.dest_type) try s.checkBackingTarget(op);
             };
-            // A qualified cast target can be a computed integer alias rather
-            // than a nominal declaration. Bind it once for the scalar cast.
+            // A qualified alias can compute its enum or integer type.
             const enumeration = s.enumTarget(cast.dest_type) catch |err| computed: {
                 if (err != error.UnsupportedSignature) return err;
                 const target = try Program.generic.castTarget(p.zir, cast.dest_type);
                 if (p.tag(target.toIndex() orelse return err) != .field_ptr_load) return err;
-                _ = try (try s.boundType(cast.dest_type)).integer();
+                const binding = try s.typeBinding(cast.dest_type);
+                if (binding == .enum_type) break :computed binding.enum_type;
+                if (binding != .type_value) return error.TypeMismatch;
+                _ = try binding.type_value.integer();
                 break :computed null;
             };
             if (enumeration) |ty| return s.enumValue(i, ty, try s.infer(cast.operand, depth + 1, null));
