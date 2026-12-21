@@ -17888,7 +17888,12 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
     }
     if (e.factory) |f| {
         if (try Program.Factory.memberInitializer(p, index)) |initial| if (Program.generic.captureSlot(p.zir, initial)) |slot| {
-            const arg = try f.capture(p, slot);
+            // A parent declaration is not a parameter. Let scalarProjection
+            // evaluate its initializer in the parent specialization.
+            const arg = f.capture(p, slot) catch |err| {
+                if (err == error.UnsupportedCapture and f.parent != null and namespace.captures(&p.zir, f.owner)[slot].tag == .decl_val) return null;
+                return err;
+            };
             if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
             if (arg == .record_type) return .{ .record_type = arg.record_type };
             if (arg == .factory_type) return .{ .factory = arg.factory_type };

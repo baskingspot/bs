@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested factory member aliases a parent scalar in each specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Outer(comptime T: type) type {
+        \\    return struct {
+        \\        const width = T.size;
+        \\        pub const Inner = struct { pub const count = width; };
+        \\    };
+        \\}
+        \\const A = Outer(struct { pub const size = 17; });
+        \\const B = Outer(struct { pub const size = 8; });
+        \\export fn start() u8 { return 2 * A.Inner.count + B.Inner.count; }
+    , "start", 42);
+}
+
 test "method initializes a mutable This with an imported field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
