@@ -2102,6 +2102,38 @@ test "a branch can initialize loop scratch and run an inner loop before breaking
     , "main", 43);
 }
 
+test "loop scratch checks enum initialization on the path that reads it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Phase = enum { init, wait, ready };
+        \\const Version = enum(u8) { old = 41, new = 42 };
+        \\fn run(skip: bool, value: Version) u8 {
+        \\    var phase: Phase = if (skip) .ready else .init;
+        \\    var version: Version = undefined;
+        \\    while (true) {
+        \\        switch (phase) {
+        \\            .init => {
+        \\                version = value;
+        \\                phase = .wait;
+        \\            },
+        \\            .wait => phase = .ready,
+        \\            .ready => return if (version == .new) 42 else 41,
+        \\        }
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(false, .old) != 41) return 0;
+        \\    return run(
+    ;
+    try tests.checkSource(&s, source ++ "false, .new); }", "start", 42);
+    const invalid = source ++ "true, .new); }";
+    try tests.checkSource(&s, invalid, "start", error.ReachedUnreachable);
+    const image = try s.compile(invalid, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
 test "loop scratch survives only when every break defines it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

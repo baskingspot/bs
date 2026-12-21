@@ -55561,12 +55561,14 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         };
         return s.loadScalar(current.uninitialized_slot.?, current.ty);
     }
-    const ref = current.ref orelse {
+    const ref = current.ref orelse load: {
         if (s.query_depth != 0) if (try current.queryInteger(s)) |value| return value;
         if (current.loop_scratch) |slot| {
             const missing = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot, .offset = current.ty.layout().size } } });
             try s.trapOnStatus(missing, null);
-            return s.loadScalar(slot, current.ty);
+            const value = try s.loadScalar(slot, current.ty);
+            if (current.enum_type != null) break :load value.integer.value.ref;
+            return value;
         }
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
@@ -67751,13 +67753,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         try s.startScratch(v);
         v.ref = null;
     }
-    // Only exhaustion reaches the rest of a labeled block. A guarded read
-    // there can depend on a store several iterations before exhaustion.
-    if (writes.outer_break and branch_label != null and s.evaluation.depth == 0) {
+    // A state transition can guard a read several iterations after the
+    // store. Check initialization on the actual path, not at the header.
+    if (s.evaluation.depth == 0) {
         for (writes.scratch.slice()) |key| {
             const v = s.variables.getPtr(key).?;
-            if (!v.plainInteger() or v.ty.zeroBit()) continue;
-            try s.startScratch(v);
+            const labeled_exit = writes.outer_break and branch_label != null and v.plainInteger();
+            const enum_tag = v.enum_type != null and v.ty == .integer;
+            if ((labeled_exit or enum_tag) and !v.ty.zeroBit()) try s.startScratch(v);
         }
     }
     // Keep exit parameters separate from the bindings: the first read
