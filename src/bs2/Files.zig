@@ -57,6 +57,11 @@ factory_pointees: std.AutoHashMapUnmanaged(struct { *const Inst.Data, ?*const Fi
 discovery: ?struct {
     arena: Allocator,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, Program.ErrorSet) = .empty,
+    bindings: std.StringHashMapUnmanaged(struct {
+        result: union(enum) { scalar: ScalarDecl, alias: ?Namespace },
+        reached: []const Namespace,
+        origin: Origin,
+    }) = .empty,
     arms: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, struct {
         body: []const Inst.Index,
         reached: []const Namespace,
@@ -670,6 +675,18 @@ pub const Namespace = struct {
         return .{ .file = file, .container = container, .parent = .main_struct_inst, .name = name };
     }
 
+    fn clone(ns: Namespace, arena: Allocator) !Namespace {
+        var copy = ns;
+        if (ns.name) |name| copy.name = try arena.dupe(u8, name);
+        return copy;
+    }
+
+    fn saveVisits(arena: Allocator, visits: []const Namespace) ![]const Namespace {
+        const copy = try arena.alloc(Namespace, visits.len);
+        for (copy, visits) |*out, ns| out.* = try ns.clone(arena);
+        return copy;
+    }
+
     // Only a non-generic declaration identifies a type without its captures.
     pub fn identifies(ns: Namespace, files: *const Files, record: *const Program.Record) bool {
         return record.factory == null and record.inst == ns.container and std.mem.eql(u8, record.file, files.by_path.keys()[ns.file]);
@@ -909,10 +926,7 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         }
         const start = reached.items.len;
         body = try files.selectedArm(p, i, &budget);
-        const visits = try cache.arena.dupe(Namespace, reached.items[start..]);
-        for (visits) |*ns| if (ns.name) |name| {
-            ns.name = try cache.arena.dupe(u8, name);
-        };
+        const visits = try Namespace.saveVisits(cache.arena, reached.items[start..]);
         try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits });
     }
     return error.NameTooDeep;
@@ -1283,7 +1297,49 @@ pub fn bind(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: 
     return files.bindScoped(kind, scratch, caller, null, target, reached, origin);
 }
 
+// File identity lasts through discovery. Lengths distinguish quoted names
+// containing dots from separate selectors. Long paths take the ordinary walk.
+fn bindingKey(buf: *[128]u8, kind: BindKind, caller: *const File, target: names.Path) ?[]const u8 {
+    const id = std.mem.asBytes(&caller);
+    @memcpy(buf[0..id.len], id);
+    buf[id.len] = @backingInt(kind);
+    var n: usize = id.len + 1;
+    for (0..target.fields.len + 1) |i| {
+        const part = if (i == 0) target.start.decl else target.fields[i - 1];
+        if (part.len >= buf.len - n) return null;
+        buf[n] = @intCast(part.len);
+        n += 1;
+        @memcpy(buf[n..][0..part.len], part);
+        n += part.len;
+    }
+    return buf[0..n];
+}
+
 pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !Bound(kind) {
+    // Share only file lookups, never a specialization or a selector's work.
+    // Each consumer still records the ordered reads and checks the declaration.
+    if ((kind == .alias or kind == .scalar) and enclosing == null and !target.explicit_container and target.start == .decl and
+        (kind == .alias or target.fields.len != 0) and files.active_selector == null and files.discovery != null)
+    cacheable: {
+        const cache = &files.discovery.?;
+        var buf: [128]u8 = undefined;
+        const key = bindingKey(&buf, kind, caller, target) orelse break :cacheable;
+        if (cache.bindings.get(key)) |hit| {
+            try reached.appendSlice(scratch, hit.reached);
+            origin.* = hit.origin;
+            return @field(hit.result, @tagName(kind));
+        }
+        if (cache.bindings.count() >= 1024) break :cacheable;
+        const start = reached.items.len;
+        const result = try files.bindTarget(kind, scratch, caller, null, target, reached, origin);
+        const value = if (kind == .scalar) result else if (result == .ns) result.ns else null;
+        try cache.bindings.put(cache.arena, try cache.arena.dupe(u8, key), .{
+            .result = if (kind == .scalar) .{ .scalar = value } else .{ .alias = if (value) |ns| try ns.clone(cache.arena) else null },
+            .reached = try Namespace.saveVisits(cache.arena, reached.items[start..]),
+            .origin = origin.*,
+        });
+        return value;
+    }
     const result = try files.bindTarget(kind, scratch, caller, enclosing, target, reached, origin);
     if (kind != .alias) return result;
     return if (result == .ns) result.ns else null;

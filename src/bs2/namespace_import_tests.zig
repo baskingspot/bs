@@ -2232,6 +2232,26 @@ test "file @This aliases resolve members in the declaring file with the lookup s
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "answer"));
 }
 
+test "signature paths distinguish quoted dots from nested declarations across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn first() lib.@"A.B" { return 7; }
+        \\fn second() lib.A.B { return 300; }
+        \\export fn start() u32 { return @as(u32, first()) + second() - 256; }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const @"A.B" = u8;
+        \\pub const A = struct { pub const B = u16; };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 51);
+    files[1].bytes = "pub const @\"A.B\" = u16; pub const A = struct { pub const B = u8; };";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+}
+
 test "membership replays field and public declaration answers independently" {
     const caller =
         \\const Box = @import("model.zig").Box;
