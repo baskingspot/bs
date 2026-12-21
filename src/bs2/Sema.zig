@@ -33224,6 +33224,8 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     // AstGen reserves the enclosing call before its arguments.
                     // A call computing an explicit @as type is inside the arm.
                     if (breakCast(p, arm)) |cast| if (cast.dest_type.toIndex()) |dest| {
+                        // The enclosing initializer checks the selected field value.
+                        if (p.tag(dest) == .struct_init_field_type) return s.infer(cast.operand, depth + 1, null);
                         if (@backingInt(dest) < @backingInt(i) and (p.tag(dest) == .call or p.tag(dest) == .field_call))
                             return s.infer(cast.operand, depth + 1, null);
                     };

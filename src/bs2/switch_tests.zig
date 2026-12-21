@@ -80,6 +80,20 @@ test "a captured union switch selects a record inside an argument initializer" {
     , "start", 42);
 }
 
+test "a platform switch initializes an array field from the selected call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mask = [2]usize;
+        \\fn mask() Mask { return .{ 21, 15 }; }
+        \\const S = struct { flags: usize, mask: Mask };
+        \\export fn start() usize {
+        \\    const a = S{ .flags = 5, .mask = switch (@import("builtin").os.tag) { .macos => 0, else => mask() } };
+        \\    return a.mask[1] + a.flags;
+        \\}
+    , "start", 20);
+}
+
 test "factory integer switch returns short circuit comparisons" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
