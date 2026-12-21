@@ -18266,17 +18266,17 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 return .{ .function = .{ .returned = try s.functionArgument(i.toRef(), 0) } };
             },
             .error_set_decl, .merge_error_sets => return .{ .error_set = try s.namedErrorSet(target) },
-            .decl_val, .field_ptr_load, .extended, .block, .switch_block => {
+            .decl_val, .field_ptr_load, .import, .extended, .block, .switch_block => {
                 if (owner.tag(result) == .extended and owner.data(result).extended.opcode == .opaque_decl) {
                     try s.visit(walk.reached.items);
                     return .{ .nominal_type = .{ .file = bound.file, .index = result } };
                 }
                 var reached: std.ArrayList(Files.Namespace) = .empty;
                 if (s.typeDefinition(s.file, target, &reached)) |def| {
-                    if (bound.owner == null) if (namespace.structIndex(&def.file.program.zir, def.ref)) |child| {
+                    if (namespace.structIndex(&def.file.program.zir, def.ref)) |child| {
                         try s.visit(reached.items);
                         return .{ .nominal_type = .{ .file = def.file, .index = child } };
-                    };
+                    }
                     if (def.enum_name != null) {
                         try s.visit(reached.items);
                         return .{ .enum_type = try s.fileEnum(def.file, def.extended().?, def.enum_name) };

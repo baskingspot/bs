@@ -37,6 +37,29 @@ test "a nested field calls an imported factory through a sibling alias" {
     try testing.expectError(error.ExpectedFunction, s.compileFiles(&files, "start"));
 }
 
+test "type array preserves namespace aliases to an imported struct and its file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = struct {
+        \\    pub const Small = @import("rows.zig").Row;
+        \\    pub const Large = @import("rows.zig");
+        \\};
+        \\export fn start() u8 {
+        \\    const kinds = [_]type{ rows.Small, rows.Large };
+        \\    var total: u8 = 0;
+        \\    inline for (kinds) |T| total += T.width;
+        \\    return total;
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\pub const width = 35;
+        \\pub const Row = struct { pub const width = 7; x: u8 };
+        },
+    }, "start", 42);
+}
+
 test "pointer parameter preserves an imported factory's array and enum arguments" {
     var s = Session.init(gpa);
     defer s.deinit();
