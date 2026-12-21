@@ -32990,6 +32990,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 record.borrow = .writable;
                 return .{ .record = record };
             }
+            if (slot == .optional_record) return slot.optional_record.constAddress();
             if (slot == .optional_record_storage) return .{ .record = slot.optional_record_storage };
             if (slot == .optional_embedded) return slot.optional_embedded.payload.value();
             if (slot != .optional_array) return error.UnsupportedExpression;
@@ -76940,7 +76941,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 return s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);
             };
             const slot = s.locals.get(ptr) orelse s.locals.get(referenceBase(p, ptr)) orelse try s.localAt(ptr, depth + 1) orelse return error.UnsupportedCondition;
-            if (slot == .optional_slice or (slot == .optional_single and slot.optional_single.ty.passing.isMany())) {
+            if (slot == .optional_record or slot == .optional_slice or (slot == .optional_single and slot.optional_single.ty.passing.isMany())) {
                 // The payload must reuse the value tested here, even for a call.
                 try s.locals.put(s.arena, referenceBase(p, ptr), slot);
                 return s.optionalCompare(.neq, slot);

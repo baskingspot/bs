@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer capture of an optional record call evaluates it once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\const V = struct { n: u8 };
+        \\fn make(x: u8) ?V {
+        \\    calls += 1;
+        \\    if (x == 0) return null;
+        \\    return .{ .n = x };
+        \\}
+        \\fn read(x: u8) u8 {
+        \\    if (make(x)) |*ptr| {
+        \\        var v = ptr.*;
+        \\        v.n += 1;
+        \\        return v.n;
+        \\    }
+        \\    return 17;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = read(0) + read(24);
+        \\    return if (calls == 2) n else 1;
+        \\}
+    , "start", 42);
+}
+
 test "optional callback accepts a boolean slice" {
     var s = Session.init(gpa);
     defer s.deinit();
