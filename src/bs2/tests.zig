@@ -5351,6 +5351,31 @@ test "inline for writes named fields of a local record across runtime iterations
     , "start", 61);
 }
 
+test "inline for skips an optional field write on a discarded branch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { a: usize };
+        \\fn fill(r: *R, limit: usize) void {
+        \\    var i: usize = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        inline for (@typeInfo(R).@"struct".field_names, 0..) |name, j| {
+        \\            if (j == 0) {
+        \\                @field(r, name) = i + 7;
+        \\            } else {
+        \\                @field(@field(r, name).?, name) = i;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var r: R = .{ .a = 3 };
+        \\    fill(&r, 2);
+        \\    return r.a;
+        \\}
+    , "start", 8);
+}
+
 test "inline for writes named fields through a pointer in a runtime loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

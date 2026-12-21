@@ -71154,9 +71154,15 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
         return .ignore;
     }
     if (tag == .field_ptr_named and snapshot == .none) {
-        // The inline loop binds the name later. Prove the parent borrow now.
-        const field = try p.namedField(store.lhs.toIndex().?);
-        if (s.loopBorrowedField(field.object)) return .ignore;
+        // Inline captures can name fields on both sides of an optional
+        // unwrap. Check the owner now and the projections in the live arm.
+        var parent = store.lhs;
+        while (parent.toIndex()) |i| switch (p.tag(i)) {
+            .field_ptr_named => parent = (try p.namedField(i)).object,
+            .optional_payload_safe_ptr => parent = p.data(i).un_node.operand,
+            else => break,
+        };
+        if (s.loopBorrowedField(parent)) return .ignore;
     }
     // A pointer capture isn't bound until the header defines its index.
     if (tag == .ref_deref or s.pointerAt(store.lhs) != null) {
