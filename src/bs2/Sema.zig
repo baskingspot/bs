@@ -12486,7 +12486,7 @@ const LayoutQuery = struct {
                     if (field_type == .type_value) return .{ .ty = field_type.type_value };
                     // A tuple argument's site can be the factory parameter,
                     // not a type declaration. Keep its specialized fields.
-                    if (field_type == .record_type and field_type.record_type.record.kind == .tuple) {
+                    if (field_type == .factory or (field_type == .record_type and field_type.record_type.record.kind == .tuple)) {
                         const result = try s.arena.create(Local);
                         result.* = field_type;
                         return .{ .resolved = result };
@@ -14900,6 +14900,25 @@ const LayoutQuery = struct {
                 if (p.data(inst).extended.opcode == .struct_decl and p.zir.getStructDecl(inst).layout == .@"packed") {
                     const bits = try q.packedBits(inst, name, depth);
                     return if (p.tag(i) == .bit_offset_of) bits else bits / 8;
+                }
+            };
+            // A captured extern type can have layout-only fields. Its offsets
+            // do not require a codec for passing the record by value.
+            if (q.scalar == null) if (try q.sema.findLocal(ref)) |local| if (local == .factory) {
+                const scope = local.factory;
+                const file = scope.factory_file.?;
+                const owner = scope.owner;
+                if (namespace.structIndex(&file.program.zir, owner.toRef()) != null and file.program.zir.getStructDecl(owner).layout == .@"extern") {
+                    const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(file.path).?, owner, null);
+                    var factory = scope.factory.?.*;
+                    const layout = try PointerLayout.factoryFields(q.sema, ns, &factory, null);
+                    try q.sema.visit(layout.reached);
+                    for (layout.fields, 0..) |f, index| {
+                        if (!std.mem.eql(u8, f.raw.name, name)) continue;
+                        const bytes: u64 = layout.offsets[index];
+                        return if (p.tag(i) == .bit_offset_of) bytes * 8 else bytes;
+                    }
+                    return error.MissingMember;
                 }
             };
             const self = if (try q.defaultContainer(ref)) |container| switch (container) {
@@ -62619,7 +62638,9 @@ const PointerLayout = struct {
                 continue;
             }
             if (outer) |f| if (argument.len == 2 and ref == argument[0].toRef() and names.isThis(&p.zir, ref)) {
-                arg.* = .{ .inline_struct = .{ .declared = .{ .file = file, .inst = f.owner } } };
+                const self = try s.symbols.create(Program.Enclosing);
+                self.* = try s.factoryScope(file, f.*);
+                arg.* = .{ .factory_type = self };
                 continue;
             };
             if (outer) |f| if (argument.len == 2 and ref == argument[0].toRef()) if (Program.generic.captureSlot(p.zir, argument[0])) |slot| {
@@ -63541,6 +63562,31 @@ const PointerLayout = struct {
         return int;
     }
 
+    fn nestedFieldFactory(s: *Sema, file: *const Files.File, outer: *const Program.Factory, call: Program.generic.Call, reached: *std.ArrayList(Files.Namespace)) !*const Program.Enclosing {
+        const p = &file.program;
+        const scope: names.Container = .{ .owner = outer.owner, .scope = outer.scope };
+        const binding = try names.lookup(&p.zir, &p.decls, scope, call.name);
+        if (binding != .file) return error.UnsupportedSignature;
+        var target = file.declaration(binding.file);
+        try p.checkDecl(target.decl);
+        if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
+        const baseline = p.zir.getStructDecl(outer.owner).fields_baseline_src_node;
+        const args = try mixedArguments(s, file, scope, baseline, call, target, null, outer, reached);
+        // A namespace check can reflect the field that instantiated it. Reuse
+        // its exact captures instead of creating another set of local functions.
+        try target.instantiate(s.symbols, args);
+        if (s.caller.enclosing) |*active| if (active.factory_file == file and active.factory != null) {
+            if (std.mem.eql(u8, target.symbol, active.prefix)) return active;
+        };
+        const mark = s.values.items.len;
+        defer s.rewindValues(mark);
+        const inner = try s.symbols.create(Program.Factory);
+        inner.* = try layoutFactory(.{ .sema = s, .file = file, .enclosing = null }, binding.file, args);
+        const result = try s.symbols.create(Program.Enclosing);
+        result.* = .{ .source = target.source(), .prefix = target.symbol, .owner = inner.owner, .factory = inner, .factory_file = file };
+        return result;
+    }
+
     fn compute(s: *Sema, ns: Files.Namespace, depth: u32, factory: ?*Program.Factory) anyerror!PointerLayout {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
@@ -63618,17 +63664,9 @@ const PointerLayout = struct {
                     if (tag == .call and order == .@"extern" and factory != null) {
                         const call = try Program.generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
                         if (call.count > 1) {
-                            const binding = try names.lookup(&p.zir, &p.decls, walk.container, call.name);
-                            if (binding != .file) return error.UnsupportedSignature;
-                            const target = file.declaration(binding.file);
-                            try p.checkDecl(target.decl);
-                            if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
-                            const args = try mixedArguments(s, file, walk.container, decl.fields_baseline_src_node, call, target, null, factory, &reached);
-                            const mark = s.values.items.len;
-                            defer s.rewindValues(mark);
-                            const inner = try layoutFactory(.{ .sema = s, .file = file, .enclosing = null }, binding.file, args);
+                            const inner = try nestedFieldFactory(s, file, factory.?, call, &reached);
                             if (p.zir.getStructDecl(inner.owner).layout != .@"packed") return error.UnsupportedSignature;
-                            var nested: ScalarWalk = .specialization(file, &inner);
+                            var nested: ScalarWalk = .specialization(file, inner.factory.?);
                             const packed_layout = try externPacked(s, file, inner.owner, &nested, null, depth);
                             try reached.appendSlice(s.arena, nested.reached.items);
                             break :blk packed_layout;
@@ -77478,7 +77516,12 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (namespace.structIndex(&p.zir, ref)) |owner| if (!s.locals.contains(ref) and !isTupleDecl(p, owner))
         return .{ .nominal_type = .{ .file = s.file, .index = owner } };
     if (peer == .void_type or peer == .noreturn_type or s.fieldTypePeer(peer)) {
-        if (try s.nominalLocal(ref)) |ty| return ty;
+        if (try s.nominalLocal(ref)) |ty| {
+            const nominal = ty.nominal_type;
+            if (s.caller.enclosing) |*scope| if (scope.factory != null and scope.owner == nominal.index and scope.factory_file == nominal.file and nominal.pointer_mutable == null)
+                return .{ .factory = scope };
+            return ty;
+        }
     }
     // A sibling alias can select a file struct. Its bare name only resolves
     // in the enclosing namespace, not in the file's scalar lookup.
@@ -96287,6 +96330,14 @@ const RecordAttributes = struct {
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
+        if (a.factory) |outer| if (ref.toIndex()) |i| if (p.tag(i) == .call and a.owner.schema().layout == .@"extern") {
+            const body = a.field().type_body;
+            const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{});
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const inner = try PointerLayout.nestedFieldFactory(s, a.owner.file, outer, call, &reached);
+            try s.visit(reached.items);
+            return .{ .factory = inner };
+        };
         // A factory's return declaration alone loses its arguments. Use the
         // same specialization for reflection as for stores into this field.
         if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call) {

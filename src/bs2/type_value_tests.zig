@@ -10470,9 +10470,23 @@ test "extern factory lays out a packed field specialized on self and element" {
         \\}
         },
         .{ .path = "marker.zig", .bytes =
+        \\fn make(comptime T: type) fn (anytype) T {
+        \\    switch (@typeInfo(T)) {
+        \\        .int => return (struct { fn apply(v: anytype) T { return v; } }).apply,
+        \\        else => @compileError("not integer"),
+        \\    }
+        \\}
         \\fn Methods(comptime Owner: type, comptime Elem: type) type {
+        \\    const cb = make(Elem);
         \\    const Word = [2]Elem;
         \\    return packed struct(u0) {
+        \\        pub fn run() Elem { return cb(1); }
+        \\        const Self = @This();
+        \\        comptime {
+        \\            if (@FieldType(Owner, "methods") != Self) @compileError("bad field");
+        \\            if (@FieldType(Owner, "a") != Elem) @compileError("bad element");
+        \\            if (@bitOffsetOf(Owner, "b") != 16) @compileError("bad offset");
+        \\        }
         \\        pub fn size() usize { return @sizeOf(Owner) + @sizeOf(Word); }
         \\    };
         \\}
