@@ -7579,6 +7579,26 @@ test "fallible optional pointers keep a present zero distinct from null" {
     try testing.expectError(error.TypeMismatch, s.begin(forward ++ body, "start"));
 }
 
+test "fallible optional nested slices preserve absence, empty and borrowed rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: usize, rows: [][]const u8) !?[]const []const u8 {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return &.{};
+        \\    return rows;
+        \\}
+        \\fn read(n: usize) usize {
+        \\    var rows = [_][]const u8{ "abc", "de" };
+        \\    const v = pick(n, &rows) catch return 90;
+        \\    const items = v orelse return 7;
+        \\    if (items.len == 0) return 11;
+        \\    return items[1].len;
+        \\}
+        \\export fn start() usize { return read(0) + read(1) + read(2); }
+    , "start", 20);
+}
+
 test "fallible optional slices keep alignment and distinguish empty from null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

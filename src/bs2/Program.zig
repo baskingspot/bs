@@ -11458,6 +11458,7 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
         if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
         const elem: Element = if (ptr.elem.toIndex()) |index| blk: {
             if (parameter == null) {
+                if (try pointer.decode(&p.zir, ptr.elem)) |inner| break :blk try Element.sliceType(inner);
                 if (@TypeOf(resolver) == @TypeOf(null) or ptr.passing != .slice or !p.namedSignatureType(index)) return error.UnsupportedSignature;
                 const ty = try resolver.signatureType(ptr.elem);
                 if (ty != .enum_type) return error.UnsupportedSignature;
