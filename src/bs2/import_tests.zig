@@ -9,6 +9,42 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a result factory captures a computed record slice and function table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Slot(comptime T: type) type { return struct { n: T, label: []const u8 }; }
+        \\fn make(comptime s: []const u8) [s.len]Slot(u16) {
+        \\    return .{ .{ .n = 7, .label = "first" }, .{ .n = 40, .label = "last" } };
+        \\}
+        \\fn Field(comptime T: type, comptime slots: []const Slot(T)) type {
+        \\    return if (slots.len == 2) T else u8;
+        \\}
+        \\fn Result(comptime T: type, comptime slots: []const Slot(T), comptime ops: anytype) type {
+        \\    return struct {
+        \\        n: Field(T, slots),
+        \\        fn read(self: @This()) T {
+        \\            if (slots[1].label[0] != 'l') return 0;
+        \\            return ops.add(slots[1].n) + self.n;
+        \\        }
+        \\    };
+        \\}
+        \\fn apply(comptime T: type, comptime slots: []const Slot(T), comptime ops: anytype) !Result(T, slots, ops) {
+        \\    return .{ .n = 1 };
+        \\}
+        \\export fn start() u16 {
+        \\    const slots = comptime make("ab");
+        \\    const result = apply(u16, &slots, @import("ops.zig").ops) catch return 0;
+        \\    return result.read();
+        \\}
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "ops.zig", .bytes = "fn inc(n: u16) u16 { return n + 1; } pub const ops = .{ .add = inc };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
 test "an imported comptime function table keeps each factory specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

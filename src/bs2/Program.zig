@@ -5946,6 +5946,8 @@ pub const Argument = union(enum) {
     string: String,
     optional_bytes: ?[]const u8,
     record_slice: RecordSlice,
+    frozen_records: *const FrozenRecords,
+    function_table: []const FunctionField,
     // A T or present ?T with T an optional many pointer. The outer null is .singleton.
     many_payload: union(enum) { address: u64, literal: []const u8 },
     array_arg: struct { ty: FixedArray, bytes: []const u8 },
@@ -6004,6 +6006,8 @@ pub const Argument = union(enum) {
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
+    pub const FunctionField = struct { name: []const u8, key: *const Callback };
+    pub const FrozenRecords = struct { ty: RecordType, len: u32, table: constant_data.Table };
     pub const RecordSlice = struct { ty: RecordType, owner: Inst.Index, symbol: []const u8, len: usize };
     pub const String = struct {
         base: []const u8,
@@ -6165,6 +6169,18 @@ pub const Argument = union(enum) {
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),
+            .function_table => |fields| blk: {
+                if (b != .function_table or fields.len != b.function_table.len) return false;
+                for (fields, b.function_table) |x, y| if (!std.mem.eql(u8, x.name, y.name) or !x.key.same(y.key)) return false;
+                break :blk true;
+            },
+            .frozen_records => |x| blk: {
+                if (b != .frozen_records) return false;
+                const y = b.frozen_records;
+                if (x.len != y.len or !std.mem.eql(u8, x.ty.symbol, y.ty.symbol) or !std.mem.eql(u8, x.table.bytes, y.table.bytes) or x.table.slots.len != y.table.slots.len) return false;
+                for (x.table.slots, y.table.slots) |lhs, rhs| if (!std.meta.eql(lhs, rhs)) return false;
+                break :blk true;
+            },
             .function => a.sameFunction(b),
             .record_type, .type_address => a.sameRecordType(b),
             else => std.meta.eql(a, b),
@@ -10244,6 +10260,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
+            .frozen_records, .function_table => false,
             .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .inferred_union => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .optional_bytes, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,

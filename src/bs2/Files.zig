@@ -337,27 +337,18 @@ pub const Decl = struct {
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .unnamed_enum => |n| try name.writer.print("e#{d};", .{n}),
             .captured_enum => |t| try name.writer.print("E{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
-            .function => |key| {
-                if (key.view) |view| {
-                    try name.writer.writeByte('[');
-                    for (view.params) |param| if (param) |ty| try writeType(&name.writer, ty) else try name.writer.writeByte('_');
-                    try name.writer.writeByte(']');
-                    if (view.errors) |set| {
-                        try name.writer.writeByte('!');
-                        if (set.members) |members| {
-                            for (members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
-                        } else try name.writer.writeByte('*');
-                    }
-                    try writeType(&name.writer, view.result);
+            .frozen_records => |r| {
+                try name.writer.print("Q{d}:{s}{d}:{x}:", .{ r.ty.symbol.len, r.ty.symbol, r.len, r.table.bytes });
+                for (r.table.slots) |slot| try name.writer.print("{d}:{d}:{d};", .{ slot.offset, slot.target.interior, @intFromBool(slot.string_descriptor) });
+                try name.writer.writeByte(']');
+            },
+            .function => |key| try writeCallback(&name.writer, key),
+            .function_table => |fields| {
+                try name.writer.print("K{d}:", .{fields.len});
+                for (fields) |field| {
+                    try name.writer.print("{d}:{s}", .{ field.name.len, field.name });
+                    try writeCallback(&name.writer, field.key);
                 }
-                if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
-                if (key.factory_args) |bindings| try name.writer.print("G{d}:", .{bindings.len}) else try name.writer.writeByte('F');
-                try name.writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
-                for (key.factory_args orelse &.{}) |binding| switch (binding) {
-                    .type_arg => |ty| try writeType(&name.writer, ty),
-                    .value_arg => |v| try writeValue(&name.writer, v),
-                    else => unreachable,
-                };
             },
             .tuple => |fields| {
                 try name.writer.writeByte('(');
@@ -476,6 +467,29 @@ pub const Decl = struct {
         };
         d.symbol = try name.toOwnedSlice();
         d.instance = args;
+    }
+
+    fn writeCallback(writer: *Io.Writer, key: *const Program.Argument.Callback) !void {
+        if (key.view) |view| {
+            try writer.writeByte('[');
+            for (view.params) |param| if (param) |ty| try writeType(writer, ty) else try writer.writeByte('_');
+            try writer.writeByte(']');
+            if (view.errors) |set| {
+                try writer.writeByte('!');
+                if (set.members) |members| {
+                    for (members) |member| try writer.print("{d}:{s}", .{ member.len, member });
+                } else try writer.writeByte('*');
+            }
+            try writeType(writer, view.result);
+        }
+        if (key.local) |e| try writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
+        if (key.factory_args) |bindings| try writer.print("G{d}:", .{bindings.len}) else try writer.writeByte('F');
+        try writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
+        for (key.factory_args orelse &.{}) |binding| switch (binding) {
+            .type_arg => |ty| try writeType(writer, ty),
+            .value_arg => |v| try writeValue(writer, v),
+            else => unreachable,
+        };
     }
 
     fn writeValue(writer: *Io.Writer, value: Program.ScalarArgument) !void {

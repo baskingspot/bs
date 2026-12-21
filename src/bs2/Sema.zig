@@ -4889,6 +4889,21 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .union_arg => |u| try s.parameterUnion(binding.param, u, null),
             .value_arg => |v| try s.scalarBinding(v),
             .options => |o| .{ .options = o.fields },
+            .function_table => |fields| blk: {
+                const labels = try s.arena.alloc([]const u8, fields.len);
+                const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
+                for (fields, labels, values) |field, *label, *value| {
+                    label.* = field.name;
+                    value.* = .{ .function = .{ .returned = field.key } };
+                }
+                break :blk .{ .function_record = .{ .names = .{ .labels = labels }, .values = values } };
+            },
+            .frozen_records => |r| .{ .sequence = .{
+                .elem = .{ .record = r.ty.record },
+                .ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = r.table })),
+                .len = try s.coerce(.{ .literal = r.len }, usize_type),
+                .array = false,
+            } },
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
             .fixed => blk: {
                 if (s.caller.decl.kind == .@"var") return error.UnsupportedExpression;
@@ -9317,6 +9332,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
             .array_arg => |a| try s.frozenArray(.{ .scalar = a.ty.elem }, a.ty.len, a.bytes),
+            .frozen_records, .function_table => unreachable,
             .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
@@ -91320,7 +91336,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .data => |slot| {
                     const dep = s.bindings.items[slot].dependency;
                     if (kind != .type_value and kind != .comptime_record) return error.RuntimeArgument;
-                    if (s.bindings.items[slot].string_descriptors or (dep.kind == .literal_aggregate and dep.kind.literal_aggregate.slots.len == 0)) continue;
+                    if (dep.kind == .literal_aggregate and dep.kind.literal_aggregate.selfContained()) continue;
                     if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
                 },
                 .alloc => {
@@ -92269,6 +92285,38 @@ fn freezeFactoryScope(s: *Sema, e: *const Program.Enclosing) !?*const Program.En
     return scope;
 }
 
+// The returned namespace outlives this frame. Keep self-contained literal
+// storage, never an IR address or a relocation into the caller's bindings.
+fn factoryRecords(s: *Sema, seq: Sequence) !Program.Argument {
+    if (seq.elem != .record or seq.writer != .none or seq.sentinel != null) return error.UnsupportedSignature;
+    const ptr = s.values.items[seq.ptr].kind;
+    if (ptr != .data) return error.UnsupportedSignature;
+    const dep = s.bindings.items[ptr.data].dependency;
+    if (dep.kind != .literal_aggregate) return error.UnsupportedSignature;
+    const table = dep.kind.literal_aggregate;
+    if (!table.selfContained()) return error.UnsupportedSignature;
+    const r = try s.symbols.create(Program.Argument.FrozenRecords);
+    r.* = .{
+        .ty = try s.recordTypeArgument(seq.elem.record) orelse return error.UnsupportedSignature,
+        .len = try seq.fixedLen(s),
+        .table = .{
+            .bytes = try s.symbols.dupe(u8, table.bytes),
+            .alignment = table.alignment,
+            .slots = try s.symbols.dupe(constant_data.Table.Slot, table.slots),
+        },
+    };
+    return .{ .frozen_records = r };
+}
+
+fn factoryFunctions(s: *Sema, row: FunctionRecord) !Program.Argument {
+    const fields = try s.symbols.alloc(Program.Argument.FunctionField, row.values.len);
+    for (fields, row.names.labels, row.values) |*field, name, value| {
+        if (value != .function or value.function != .returned) return error.UnsupportedSignature;
+        field.* = .{ .name = name, .key = value.function.returned };
+    }
+    return .{ .function_table = fields };
+}
+
 fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Program.Argument {
     const site = record.ty.site orelse return error.UnsupportedSignature;
     if (record.inferred or record.scope != null) return error.UnsupportedSignature;
@@ -92396,6 +92444,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         },
         .wide_int => |v| if (!v.ty.isWordPair()) return error.UnsupportedSignature,
         .spill => |v| if (v.ty == null or !v.ty.?.isWordPair()) return error.UnsupportedSignature,
+        .frozen_records, .function_table => {},
         .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .optional_bytes, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_integer, .explicit_error_record => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
@@ -93102,6 +93151,8 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                     frozen[index] = switch (local) {
                         .anonymous => |r| try child.comptimeFactoryOptions(r),
                         .record => |r| try child.factoryOptions(r.frozen orelse return error.RuntimeArgument),
+                        .sequence => |seq| try child.factoryRecords(seq),
+                        .function_record => |row| try child.factoryFunctions(row),
                         else => try child.factoryUnionArg(local),
                     };
                     continue;
