@@ -11,6 +11,32 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested field calls an imported factory through a sibling alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const App = struct {
+        \\    const Row = struct { item: Box(width), const width = 2; };
+        \\    fn read(v: u8) error{Bad}!u8 {
+        \\        const row = try lib.make(Row, v);
+        \\        return row.item.data[0] + row.item.data[1];
+        \\    }
+        \\    const Box =
+    ;
+    const tail = "; }; export fn start() u8 { return App.read(39) catch 1; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ " lib.Box" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime n: usize) type { return struct { data: [n]u8 }; }
+        \\pub fn make(comptime T: type, v: u8) error{Bad}!T { return .{ .item = .{ .data = .{v, 3} } }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ " 7" ++ tail;
+    try testing.expectError(error.ExpectedFunction, s.compileFiles(&files, "start"));
+}
+
 test "pointer parameter preserves an imported factory's array and enum arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -60564,7 +60564,22 @@ const PointerLayout = struct {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const scope, const member, const call = try siblingCall(p, ns.container, ref) orelse return null;
-        const method = namespace.method(&p.zir, member) orelse return error.ExpectedFunction;
+        const method = namespace.method(&p.zir, member) orelse {
+            if (use == .element) return error.ExpectedFunction;
+            // Resolve a sibling alias in its declaring namespace, but evaluate
+            // the arguments where the field type was written.
+            var origin: Files.Origin = .empty;
+            const target = s.files.bindScoped(.factory, s.arena, file, .{ .owner = scope, .scope = .file }, .decl(call.name), reached, &origin) catch |err| switch (err) {
+                error.ExpectedNamespace => return error.ExpectedFunction,
+                else => return err,
+            };
+            const baseline = p.zir.getStructDecl(ns.container).fields_baseline_src_node;
+            const args = try mixedArguments(s, file, .{ .owner = ns.container, .scope = .file }, baseline, call, target.file.declaration(target.index), null, null, reached);
+            const factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
+            const record = try s.factoryLayout(&try s.factoryScope(target.file, factory));
+            field.value = .{ .record = record };
+            return record.layout;
+        };
         const info = p.zir.getFnInfo(method.function);
         const owner = p.returnedOwner(info) orelse return error.UnsupportedSignature;
         try checkFactory(&p.zir, owner);
