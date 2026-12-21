@@ -1512,6 +1512,38 @@ test "missing ZON fields assign reflected optional defaults through a record poi
     , "probe", 42);
 }
 
+test "a reified nested slice retains its element type and empty default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn Row(comptime T: type) type {
+        \\    var count: usize = 0;
+        \\    for (0..1) |_| count += 1;
+        \\    var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    var types: [count]type = undefined;
+        \\    const empty = @as([]const T, &[_]T{});
+        \\    types[0] = @TypeOf(empty);
+        \\    attrs[0] = .{ .@"align" = @alignOf(@TypeOf(empty)), .default_value_ptr = @ptrCast(&empty) };
+        \\    return @Struct(.auto, null, &.{"items"}, &types, if (count == 0) &@splat(.{}) else &attrs);
+        \\}
+        \\export fn start() u8 {
+        \\    const R = Row([]const u8);
+        \\    const r = R{};
+        \\    if (@FieldType(R, "items") != []const []const u8) return 0;
+        \\    return @sizeOf(R) + @as(u8, @intCast(r.items.len));
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"align": ?u29 = null, default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    }, "start", 16);
+}
+
 test "reflected optional field preserves its reified child's default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

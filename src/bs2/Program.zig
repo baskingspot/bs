@@ -5701,7 +5701,7 @@ pub const StructFields = union(enum) {
 
         pub const Field = struct {
             name: []const u8,
-            ty: union(enum) { scalar: TypeValue, record: *const Record, type_fields: *const Anonymous },
+            ty: union(enum) { scalar: TypeValue, slice: pointer.Reflection, record: *const Record, type_fields: *const Anonymous },
             alignment: ?std.mem.Alignment = null,
             default: ?Int.Literal = null,
             bytes_default: ?[]const u8 = null,
@@ -13875,6 +13875,14 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
             .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
             .size_of => if (p.tag(selected) != .switch_block or p.zir.getSwitchBlock(selected).main_operand != inst.toRef()) return error.UnsupportedExpression,
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
+            .load => {
+                switch (p.tag(selected)) {
+                    .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+                    else => return error.UnsupportedExpression,
+                }
+                const cmp = p.storeOperands(selected);
+                if (cmp.lhs != inst.toRef() and cmp.rhs != inst.toRef()) return error.UnsupportedExpression;
+            },
             else => return error.UnsupportedExpression,
         }
     }

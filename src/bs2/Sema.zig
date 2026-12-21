@@ -12381,16 +12381,15 @@ const LayoutQuery = struct {
                     if (query.kind == .declaration) return .{ .present = false };
                     for (r.fields) |field| if (std.mem.eql(u8, query.name, field.name)) {
                         if (query.kind == .field) return .{ .present = true };
-                        if (field.ty == .scalar and field.ty.scalar == .tuple_enum) {
-                            const result = try s.arena.create(Local);
-                            result.* = .{ .enum_type = field.ty.scalar.tuple_enum };
-                            return .{ .resolved = result };
-                        }
-                        return switch (field.ty) {
-                            .scalar => |ty| .{ .ty = ty },
-                            .type_fields => error.UnsupportedExpression,
-                            .record => |rec| .{ .nominal = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
+                        const field_binding: Local = switch (field.ty) {
+                            .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else return .{ .ty = ty },
+                            .slice => |ptr| .{ .reflected_pointer = ptr },
+                            .type_fields => return error.UnsupportedExpression,
+                            .record => |rec| return .{ .nominal = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
                         };
+                        const result = try s.arena.create(Local);
+                        result.* = field_binding;
+                        return .{ .resolved = result };
                     };
                     return if (query.kind == .field) .{ .present = false } else error.MissingMember;
                 },
@@ -51522,7 +51521,10 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         const overridden = parent_overridden or supplied;
         if (bytes_default) |bytes| {
             if (overridden) continue;
-            if (field.ty == .slice) {
+            if (field.ty == .slice and field.ty.slice.elem == .slice) {
+                if (bytes.len != 0) return error.UnsupportedSignature;
+                try s.writeEmptySliceField(ptr, offset + field.offset, field.ty.slice);
+            } else if (field.ty == .slice) {
                 try s.writeSliceField(ptr, offset + field.offset, (try s.comptimeBytes(bytes)).sequence);
             } else {
                 const src = try s.frozenArrayAddress(.{ .record = field.ty.record }, bytes);
@@ -56075,6 +56077,7 @@ const InlineArray = struct {
         operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
         optional_record: *const Program.Record,
         reified: *const Reified,
+        slice: pointer.Reflection,
         value: Program.TypeValue,
     };
     const Attributes = struct {
@@ -56083,6 +56086,7 @@ const InlineArray = struct {
 
         const Default = union(enum) {
             scalar: struct { ty: Program.TypeValue, bits: Literal },
+            empty_slice: Program.Element.Slice,
             record: struct { ty: *const Program.Record, bytes: []const u8 },
         };
 
@@ -56138,6 +56142,11 @@ const InlineArray = struct {
             }
             if (source != .ref) return error.UnsupportedExpression;
             const value = try s.infer(referenceBase(p, ptr), 0, null);
+            if (value == .sequence and value.sequence.elem == .slice) {
+                const seq = value.sequence;
+                if (seq.array or seq.array_ptr or seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or try seq.fixedLen(s) != 0) return error.UnsupportedSignature;
+                return .{ .empty_slice = seq.elem.slice };
+            }
             if (value != .optional) {
                 const ty, const ref = try value.scalarArgument();
                 const kind = s.values.items[ref].kind;
@@ -65952,6 +65961,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 .types => |items| {
                     if (store.rhs == .undef) return error.Uninitialized;
                     items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
+                        .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .slice = ptr } else return error.UnsupportedSignature,
                         .record_pointer_type => |ptr| blk: {
                             if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
                             const ty = try s.symbols.create(Program.Argument.RecordType);
@@ -81233,12 +81243,12 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
                     f.* = .{ .ty = switch (entry orelse return error.Uninitialized) {
                         .value => |value| value,
                         .operand => |item| if (item.scope == null) .{ .ref = item.ref } else return error.UnsupportedSignature,
-                        .optional_record, .reified => return error.UnsupportedSignature,
+                        .optional_record, .reified, .slice => return error.UnsupportedSignature,
                     } };
                 }
                 return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
             },
-            .reified => return error.UnsupportedSignature,
+            .reified, .slice => return error.UnsupportedSignature,
             .optional_record => |r| blk: {
                 const key = try s.recordTypeArgument(r) orelse return error.UnsupportedSignature;
                 try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
@@ -82268,10 +82278,25 @@ fn comptimeIfOperand(s: *Sema, arg: Inst.Ref, depth: u32) !struct { Inst.Ref, u3
         };
         const cond = try p.conditional(block);
         try p.checkSelector(p.blockBody(block), cond.condition.toIndex() orelse block);
-        const edge = try s.conditionBranch(block, cond.condition, level);
-        if (edge != .known) return error.RuntimeArgument;
-        const body = if (edge.known) cond.yes else cond.no;
+        const selected = if (s.type_result and s.evaluation.depth != 0 and s.query_depth == 0 and !s.replaying and s.runtime_depth == 0) blk: {
+            const flag = try s.conditionValue(block, cond.condition, level);
+            const bits = s.knownInt(.typed(byte, flag)) orelse try s.evaluation.prefixWord(s, flag);
+            break :blk bits != 0;
+        } else switch (try s.conditionBranch(block, cond.condition, level)) {
+            .known => |flag| flag,
+            .runtime => return error.RuntimeArgument,
+        };
+        const body = if (selected) cond.yes else cond.no;
         if (try p.exitTarget(body[body.len - 1], exit) != block) return error.UnsupportedExpression;
+        // AstGen pushes the reification list coercion into both arms.
+        if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .as_node) {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .extended and p.data(dest).extended.opcode == .reify_slice_arg_ty) {
+                try aggregate.checkReifyBody(&p.zir, body);
+                operand = cast.operand;
+                continue;
+            };
+        };
         operand = try p.scalarBody(body);
     }
     return .{ operand, level };
@@ -95911,9 +95936,10 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
     const type_array = s.inlineArrayOperand(args.field_types);
     const types = if (type_array == null) try s.structOperands(args.field_types, .types, labels.len) else null;
     if (types) |refs| if (std.mem.findScalar(Inst.Ref, refs, .undef) != null) return s.undefinedConstructorArg(args.node, 3);
-    if (try p.typeOperand(args.field_attrs) == .undef) return s.undefinedConstructorArg(args.node, 4);
-    const attr_array = s.inlineArrayOperand(args.field_attrs);
-    const attrs = if (attr_array == null) try s.structOperands(args.field_attrs, .attrs, labels.len) else null;
+    const attr_ref, _ = try s.comptimeIfOperand(try p.typeOperand(args.field_attrs), 0);
+    if (attr_ref == .undef) return s.undefinedConstructorArg(args.node, 4);
+    const attr_array = s.inlineArrayOperand(attr_ref);
+    const attrs = if (attr_array == null) try s.structOperands(attr_ref, .attrs, labels.len) else null;
     if (type_array) |a| if (a.slots != .types or layout != .auto) return error.UnsupportedSignature;
     if (attr_array) |a| if (a.slots != .attrs) return error.TypeMismatch;
     if (labels.len != (if (types) |refs| refs.len else type_array.?.len()) or
@@ -95930,10 +95956,12 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .value => |t| .{ .type_value = t },
             .operand => |op| if (op.scope == null) try s.typeBinding(op.ref) else return error.UnsupportedSignature,
             .reified => |r| .{ .struct_type = .{ .reified = r } },
+            .slice => |ptr| .{ .reflected_pointer = ptr },
             .optional_record => return error.UnsupportedSignature,
         };
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },
+            .reflected_pointer => |ptr| if (layout == .auto and ptr.size == .slice and ptr.child == .pointer and ptr.sentinel == null and !ptr.attrs.allow_zero) .{ .slice = ptr } else return error.UnsupportedSignature,
             .record_type => |t| if (layout == .auto) .{ .record = t.record } else return error.UnsupportedSignature,
             .nominal_type => |t| if (t.pointer_mutable == null and layout == .auto) .{ .record = try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature } else return error.UnsupportedSignature,
             .struct_type => |st| blk: {
@@ -95958,6 +95986,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 .{ .slice = .{ .elem = .byte, .writable = false } }
             else
                 .{ .scalar = try t.scalar() },
+            .slice => |ptr| .{ .slice = .{ .elem = (try s.reflectedSliceType(ptr)).elem, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment } },
             .record => |r| .{ .record = r },
             .type_fields => |a| .{ .type_fields = a },
         };
@@ -95971,6 +96000,10 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             const item = attr_array.?.slots.attrs[index] orelse return error.Uninitialized;
             field.alignment = item.alignment;
             if (item.default) |d| switch (d) {
+                .empty_slice => |elem| {
+                    if (runtime != .slice or runtime.slice.writable or runtime.slice.alignment != null or !runtime.slice.elem.same(.{ .slice = elem })) return error.TypeMismatch;
+                    field.bytes_default = "";
+                },
                 .scalar => |v| {
                     if (field.ty != .scalar or !std.meta.eql(v.ty, field.ty.scalar)) return error.TypeMismatch;
                     field.default = v.bits;
@@ -95995,7 +96028,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 } else if (ptr == .default_ptr) {
                     const data = ptr.default_ptr.fixed orelse return error.UnsupportedExpression;
                     if (data == .bytes and ((runtime == .record and std.meta.eql(ptr.default_ptr.ty, Program.TypeValue.tupleRecord(runtime.record))) or
-                        (runtime == .slice and std.meta.eql(ptr.default_ptr.ty, field.ty.scalar))))
+                        (runtime == .slice and field.ty == .scalar and std.meta.eql(ptr.default_ptr.ty, field.ty.scalar))))
                     {
                         field.bytes_default = data.bytes;
                     } else if ((runtime == .scalar or runtime == .optional) and data == .bits and std.meta.eql(ptr.default_ptr.ty, field.ty.scalar)) {
@@ -96713,6 +96746,7 @@ const ReflectedList = union(enum) {
             .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
                 .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
+                .slice => |ptr| .{ .reflected_pointer = ptr },
                 .scalar => |ty| if (ty == .tuple_enum) .{ .enum_type = ty.tuple_enum } else .{ .type_value = ty },
                 .record => |rec| if (rec.reified) |nested|
                     .{ .struct_type = .{ .reified = nested } }

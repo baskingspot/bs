@@ -786,6 +786,13 @@ pub fn reifyOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {
     if (block.tag != .block_comptime) return index;
     const header = zir.extraData(Inst.BlockComptime, block.data.pl_node.payload_index);
     const body = zir.bodySlice(header.end, header.data.body_len);
+    try checkReifyBody(zir, body);
+    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (end.tag != .break_inline or zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != index) return error.TypeMismatch;
+    return end.data.@"break".operand.toIndex() orelse error.TypeMismatch;
+}
+
+pub fn checkReifyBody(zir: *const Zir, body: []const Inst.Index) !void {
     for (body[0 .. body.len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
         .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .struct_init_empty_result, .int_type => {},
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
@@ -793,9 +800,6 @@ pub fn reifyOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {
         .str, .int, .negate, .slice_end => {},
         else => return error.TypeMismatch,
     };
-    const end = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (end.tag != .break_inline or zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != index) return error.TypeMismatch;
-    return end.data.@"break".operand.toIndex() orelse error.TypeMismatch;
 }
 
 fn lower(source: [:0]const u8) !Zir {
