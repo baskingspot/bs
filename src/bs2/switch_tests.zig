@@ -279,6 +279,46 @@ test "returned enum switch runs labeled prong stores before nested breaks" {
     , "start", 42);
 }
 
+test "grouped slice payloads borrow read-only bytes in either label order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const token = "const Token = union(enum) { text: []const u8, owned: []u8, end };";
+    try tests.checkSource(&s, token ++
+        \\fn read(t: Token) u8 {
+        \\    return switch (t) {
+        \\        .owned, .text => |bytes| bytes[0],
+        \\        .end => 0,
+        \\    };
+        \\}
+        \\fn reverse(t: Token) u8 {
+        \\    return switch (t) {
+        \\        .text, .owned => |bytes| bytes[1],
+        \\        .end => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 3, 5 };
+        \\    const a: Token = .{ .owned = &buf };
+        \\    const b: Token = .{ .text = &.{ 13, 21 } };
+        \\    return read(a) + read(b) + reverse(a) + reverse(b);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(token ++
+        \\fn mutate(t: Token) u8 {
+        \\    switch (t) {
+        \\        .owned, .text => |bytes| bytes[0] = 42,
+        \\        .end => return 1,
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 3, 5 };
+        \\    return mutate(.{ .owned = &buf });
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
+}
+
 test "switch breaks to the inner value or past the loop step and exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

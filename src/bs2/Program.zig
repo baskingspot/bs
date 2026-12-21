@@ -10630,6 +10630,11 @@ pub const Signature = struct {
                 sig.result = .{ .error_slice = .{ .payload = slice, .errors = set, .optional = spec.optional_payload } };
                 return;
             }
+            if (try resolver.optionalTaggedArgument(slot, sig.instance[slot])) |tagged| {
+                if (spec.optional_payload) return error.UnsupportedSignature;
+                sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };
+                return;
+            }
             if (try resolver.taggedArgument(slot, sig.instance[slot])) |tagged| {
                 sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = spec.optional_payload } };
                 return;

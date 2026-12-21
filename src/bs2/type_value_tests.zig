@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try assigns an optional tagged type argument without reading absent payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Identifier = union(enum) { number: u8, string: []const u8 };
+        \\const Rpc = union(enum) { request: ID, other, pub const ID = Identifier; };
+        \\fn parse(comptime T: type, x: u8) error{Bad}!T {
+        \\    if (x == 0) return null;
+        \\    if (x == 1) return error.Bad;
+        \\    return .{ .number = x };
+        \\}
+        \\fn get(x: u8) error{Bad}!u8 {
+        \\    var id: ?Rpc.ID = null;
+        \\    id = try parse(?Rpc.ID, x);
+        \\    const value = id orelse return 0;
+        \\    return value.number;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((get(0) catch return 2) != 0) return 3;
+        \\    if (get(1)) |_| return 4 else |err| if (err != error.Bad) return 5;
+        \\    return get(42) catch return 6;
+        \\}
+    , "start", 42);
+}
+
 test "a captured tagged local keeps its old payload through replacement and loop back edges" {
     var s = Session.init(gpa);
     defer s.deinit();

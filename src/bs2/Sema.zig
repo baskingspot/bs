@@ -26707,6 +26707,15 @@ pub const NamedParams = struct {
         return slice;
     }
 
+    pub fn optionalTaggedArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?*const Program.Record.Tagged {
+        if (arg != .inline_local) return null;
+        const local = params.inline_locals[index].*;
+        if (local != .optional_tagged_type) return null;
+        const u = local.optional_tagged_type;
+        if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+        return params.declaredTagged(u.file, fileContainerName(u.file, u.owner) catch "", u.owner);
+    }
+
     pub fn taggedArgument(params: *NamedParams, index: usize, arg: Program.Argument) !?*const Program.Record.Tagged {
         const file, const inst = target: {
             if (arg == .inline_union) {
@@ -46346,6 +46355,19 @@ const OptionalTaggedSlot = struct {
     fn store(slot: OptionalTaggedSlot, s: *Sema, rhs: Inst.Ref, components: ?*aggregate.Stores) !void {
         if (rhs == .null_value) return s.storeScalar(slot.ptr, 0, .{ .integer = usize_type }, .zero, 0);
         const tagged = slot.payload.ty.optional_tagged;
+        if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .@"try") {
+            const value = try s.infer(rhs, 0, null);
+            if (value == .optional_union) {
+                const call = value.optional_union;
+                if (call.ty != .error_tagged or !call.ty.error_tagged.optional or !tagged.sameType(call.ty.error_tagged.payload)) return error.TypeMismatch;
+                if (call.address_only or (call.borrows_local and tagged.has_slice)) return error.UnsupportedBody;
+                return s.storeAddress(slot.ptr, 0, try s.optionalCallAddress(call));
+            }
+            if (value != .tagged_field or !tagged.sameType(value.tagged_field.ty)) return error.TypeMismatch;
+            const field = value.tagged_field;
+            if (field.address_only or (field.borrows_local and tagged.has_slice)) return error.UnsupportedBody;
+            return s.storeAddress(slot.ptr, 0, try s.snapshotUnion(try s.fieldPtr(field.ptr, field.offset), tagged.layout));
+        };
         const ptr = try s.stackSpace(tagged.layout);
         _ = try s.initVariant(ptr, 0, tagged, rhs, components, 0, null);
         return s.storeAddress(slot.ptr, 0, ptr);
@@ -48338,20 +48360,22 @@ fn storePresence(s: *Sema, ptr: ir.Ref, layout: Layout, present: Edge) !void {
 
 // A successful !?T has separate status and storage. A local ?T uses
 // a null address for absence, never the uninitialized payload.
+fn optionalCallAddress(s: *Sema, call: Emitted) !ir.Ref {
+    return switch (try s.optionalCompare(.neq, .{ .optional_union = call })) {
+        .known => |present| if (present) call.result_ptr.? else try s.coerce(.{ .literal = 0 }, usize_type),
+        .runtime => |split| blk: {
+            const yes = try s.endArm(call.result_ptr.?);
+            try s.beginElse(split);
+            const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
+            break :blk try s.merge(split, yes, no, .qword);
+        },
+    };
+}
+
 fn optionalCallRecord(s: *Sema, call: Emitted) !RecordValue {
     if (call.ty != .error_record or call.ty.error_record.wrapper != .optional) return error.TypeMismatch;
     var record = call.recordValue();
-    switch (try s.optionalCompare(.neq, .{ .optional_union = call })) {
-        .known => |present| if (!present) {
-            record.ptr = try s.coerce(.{ .literal = 0 }, usize_type);
-        },
-        .runtime => |split| {
-            const yes = try s.endArm(record.ptr);
-            try s.beginElse(split);
-            const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
-            record.ptr = try s.merge(split, yes, no, .qword);
-        },
-    }
+    record.ptr = try s.optionalCallAddress(call);
     return record;
 }
 
@@ -106486,6 +106510,7 @@ fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.Unio
     if (sel.capture_fields.len < 2) return value;
     const initial = fields.values()[sel.capture_fields[0]];
     var peer: ?Int = null;
+    var const_slice = false;
     for (sel.capture_fields[1..]) |index| {
         const field = fields.values()[index];
         if (field == initial) continue;
@@ -106494,7 +106519,12 @@ fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.Unio
         if (try pointer.decode(&owner.zir, initial)) |ptr| {
             if (ptr.passing.isSlice() or ptr.passing.isSingle()) {
                 const other = try pointer.decode(&owner.zir, field) orelse return error.TypeMismatch;
-                if (ptr.passing != other.passing) return error.TypeMismatch;
+                if (ptr.passing != other.passing) {
+                    if (sel.capture == .by_ref or value != .sequence) return error.TypeMismatch;
+                    if (!((ptr.passing == .slice and other.passing == .mutable_slice) or
+                        (ptr.passing == .mutable_slice and other.passing == .slice))) return error.TypeMismatch;
+                    const_slice = true;
+                }
                 if (ptr.elem != other.elem) {
                     const a = owner.declName(ptr.elem) catch return error.TypeMismatch;
                     const b = owner.declName(other.elem) catch return error.TypeMismatch;
@@ -106517,6 +106547,11 @@ fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.Unio
         const ty = try owner.typeValue(field).integer();
         if (value == .pointer and (!ty.canCoerceTo(current) or !current.canCoerceTo(ty))) return error.TypeMismatch;
         peer = if (ty.canCoerceTo(current)) current else if (current.canCoerceTo(ty)) ty else return error.UnsupportedMixedSign;
+    }
+    if (const_slice) {
+        var seq = value.sequence;
+        seq.writer = .none;
+        return .{ .sequence = seq };
     }
     const ty = peer orelse return value;
     if (value == .integer) return .typed(.{ .integer = ty }, try s.coerce(value.integer, ty));
