@@ -9080,7 +9080,7 @@ pub const Signature = struct {
             return;
         };
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
-            const ty = try resolver.signatureType(array.elem);
+            const ty = try resolver.signatureTypeFor(array.elem, .parameter);
             if (ty == .record or ty == .file_record) {
                 const record = if (ty == .record) ty.record else try resolver.fileRecord(array.elem, .value) orelse return error.UnsupportedSignature;
                 return sig.recordArrayParameter(index, record, len, array.mode, resolver);

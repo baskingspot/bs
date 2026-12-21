@@ -1480,6 +1480,95 @@ test "an optional array accepts undefined followed by a whole payload store" {
     , "start", 42);
 }
 
+test "repeated reads of a packed alias reuse its comptime layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const Size = enum { small, big };
+        \\fn Byte(comptime size: Size) type {
+        \\    return packed struct {
+        \\        const bits: usize = switch (size) { .small => 4, .big => 8 };
+        \\        pub const Int = @Int(.unsigned, bits);
+        \\        x: Int,
+        \\    };
+        \\}
+        \\const A = Byte(.big);
+        \\const B = Byte(.small);
+        \\const U = union(enum) { a: A, b: B, c: A };
+        \\inline fn get(u: U) u8 { return switch (u) { .a => |v| v.x, .b => |v| v.x, .c => |v| v.x }; }
+        \\noinline fn make() U { return .{ .a = .{ .x = 2 } }; }
+        \\fn read(u: U) u16 {
+        \\    var total: u16 = 0;
+        \\    inline for (0..350) |_| {
+        \\        total += get(u);
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u16 { return read(make()); }
+    , "start");
+}
+
+test "a static method on a packed payload type sees the factory arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Byte(comptime n: u8) type {
+        \\    return packed struct {
+        \\        x: u8,
+        \\        pub fn add(x: u8) u8 { return x + n; }
+        \\    };
+        \\}
+        \\const A = Byte(2);
+        \\const U = union(enum) { a: A, b: u8 };
+        \\fn read(u: U) u8 {
+        \\    return switch (u) {
+        \\        .a => |a| @TypeOf(a).add(a.x),
+        \\        .b => |b| b,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read(.{ .a = .{ .x = 40 } }); }
+    , "start", 42);
+}
+
+test "a bitcast uses the selected imported packed layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(comptime first: bool, n: u16) u8 {
+        \\    const c: if (first) lib.A else lib.B = @bitCast(n);
+        \\    return c.r;
+        \\}
+        \\export fn start() u8 { return read(true, 0x1505) + read(false, 0x2510); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const A = packed struct { r: u8, g: u8 };
+        \\pub const B = packed struct { g: u8, r: u8 };
+        },
+    }, "start", 42);
+}
+
+test "a vector field uses the imported length in its declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const v = @import("color.zig");
+        \\export fn start() u16 {
+        \\    var c: v.Color = undefined;
+        \\    c.r[2] = 42;
+        \\    return c.r[2];
+        \\}
+        },
+        .{ .path = "color.zig", .bytes =
+        \\const n = @import("length.zig").n;
+        \\pub const Color = struct { r: @Vector(n, u16), g: @Vector(n, u16) };
+        },
+        .{ .path = "length.zig", .bytes = "pub const n: usize = 16;" },
+    }, "start", 42);
+}
+
 test "a terminal switch breaks to the inner value block inside a loop" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8658,6 +8747,29 @@ test "computed single pointer results preserve alignment and alias the argument"
         \\}
     );
     try tests.checkFiles(&s, &files, "start", 'B');
+}
+
+test "computed single pointer results load every word of an unaligned wide integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn View(comptime T: type, comptime B: type) type {
+        \\    var attrs = @typeInfo(B).pointer.attrs;
+        \\    attrs.@"align" = 1;
+        \\    return @Pointer(.one, attrs, T, null);
+        \\}
+        \\fn view(comptime T: type, bytes: anytype) View(T, @TypeOf(bytes)) {
+        \\    return @ptrCast(bytes);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 = @splat(0);
+        \\    bytes[0] = 42;
+        \\    bytes[31] = 1;
+        \\    const n = view(u256, &bytes).*;
+        \\    return if (n == (1 << 248) + 42) 42 else 0;
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "computed packed pointer results retain the field layout and alias bytes" {

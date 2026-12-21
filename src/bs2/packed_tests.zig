@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported packed constant uses its specialization for a method call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.A.full.read(); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Byte(comptime n: u8) type {
+        \\    return packed struct {
+        \\        const Self = @This();
+        \\        const Max: u8 = n + 2;
+        \\        x: u8,
+        \\        pub const full: Self = @bitCast(Max);
+        \\        pub fn read(self: Self) u8 { return self.x; }
+        \\    };
+        \\}
+        \\pub const A = Byte(40);
+        },
+    }, "start", 42);
+}
+
 test "packed factory Self result feeds another method through a type parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

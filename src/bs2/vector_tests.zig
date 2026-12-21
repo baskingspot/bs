@@ -11,6 +11,29 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned array bitcast takes its byte count from the result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bytes(v: [2]u32) [8]u8 { return @bitCast(v); }
+        \\export fn start() u8 {
+        \\    const b = bytes(.{ 0x05000100, 0x2500 });
+        \\    return b[3] + b[5];
+        \\}
+    , "start", 42);
+}
+
+test "a vector cast takes its lane type from the argument field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = struct { v: @Vector(4, u16) };
+        \\fn get(arg: V) u16 { return arg.v[2]; }
+        \\fn read(a: @Vector(4, u8)) u16 { return get(.{ .v = @intCast(a) }); }
+        \\export fn start() u16 { return read(.{ 1, 3, 42, 7 }); }
+    , "start", 42);
+}
+
 test "float array field divides by a vector splat" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

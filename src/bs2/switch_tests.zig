@@ -8,6 +8,68 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch over a union snapshot initializes the return slot from a capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8, c: u8 };
+        \\noinline fn make(x: u8) U { return .{ .a = x }; }
+        \\fn Byte(comptime n: u8) type {
+        \\    return packed struct {
+        \\        const Self = @This();
+        \\        x: u8,
+        \\        pub fn read(u: U) Self {
+        \\            return switch (u) {
+        \\                .b => .{ .x = n },
+        \\                inline else => |v| .{ .x = v },
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\const B = Byte(3);
+        \\fn take(ptr: *U) u8 { return B.read(ptr.*).x; }
+        \\export fn start() u8 { var u = make(42); return take(&u); }
+    , "start", 42);
+}
+
+test "a packed capture passed to a factory retains its specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Size = enum { small, big };
+        \\fn Byte(comptime size: Size) type {
+        \\    return packed struct {
+        \\        const bits: usize = switch (size) { .small => 4, .big => 16 };
+        \\        pub const Int = @Int(.unsigned, bits);
+        \\        x: Int,
+        \\    };
+        \\}
+        \\pub const A = Byte(.big);
+        \\pub const B = Byte(.small);
+        \\const U = union(enum) { a: A, b: B };
+        \\fn Box(comptime T: type) type {
+        \\    return struct { fn size() u8 { return @sizeOf(T); } };
+        \\}
+        \\fn read(u: U) u8 {
+        \\    return switch (u) { inline else => |v| Box(@TypeOf(v)).size() };
+        \\}
+        \\export fn start() u8 { return read(.{ .a = .{ .x = 5 } }) * 20 + read(.{ .b = .{ .x = 3 } }); }
+    , "start", 41);
+}
+
+test "a union pointer calls a by-value method through implicit dereference" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) {
+        \\    a: u8, b: u8,
+        \\    fn read(self: U) u8 { return switch (self) { inline else => |x| x }; }
+        \\};
+        \\fn read(ptr: *U) u8 { return ptr.read(); }
+        \\export fn start() u8 { var u: U = .{ .a = 42 }; return read(&u); }
+    , "start", 42);
+}
+
 test "a nested ordinary union initializer overrides the default field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

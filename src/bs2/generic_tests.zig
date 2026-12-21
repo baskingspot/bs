@@ -8,6 +8,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fixed array parameter resolves its sibling element as an input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { x: u8 };
+        \\const C = struct {
+        \\    const Op = struct {
+        \\        arg: Arg,
+        \\        const Arg = union(enum) { a: P, b: u8 };
+        \\    };
+        \\    fn read(comptime n: usize, rows: [n]Op) u8 {
+        \\        return switch (rows[0].arg) { .a => 0, .b => |v| v };
+        \\    }
+        \\};
+        \\export fn start() u8 { return C.read(1, .{.{ .arg = .{ .b = 42 } }}); }
+    , "start", 42);
+}
+
 test "anonymous return records capture the nested argument type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2490,6 +2508,49 @@ test "reified field arrays retain enum types and alignment through a factory" {
     try tests.checkFiles(&s, &files, "read", 42);
     try tests.checkFiles(&s, &files, "revisit", 2);
     try tests.checkFiles(&s, &files, "reflect", 1);
+}
+
+test "reified vectors take their alignment from a comptime type array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn Vectors(comptime T: type) type {
+        \\    var types: [2]type = undefined;
+        \\    var attrs: [2]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\    for (@typeInfo(T).@"struct".field_types, 0..) |F, i| {
+        \\        types[i] = @Vector(4, F);
+        \\        attrs[i] = .{ .@"align" = @alignOf(types[i]) };
+        \\    }
+        \\    return @Struct(.auto, null, &.{"x", "y"}, &types, &attrs);
+        \\}
+        \\const Pair = struct { x: u16, y: u8 };
+        \\export fn start() u16 {
+        \\    const V = Vectors(Pair);
+        \\    var v: V = undefined;
+        \\    v.x[2] = 40;
+        \\    v.y[1] = 2;
+        \\    return v.x[2] + v.y[1];
+        \\}
+        \\fn Box(comptime P: type) type {
+        \\    return struct {
+        \\        const V = Vectors(P);
+        \\        fn init(x: u16) V { return .{ .x = @splat(x), .y = @splat(2) }; }
+        \\    };
+        \\}
+        \\const B = Box(Pair);
+        \\export fn generated() u16 { const v = B.init(40); return v.x[2] + v.y[1]; }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"align": ?u29 = null }; };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "generated", 42);
 }
 
 test "reified field arrays freeze optional defaults before the next iteration" {
