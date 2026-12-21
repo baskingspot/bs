@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned record keeps computed row bounds across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Box = struct {
+        \\    rows: [depth + 1][3]u16,
+        \\    fn make() Box { return .{ .rows = undefined }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var b = Box.make();
+        \\    b.rows[4][1] = 42;
+        \\    return @intCast(b.rows[4][1]);
+        \\}
+    ;
+    try tests.checkSource(&s, "const depth = 4;" ++ body, "start", 42);
+    try testing.expectError(error.IndexOutOfBounds, s.begin("const depth = 3;" ++ body, "start"));
+}
+
 test "inferred calls through pointer captures borrow tuple arguments with factory fields" {
     var s = Session.init(gpa);
     defer s.deinit();
