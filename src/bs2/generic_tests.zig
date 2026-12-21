@@ -1407,6 +1407,33 @@ test "nested reified defaults keep each iteration's flag and reflected field lay
     }, "probe", 128);
 }
 
+test "missing ZON fields assign reflected optional defaults through a record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rules = struct { enabled: bool };
+        \\const Config = struct { paths: ?[]const []const u8 = null, rules: ?Rules = null, count: u8 = 42 };
+        \\fn fill(out: anytype, found: [3]bool) bool {
+        \\    const info = @typeInfo(@TypeOf(out.*)).@"struct";
+        \\    inline for (found, 0..) |seen, i| {
+        \\        if (!seen) {
+        \\            const attrs = info.field_attrs[i];
+        \\            if (attrs.defaultValue(info.field_types[i])) |default| {
+        \\                @field(out, info.field_names[i]) = default;
+        \\            } else return false;
+        \\        }
+        \\    }
+        \\    return true;
+        \\}
+        \\export fn probe() u8 {
+        \\    var out: Config = undefined;
+        \\    if (!fill(&out, .{ false, false, false })) return 1;
+        \\    if (out.paths != null or out.rules != null) return 2;
+        \\    return out.count;
+        \\}
+    , "probe", 42);
+}
+
 test "reflected optional field preserves its reified child's default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1422,7 +1449,13 @@ test "reflected optional field preserves its reified child's default" {
         \\};
         \\const Options = struct { values: ?Kind.Values = null };
         \\export fn probe() u8 {
-        \\    inline for (@typeInfo(Options).@"struct".field_types) |T| {
+        \\    const info = @typeInfo(Options).@"struct";
+        \\    var out: Options = undefined;
+        \\    inline for (info.field_types, 0..) |T, i| {
+        \\        if (info.field_attrs[i].defaultValue(T)) |value| {
+        \\            @field(&out, info.field_names[i]) = value;
+        \\        } else return 1;
+        \\        if (out.values != null) return 2;
         \\        const Child = @typeInfo(T).optional.child;
         \\        return (Child{}).count;
         \\    }

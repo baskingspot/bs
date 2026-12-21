@@ -96824,9 +96824,26 @@ const RecordAttributes = struct {
             const seq = if (body) |b| try s.arraySliceDefault(a.owner.file, a.owner.inst, b, slice) else try s.optionalSliceValue(slice, .null_value, 0);
             return .{ .inline_optional = .{ .optional_slice = seq } };
         }
+        if (expected == .optional_pointer_type and expected.optional_pointer_type.size == .slice) {
+            if (binding != .optional_pointer_type or !try s.sameReflectedPointer(expected.optional_pointer_type, binding.optional_pointer_type)) return error.TypeMismatch;
+            const initializer = body orelse return .{ .inline_optional = .null_value };
+            if (try p.scalarBody(initializer) != .null_value) return error.UnsupportedSignature;
+            const slice = try s.reflectedSliceType(expected.optional_pointer_type);
+            return .{ .inline_optional = try s.presentValue(.{ .optional_slice = try s.optionalSliceValue(slice, .null_value, 0) }) };
+        }
+        if (expected == .optional_record_type) {
+            if (binding != .optional_record_type or !expected.optional_record_type.sameType(binding.optional_record_type)) return error.TypeMismatch;
+            return a.optionalRecordDefault(s, expected.optional_record_type);
+        }
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
         const ty = binding.type_value;
-        if (ty == .optional_schema and body == null) return .{ .inline_optional = .null_value };
+        if (ty == .optional_schema) {
+            if (body == null) return .{ .inline_optional = .null_value };
+            const child = s.nominalIdentity(try s.schemaChild(ty.optional_schema)) orelse return error.UnsupportedSignature;
+            const decl = child.structDeclaration() orelse return error.UnsupportedSignature;
+            var params: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = s.caller.enclosing };
+            return a.optionalRecordDefault(s, try params.declaredRecord(decl));
+        }
         if (ty == .optional) {
             // A default of null still has a present outer optional.
             const initializer = body orelse return .{ .inline_optional = .null_value };
@@ -96877,6 +96894,12 @@ const RecordAttributes = struct {
         const payload = try Program.Payload.fromScalar(scalar);
         const bits = if (body) |initializer| try a.defaultBits(s, scalar, initializer) else null;
         return .{ .optional_scalar = .{ .ty = payload, .bits = bits } };
+    }
+
+    fn optionalRecordDefault(a: RecordAttributes, s: *Sema, record: *const Program.Record) !CallResult {
+        const initializer = a.field().default_body orelse return .{ .inline_optional = .null_value };
+        if (try a.owner.file.program.scalarBody(initializer) != .null_value) return error.UnsupportedSignature;
+        return .{ .inline_optional = try s.presentValue(.{ .optional_record = try s.optionalRecordValue(record, .null_value, null) }) };
     }
 
     fn defaultBits(a: RecordAttributes, s: *Sema, scalar: Program.Scalar, body: []const Inst.Index) !u64 {
