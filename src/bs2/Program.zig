@@ -12749,7 +12749,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         if (optional_pointer orelse try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
             // Only a nullable address fits the external ABI's single pointer slot.
             if (decl.linkage != .normal and (opt != .optional_single or opt.optional_single.tagged() or
-                !opt.optional_single.passing.isSingle())) return error.UnsupportedSignature;
+                (!opt.optional_single.passing.isSingle() and !opt.optional_single.passing.isMany()))) return error.UnsupportedSignature;
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {
