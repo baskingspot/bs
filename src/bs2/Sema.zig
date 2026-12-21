@@ -6351,7 +6351,7 @@ fn embed(s: *Sema, file: *const Files.File, path: []const u8, node: ?Ast.Node.In
         const span = tree.nodeToSpan(args[0]);
         const message = switch (err) {
             error.MissingFile => {
-                s.files.missing.?.embed_site = .{ .file = file, .span = span, .literal = path };
+                s.files.missing.?.embed_site = .{ .file = file, .span = span, .literal = try s.evaluation.symbols.dupe(u8, path) };
                 return err;
             },
             error.OutsidePackage => if (path.len == 0) "file path name cannot be empty" else try s.evaluation.scratch.print("embed of file outside package path: '{s}'", .{path}),
@@ -35696,9 +35696,8 @@ fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(i) == .str) return s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
     const call = p.data(i).un_node;
-    const path = call.operand.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(path) != .str) return error.UnsupportedExpression;
-    return s.inlineString(try s.embed(s.file, p.data(path).str.get(p.zir), call.src_node.toAbsolute(s.baseline)));
+    const path = try s.stringArgument(call.operand, 0);
+    return s.inlineString(try s.embed(s.file, path, call.src_node.toAbsolute(s.baseline)));
 }
 
 fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {

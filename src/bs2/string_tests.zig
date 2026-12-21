@@ -674,6 +674,24 @@ test "queued specialization keeps computed bytes while another function requests
     try tests.checkFiles(&s, &.{ root, .{ .path = "binary", .bytes = "\x09" } }, "main", 42);
 }
 
+test "embedFile tracks concatenated paths per specialization across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn get(comptime name: []const u8) []const u8 {
+        \\    return @embedFile("docs/" ++ name ++ ".md");
+        \\}
+        \\export fn main() u8 { return get("a")[0] - get("b")[0]; }
+    };
+    for ([_][:0]const u8{ "8", "3" }) |b| {
+        try tests.checkFiles(&s, &.{
+            root,
+            .{ .path = "docs/a.md", .bytes = "9" },
+            .{ .path = "docs/b.md", .bytes = b },
+        }, "main", '9' - b[0]);
+    }
+}
+
 test "invalid embedFile paths blame the selected literal without requesting bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
