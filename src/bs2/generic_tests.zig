@@ -2038,11 +2038,12 @@ test "comptime field lookup follows an imported anonymous factory table" {
         \\const tables = data.tables;
         \\fn Item(comptime name: []const u8) type { return @FieldType(@TypeOf(tables), name); }
         \\fn get(comptime name: []const u8) Item(name) { return @field(tables, name); }
-        \\export fn start() u8 { const item = comptime get("second"); return item.value; }
+        \\export fn start() u8 { const item = comptime get("second"); return @intCast(item.value[1] - item.value[0]); }
         },
         .{ .path = "data.zig", .bytes =
         \\fn Box(comptime T: type) type { return struct { value: T }; }
-        \\pub const tables = .{ .first = Box(u16){ .value = 300 }, .second = Box(u8){ .value = 42 } };
+        \\const values: []const u16 align(32) = &.{300,342};
+        \\pub const tables = .{ .first = Box(u16){ .value = 300 }, .second = Box([]const u16){ .value = values } };
         },
     };
     try tests.checkFiles(&s, &files, "start", 42);

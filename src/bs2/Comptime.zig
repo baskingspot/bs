@@ -603,6 +603,19 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .scalar(base + 8, .qword, len));
                     continue;
                 }
+                if (graph.outputs.result == .record and rows_base == null and !ty.slice.writable and !ty.slice.optional and !ty.slice.elem.same(.byte)) {
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    const input = graph.constants.get(ptr) orelse return error.UnsupportedBody;
+                    if (input.dependency.kind != .literal_aggregate) return error.UnsupportedBody;
+                    const bytes = input.dependency.kind.literal_aggregate.bytes;
+                    if (try std.math.mul(u64, len, ty.slice.elem.layout().size) > bytes.len) return error.OutOfBounds;
+                    var word = Word.scalar(base, .qword, 0);
+                    word.global = try graph.freezeGlobal(parent, ptr);
+                    try out.words.append(arena, word);
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                }
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (rows_base) |offset| {
                     const ptr = try mem.load(address + base, 8);

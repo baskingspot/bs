@@ -35611,6 +35611,10 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
             }
         }
         var seq = (try s.frozenArray(elem, @intCast(refs.len), bytes)).sequence;
+        if (bytes.len != 0) {
+            const data = &s.bindings.items[s.values.items[seq.ptr].kind.data];
+            data.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":slice:{s}", .{s.file.symbols[found.file]});
+        }
         seq.array = false;
         return .{ .sequence = seq };
     }
