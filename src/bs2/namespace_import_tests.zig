@@ -5,6 +5,25 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method initializes a mutable This with an imported field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Box = struct {
+        \\    item: @import("item.zig").Item,
+        \\    fn make(n: u8) @This() {
+        \\        var b = @This(){ .item = .{ .n = n } };
+        \\        b.item.n += 2;
+        \\        return b;
+        \\    }
+        \\};
+        \\export fn start() u8 { return Box.make(40).item.n; }
+        },
+        .{ .path = "item.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    }, "start", 42);
+}
+
 test "a type argument alias follows a namespace member's factory across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
