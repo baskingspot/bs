@@ -7142,6 +7142,18 @@ fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
 }
 
+test "a reified file type keeps the caller location after a factory probe" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type) type {
+        \\    return @Struct(.auto, null, &.{"x"}, &.{T}, &@splat(.{}));
+        \\}
+        \\const R = Row(u8);
+        \\export fn start() usize { return @sizeOf(R); }
+    , "start", 1);
+}
+
 test "nested comptime queries reuse a closed file type initializer" {
     const source =
         \\fn width() usize { return 4; }
@@ -7157,6 +7169,82 @@ test "nested comptime queries reuse a closed file type initializer" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 8);
+}
+
+test "closed type calls replay across lowering arenas but not revisions" {
+    const source =
+        \\const Tag = enum(u8) { a, b };
+        \\const R = Row(width());
+        \\fn width() usize { return @import("width.zig").n; }
+        \\fn Row(comptime n: usize) type {
+        \\    const T = if (n == 4) u32 else u16;
+        \\    var types: [2]type = undefined;
+        \\    types[0] = T;
+        \\    types[1] = Tag;
+        \\    return @Struct(.auto, null, &.{"x", "tag"}, &types, &@splat(.{}));
+        \\}
+        \\fn first() usize { return @sizeOf(R); }
+        \\fn second() usize { return @sizeOf(R); }
+        \\export fn start() usize { return first() + second(); }
+    ;
+    const wide = "pub const n = 4;";
+    const narrow = "pub const n = 2;";
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    try files.enqueue(a, "width.zig");
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = wide }, &.empty, .{ .first = &diagnostic });
+    files.discovery = .{ .arena = a };
+    var expected_visits: []const Sema.Target = &.{};
+    for ([_][]const u8{ "first", "second", "second" }, 0..) |name, i| {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        const decl = file.declaration(file.program.decls.getIndex(name).?);
+        var evaluation = Comptime.init(gpa, temp, temp);
+        var sema = Sema.init(temp, temp, &files, decl, &evaluation);
+        files.observations = .{};
+        if (i == 2) {
+            evaluation.budget.graph.remaining = 1;
+            try testing.expectError(error.BudgetExceeded, sema.analyze(null));
+            continue;
+        }
+        _ = try sema.analyze(null);
+        try testing.expectEqual(1, files.discovery.?.type_calls.count());
+        try testing.expectEqual(i == 1, files.observations.error_codes);
+        try testing.expectEqual(2, evaluation.budget.graph.limit - evaluation.budget.graph.remaining);
+        try testing.expectEqual(Comptime.default_quota, evaluation.budget.branches.left);
+        var targets: std.ArrayList(Sema.Target) = .empty;
+        try sema.orderedTargets(&targets);
+        if (i == 0) {
+            const visits = try a.alloc(Sema.Target, targets.items.len);
+            for (visits, targets.items) |*out, target| out.* = try Files.Namespace.saveVisits(a, target);
+            expected_visits = visits;
+        } else {
+            try testing.expectEqual(expected_visits.len, targets.items.len);
+            for (expected_visits, targets.items) |expected, actual| {
+                try testing.expectEqual(expected.len, actual.len);
+                for (expected, actual) |x, y| {
+                    try testing.expectEqual(x.file, y.file);
+                    try testing.expectEqual(x.container, y.container);
+                    try testing.expectEqual(x.parent, y.parent);
+                    try testing.expectEqualDeep(x.name, y.name);
+                }
+            }
+        }
+        // Mark the memo, not the producer, to distinguish a hit from a rebuild.
+        var entries = files.discovery.?.type_calls.valueIterator();
+        entries.next().?.observations.error_codes = true;
+    }
+    var session = Session.init(gpa);
+    defer session.deinit();
+    for ([_][:0]const u8{ wide, narrow, wide }, [_]u64{ 16, 8, 16 }) |input, expected| {
+        try tests.checkFiles(&session, &.{ .{ .path = "root.zig", .bytes = source }, .{ .path = "width.zig", .bytes = input } }, "start", expected);
+    }
 }
 
 test "packed layout queries lower a named enum initializer once" {

@@ -119,7 +119,7 @@ pub const Inputs = struct {
     strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
     observed: *Slots,
     keep_integers: bool = false,
-    slice_lengths: ?Slots = null,
+    slice_lengths: ?*Slots = null,
 
     pub fn word(inputs: Inputs, slot: usize) u64 {
         inputs.observed.set(slot);
@@ -161,7 +161,7 @@ retry: ?*Sema.Initializers = null,
 memo: std.array_hash_map.String(Memo) = .empty,
 next_scope: usize = 1,
 depth: usize,
-active_receivers: [8]?*const Inst.Data = undefined,
+active_receivers: [8]?*const Inst.Data = @splat(null),
 budget: comptime_budget.Budget = .{},
 reads_error_codes: bool,
 
@@ -906,6 +906,7 @@ fn runPrefix(ctx: *Comptime, parent: *Sema, s: *Sema, result: ir.Ref, mode: Pref
     const sites = ctx.overflow_sites.items.len;
     const snapshots = ctx.snapshots.items.len;
     const memo = ctx.memo.count();
+    graph.prefix = s == parent;
     defer {
         ctx.memo.shrinkRetainingCapacity(memo);
         ctx.checked_namespaces = checked;
@@ -1231,7 +1232,8 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 var inputs: Inputs = .{ .words = call.arguments, .strings = &graph.strings, .observed = &observed };
                 // A loop can pass a different subslice on every iteration.
                 // After the first mismatch lower a length-independent body.
-                if (shared == null) inputs.slice_lengths = .empty;
+                var lengths: Inputs.Slots = .empty;
+                if (shared == null) inputs.slice_lengths = &lengths;
                 if (shared) |entry| if (entry.probe) {
                     entry.probe = false;
                     inputs.keep_integers = try graph.canShare(parent, decl, inputs);
@@ -1453,6 +1455,64 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
     };
 }
 
+// Sibling prefix probes share the wrapper arena, never virtual memory.
+// Keep one leaf for the first call (length guards enabled) and one for
+// the general lowering after a mismatch. Never save a pointer argument.
+pub const PrefixLeaf = struct {
+    symbol: []const u8,
+    quota: u32,
+    slot: ?usize,
+    length: u64,
+    body: ir.Function,
+
+    fn entry(parent: *Sema, owner: Files.Decl, inputs: Inputs) ?*?*const PrefixLeaf {
+        // Exclude local captures and specializations with borrowed state.
+        if (owner.enclosing != null or inputs.keep_integers) return null;
+        for (owner.instance) |arg| switch (arg) {
+            .fixed => {},
+            .type_arg => |ty| if (ty != .ref) return null,
+            else => return null,
+        };
+        return &parent.prefix_leaves[@intFromBool(inputs.slice_lengths != null)];
+    }
+
+    fn lookup(leaf: *const PrefixLeaf, owner: Files.Decl, quota: u32, args: Inputs) ?ir.Program.Definition {
+        if (leaf.quota != quota or !std.mem.eql(u8, leaf.symbol, owner.symbol)) return null;
+        // The graph's own sharing decision must see the same observation.
+        if (leaf.slot) |slot| {
+            if (args.words[slot] != leaf.length) return null;
+            args.observed.set(slot);
+        }
+        return .{ .body = leaf.body, .calls = &.{}, .data = &.{} };
+    }
+
+    const Effects = struct {
+        budget: comptime_budget.Budget,
+        log: usize,
+        sites: usize,
+        snapshots: usize,
+        queries: usize,
+        templates: usize,
+        namespaces: usize,
+        errors: usize,
+        exports: usize,
+
+        fn capture(ctx: *Comptime) Effects {
+            return .{
+                .budget = ctx.budget,
+                .log = ctx.log.text.items.len,
+                .sites = ctx.overflow_sites.items.len,
+                .snapshots = ctx.snapshots.items.len,
+                .queries = ctx.queries.items.len,
+                .templates = ctx.templates.items.len,
+                .namespaces = ctx.checked_namespaces.count(),
+                .errors = if (ctx.namespace_errors) |batch| batch.entries.count() else 0,
+                .exports = if (ctx.function_exports) |e| e.items.len else 0,
+            };
+        }
+    };
+};
+
 const Graph = struct {
     // Each interned signature fixes the number and widths of the words.
     // Cache only IR. The machine executes every call with fresh locals.
@@ -1487,6 +1547,7 @@ const Graph = struct {
     };
 
     arena: Allocator,
+    prefix: bool = false,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     record_argument: bool = false,
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
@@ -1815,6 +1876,11 @@ const Graph = struct {
         if (request == .wrapper and g.file_initializer != null) {
             try ctx.budget.chargeWrapper();
         } else try ctx.budget.chargeLowering();
+        const cache = if (g.prefix and request == .arguments) PrefixLeaf.entry(parent, owner, request.arguments) else null;
+        if (cache) |entry| if (entry.*) |leaf| {
+            if (leaf.lookup(owner, ctx.budget.branches.quota, request.arguments)) |def| return def;
+        };
+        const before = if (cache != null and cache.?.* == null) PrefixLeaf.Effects.capture(ctx) else null;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         sema.graph_parent = parent;
         sema.factory_constants = &g.factory_constants;
@@ -1845,7 +1911,35 @@ const Graph = struct {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
             try ctx.demand(&binding.decl, &owner.file.program);
         }
-        return g.bind(&sema, body);
+        // Binding a record array reuses g.targets for the array writer.
+        const has_targets = g.targets.items.len != 0;
+        const def = try g.bind(&sema, body);
+        // Nothing may need rebinding to another graph, including diagnostics.
+        if (before) |effects| save: {
+            if (has_targets or sema.failures.items.len != 0 or
+                sema.instruction_sites.items.len != 0 or sema.error_returns.items.len != 0 or
+                !std.meta.eql(effects, PrefixLeaf.Effects.capture(ctx))) break :save;
+            const args = request.arguments;
+            if (args.observed.count() > 1) break :save;
+            const slot = args.observed.findFirstSet();
+            if (slot) |i| if (!(args.slice_lengths orelse break :save).isSet(i)) break :save;
+            // Sema.finish allocates the slices in the wrapper arena. Exclude
+            // indirect call ABIs and register ops so no nested pointers escape.
+            if (body.naked != null) break :save;
+            for (body.values) |v| if (v.kind == .call or v.kind == .register_stores) break :save;
+            assert(def.calls.len == 0);
+            assert(def.data.len == 0);
+            const leaf = try a.create(PrefixLeaf);
+            leaf.* = .{
+                .symbol = try a.dupe(u8, owner.symbol),
+                .quota = ctx.budget.branches.quota,
+                .slot = slot,
+                .length = if (slot) |i| args.words[i] else 0,
+                .body = body,
+            };
+            cache.?.* = leaf;
+        }
+        return def;
     }
 
     // Patch only the interpreter's copy. The linker resolves the same

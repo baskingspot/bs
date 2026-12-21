@@ -20,6 +20,7 @@ const names = @import("names");
 const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
+const TypeCalls = @import("Sema.zig").TypeCalls;
 
 pub const Source = @import("source").Source;
 
@@ -59,6 +60,7 @@ coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
 discovery: ?struct {
     arena: Allocator,
+    type_calls: TypeCalls = .empty,
     missing_module: ?struct { file: *const File, literal: []const u8 } = null,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, FrameErrors) = .empty,
     enum_bodies: std.AutoHashMapUnmanaged(struct { *const File, Inst.Index, usize }, struct {

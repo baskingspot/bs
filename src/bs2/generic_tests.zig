@@ -1194,6 +1194,50 @@ test "folded record arrays release the graph that computed their indexes" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "borrowed loop probes rebind record arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Field = struct { name: []const u8, T: type };
+        \\const fields: []const Field = &.{ .{ .name = "a", .T = u8 }, .{ .name = "ok", .T = u16 } };
+        \\const Row = struct { n: usize };
+        \\const rows = [_]Row{.{ .n = 2 }};
+        \\fn matches(a: []const u8) bool { return a.len == rows[0].n; }
+        \\fn lookup(comptime fs: []const Field) u8 {
+        \\    for (fs, 0..) |f, i| if (matches(f.name)) return @intCast(i);
+        \\    @compileError("not found");
+        \\}
+        \\export fn start() u8 { return comptime lookup(fields); }
+    , "start", 1);
+}
+
+test "borrowed loop probes keep slice length guards and read fresh bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Field = struct { name: []const u8, T: type };
+        \\const fields: []const Field = &.{
+        \\    .{ .name = "", .T = u32 }, .{ .name = "no", .T = u8 }, .{ .name = "ok", .T = u16 },
+        \\};
+        \\fn lookup(comptime fs: []const Field) u8 {
+        \\    for (fs, 0..) |f, i| {
+        \\        if (matches(f.name)) return @intCast(i);
+        \\    }
+        \\    @compileError("not found");
+        \\}
+        \\export fn start() u8 { return comptime lookup(fields); }
+        \\fn matches(a: []const u8) bool {
+        \\    if (a.len == 0) return false;
+    ;
+    try tests.checkSource(&s, head ++ "return a[0] == 'o'; }", "start", 2);
+    try tests.checkSource(&s, head ++ "return a[0] == 'n'; }", "start", 1);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++
+        \\var j: usize = 0;
+        \\while (j < 600) : (j += 1) {}
+        \\return a[0] == 'o'; }
+    , "start"));
+}
+
 test "callback prototype binds an earlier enum type by identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

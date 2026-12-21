@@ -18,6 +18,7 @@ const bit_cast = @import("bit_cast");
 const call_outputs = @import("call_outputs");
 const cleanups = @import("cleanups");
 const LogValue = @import("compile_log").Value;
+const Graph = @import("comptime_budget").Graph;
 const comptime_call = @import("comptime_call");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -2877,6 +2878,7 @@ evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
 memo_scope: usize = 0,
+prefix_leaves: [2]?*const Comptime.PrefixLeaf = .{ null, null },
 outer: ?*Sema,
 comptime_outputs: ?*Comptime.Outputs = null,
 captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
@@ -7203,6 +7205,14 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     errdefer if (child.diagnostic != null) s.childFailure(&child);
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     defer s.evaluation.budget.restore(saved);
+    const id = if (closed and depth == 0) TypeCall.key(&child, key) else null;
+    if (id) |k| if (s.files.discovery.?.type_calls.getPtr(k)) |hit| {
+        const ty = try hit.restore(&child);
+        try child.file_structs.put(s.arena, key, ty);
+        return .{ .struct_type = ty };
+    };
+    const outer = if (id != null) s.files.observations.take() else null;
+    defer if (outer) |o| s.files.mergeObservations(o);
     const value = child.lowerCall(idx, depth + 1) catch |err| {
         s.childFailure(&child);
         // Outside the comptime interpreter no call frame supplies the note.
@@ -7212,9 +7222,234 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
         }
         return err;
     };
-    if (closed and value == .struct_type and value.struct_type == .reified) try child.file_structs.put(s.arena, key, value.struct_type);
+    if (closed and value == .struct_type and value.struct_type == .reified) {
+        if (id) |k| try TypeCall.save(k, s, &child, value.struct_type.reified);
+        try child.file_structs.put(s.arena, key, value.struct_type);
+    }
     return value;
 }
+
+pub const TypeCalls = std.AutoHashMapUnmanaged(TypeCall.Key, TypeCall);
+
+// A file producer starts a private branch quota, but spends the caller's
+// graph and expansion allowances. Match the exact starting state so a hit
+// cannot bypass a limit or a dependency loop. Never carry this across edits.
+const TypeCall = struct {
+    const Key = struct {
+        site: Program.StructFields.Declaration,
+        inline_depth: u8,
+        depth: usize,
+        receivers: @FieldType(Comptime, "active_receivers"),
+        prefix: usize,
+        parameters: usize,
+        bindings: usize,
+        graph: Graph,
+        expansions: u32,
+    };
+    const Visit = struct { order: u32, reached: Target };
+    const LiteralQuery = struct {
+        order: u32,
+        observed: @FieldType(Dependency, "observed"),
+        sequence_form: @FieldType(Dependency, "sequence_form"),
+        kind: Dependency.Kind,
+    };
+
+    result: *const Reified,
+    enums: []const *const Enum,
+    unions: []const *const UnionType,
+    visits: []const Visit,
+    literals: []const LiteralQuery,
+    observations: Files.Observations,
+    graph: Graph,
+    expansions: u32,
+
+    fn quiet(s: *const Sema) bool {
+        const c = s.evaluation;
+        return c.queries.items.len == 0 and c.templates.items.len == 0 and c.memo.count() == 0 and c.next_scope == 1 and
+            c.frame_errors.count() == 0 and c.frame_parent == null and c.function_exports == null and c.log.text.items.len == 0 and
+            c.checked_namespaces.count() == 0 and c.type_ids.count() == 0 and c.reified_enums.count() == 0 and
+            c.fixed_structs.items.len == 0 and c.active_layouts.items.len == 0 and c.member_initializers.count() == 0 and
+            c.snapshots.items.len == 0 and c.overflow_sites.items.len == 0 and !c.reads_error_codes and !s.files.reads_output_mode and
+            (c.namespace_errors == null or c.namespace_errors.?.first() == null) and s.file_structs.count() == 0 and
+            s.packed_decls.count() == 0 and s.element_records.count() == 0 and s.field_factories.count() == 0 and
+            s.member_enums.count() == 0 and s.incomplete_types.count() == 0 and s.factory_pointers.count() == 0 and
+            s.pointer_layouts.count() == 0 and s.enum_factories.count() == 0 and s.factory_enums.count() == 0 and
+            s.reified_structs.count() == 0 and s.field_types.count() == 0 and s.vector_projections.count() == 0 and s.enum_offsets.count() == 0;
+    }
+
+    fn key(s: *const Sema, site: Program.StructFields.Declaration) ?Key {
+        const c = s.evaluation;
+        if (s.files.discovery == null or s.blocks.items.len != 0 or s.resolved_enums.count() != 0 or s.resolved_unions.count() != 0 or !quiet(s)) return null;
+        // Folding a type can execute the prefix. Don't skip effects, or
+        // accept a parameter where the original graph was closed.
+        var parameters: usize = 0;
+        for (s.values.items) |v| switch (v.kind) {
+            .parameter => parameters += 1,
+            .constant, .data => {},
+            else => return null,
+        };
+        var frame = s.graph_parent;
+        while (frame) |f| : (frame = f.graph_parent) if (f.file_structs.count() != 0) return null;
+        var receivers: @FieldType(Comptime, "active_receivers") = @splat(null);
+        @memcpy(receivers[0..c.depth], c.active_receivers[0..c.depth]);
+        return .{
+            .site = site,
+            .inline_depth = s.inline_depth,
+            .depth = c.depth,
+            .receivers = receivers,
+            .prefix = s.values.items.len,
+            .parameters = parameters,
+            .bindings = s.bindings.items.len,
+            .graph = c.budget.graph,
+            .expansions = s.expansions,
+        };
+    }
+
+    // Only declaration keys and their ZIR field names borrow the files.
+    // Neither the lowering arena nor discovery scratch owns the next caller.
+    fn copyEnum(a: Allocator, e: *const Enum) !*const Enum {
+        const out = try a.create(Enum);
+        out.* = e.*;
+        out.fields = try e.fields.clone(a);
+        if (e.name) |name| out.name = try a.dupe(u8, name);
+        return out;
+    }
+
+    fn copyUnion(a: Allocator, u: *const UnionType) !*const UnionType {
+        const out = try a.create(UnionType);
+        out.* = u.*;
+        out.fields = try u.fields.clone(a);
+        out.factory_payloads = .empty;
+        if (u.tag) |tag| out.tag = try copyEnum(a, tag);
+        return out;
+    }
+
+    fn copyRecord(a: Allocator, r: *const Reified, enums: []const *const Enum) !*const Reified {
+        const result = try a.create(Reified);
+        const fields = try a.dupe(Reified.Field, r.fields);
+        const record = try a.create(Program.Record);
+        record.* = r.storage.record.*;
+        const members = try a.dupe(Program.Record.Field, record.fields);
+        for (fields, members) |*f, *m| {
+            f.name = try a.dupe(u8, f.name);
+            m.name = f.name;
+            if (f.ty.scalar == .tuple_enum) {
+                for (enums) |e| {
+                    if (!e.sameType(f.ty.scalar.tuple_enum)) continue;
+                    f.ty.scalar.tuple_enum = e;
+                    m.ty.tag.captured = e;
+                    break;
+                } else unreachable;
+            }
+        }
+        record.fields = members;
+        record.reified = result;
+        result.* = .{ .site = r.site, .fields = fields, .storage = .{ .record = record } };
+        return result;
+    }
+
+    fn copyLiteral(a: Allocator, kind: Dependency.Kind) !Dependency.Kind {
+        return switch (kind) {
+            .string => |str| .{ .string = .{ .literal = try a.dupe(u8, str.literal) } },
+            .literal_aggregate => |t| .{ .literal_aggregate = .{ .alignment = t.alignment, .bytes = try a.dupe(u8, t.bytes), .slots = try a.dupe(constant_data.Table.Slot, t.slots) } },
+            else => unreachable,
+        };
+    }
+
+    fn save(id: Key, parent: *const Sema, s: *const Sema, r: *const Reified) !void {
+        const cache = &s.files.discovery.?;
+        if (cache.type_calls.count() >= 64 or !quiet(s) or r.storage != .record or r.site.packed_scope != null or s.reads.items.len != 0 or
+            s.arguments.items.len != parent.arguments.items.len or s.failures.items.len != parent.failures.items.len or
+            s.instruction_sites.items.len != parent.instruction_sites.items.len or s.error_returns.items.len != parent.error_returns.items.len or
+            s.values.items.len != parent.values.items.len or s.blocks.items.len != parent.blocks.items.len or
+            s.bindings.items.len != parent.bindings.items.len or s.scalars.items.len != parent.scalars.items.len or s.imports.items.len != parent.imports.items.len) return;
+        const visits = s.evaluations.items[parent.evaluations.items.len..];
+        const queries = s.queries.items[parent.queries.items.len..];
+        if (s.next_order - parent.next_order != visits.len + queries.len) return;
+        for (visits) |v| {
+            if (v.order < parent.next_order) return;
+            for (v.reached) |ns| if (ns.test_scope != null) return;
+        }
+        for (queries) |q| {
+            const dep = q.dependency;
+            var literal = s.inlineData(dep.kind).dependency;
+            literal.order = dep.order;
+            literal.observed = dep.observed;
+            literal.sequence_form = dep.sequence_form;
+            if (dep.order < parent.next_order or q.reached.len != 0 or !std.meta.eql(literal, dep)) return;
+            switch (dep.kind) {
+                .string => |str| if (str != .literal) return,
+                .literal_aggregate => |t| if (t.symbol != null or t.public != null or !t.selfContained()) return,
+                else => return,
+            }
+        }
+        for (r.fields) |field| {
+            if (field.ty != .scalar or field.bytes_default != null) return;
+            switch (field.ty.scalar) {
+                .ref, .small, .layout_int => {},
+                .tuple_enum => |e| if (s.resolved_enums.get(e.key) != e) return,
+                else => return,
+            }
+        }
+        var eit = s.resolved_enums.valueIterator();
+        while (eit.next()) |e| if (e.*.key.capture != null or !e.*.hasDeclarationIdentity() or e.*.large_values != null) return;
+        var uit = s.resolved_unions.iterator();
+        while (uit.next()) |entry| {
+            const u = entry.value_ptr.*;
+            if (entry.key_ptr.capture != null or entry.key_ptr.bare or u.reified() or u.overlay != null or u.payload_context != null or
+                u.computed.len != 0 or u.factory_layouts.len != 0 or u.factory_payloads.count() != 0 or u.payload_scopes.len != 0 or u.alignments.len != 0) return;
+            if (u.tag) |e| if (e.key.index != u.owner or e.key.file != u.file or !e.hasDeclarationIdentity()) return;
+        }
+        const a = cache.arena;
+        const enums = try a.alloc(*const Enum, s.resolved_enums.count());
+        eit = s.resolved_enums.valueIterator();
+        for (enums) |*e| e.* = try copyEnum(a, eit.next().?.*);
+        const unions = try a.alloc(*const UnionType, s.resolved_unions.count());
+        uit = s.resolved_unions.iterator();
+        for (unions) |*u| u.* = try copyUnion(a, uit.next().?.value_ptr.*);
+        const saved = try a.alloc(Visit, visits.len);
+        for (saved, visits) |*out, v| out.* = .{ .order = v.order - parent.next_order, .reached = try Files.Namespace.saveVisits(a, v.reached) };
+        const literals = try a.alloc(LiteralQuery, queries.len);
+        for (literals, queries) |*out, q| out.* = .{
+            .order = q.dependency.order - parent.next_order,
+            .observed = q.dependency.observed,
+            .sequence_form = q.dependency.sequence_form,
+            .kind = try copyLiteral(a, q.dependency.kind),
+        };
+        try cache.type_calls.put(a, id, .{
+            .result = try copyRecord(a, r, enums),
+            .enums = enums,
+            .unions = unions,
+            .visits = saved,
+            .literals = literals,
+            .observations = s.files.observations,
+            .graph = s.evaluation.budget.graph,
+            .expansions = s.expansions,
+        });
+    }
+
+    fn restore(hit: *const TypeCall, s: *Sema) !Program.StructFields {
+        const enums = try s.arena.alloc(*const Enum, hit.enums.len);
+        for (enums, hit.enums) |*out, e| {
+            out.* = try copyEnum(s.symbols, e);
+            try s.resolved_enums.put(s.arena, e.key, out.*);
+        }
+        for (hit.unions) |u| try s.resolved_unions.put(s.arena, .{ .file = u.file, .index = u.owner }, try copyUnion(s.arena, u));
+        for (hit.visits) |v| try s.evaluations.append(s.arena, .{ .order = s.next_order + v.order, .reached = v.reached });
+        for (hit.literals) |q| {
+            var b = s.inlineData(try copyLiteral(s.symbols, q.kind));
+            b.dependency.order += q.order;
+            b.dependency.observed = q.observed;
+            b.dependency.sequence_form = q.sequence_form;
+            try s.queries.append(s.arena, b);
+        }
+        s.next_order += @intCast(hit.visits.len + hit.literals.len);
+        s.files.mergeObservations(hit.observations);
+        s.evaluation.budget.graph = hit.graph;
+        s.expansions = hit.expansions;
+        return .{ .reified = try copyRecord(s.symbols, hit.result, enums) };
+    }
+};
 
 // Keep a captured record's declaring file and specialization across the alias.
 fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, factory: ?*const Program.Factory, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.Argument {
@@ -9371,7 +9606,7 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
 
 fn bindKnown(s: *Sema, local: *Local, words: Comptime.Inputs) !void {
     if (local.* == .sequence and !local.sequence.array and !local.sequence.array_ptr) {
-        if (s.inputs.?.slice_lengths) |*slots| slots.set(local.sequence.len);
+        if (s.inputs.?.slice_lengths) |slots| slots.set(local.sequence.len);
         return;
     }
     if (local.* == .enum_value) {
@@ -22585,9 +22820,17 @@ fn resolvedFactoryScope(s: *Sema, alias: Files.FactoryAliasTarget, reached: *std
     }
     // A forwarded union resolves in the file that made the call.
     const call = alias.unresolved;
+    const saved = .{ s.location, s.error_file, s.failed_decl, s.failed_expr, s.failed_stmt, s.reason, s.diagnostic };
+    const branches = s.evaluation.budget.branches;
     const forwarded = PointerLayout.forwardedUnionScope(s, call.file, call.inst, reached) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
-        else => return null,
+        else => {
+            // A failed expansion leaves the factory's location and quota for
+            // diagnostics. Resume the file type lookup in the caller instead.
+            s.location, s.error_file, s.failed_decl, s.failed_expr, s.failed_stmt, s.reason, s.diagnostic = saved;
+            s.evaluation.budget.restore(branches);
+            return null;
+        },
     };
     const scope = try s.arena.create(Program.Enclosing);
     scope.* = forwarded;
