@@ -15417,6 +15417,41 @@ test "an expanded constructor lends a local byte slice until a helper returns it
     try tests.checkSource(&s, source ++ "_ = buf; return \"AC\"; }", "start", 74);
 }
 
+test "a fallible expansion borrows a local cursor alongside copied options" {
+    const head =
+        \\const Options = struct { ctx: *anyopaque, bytes: []const u8 };
+        \\const Cursor = struct { n: u8 };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    var cursor: Cursor = .{ .n = 14 };
+        \\    const result = read(&cursor, .{ .ctx = &n, .bytes = "\x14" }) catch return 1;
+        \\    return result.count + result.bytes[0] + cursor.n;
+        \\}
+        \\inline fn read(c: *Cursor, opts: Options) error{Empty}!Result {
+        \\    if (c.n == 0) return error.Empty;
+        \\    return .{ .count = next(c, opts), .bytes = opts.bytes };
+        \\}
+        \\fn next(c: *Cursor, opts: Options) u8 {
+        \\    const value: *u8 = @ptrCast(opts.ctx);
+        \\    c.n += 1;
+    ;
+    const end = "return value.*; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ end, "start", 42);
+    inline for (.{ "saved = @intFromPtr(c);", "saved = @intFromPtr(value);" }) |store| {
+        const escape = head ++ store ++ end;
+        try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, head ++ end, "start", 42);
+    }
+}
+
 test "an expanded constructor reads a record borrowing local storage" {
     const source =
         \\const Handle = struct { ptr: ?*anyopaque };

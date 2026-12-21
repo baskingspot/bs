@@ -84270,6 +84270,13 @@ const RecordPointer = struct {
         if (r.contextOwner()) |base| return .{ .base = base, .writable = true, .local = false, .local_address = true };
         return .{ .base = null, .ty = r.ty, .writable = false, .local = r.borrows_local, .value_slot = slot };
     }
+
+    fn wholeOwner(arg: RecordPointer, s: *const Sema, ptr: ir.Ref) bool {
+        if (!arg.local_address or !arg.owned) return false;
+        const base = arg.base orelse return false;
+        const owner = s.locals.getPtr(base).?.record;
+        return owner.writer == base and !owner.local_projection and owner.ptr == ptr;
+    }
 };
 
 // A pointer signature needs only identity. Instantiate the captured type
@@ -86351,13 +86358,13 @@ const CallArguments = struct {
         return !indirect or s.values.items[a.inputs[a.records.items.len]].kind == .alloc;
     }
 
-    // By-value records and any result slot account for the whole call.
-    // Follow the actual fields copied out of each snapshot in the frame.
-    fn recordSnapshots(a: *const CallArguments, s: *const Sema, result: Program.Result) enum { none, values, tuple_loan } {
+    // Records and any result slot account for the whole call. An expansion
+    // can also track a loan of a whole record in the caller's frame.
+    fn recordSnapshots(a: *const CallArguments, s: *const Sema, result: Program.Result) enum { none, values, loan } {
         if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
         var slots: call_borrow.Inputs = .empty;
         var local = false;
-        var tuple = false;
+        var loan = false;
         var factory = false;
         for (a.records.items) |arg| {
             // The tuple is copied, not its pointee. Only expansion can follow
@@ -86365,7 +86372,15 @@ const CallArguments = struct {
             if (arg.tuple_slot) |slot| {
                 if (!arg.local_address or s.values.items[a.inputs[slot]].kind != .alloc) return .none;
                 slots.set(slot);
-                tuple = true;
+                local = true;
+                loan = true;
+                continue;
+            }
+            if (arg.address_slot) |slot| {
+                if (result != .error_record or arg.local or arg.temporary_slot != null) return .none;
+                if (!arg.wholeOwner(s, a.inputs[slot]) or s.values.items[a.inputs[slot]].kind != .alloc) return .none;
+                slots.set(slot);
+                loan = true;
                 continue;
             }
             const slot = arg.value_slot orelse return .none;
@@ -86379,12 +86394,14 @@ const CallArguments = struct {
             }
             local = true;
         }
+        // Without a local snapshot the inline-storage proof can isolate the
+        // receiver from unrelated erased callbacks in the same frame.
+        if (!local) return .none;
         if (slots.count() + @as(usize, @intFromBool(result.indirectLayout() != null)) != a.layout.count) return .none;
-        // A factory can supply a context alongside the tuple. Keep the full
+        // A factory can supply a context alongside the loan. Keep the full
         // frame check: the call result is not an independent allocation.
-        if (tuple) return .tuple_loan;
-        if (factory) return .none;
-        return if (local) .values else .none;
+        if (loan) return .loan;
+        return if (factory) .none else .values;
     }
 
     // Only whole owners can lend inline storage. Expanded calls can also
@@ -86431,11 +86448,8 @@ const CallArguments = struct {
             // An implicit receiver has no explicit address slot. For !void
             // there is no hidden result before it in the frame.
             const slot = arg.address_slot orelse if (reads and mode == .expanded_method and index == 0) 0 else return false;
-            if (!arg.local_address or !arg.owned) return false;
-            const base = arg.base orelse return false;
-            const owner = s.locals.getPtr(base).?.record;
-            if (owner.writer != base or owner.local_projection or owner.ptr != a.inputs[slot]) return false;
-            if (mode == .direct and s.values.items[owner.ptr].kind != .alloc) return false;
+            if (!arg.wholeOwner(s, a.inputs[slot])) return false;
+            if (mode == .direct and s.values.items[a.inputs[slot]].kind != .alloc) return false;
             storage = storage or arg.ty.?.hasInlineArray();
         }
         return storage;
