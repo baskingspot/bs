@@ -11413,6 +11413,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and p.data(last).un_node.operand == body[0].toRef() and p.isTupleDecl(body[0]))
                 return .{ .optional_record = try resolver.tupleResult(body[0], &.{}, &.{}) };
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len >= 6 and p.data(last).un_node.operand == body[body.len - 3].toRef()) {
+                if (try p.factoryPointerResult(decl, body[0 .. body.len - 2], resolver)) |ptr| {
+                    if (ptr.single.child != .record) return error.UnsupportedSignature;
+                    return .{ .optional_single = .recordPointer(ptr.single.child.record, ptr.single.writable) };
+                }
+            }
             const ty = try p.optionalResult(last, resolver, context);
             if (ty == .optional_single or ty == .optional_slice) {
                 var prefix = body[0 .. body.len - 2];

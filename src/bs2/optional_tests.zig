@@ -750,6 +750,44 @@ test "generic peers forward optional factory pointers, pointers and null" {
     , "start"));
 }
 
+test "optional pointer results preserve a factory's captured element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        items: []const lib.Item(T),
+        \\        cached: ?*const lib.Item(T) = null,
+        \\        fn get(self: *@This()) ?*const lib.Item(
+    ;
+    const tail =
+        \\) {
+        \\            if (self.cached) |item| return item;
+        \\            for (self.items) |*item| {
+        \\                self.cached = item;
+        \\                return item;
+        \\            }
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    const items = [_]lib.Item(u8){.{ .value = 42 }};
+        \\    var box = Box(u8){ .items = &items };
+        \\    _ = box.get();
+        \\    return box.get().?.value;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "T" ++ tail },
+        .{ .path = "lib.zig", .bytes = "pub fn Item(comptime T: type) type { return struct { value: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "u16" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a nested record method calls its factory's helper returning an optional self pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

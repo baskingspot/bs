@@ -61460,6 +61460,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
 // Resolve it on access, so recursive pointers don't demand the pointee layout.
 fn factoryRecordLink(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer")) !?Program.Result.OptionalSingle {
     const factory = record.factory orelse return null;
+    if (field.captured) |child| return .recordPointer(child, field.writable);
     if (field.target) |target| {
         if (target.start != .decl or target.fields.len != 0 or target.explicit_container) return null;
         const file = s.files.by_path.get(record.file).?;
