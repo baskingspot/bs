@@ -44735,13 +44735,15 @@ fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
         if (e.factory_parent) |outer| {
             if (namespace.declaringName(zir, zir.typeDecls(outer.owner), owner) != null) break :blk outer.*;
         }
-        if (s.query_depth != 0) for (namespace.captures(zir, e.owner), 0..) |capture, slot| {
+        // A field can capture a sibling local type. Its methods need the
+        // same capture scope during lowering as during a type query.
+        for (namespace.captures(zir, e.owner), 0..) |capture, slot| {
             const item = capture.unwrap();
             if (item != .instruction or item.instruction != owner) continue;
             const scope = try s.symbols.create(Program.Enclosing);
             scope.* = try s.localContainerScope(owner, try s.symbols.print(":capture:{s}:{d}", .{ e.prefix, slot }), namespace.captures(zir, owner));
             return .{ .factory = scope };
-        };
+        }
         break :blk e;
     };
     const scope = try s.symbols.create(Program.Enclosing);

@@ -5,6 +5,35 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method through a sibling local record field follows edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const Barrier = struct {
+        \\        count: u8 = 1,
+        \\        fn wait(self: *@This()) !void { self.count +=
+    ;
+    const tail =
+        \\; }
+        \\    };
+        \\    const Context = struct {
+        \\        first: Barrier = .{},
+        \\        last: Barrier = .{},
+        \\        fn run(self: *@This()) !void {
+        \\            try self.first.wait();
+        \\            try self.last.wait();
+        \\        }
+        \\    };
+        \\    var ctx = Context{ .last = .{ .count = 3 } };
+        \\    ctx.run() catch return 0;
+        \\    return ctx.first.count * 10 + ctx.last.count;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 35);
+    try tests.checkSource(&s, head ++ "6" ++ tail, "start", 79);
+}
+
 test "factory argument names a namespace member specialized with another factory" {
     var s = Session.init(gpa);
     defer s.deinit();
