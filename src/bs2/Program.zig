@@ -8497,8 +8497,7 @@ pub const Signature = struct {
         return resolvedDimension(instance, p, array.params, array.len, 0, resolver);
     }
 
-    fn recordArrayPointer(sig: *Signature, index: usize, record: *const Record, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
-        assert(mode != .value);
+    fn recordArrayParameter(sig: *Signature, index: usize, record: *const Record, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
         if (record.hasBorrow(.any)) return error.UnsupportedSignature;
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         _ = try record.layout.array(count);
@@ -8506,7 +8505,7 @@ pub const Signature = struct {
         shape.* = .{ .elem = .{ .record = record }, .len = len };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = shape };
-        sig.passing[index] = if (mode == .read_only) .const_array else .mutable_array;
+        sig.passing[index] = arrayPassing(mode);
     }
 
     fn optionalArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
@@ -8521,9 +8520,9 @@ pub const Signature = struct {
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
-            if (array.mode != .value and (ty == .record or ty == .file_record)) {
+            if (ty == .record or ty == .file_record) {
                 const record = if (ty == .record) ty.record else try resolver.fileRecord(array.elem, .value) orelse return error.UnsupportedSignature;
-                return sig.recordArrayPointer(index, record, len, array.mode, resolver);
+                return sig.recordArrayParameter(index, record, len, array.mode, resolver);
             }
             if (ty == .integer) return sig.arrayParameter(index, try .initMode(ty.integer, len, array.mode), array.mode);
             if (ty == .array) {
@@ -8601,13 +8600,17 @@ pub const Signature = struct {
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
     }
 
-    fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
-        sig.aggregate_info[index] = .{ .array_len = ty.len };
-        sig.passing[index] = switch (mode) {
+    fn arrayPassing(mode: generic.Array.Mode) pointer.Passing {
+        return switch (mode) {
             .value => .array_value,
             .read_only => .const_array,
             .writable => .mutable_array,
         };
+    }
+
+    fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
+        sig.aggregate_info[index] = .{ .array_len = ty.len };
+        sig.passing[index] = arrayPassing(mode);
         sig.scalars[index] = ty.elem;
     }
 
@@ -12261,7 +12264,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 } else {
                     if (try p.resultRecord(array.elem, resolver, context)) |record| {
                         const count = try Signature.arrayDimension(&.{}, p, array, resolver);
-                        try sig.recordArrayPointer(index, record, count, array.mode, resolver);
+                        try sig.recordArrayParameter(index, record, count, array.mode, resolver);
                     } else try sig.fixedArrayParameter(index, p, array, resolver);
                     sig.optional_pointers.set(index);
                 }

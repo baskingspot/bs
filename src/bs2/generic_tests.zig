@@ -533,6 +533,26 @@ test "a method returns a record array sized by a comptime sum" {
     }, "start", 42);
 }
 
+test "a generic function takes record and byte arrays of the same length by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { x: u32, y: u32 };
+        \\fn sum(comptime n: usize, rows: [n]Row, bytes: [n][2]u8) u32 {
+        \\    var total: u32 = 0;
+        \\    for (rows, bytes, 0..) |row, pair, i| {
+        \\        total += row.y + pair[i];
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = Row{ .x = 8, .y = 11 };
+        \\    const b = Row{ .x = 9, .y = 23 };
+        \\    return sum(2, .{ a, b }, .{ .{ 3, 7 }, .{ 1, 5 } });
+        \\}
+    , "start", 42);
+}
+
 test "a factory method takes a pointer to rows named by a sibling array alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
