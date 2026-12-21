@@ -21849,6 +21849,16 @@ test "reflected field type slices retain declaration order across comptime calls
         \\    const b = comptime types(U);
         \\    if (a.len != 2 or a[0] != u16 or a[1] != bool) return 1;
         \\    if (b.len != 2 or b[0] != u8 or b[1] != void) return 2;
+        \\    const A = struct { value: bool = false, pub const meta = .{ .id = 17 }; };
+        \\    const B = struct { value: bool = false, pub const meta = .{ .id = 31 }; };
+        \\    const Choice = union(enum) { first: B, second: A };
+        \\    const payloads = comptime types(Choice);
+        \\    if (payloads[0] != B or payloads[1] != A) return 3;
+        \\    inline for (payloads, 0..) |T, i| {
+        \\        const Meta = @TypeOf(T.meta);
+        \\        if (!@hasField(Meta, "id")) return 5;
+        \\        if (T.meta.id != (if (i == 0) 31 else 17)) return 4;
+        \\    }
     ;
     try tests.checkSource(&session, head ++ "return 42; }", "start", 42);
     try testing.expectError(error.TypeMismatch, session.begin(

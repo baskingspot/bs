@@ -90792,6 +90792,13 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         const fields = try s.arena.alloc(TupleField, list.len());
         for (fields, 0..) |*field, index| {
             const value = try list.at(child, index);
+            if (value == .nominal_type) {
+                // Keep the declaration identity, not a layout owned by the comptime graph.
+                const t = value.nominal_type;
+                if (t.factory != null or t.structDeclaration() == null or namespace.captures(&t.file.program.zir, t.index).len != 0) return error.UnsupportedExpression;
+                field.* = .{ .ty = .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } } };
+                continue;
+            }
             if (value != .type_value) return error.UnsupportedExpression;
             switch (value.type_value) {
                 .ref, .small, .layout_int, .vector => field.* = .{ .ty = value.type_value },
@@ -94958,6 +94965,7 @@ fn nominalMember(s: *Sema, site: Inst.Index, t: NominalType, name: []const u8) !
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
     if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .struct_init_anon => if (decl.type_body == null) return s.anonymousMember(nominalBinding(t, decl), i),
         .field_ptr_load, .decl_val, .import => return s.memberAlias(site, t, name, decl),
         .extended => if (t.file != s.file and namespace.containerIndex(&p.zir, ref) != null) return s.nestedNamespace(s.file, t, name),
         .array_type, .array_type_sentinel => return s.scalarMember(site, t, decl),
