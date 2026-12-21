@@ -80,6 +80,26 @@ test "generic factory method returns a captured local record across edits" {
     try tests.checkSource(&s, head ++ " 17" ++ tail, "start", 17);
 }
 
+test "factory methods capture reflected enum metadata" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Table(comptime E: type) type {
+        \\    const info = @typeInfo(E).@"enum";
+        \\    return struct {
+        \\        pub fn count(comptime n: anytype) u8 {
+        \\            if (info.mode == .nonexhaustive) return 0;
+        \\            return n + info.field_names.len;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(Key).count(40); }
+    ;
+    try tests.checkSource(&s, "const Key = enum { a, b };\n" ++ source, "start", 42);
+    try tests.checkSource(&s, "const Key = enum(u8) { a, _ };\n" ++ source, "start", 0);
+    try tests.checkSource(&s, "const Key = enum { a, b, c };\n" ++ source, "start", 43);
+}
+
 test "a local result captures an enum factory alias across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

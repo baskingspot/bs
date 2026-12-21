@@ -4834,9 +4834,23 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             .function => try s.callbackLocal(binding.param, .{ .capture = slot }),
             .fixed => blk: {
                 if (s.caller.decl.kind == .@"var") return error.UnsupportedExpression;
+                if (p.tag(binding.param) != .field_ptr_load) return error.UnsupportedCapture;
+                // Rebuild @typeInfo(T).tag from the specialization, without
+                // retaining the enclosing call's reflection payload.
+                const field = p.zir.extraData(Inst.Field, p.data(binding.param).pl_node.payload_index).data;
+                if (Program.generic.typeInfoOperand(p.zir, field)) |operand| {
+                    const param = (try Program.generic.castTarget(p.zir, operand)).toIndex() orelse return error.UnsupportedCapture;
+                    const index = std.mem.findScalar(Inst.Index, f.params, param) orelse return error.UnsupportedCapture;
+                    const ty: Local = switch (f.args[index]) {
+                        .inline_enum => |e| .{ .enum_type = e },
+                        .inline_struct => |fields| .{ .struct_type = fields },
+                        .type_arg => |t| .{ .type_value = t },
+                        else => return error.UnsupportedCapture,
+                    };
+                    break :blk try s.checkedInfoPayload(ty, p.zir.nullTerminatedString(field.field_name_start));
+                }
                 // Reconstruct an imported constant in the method's IR. The
                 // enclosing function's materialized record dies with its frame.
-                if (p.tag(binding.param) != .field_ptr_load) return error.UnsupportedCapture;
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = names.read(&p.zir, binding.param.toRef(), null, &fields) catch return error.UnsupportedCapture;
                 var walk: ScalarWalk = .{};
@@ -93991,9 +94005,13 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
         if (local == .type_info) local.type_info.* else return null
     else
         try s.typeInfoBinding(Program.generic.typeInfoOperand(p.zir, field) orelse return null);
-    if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
-    const payload = try s.infoPayload(binding);
+    const payload = try s.checkedInfoPayload(binding, name);
     return payload;
+}
+
+fn checkedInfoPayload(s: *Sema, binding: Local, name: []const u8) !Local {
+    if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
+    return s.infoPayload(binding);
 }
 
 // A resolved @Tuple has record storage but no struct declaration. Reflection
