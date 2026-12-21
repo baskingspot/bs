@@ -85663,15 +85663,22 @@ const CallArguments = struct {
         if (proof.required.count() != 1) {
             if (result != .plain_void and result != .error_void) return .none;
             if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
-            if (a.records.items.len != a.layout.count) return .none;
             if (!tuple) {
                 // An expanded void call may borrow several local records alongside
                 // copied handles. Check all destinations in the resolved frame.
                 if (s.in_loop) return .none;
+                var accounted = a.records.items.len + 2 * a.read_only_bytes.count();
+                const sig = pending.sig;
+                for (0..sig.count) |i| {
+                    if (sig.runtime(i) and !sig.callbacks.isSet(i) and !sig.named_params.isSet(i) and
+                        sig.passing[i] == .value and sig.parameter(i).elem == .scalar) accounted += 1;
+                }
+                if (accounted != a.layout.count) return .none;
                 for (a.records.items) |arg| {
                     if (arg.ty == null or arg.temporary_slot != null) return .none;
-                    if (arg.value_slot != null) {
-                        if (arg.local or arg.writable) return .none;
+                    if (arg.value_slot) |slot| {
+                        if (arg.writable) return .none;
+                        if (arg.local and (proof.required.isSet(slot) or !arg.ty.?.hasBorrow(.slice))) return .none;
                     } else if (arg.address_slot == null or !arg.owned or !arg.local_address) return .none;
                 }
                 return .frame;
@@ -85679,6 +85686,7 @@ const CallArguments = struct {
             // A spread tuple can pair a copied context with pointers whose
             // pointee layouts are unresolved. Each is a possible destination,
             // so check the entire expanded frame, including incoming addresses.
+            if (a.records.items.len != a.layout.count) return .none;
             var context = false;
             for (a.records.items) |arg| {
                 const slot = arg.value_slot orelse return .none;

@@ -3133,6 +3133,32 @@ test "joining a captured error with null remaps only the error into a wider fiel
     , "start", 42);
 }
 
+test "two handles can read but not publish a copied local view in an expanded fallible call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const View = struct { bytes: []const u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var a: u8 = 10;
+        \\    var b: u8 = 15;
+        \\    return run(.{ .ctx = &a }, .{ .ctx = &b });
+        \\}
+        \\fn run(a: Handle, b: Handle) u8 {
+        \\    var buf = [_]u8{17};
+        \\    show(a, b, .{ .bytes = &buf }, "abc", 3) catch return 1;
+        \\    return 42;
+        \\}
+        \\inline fn show(a: Handle, b: Handle, view: View, path: []const u8, n: u8) !void {
+        \\    const x: *u8 = @ptrCast(a.ctx);
+        \\    const y: *u8 = @ptrCast(b.ctx);
+        \\    if (x.* + y.* + view.bytes[0] != 42 or path.len != n) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = @intFromPtr(view.bytes.ptr); }", "start"));
+}
+
 test "captured failures check local record pointers beside a borrowed handle" {
     var s = Session.init(gpa);
     defer s.deinit();
