@@ -422,6 +422,28 @@ test "a factory returns a captured tagged union through an error set" {
     , "start", 42);
 }
 
+test "factory pointer parameters preserve forwarded slice mutability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Mode = enum { a, b };
+        \\fn Queue(T: type) type { return Inner(T, null); }
+        \\fn Inner(T: type, comptime mode: ?Mode) type {
+        \\    return struct { count: u8, pub const Item = T; pub const kind = mode; };
+        \\}
+        \\fn use(q: *Queue([]const u8)) u8 { return q.count; }
+        \\export fn start() u8 {
+        \\    var q = Queue(
+    ;
+    const tail =
+        \\){ .count = 42 };
+        \\    return use(&q);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]const u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]u8" ++ tail, "start"));
+}
+
 test "factory pointer parameters distinguish error union payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

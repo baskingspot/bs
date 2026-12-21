@@ -22304,7 +22304,13 @@ pub const NamedParams = struct {
             const specialized = try s.factoryScope(target.file, factory);
             return .{ .record = try s.factoryLayout(&specialized) };
         }
-        const ty = try PointerLayout.BoundFactory.elementType(target.argument, s, params.file, scope, i, &reached);
+        const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+        if (try PointerLayout.BoundFactory.sliceArgument(p, body, ref)) |arg| {
+            try s.visit(reached.items);
+            const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
+            return .{ .record = try s.factoryLayout(&specialized) };
+        }
+        const ty = try PointerLayout.BoundFactory.elementType(body, s, params.file, scope, i, &reached);
         if (target.params.len == 2) {
             // The wrapper supplies the second argument in its own namespace.
             const arg: Program.Argument = if (ty.ref.toIndex() != null) blk: {
