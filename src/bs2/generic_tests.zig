@@ -12657,6 +12657,32 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         \\}
         \\const State = Map(Row);
     ;
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = enum(u8) { first = 7, second = 42 };
+    ++ captured ++
+        \\export fn start() u8 {
+        \\    var state: State = undefined;
+        \\    var data = [_]u8{ 7, 42 };
+        \\    const xs = state.table.column(.cost, &data);
+        \\    return @backingInt(xs[1]);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = union(enum) { text: []const u8, empty };
+    ++ captured ++
+        \\export fn start() usize {
+        \\    var state: State = undefined;
+        \\    var data: [64]u8 align(8) = undefined;
+        \\    return state.table.column(.cost, &data).len;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ middle ++ slot ++ target ++ cast ++ tail;
     files[0].bytes = nested ++ captured ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read;
     try tests.checkFiles(&s, &files, "start", 43);
     files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;

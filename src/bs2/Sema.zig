@@ -45403,7 +45403,10 @@ fn backedField(s: *Sema, column: Many.Column, elem: Program.Element) !bool {
     // A factory's nested record already resolved its captured field types.
     // Looking up the declaration alone would lose that specialization.
     if (column.schema.* == .record_type) {
-        const field = column.schema.record_type.record.fields[column.index].ty;
+        const record = column.schema.record_type.record;
+        const field = record.fields[column.index].ty;
+        if (field == .tag and elem == .enumeration) return elem.enumeration.sameType(try s.fieldEnum(record, field));
+        if (field == .tagged and elem == .union_storage) return field.tagged.sameType(elem.union_storage.tagged orelse return false);
         if (field == .slice and elem == .slice and !field.slice.optional) return elem.same(.{ .slice = try Descriptor.fieldSlice(field.slice, false) });
         return field == .record and elem == .record and field.record.sameType(elem.record);
     }
@@ -45459,6 +45462,9 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     const mode: pointer.Passing = if (single) .forMany(target.passing == .read_only, false) else target.passing;
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = if (target.elem == .incomplete and mode.isSlice()) try s.sliceElement(target.elem) else target.elem;
+    const plain_many = target.passing == .many or target.passing == .mutable_many;
+    const runtime_many = s.evaluation.depth == 0 and source == .slice_ptr and plain_many;
+    const column = runtime_many and source.slice_ptr.column != null and try s.backedField(source.slice_ptr.column.?, elem);
     switch (elem) {
         .scalar, .extended, .row, .enum_row, .record, .record_row, .record_address, .packed_record, .slice, .enumeration, .address, .named_address => {},
         .wide_integer => if (!single or source != .sequence or !source.sequence.array_ptr or !source.sequence.elem.same(.byte)) return error.UnsupportedExpression,
@@ -45469,7 +45475,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
                 .slice_ptr => |ptr| if (!single and mode.isMany() and ptr.elem.same(.byte)) ptr.local_storage else return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             };
-            if (tagged.has_slice and (local or s.evaluation.depth != 0)) return error.TypeMismatch;
+            if (tagged.has_slice and !column and (local or s.evaluation.depth != 0)) return error.TypeMismatch;
         } else if (u.ordinary_file == null) return error.UnsupportedExpression,
         else => return error.UnsupportedExpression,
     }
@@ -45477,12 +45483,6 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     if (mode.isSlice() or elem == .record or elem == .record_row or elem == .union_storage) try s.observeElement(elem);
     // A new allocation can arrive as a many pointer or a bounded byte
     // slice. Neither may introduce a borrow from this frame.
-    var column = false;
-    const plain_many = target.passing == .many or target.passing == .mutable_many;
-    const runtime_many = s.evaluation.depth == 0 and source == .slice_ptr and plain_many;
-    if (runtime_many) {
-        if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
-    }
     const descriptor = elem == .slice or elem == .named_address or (elem == .address and !elem.address.optional) or
         (elem == .record_row and elem.record_row.record.hasBorrow(.any));
     if (!column and (descriptor or elem == .enumeration or elem == .enum_row or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
