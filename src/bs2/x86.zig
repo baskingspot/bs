@@ -186,6 +186,57 @@ fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
     return false;
 }
 
+// A direct arm may repeat the tail of its parent's comparison with a
+// different predicate. The jumps preserve CMP's flags. Match only reads
+// and pure operations: each repeated check already passed on this path.
+fn repeatsComparison(input: ir.Function, index: usize, start: usize, guard: ir.Branch, frame: *const Frame) bool {
+    const block = input.blocks[index];
+    if (block.exit != .branch or block.end == start or !frame.local) return false;
+    const b = block.exit.branch;
+    const count = block.end - start;
+    const parent = input.parent(index) catch unreachable;
+    // loopLimit can compare against a different stop on the taken edge.
+    if (parent != 0 and input.blocks[parent - 1].exit == .enter) return false;
+    const end = input.blocks[parent].end;
+    if (count > end - (if (parent == 0) 0 else input.blocks[parent - 1].end)) return false;
+    const Match = struct {
+        first: usize,
+        distance: ir.Ref,
+
+        const Self = @This();
+
+        fn original(m: Self, ref: ir.Ref) ir.Ref {
+            return if (ref < m.first) ref else ref - m.distance;
+        }
+    };
+    const m: Match = .{ .first = start, .distance = block.end - end };
+    if (guard.lhs != m.original(b.lhs) or guard.rhs != m.original(b.rhs)) return false;
+    for (input.values[end - count .. end], input.values[start..block.end], frame.slots[start..block.end]) |prev, v, slot| {
+        // Local registers never survive a block boundary. A later use
+        // forces a stack home, in which case the definition must stay.
+        if (slot != 0 and Frame.register(slot) == null) return false;
+        if (prev.width != v.width or std.meta.activeTag(prev.kind) != std.meta.activeTag(v.kind)) return false;
+        switch (v.kind) {
+            .constant => |n| if (prev.kind.constant != n) return false,
+            .load => |l| {
+                const p = prev.kind.load;
+                if (l.is_volatile or p.is_volatile or p.offset != l.offset or p.ptr != m.original(l.ptr)) return false;
+            },
+            .bounds => |c| {
+                const p = prev.kind.bounds;
+                if (p.inclusive != c.inclusive or p.index != m.original(c.index) or p.len != m.original(c.len)) return false;
+            },
+            .binary => |a| {
+                const p = prev.kind.binary;
+                if ((a.op != .add and a.op != .mul) or p.op != a.op or p.bits != a.bits or p.pointer_check != a.pointer_check or
+                    p.lhs != m.original(a.lhs) or p.rhs != m.original(a.rhs)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
 fn compareImmediate(v: ir.Value) ?x86.Instruction {
     if (v.kind != .constant) return null;
     const n = v.kind.constant;
@@ -196,6 +247,21 @@ fn compareImmediate(v: ir.Value) ?x86.Instruction {
         // CMP sign-extends its immediate to 64 bits, even for unsigned tests.
         .qword => .{ .cmp_rax = std.math.cast(i32, @as(i64, @bitCast(n))) orelse return null },
     };
+}
+
+// Adjacent scalar loads leave their bits in RAX. Save the first in its
+// final XMM register before the second load, which uses only GP registers.
+fn floatPair(values: []const ir.Value, start: usize, i: usize) ?x86.Xmm {
+    if (i < start + 2 or values[i - 2].kind != .load or values[i - 1].kind != .load) return null;
+    switch (values[i].kind) {
+        inline .float_compare, .float_binary => |b, tag| {
+            if (b.lhs != i - 2 or b.rhs != i - 1) return null;
+            if (tag == .float_compare) return if (b.op == .gt or b.op == .gte) .xmm1 else .xmm0;
+            if (values[i].width == .word or b.op.libcall(values[i].width) != null) return null;
+            return if (b.op == .min or b.op == .max) .xmm1 else .xmm0;
+        },
+        else => return null,
+    }
 }
 
 const gp = [_]u4{ 7, 6, 2, 1, 8, 9 };
@@ -558,6 +624,10 @@ const Frame = struct {
                     },
                     inline .reduce_mask, .scan_mask => |r| try f.use(r.mask, false),
                     inline .float_binary, .float_compare, .eq_bytes, .and_bytes => |b, tag| {
+                        if (floatPair(f.values, start, i) != null) {
+                            f.rax = @intCast(i);
+                            continue;
+                        }
                         if (tag == .float_binary and b.op.libcall(v.width) != null) {
                             f.relocations += 1;
                             f.args_intact = false;
@@ -664,9 +734,12 @@ const Emitter = struct {
         e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    fn compare(e: *Emitter, b: ir.Branch, invert: bool, lhs_live: bool) !x86.Condition {
+    const Live = enum { none, lhs, flags };
+
+    fn compare(e: *Emitter, b: ir.Branch, invert: bool, live: Live) !x86.Condition {
+        if (live == .flags) return branchCondition(b, invert);
         if (compareImmediate(e.frame.values[b.rhs])) |inst| {
-            if (!lhs_live) try e.load(b.lhs);
+            if (live != .lhs) try e.load(b.lhs);
             try e.put(inst);
         } else {
             // A slotless rhs is still in RAX. Save it before loading lhs.
@@ -679,6 +752,10 @@ const Emitter = struct {
                 .qword => .cmp_rax_rcx,
             });
         }
+        return branchCondition(b, invert);
+    }
+
+    fn branchCondition(b: ir.Branch, invert: bool) x86.Condition {
         const op = if (invert) inverse(b.op) else b.op;
         return switch (op) {
             .eq => .eq,
@@ -690,9 +767,9 @@ const Emitter = struct {
         };
     }
 
-    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize, lhs_live: bool) !void {
+    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize, live: Live) !void {
         const invert = b.yes == next;
-        const condition = try e.compare(b, invert, lhs_live);
+        const condition = try e.compare(b, invert, live);
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
         patches[if (invert) b.no else b.yes] = e.bytes.items.len;
         const other = if (invert) b.yes else b.no;
@@ -1465,7 +1542,7 @@ const Emitter = struct {
         try e.bind(skip, e.bytes.items.len);
     }
 
-    fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
+    fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool, paired: bool) !x86.Scalar {
         if (e.frame.values[lhs].width == .word) {
             // Only extrema reach here for halves. Widening uses both XMMs,
             // so save lhs until rhs is ready and leave rhs in RAX as well.
@@ -1484,9 +1561,11 @@ const Emitter = struct {
         const wide = e.frame.values[lhs].width == .qword;
         const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
         const second: x86.Xmm = if (swap) .xmm0 else .xmm1;
-        try e.load(lhs);
-        try e.toXmm(e.frame.values[lhs].width, first);
-        try e.load(rhs);
+        if (!paired) {
+            try e.load(lhs);
+            try e.toXmm(e.frame.values[lhs].width, first);
+            try e.load(rhs);
+        }
         try e.toXmm(e.frame.values[rhs].width, second);
         return if (wide) .double else .single;
     }
@@ -1872,6 +1951,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             patches[index] = here;
         } else if (index != 0) try e.bind(patches[index], here);
         const guard = incomingBranch(input, index);
+        const flags = guard != null and repeatsComparison(input, index, start, guard.?, &e.frame);
+        if (flags) {
+            for (input.values[start..block.end]) |v| if (v.line) |line| try e.rowAt(here, line);
+            start = block.end;
+        }
         for (input.values[start..block.end], start..) |v, i| {
             const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
@@ -1955,6 +2039,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                 },
                 inline .load, .atomic_load => |l, tag| {
+                    if (tag == .load and i + 1 < block.end) {
+                        if (floatPair(input.values, start, i + 1)) |first| try e.toXmm(v.width, first);
+                    }
                     if (tag == .load and loadedInRax(input.values[start..block.end], i - start)) {
                         // A store, unlike a load, can leave dirty upper bits.
                         if (v.width != .qword and input.values[i - 1].kind == .store) try e.widen(v.width);
@@ -2415,7 +2502,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
-                    const size = try e.floatOperands(b.lhs, b.rhs, extrema);
+                    const size = try e.floatOperands(b.lhs, b.rhs, extrema, floatPair(input.values, start, i) != null);
                     const restore = extrema and switch (input.values[b.lhs].kind) {
                         .constant => |bits| std.math.isNan(ir.floatValue(v.width, bits)),
                         else => true,
@@ -2439,7 +2526,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
-                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte);
+                    const size = try e.floatOperands(b.lhs, b.rhs, b.op == .gt or b.op == .gte, floatPair(input.values, start, i) != null);
                     try e.put(.{ .cmp_scalar_xmm0_xmm1 = .{ .size = size, .predicate = switch (b.op) {
                         .eq => .eq,
                         .neq => .neq,
@@ -2615,15 +2702,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 }
                 // CMP leaves the discriminant in RAX on both edges. Only a
                 // direct arm with no intervening code can reuse it.
-                const lhs_live = here == exit_offset and guard != null and guard.?.lhs == b.lhs;
+                const live: Emitter.Live = if (flags) .flags else if (here == exit_offset and guard != null and guard.?.lhs == b.lhs) .lhs else .none;
                 if (booleanMerge(input, index, b)) |invert| {
-                    try e.put(.{ .setcc_al = try e.compare(b, invert, lhs_live) });
+                    try e.put(.{ .setcc_al = try e.compare(b, invert, live) });
                     // Both edges fall through with the merge value in AL.
                     patches[b.yes] = 0;
                     patches[b.no] = 0;
                     start = input.blocks[b.no].end;
                     index += 2;
-                } else try e.branch(b, index + 1, patches, lhs_live);
+                } else try e.branch(b, index + 1, patches, live);
             },
             .jump => |j| {
                 const first = input.blocks[j.target - 1].end;
@@ -2748,6 +2835,60 @@ test "successive immediate tests reuse the discriminant only across an empty arm
         try std.process.protectMemory(page, .{ .read = true, .execute = true });
         const run: *const fn (u8) callconv(.c) u8 = @ptrCast(page.ptr);
         for (0..256) |i| try testing.expectEqual(if (i == 7) 8 else if (i == 8) 7 else i, run(@intCast(i)));
+    }
+}
+
+test "only a repeated checked read with no escaping result can reuse comparison flags" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Case = enum { same, other_offset, volatile_read, stricter, escape };
+    for (std.enums.values(Case)) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const input: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .parameter = 2 } },
+                .{ .width = .byte, .kind = .{ .parameter = 3 } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+                .{ .width = .byte, .kind = .{ .constant = 10 } },
+                .{ .width = .byte, .kind = .{ .constant = 20 } },
+                .{ .width = .byte, .kind = .{ .constant = 30 } },
+                .{ .width = .qword, .line = 11, .kind = .{ .bounds = .{ .index = 1, .len = 2, .inclusive = case == .stricter } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
+                .{ .width = .byte, .kind = .{ .load = .{ .ptr = 9, .offset = 0 } } },
+                .{ .width = .qword, .line = 12, .kind = .{ .bounds = .{ .index = 1, .len = 2 } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
+                .{ .width = .byte, .kind = .{ .load = .{ .ptr = 12, .offset = @intFromBool(case == .other_offset), .is_volatile = case == .volatile_read } } },
+            },
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 11, .exit = .{ .branch = .{ .lhs = 3, .rhs = 10, .op = .lt, .signed = false, .yes = 1, .no = 2 } } },
+                .{ .end = 11, .exit = .{ .ret = 5 } },
+                .{ .end = 14, .exit = .{ .branch = .{ .lhs = 3, .rhs = 13, .op = .gt, .signed = false, .yes = 3, .no = 4 } } },
+                .{ .end = 14, .exit = .{ .ret = if (case == .escape) 13 else 6 } },
+                .{ .end = 14, .exit = .{ .ret = 7 } },
+            },
+            .result = .byte,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        try testing.expectEqual(if (case == .same) @as(usize, 2) else 4, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        // Return the failing index instead of taking the Debug trap.
+        const trap = std.mem.find(u8, code.bytes, "\x0f\x0b").?;
+        @memcpy(page[trap..][0..2], "\xc9\xc3");
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn ([*]const u8, usize, usize, u8) callconv(.c) u8 = @ptrCast(page.ptr);
+        const bytes = [_]u8{ 0, 7, 9 };
+        try testing.expectEqual(3, run(&bytes, 3, 2, 7));
+        try testing.expectEqual(10, run(&bytes, 1, 3, 6));
+        try testing.expectEqual(30, run(&bytes, 1, 3, 7));
+        const expected: u8 = if (case == .other_offset) 30 else if (case == .escape) 7 else 20;
+        try testing.expectEqual(expected, run(&bytes, 1, 3, 8));
     }
 }
 
@@ -3335,6 +3476,32 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
             @memcpy(page, code.bytes);
             try std.process.protectMemory(page, .{ .read = true, .execute = true });
             const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+            // Run the same oracle against adjacent memory operands. Both
+            // loads must survive, but neither needs a frame slot.
+            const pair = if (compare or result.kind == .float_binary) blk: {
+                var op_value = result;
+                if (compare) op_value.kind.float_compare.lhs = 1 else op_value.kind.float_binary.lhs = 1;
+                const loads: ir.Function = .{
+                    .values = &.{
+                        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                        .{ .width = width, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+                        .{ .width = width, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+                        op_value,
+                    },
+                    .arguments = &.{},
+                    .blocks = &.{.{ .end = 4, .exit = .{ .ret = 3 } }},
+                    .result = result.width,
+                    .result_extension = f.result_extension,
+                };
+                try loads.validate();
+                const body = try emit(arena.allocator(), loads);
+                try testing.expect(!std.mem.startsWith(u8, body.bytes[4..], "\x48\x83\xec"));
+                const mem = try std.posix.mmap(null, body.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+                @memcpy(mem, body.bytes);
+                try std.process.protectMemory(mem, .{ .read = true, .execute = true });
+                break :blk mem;
+            } else null;
+            defer if (pair) |mem| std.posix.munmap(mem);
             var scratch: [5]u64 = undefined;
             const unary = result.kind == .float_unary;
             const below: F = @bitCast(@as(U, @bitCast(@as(F, 0.5))) - 1);
@@ -3377,7 +3544,12 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                     const folded = if (op != .sqrt and std.math.isNan(a)) args[0] else expected;
                     try testing.expectEqual(folded, ir.floatUnaryBits(result.kind.float_unary.op, width, args[0], true));
                 }
-                for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
+                const native = run(args[0], args[1]);
+                if (pair) |mem| {
+                    const loaded: *const fn (*const [2]u64) callconv(.c) u64 = @ptrCast(mem.ptr);
+                    try testing.expectEqual(native, loaded(&args));
+                }
+                for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), native }) |actual| {
                     if (unary or op == .min or op == .max) {
                         try testing.expectEqual(expected, actual);
                     } else if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {
