@@ -28702,7 +28702,8 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             payload.* = if (source.writer != null) try s.recordCopy(source) else .{ .record = source };
             break :init;
         }
-        const initializer = operand.toIndex() orelse return error.TypeMismatch;
+        const selected, const level = try s.comptimeIfOperand(operand, depth);
+        const initializer = selected.toIndex() orelse return error.TypeMismatch;
         const children = if (p.tag(initializer) == .validate_ptr_struct_init) blk: {
             const components = stores orelse return error.UnsupportedBody;
             const count = aggregate.Stores.components(&p.zir, initializer).len;
@@ -28712,7 +28713,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             if (p.tag(initializer) != .struct_init_empty_result and !isUnionFieldType(p, items[0], literal.ty)) {
                 const target = try Program.generic.castTarget(p.zir, literal.ty);
                 const actual = if (target.toIndex() != null and p.tag(target.toIndex().?) == .elem_ptr_load) reflected: {
-                    const value = try s.lowerSubscript(target.toIndex().?, depth + 1);
+                    const value = try s.lowerSubscript(target.toIndex().?, level + 1);
                     if (value != .nominal_type or value.nominal_type.file != owner.file) return error.TypeMismatch;
                     break :reflected value.nominal_type.index.toRef();
                 } else if (try s.localContainer(target)) |child| child.toRef() else try s.unionPayloadType(s.file, owner.owner, target);
@@ -28722,11 +28723,11 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         };
         if (p.data(inst).extended.opcode == .struct_decl) {
             const record = try s.unionRecord(owner.file, owner.owner, inst);
-            payload.* = try s.recordInit(.{ .record = record }, children, stores, depth + 1);
+            payload.* = try s.recordInit(.{ .record = record }, children, stores, level + 1);
         } else {
             if (p.data(inst).extended.opcode != .union_decl) return error.TypeMismatch;
             const nested = try s.localUnionDecl(inst);
-            payload.* = try s.unionInit(nested, children, stores, depth + 1);
+            payload.* = try s.unionInit(nested, children, stores, level + 1);
         }
     } else {
         const computed = if (owner.computed.len == 0) null else owner.computed[active];

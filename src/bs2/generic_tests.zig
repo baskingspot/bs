@@ -209,6 +209,22 @@ test "a comptime call reflects the payload captured from an optional type" {
     , "start", 'b');
 }
 
+test "conditional default record payload in unionInit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Opt = struct { n: u8 = 42 };
+        \\const Choice = union(enum) { a: bool, b: Opt };
+        \\const Result = struct { value: ?Choice };
+        \\fn read(comptime T: type) u8 {
+        \\    var r = Result{ .value = null };
+        \\    r.value = @unionInit(Choice, "b", if (T != void) .{} else {});
+        \\    return r.value.?.b.n;
+        \\}
+        \\export fn start() u8 { return read(Opt); }
+    , "start", 42);
+}
+
 test "assign a tagged union to an optional field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
