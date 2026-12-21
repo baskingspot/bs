@@ -2793,17 +2793,22 @@ const Scan = struct {
     }
 };
 
-/// A recursive group starts with its direct writes. Revisit callers when a
-/// transfer is discovered. Exhausting either bound loses the proof.
-pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
-    const summaries = try a.alloc(Summary, nodes.len);
-    @memset(summaries, .empty);
-    const users = try a.alloc(std.ArrayList(usize), nodes.len);
-    @memset(users, .empty);
-    const known_slots = try a.alloc(borrow.Inputs, nodes.len);
-    @memset(known_slots, .empty);
+// Only roots read the second pass. If none reaches a caller whose targets
+// changed, their entire callee closure is identical, including recursive
+// scan order. Guard slots and task substitutions must already agree.
+pub fn canReuse(a: Allocator, nodes: []const Node, erased_callers: []const usize) !bool {
+    if (erased_callers.len == 0) return true;
+    const needed = try reachable(a, nodes);
+    defer a.free(needed);
+    for (erased_callers) |i| if (needed[i]) return false;
+    return true;
+}
+
+fn reachable(a: Allocator, nodes: []const Node) ![]bool {
     const pending = try a.alloc(bool, nodes.len);
+    errdefer a.free(pending);
     var work: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
+    defer work.deinit(a);
     for (nodes, pending, 0..) |node, *needed, i| {
         needed.* = node.root;
         if (node.root) work.appendAssumeCapacity(i);
@@ -2813,6 +2818,20 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
         pending[target] = true;
         work.appendAssumeCapacity(target);
     };
+    return pending;
+}
+
+/// A recursive group starts with its direct writes. Revisit callers when a
+/// transfer is discovered. Exhausting either bound loses the proof.
+pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
+    const summaries = try a.alloc(Summary, nodes.len);
+    @memset(summaries, .empty);
+    const users = try a.alloc(std.ArrayList(usize), nodes.len);
+    @memset(users, .empty);
+    const known_slots = try a.alloc(borrow.Inputs, nodes.len);
+    @memset(known_slots, .empty);
+    const pending = try reachable(a, nodes);
+    var work: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
     // Keep even unrequested callers in guard discovery and DFS ordering.
     // Only skip their scans: no needed summary can depend on their effects.
     for (nodes, 0..) |node, i| {

@@ -1828,15 +1828,19 @@ const Snapshot = struct {
         }
     }
 
-    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: enum { resolved, methods_only }) ![]const call_borrow.Frame.Summary {
+    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: union(enum) { resolved, methods_only: ?[]const call_borrow.Frame.Summary }) ![]const call_borrow.Frame.Summary {
         const Frame = call_borrow.Frame;
         const units = s.units.values();
         const nodes = try scratch.alloc(Frame.Node, units.len);
+        var reuse = if (indirect == .methods_only) indirect.methods_only else null;
+        var erased_callers: std.ArrayList(usize) = .empty;
         var taken: std.array_hash_map.Auto(usize, void) = .empty;
         var aliases: std.StringHashMapUnmanaged(usize) = .empty;
         var uncertain = false;
         var callbacks = call_borrow.Callbacks.init(units.len);
         for (units, 0..) |*u, i| {
+            // Only the resolved pass rewrites task calls and their guards.
+            if (u.retention.futures.len != 0 or u.retention.group.len != 0) reuse = null;
             try callbacks.casts.appendSlice(scratch, u.retention.callback_casts.items);
             for (u.aliases.items) |alias| try aliases.put(scratch, alias.name, i);
         }
@@ -1859,7 +1863,7 @@ const Snapshot = struct {
             };
             try taken.put(scratch, target, {});
         };
-        for (units, nodes, s.units.keys()) |*u, *node, key| {
+        for (units, nodes, s.units.keys(), 0..) |*u, *node, key, i| {
             node.* = .{
                 .body = u.frame,
                 .hidden_result = u.retention.hidden_result,
@@ -1891,7 +1895,9 @@ const Snapshot = struct {
                     const reloc = u.relocations[binding];
                     const target = s.units.getIndex(reloc.target) orelse continue;
                     targets.* = try scratch.dupe(usize, &.{target});
-                } else if ((indirect == .resolved or call.allocator != null or call.receiver_method) and !uncertain and !callbacks.erased(call.shape)) {
+                } else if (!uncertain and !callbacks.erased(call.shape)) {
+                    const erase = indirect == .methods_only and call.allocator == null and !call.receiver_method;
+                    if (erase and reuse == null) continue;
                     var choices: std.ArrayList(usize) = .empty;
                     for (taken.keys()) |target| {
                         if (!units[target].retention.auto_callback) continue;
@@ -1901,11 +1907,21 @@ const Snapshot = struct {
                         }
                         if (std.meta.eql(call.shape, units[target].retention.callback_shape)) try choices.append(scratch, target);
                     }
-                    targets.* = choices.items;
+                    if (!erase) {
+                        targets.* = choices.items;
+                    } else if (choices.items.len != 0) {
+                        // Even an unreachable caller contributes guard slots.
+                        if (call.known != null) {
+                            reuse = null;
+                            continue;
+                        }
+                        try erased_callers.append(scratch, i);
+                    }
                 }
             }
             node.targets = calls;
         }
+        if (reuse) |resolved| if (try Frame.canReuse(scratch, nodes, erased_callers.items)) return resolved;
         if (indirect == .resolved) for (units, nodes) |*u, *node| {
             if (u.retention.futures.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.futures);
             if (u.retention.group.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.group);
@@ -2409,7 +2425,7 @@ const Snapshot = struct {
                 // Recheck every compatible target of a typed receiver or a
                 // verified allocator method. Assume arbitrary callbacks save
                 // every reachable argument.
-                if (erased == null) erased = try s.frameProofs(scratch, .methods_only);
+                if (erased == null) erased = try s.frameProofs(scratch, .{ .methods_only = frames });
                 const frame = erased.?[i];
                 const loans_closed = !frame.unknown and !frame.loan_escapes;
                 if (expanded.scope == .receiver and loans_closed) continue;

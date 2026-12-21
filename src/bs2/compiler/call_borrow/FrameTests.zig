@@ -581,16 +581,25 @@ test "a callback can publish through a trailing field only when the receiver has
         try testing.expectEqual(size == 8, summaries[0].closed());
         // Reach both callbacks through a recursive forwarder, but not
         // another caller of that same forwarder.
-        const selected = try Frame.solve(a, testing.allocator, &.{
+        var nodes = [_]Frame.Node{
             .init(root, &.{&.{1}}),
             .{ .body = forward, .root = false, .library = false, .targets = &.{&.{ 1, 2, 3 }} },
             .{ .body = noop, .root = false, .library = false, .targets = &.{} },
             .{ .body = save, .root = false, .library = false, .targets = &.{} },
             .{ .body = root, .root = false, .library = false, .targets = &.{&.{1}} },
-        });
+        };
+        const selected = try Frame.solve(a, testing.allocator, &nodes);
         try testing.expectEqual(size == 8, selected[0].closed());
         for (selected[1..4]) |callee| try testing.expect(!callee.unknown);
         try testing.expect(selected[4].unknown);
+        nodes[4].targets = &.{&.{}};
+        try testing.expect(try Frame.canReuse(a, &nodes, &.{4}));
+        const disconnected = try Frame.solve(a, testing.allocator, &nodes);
+        try testing.expectEqual(selected[0].closed(), disconnected[0].closed());
+        nodes[1].targets = &.{&.{}};
+        try testing.expect(!try Frame.canReuse(a, &nodes, &.{ 4, 1 }));
+        const erased = try Frame.solve(a, testing.allocator, &nodes);
+        try testing.expect(!erased[0].closed());
     }
 }
 
