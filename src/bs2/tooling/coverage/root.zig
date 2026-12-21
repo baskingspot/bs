@@ -673,7 +673,12 @@ fn measureFiles(gpa: Allocator, io: Io, dir: Dir, standard: bool, args: []const 
 
     var dependencies: DependencySyntax = .{};
     defer dependencies.deinit(gpa);
-    if (files.len <= 2) return measureFile(gpa, io, dir, standard, files, &dependencies, out);
+    if (files.len <= 2) {
+        // A single Debug expansion can outgrow the main stack. Unlike
+        // async, concurrent guarantees the worker stack configured in main.
+        var worker = try io.concurrent(measureFile, .{ gpa, io, dir, standard, files, &dependencies, out });
+        return worker.await(io);
+    }
 
     // Bound both live sessions and buffered rows, even for a long inventory.
     const count: usize = @min(files.len / 2, std.Thread.getCpuCount() catch 1, max_workers);

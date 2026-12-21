@@ -75814,6 +75814,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             }
         }
     }
+    // Recursive return selections need none of the conversion scratch
+    // that Debug reserves for all the result kinds below.
+    return s.returnConverted(ref, result, expr, node, depth);
+}
+
+fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.Index, node: Ast.Node.Index, depth: u32) anyerror!void {
+    const p = &s.file.program;
     errdefer s.conversionFailure(s.file, node);
     if (result == .error_never) return error.TypeMismatch;
     if (result == .bare_status) {
