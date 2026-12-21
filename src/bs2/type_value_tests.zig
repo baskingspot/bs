@@ -10936,6 +10936,23 @@ test "nested union parameters resolve qualified record aliases in the declaring 
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "imported union argument accepts a contextual empty record payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("node.zig").Node;
+        \\fn check(n: Node) u8 { return switch (n) { .a => 0, .b => 42 }; }
+        \\export fn start() u8 { return check(.{ .b = .{} }); }
+        },
+        .{ .path = "node.zig", .bytes =
+        \\pub const Empty = struct {};
+        \\pub const Tag = enum { a, b };
+        \\pub const Node = union(Tag) { a: u32, b: Empty };
+        },
+    }, "start", 42);
+}
+
 test "imported union storage resolves record payloads outside the caller's ZIR" {
     var session = Session.init(gpa);
     defer session.deinit();

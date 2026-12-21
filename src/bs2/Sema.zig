@@ -28852,9 +28852,9 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
                 const initial = try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields_buf);
                 break :init try s.recordInit(.{ .record = record }, initial, stores, depth + 1);
             }
-            if (p.tag(i) == .struct_init and !s.locals.contains(operand)) {
+            if ((p.tag(i) == .struct_init or p.tag(i) == .struct_init_empty_result) and !s.locals.contains(operand)) {
                 const literal = try s.readStruct(p, i);
-                if (isUnionFieldType(p, items[0], literal.ty))
+                if (p.tag(i) == .struct_init_empty_result or isUnionFieldType(p, items[0], literal.ty))
                     break :init try s.recordInit(.{ .record = record }, literal.fields, stores, depth + 1);
             }
             const previous = s.contextual_record;
