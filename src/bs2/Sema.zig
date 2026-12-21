@@ -84994,10 +84994,13 @@ const CallArguments = struct {
         if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return .none;
         if (!writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
         const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
-        // An explicit record pointer can project into a local just like a
-        // method receiver. Follow the enclosing storage across loop back edges.
-        const projection = s.values.items[ptr].kind;
-        if (!has_receiver and writer.ty != null and writer.local and projection == .binary and projection.binary.op == .add) return .frame;
+        // A field at offset zero uses the owner's allocation directly.
+        // Check the entire frame across loop back edges for either layout.
+        if (!has_receiver and writer.ty != null and writer.local) switch (s.values.items[ptr].kind) {
+            .alloc => if (writer.owned) return .frame,
+            .binary => |op| if (op.op == .add) return .frame,
+            else => {},
+        };
         if (!writer.owned) {
             // A union payload has no record binding. Follow the projection to
             // its stack allocation and check the entire frame for publication.

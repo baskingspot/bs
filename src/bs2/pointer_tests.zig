@@ -7764,6 +7764,38 @@ test "projected receivers and record slices can lend bytes in a loop but cannot 
     }
 }
 
+test "a fallible writer call checks local loans at zero and nonzero field offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "", "pad: usize = 0," }) |padding| {
+        const head = "const Wrapper = struct {" ++ padding ++
+            \\    buf: Buffer };
+            \\const Buffer = struct { bytes: []u8 };
+            \\const Handle = struct { ctx: *anyopaque };
+            \\fn copy(h: Handle) Handle { return h; }
+            \\export fn start() u8 {
+            \\    var initial = [_]u8{2};
+            \\    var dest = Buffer{ .bytes = &initial };
+            \\    return fill(.{ .ctx = &dest });
+            \\}
+            \\fn fill(handle: Handle) u8 {
+            \\    var bytes = [_]u8{ 19, 22 };
+            \\    var outer = Wrapper{ .buf = .{ .bytes = &bytes } };
+            \\    const w = &outer.buf;
+            \\    for (0..2) |i| add(copy(handle), w, "ab", i) catch return 0;
+            \\    return bytes[0] + bytes[1];
+            \\}
+            \\inline fn add(h: Handle, w: anytype, name: []const u8, i: usize) error{Short}!void {
+            \\    if (i >= name.len) return error.Short;
+            \\    const dest: *Buffer = @ptrCast(@alignCast(h.ctx));
+        ;
+        const consume = head ++ "w.bytes[i] += dest.bytes[0]; }";
+        try tests.checkSource(&s, consume, "start", 45);
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dest.bytes = w.bytes; }", "start"));
+        try tests.checkSource(&s, consume, "start", 45);
+    }
+}
+
 test "a loop lends an erased record result but cannot publish its bytes" {
     const head =
         \\const Sink = struct { saved: ?[]u8 };
