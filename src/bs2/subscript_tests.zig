@@ -3311,6 +3311,43 @@ test "nested union slice field follows enclosing payload declarations across edi
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "by-value single pointer arrays borrow pointees and preserve slot layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u64 {
+        \\    var data = [_]u64{ 3, 7, 11 };
+        \\    update(.{ &data[2], &data[0], &data[2] });
+        \\    return data[2] + data[0];
+        \\}
+    ;
+    try tests.checkSource(&s, body ++
+        \\fn update(xs: [3]*u64) void {
+        \\    xs[0].* += xs[1].*;
+        \\    xs[2].* *= 2;
+        \\}
+    , "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn update(_: [2]*u64) void {}", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn update(xs: [3]*const u64) void { xs[1].* = 0; }", "start"));
+    try testing.expectError(error.Overflow, s.begin(body ++ "fn update(_: [536870912]*u8) void {}", "start"));
+}
+
+test "by-value single pointer arrays cannot return a caller local through a slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    var x: u8 = 7;
+        \\    var y: u8 = 42;
+        \\    const slots = [2]*u8{ &x, &y };
+        \\    return last(slots);
+        \\}
+    ;
+    try tests.checkSource(&s, "fn last(xs: [2]*u8) u8 { return xs[1].*; } export fn start() u8 {" ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("fn last(xs: [2]*u8) *u8 { return xs[1]; } fn escape() *u8 {" ++ body ++
+        \\export fn start() u8 { return escape().*; }
+    , "start"));
+}
+
 test "by-value many pointer arrays preserve count edits and element constness" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8522,7 +8522,7 @@ pub const Signature = struct {
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (array.mode == .value) if (try pointer.decode(&p.zir, array.elem)) |ptr| {
-            if (ptr.passing.isMany()) return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
+            return sig.addressArrayParameter(index, p, .{ .len = len, .elem = try .decode(ptr) }, .value);
         };
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);

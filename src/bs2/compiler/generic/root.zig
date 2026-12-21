@@ -864,7 +864,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
         switch (zir.instructions.items(.tag)[@backingInt(i)]) {
             .ptr_type => {
                 const ptr = zir.instructions.items(.data)[@backingInt(i)].ptr_type;
-                if (mode != .value or i.toRef() != bin.rhs or ptr.size != .many) return error.UnsupportedSignature;
+                if (mode != .value or i.toRef() != bin.rhs or (ptr.size != .many and ptr.size != .one)) return error.UnsupportedSignature;
             },
             .array_type, .vector_type => {
                 if (i.toRef() != child) return error.UnsupportedSignature;
