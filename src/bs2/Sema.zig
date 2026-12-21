@@ -6139,6 +6139,21 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => retry: {
+            // A sibling alias of a captured type needs the specialization
+            // before we can follow its namespace selectors, even on replay.
+            if (target.fields.len > 1) captured: {
+                const factory = walk.factory(s.file) orelse break :captured;
+                const index = try namespace.siblingDecl(&p.zir, walk.container, target) orelse break :captured;
+                const arg = try aliasCapture(p, factory, index) orelse break :captured;
+                const last = target.fields.len - 1;
+                const owner = try s.capturedTypeOwner(s.file, arg, target.fields[0..last], reached);
+                origin.* = .empty;
+                if (owner.factory) |f| {
+                    const e = try s.factoryScope(owner.file, f.*);
+                    return s.resolve(.decl(target.fields[last]), .{ .factory = &e }, reached, origin, null);
+                }
+                return s.resolve(.decl(target.fields[last]), try s.containerMethodScope(owner.file.path, owner.index), reached, origin, null);
+            }
             if (target.fields.len == 1) if (try namespace.siblingDecl(&p.zir, walk.container, target)) |index| {
                 if (try s.siblingFactoryScope(s.file, walk.container.?, walk.factory(s.file), p.zir.getDeclaration(index), reached)) |e| {
                     origin.* = .empty;
@@ -15568,16 +15583,25 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     return scalar;
 }
 
-fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Program.Factory, index: Inst.Index, selectors: []const []const u8, name: []const u8, walk: *ScalarWalk, depth: u32) !?ScalarValue {
-    const p = &file.program;
+fn aliasCapture(p: *const Program, factory: *const Program.Factory, index: Inst.Index) !?Program.Argument {
     const init_inst = try Program.Factory.memberInitializer(p, index) orelse return null;
     const param = Program.generic.captureSlot(p.zir, init_inst) orelse return null;
-    const member = try s.capturedTypeMember(file, try factory.capture(p, param), selectors, name, &walk.reached);
+    const arg = try factory.capture(p, param);
+    return arg;
+}
+
+fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Program.Factory, index: Inst.Index, selectors: []const []const u8, name: []const u8, walk: *ScalarWalk, depth: u32) !?ScalarValue {
+    const arg = try aliasCapture(&file.program, factory, index) orelse return null;
+    const member = try s.capturedTypeMember(file, arg, selectors, name, &walk.reached);
     const scalar = try s.resolveScalar(member, walk, depth + 1);
     return scalar;
 }
 
 fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, selectors: []const []const u8, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Files.ScalarDecl {
+    return nominalDeclaration(file, try s.capturedTypeOwner(file, arg, selectors, reached), name);
+}
+
+fn capturedTypeOwner(s: *Sema, file: *const Files.File, arg: Program.Argument, selectors: []const []const u8, reached: *std.ArrayList(Files.Namespace)) !NominalType {
     var owner: NominalType = switch (arg) {
         .inline_struct => |fields| blk: {
             const d = fields.declaration() orelse return error.UnsupportedCapture;
@@ -15595,7 +15619,7 @@ fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, 
             else => unreachable,
         };
     }
-    return nominalDeclaration(file, owner, name);
+    return owner;
 }
 
 fn nominalDeclaration(file: *const Files.File, owner: NominalType, name: []const u8) !Files.ScalarDecl {

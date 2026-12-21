@@ -33,6 +33,31 @@ test "constant rows select a constructed method receiver through a namespace" {
     , "start", 45 + 42 + 'y' + 42);
 }
 
+test "a factory alias calls a nested imported type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Box = Make(@import("catalog.zig").Catalog);
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Alias = T;
+        \\        pub fn read() u8 { return Alias.items.Item.get(); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box.read(); }
+        },
+        .{ .path = "catalog.zig", .bytes = "pub const Catalog = struct { pub const items = @import(\"items.zig\"); };" },
+        .{ .path = "items.zig", .bytes = "pub const Item = struct { pub fn get() u8 { return 17; } };" },
+        .{ .path = "other.zig", .bytes = "pub const Item = struct { pub fn get() u8 { return 29; } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[2].bytes = "pub const Item = struct { pub fn get() u8 { return 42; } };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Catalog = struct { pub const items = @import(\"other.zig\"); };";
+    try tests.checkFiles(&s, &files, "start", 29);
+}
+
 test "a container re-exports an imported factory specialization and its constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
