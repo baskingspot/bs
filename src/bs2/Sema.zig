@@ -89705,6 +89705,34 @@ fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir
     return if (comparison) info else null;
 }
 
+// A switch from a known tag to literal text costs one string reference in
+// the caller. Sharing a separate function instead ties otherwise independent
+// callers to whichever one first demanded the tag's specialization.
+fn enumLabelBody(p: *const Program, decl: Program.Decl) ?frontend.Zir.FnInfo {
+    const func = (p.result(decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+    if (Program.generic.isNoInline(p.zir, func)) return null;
+    const info = p.zir.getFnInfo(func);
+    const body = info.body;
+    if (body.len != 6 or p.tag(body[0]) != .ret_type or p.tag(body[1]) != .dbg_stmt or
+        p.tag(body[2]) != .switch_block or p.tag(body[3]) != .dbg_stmt or p.tag(body[4]) != .restore_err_ret_index_fn_entry or
+        p.tag(body[5]) != .ret_node or p.data(body[5]).un_node.operand != body[2].toRef()) return null;
+    const block = p.zir.getSwitchBlock(body[2]);
+    if (block.main_operand != info.param_body[0].toRef() or block.has_continue or block.has_under or
+        block.else_case != null or block.anyRanges() or block.totalItemsLen() > 16 or switch_cases.hasCapture(block)) return null;
+    var offset = block.end;
+    var cases = block.iterateCases();
+    while (cases.next()) |case| {
+        for (case.item_infos) |item| if (item.kind != .enum_literal) return null;
+        const arm = p.zir.bodySlice(offset, case.prong_info.body_len);
+        if (arm.len != 3 or p.tag(arm[0]) != .str or p.tag(arm[1]) != .as_node) return null;
+        const cast = p.zir.extraData(Inst.As, p.data(arm[1]).pl_node.payload_index).data;
+        const end = switch_cases.armEnd(p.zir, body[2], arm);
+        if (cast.operand != arm[0].toRef() or cast.dest_type != body[0].toRef() or end != .live or end.live != arm[1].toRef()) return null;
+        offset += case.prong_info.body_len;
+    }
+    return info;
+}
+
 // A type factory can branch on a constant enum's integer representation.
 // Expand only straight-line projections, leaving all effects to the interpreter.
 fn enumProjectionBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir.FnInfo {
@@ -93929,6 +93957,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     };
     if (args.tail) return s.checkTailResult(i, sig.result);
     const can_expand = decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
+    if (can_expand and ordinary and expansion == null and s.inline_depth < 16 and slots == 0 and
+        instance.len == 1 and instance[0] == .enum_arg and sig.result == .slice)
+    {
+        if (enumLabelBody(callee, decl.decl)) |body| {
+            expansion = body;
+            inline_only = true;
+        }
+    }
     // Independent parameters lose the common base and offset that let
     // lowerComparison prove equality in the caller's frame.
     const aliased = spec != null and frame.record_addresses.count() > 1 and can_expand and try frame.aliasesRecord(s);

@@ -687,6 +687,36 @@ test "library closure validates a shared specialization separately from an edite
     }
 }
 
+test "library closure keeps a shared enum label local to each caller" {
+    const lib =
+        \\pub const Kind = enum {
+        \\    a, b, c,
+        \\    pub fn text(comptime self: Kind) []const u8 {
+        \\        return switch (self) { .a => "alpha", .b => "beta", .c => "gamma" };
+        \\    }
+        \\};
+        \\pub fn other() u8 { return Kind.b.text()[0] + @import("leaf.zig").n; }
+    ;
+    const call = "export fn start() u8 { const lib = @import(\"std\"); return lib.other() + lib.Kind.";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    for ([_]bool{ false, true }) |reverse| {
+        var saved: []const u8 = &.{};
+        for ([_]bool{ false, true }, 0..) |next, i| {
+            var s = Session.init(testing.allocator);
+            defer s.deinit();
+            const shared = next != reverse;
+            try checkDiskImage(&s, saved, &.{
+                .{ .path = "root.zig", .bytes = if (shared) call ++ "b.text()[0]; }" else call ++ "a.text()[0]; }" },
+                .{ .path = "std:std.zig", .bytes = lib },
+                .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 1;" },
+            }, if (shared) 197 else 196);
+            try testing.expectEqual(i != 0, s.committed.?.cached != null);
+            saved = try s.saveDeclarations(pool.allocator(), 4096);
+        }
+    }
+}
+
 test "library closure rejects a string specialization moving into or out of the saved tail" {
     const lib =
         \\pub fn letter(comptime s: []const u8) u8 { return s[0]; }
