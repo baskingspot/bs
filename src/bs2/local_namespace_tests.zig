@@ -371,6 +371,20 @@ test "an erased callback captures slice and enum parameter types across equal la
     defer s.deinit();
     try tests.checkSource(&s, bytes, "start", 99);
     try tests.checkSource(&s, words, "start", 42);
+    const alias = head ++
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        fn init(n: T) @This() { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\const Item = Box(u8);
+        \\fn read(item: *Item, offset: u8) u8 { return item.n + offset; }
+        \\export fn start() u8 {
+    ;
+    const tail = " item = Item.init(39); return run(read, .{ &item, 3 }); }";
+    try tests.checkSource(&s, alias ++ "var" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(alias ++ "const" ++ tail, "start"));
     const tags =
         \\const Item = struct { n: u8 };
         \\const Index = enum(u8) { none = 255, _ };

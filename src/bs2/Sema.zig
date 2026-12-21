@@ -92373,19 +92373,23 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
                 const child = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
                 if (child == .anyopaque_type)
                     break :blk pointerTypeValue(try s.pointerReflection(ptr));
-                const value = try s.infer(ref, 0, null);
-                if (value != .reflected_pointer or ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or ptr.flags.has_align) break :blk value;
-                const idx = child.toIndex() orelse break :blk value;
-                if (p.tag(idx) != .call and p.tag(idx) != .field_call) break :blk value;
-                // The child call is relative to this prototype, not the file
+                // The child type is relative to this prototype, not the file
                 // that later assembles the reflected parameter tuple.
-                const t = try s.infer(child, 0, null);
-                if (t != .factory or t.factory.factory_file.?.program.data(t.factory.owner).extended.opcode != .struct_decl) break :blk value;
-                break :blk .{ .record_pointer_type = .{
-                    .ty = .{ .record = try s.factoryLayout(t.factory), .symbol = t.factory.prefix },
-                    .passing = .forSingle(ptr.flags.is_mutable, false),
-                    .optional = false,
-                } };
+                if (child.toIndex()) |idx| factory: {
+                    if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or ptr.flags.has_align) break :factory;
+                    const t = switch (p.tag(idx)) {
+                        .decl_val => try s.typeBinding(child),
+                        .call, .field_call => try s.infer(child, 0, null),
+                        else => break :factory,
+                    };
+                    if (t != .factory or t.factory.factory_file.?.program.data(t.factory.owner).extended.opcode != .struct_decl) break :factory;
+                    break :blk .{ .record_pointer_type = .{
+                        .ty = .{ .record = try s.factoryLayout(t.factory), .symbol = t.factory.prefix },
+                        .passing = .forSingle(ptr.flags.is_mutable, false),
+                        .optional = false,
+                    } };
+                }
+                break :blk try s.infer(ref, 0, null);
             },
             .optional_type => {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
