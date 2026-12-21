@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "while catch null joins an optional record with the failed poll" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u8 };
+        \\fn next(n: u8) error{Bad}!?Entry {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return null;
+        \\    return .{ .n = n };
+        \\}
+        \\fn get(n: u8) u8 {
+        \\    while (next(n) catch null) |e| return e.n;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return get(0) + get(1) + get(40); }
+    , "start", 42);
+}
+
 test "a generic result selects a literal error set by enum argument" {
     var s = Session.init(gpa);
     defer s.deinit();

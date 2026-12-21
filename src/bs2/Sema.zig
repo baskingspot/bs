@@ -105959,6 +105959,18 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (joined == .record) value.local_storage = value.local_storage or joined.record.borrows_local;
         return .{ .optional_single = value };
     }
+    if (arm_value == .optional_union and else_ref == .null_value) {
+        var call = arm_value.optional_union;
+        if (call.ty != .error_record or call.ty.error_record.wrapper != .optional or second.incoming != null or first_exit != null) return error.UnsupportedExpression;
+        const yes = try s.endArm(call.value);
+        try second.beginElse(s, split);
+        const absent = try s.coerce(.{ .literal = 1 }, usize_type);
+        const empty = try s.coerce(.{ .literal = 0 }, usize_type);
+        const joined = try s.mergePair(split, yes, try s.endArm(absent), .{ call.value, call.result_ptr.? }, .{ absent, empty });
+        call.value = joined[0];
+        call.result_ptr = joined[1];
+        return .{ .optional_union = call };
+    }
     if (arm_value == .record or arm_value == .optional_record) {
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;
         const left = s.variables;
