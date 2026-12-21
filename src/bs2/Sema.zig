@@ -65379,14 +65379,19 @@ const PointerLayout = struct {
             if (!qualified and p.tag(call) != .call) break :alias;
             const argc = if (qualified) p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len else 0;
             // A contextual literal selects a value specialization, not a type argument.
-            const literal = argc == 1 and p.tag((try names.setCall(&p.zir, call)).argument[0]) == .decl_literal;
-            if (!qualified or argc == 2 or literal) {
+            const arg_tag = if (argc == 1) blk: {
+                const arg = (try names.setCall(&p.zir, call)).argument;
+                const operand = try Program.generic.operand(p.zir, call, arg[arg.len - 1]);
+                break :blk p.tag(operand.toIndex() orelse break :blk null);
+            } else null;
+            if (!qualified or argc == 2 or arg_tag == .decl_literal) {
                 const record = try s.factoryRecordAt(file, alias_index, reached) orelse return error.UnsupportedSignature;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
             try p.checkDecl(decl);
-            if (argc > 2) return try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
+            if (argc > 2 or arg_tag == .struct_init or arg_tag == .struct_init_empty_result)
+                return try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);
             if (field) |f| f.factory_alias = record;

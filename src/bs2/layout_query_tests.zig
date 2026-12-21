@@ -5259,3 +5259,24 @@ test "a factory field checks a qualified row type before using a declaration lit
     files[1].bytes = bag ++ "pub const Outer = struct { pub const Row = struct { n: u64 }; };";
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
+
+test "a field alias specializes imported factory options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\pub const Options = struct { count: usize = 3 };
+        \\pub fn Buffer(comptime options: Options) type { return struct { bytes: [options.count]u8 }; }
+    ;
+    const body =
+        \\const enabled = true;
+        \\const Holder = struct { data: if (enabled) Buffer else void, flag: u8 };
+        \\export fn start() usize { return @sizeOf(Holder); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Buffer = @import(\"lib.zig\").Buffer(.{});" ++ body },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[0].bytes = "const Buffer = @import(\"lib.zig\").Buffer(.{ .count = 6 });" ++ body;
+    try tests.checkFiles(&s, &files, "start", 7);
+}
