@@ -2441,6 +2441,32 @@ test "nested tests reached through fields use their declaration path for filteri
     try testing.expectEqualStrings(names[2], selected[1].name);
 }
 
+test "a generic call reaches the enum in its signature even when the body ignores it" {
+    const source =
+        \\const Mode = enum {
+        \\    on, off,
+        \\    fn flip() void {}
+        \\    test flip {}
+        \\};
+        \\const Cold = enum {
+        \\    x, y,
+        \\    fn unused() void {}
+        \\    test unused {}
+        \\};
+        \\fn dormant(_: anytype, _: Cold) void {}
+        \\fn choose(a: anytype, _: Mode, b: anytype) bool { return a < b; }
+        \\test choose { if (!choose(@as(u8, 1), .on, @as(u8, 2))) return error.Wrong; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try build(&s, source, &.{});
+    defer gpa.free(image);
+    const names = [_][]const u8{ "root.decltest.choose", "root.Mode.decltest.flip" };
+    const selected = s.committed.?.tests.?;
+    try testing.expectEqual(names.len, selected.len);
+    for (names, selected) |name, t| try testing.expectEqualStrings(name, t.name);
+}
+
 test "nested decltest resolves qualified calls through its lexical parent" {
     var s = Session.init(gpa);
     defer s.deinit();

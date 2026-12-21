@@ -26486,11 +26486,9 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
                     if (op == .union_decl) def.is_info = bound.isTypeInfo();
                     const name = file.program.zir.nullTerminatedString(decl.name);
                     const qualified = if (parent) |ns| try s.arena.print("{s}:{s}", .{ ns.name.?, name }) else name;
-                    if (op == .enum_decl) def.enum_name = qualified else {
-                        def.union_name = qualified;
-                        if (file.program.zir.typeDecls(i).len != 0)
-                            try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, i, qualified));
-                    }
+                    if (op == .enum_decl) def.enum_name = qualified else def.union_name = qualified;
+                    if (file.program.zir.typeDecls(i).len != 0)
+                        try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, i, qualified));
                 },
                 else => {},
             };
