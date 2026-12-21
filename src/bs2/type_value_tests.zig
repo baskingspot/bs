@@ -11,6 +11,32 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory union payload resolves qualified fields through a file alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Rpc = struct { pub const ID = @import("ids.zig").ID; pub const Code = u8; };
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { id: Rpc.ID, code: Rpc.Code, n: T };
+        \\        pub fn get(n: T) error{Bad}!@This() {
+        \\            return .{ .request = .{ .id = .{ .number = 1234 }, .code = 2, .n = n } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const msg = Message(u8).get(40) catch return 1;
+        \\    if (msg.request.id.number != 1234) return 2;
+        \\    return msg.request.code + msg.request.n;
+        \\}
+        },
+        .{ .path = "ids.zig", .bytes = "pub const ID = union(enum) { number: i64, text: []const u8 };" },
+    }, "start", 42);
+}
+
 test "a comptime byte slice in a factory payload has no descriptor in storage" {
     var s = Session.init(gpa);
     defer s.deinit();

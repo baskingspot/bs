@@ -26490,7 +26490,8 @@ pub const NamedParams = struct {
                     const child = try arena.create(Program.Factory);
                     child.* = .init(parent.origin, inst, &.{}, &.{});
                     child.parent = parent;
-                    const record = try child.resolveLayout(arena, &v.file.program, null);
+                    var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = v.enclosing };
+                    const record = try child.resolveLayout(arena, p, &params);
                     if (record.publishesBorrow() and !record.readOnlyBytes()) return error.UnsupportedSignature;
                     return .{ .record = record };
                 }
