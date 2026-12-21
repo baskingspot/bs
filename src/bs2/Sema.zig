@@ -4489,7 +4489,11 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 }
                 const block = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(block) == .switch_block) {
-                    if (try s.runtimeStatementSwitch(block, stmt, .plain_void, depth, .known_statement, null)) return true;
+                    if (try s.typeSwitch(block)) |sel| {
+                        defer s.endSelection(block, sel);
+                        const target = try switch_cases.statement(sel.index, tree, stmt);
+                        if (try s.selectedStatements(block, target, sel.body, null, depth)) return true;
+                    } else if (try s.runtimeStatementSwitch(block, stmt, .plain_void, depth, .known_statement, null)) return true;
                     continue;
                 }
                 if (tree.fullAsm(stmt)) |node| {

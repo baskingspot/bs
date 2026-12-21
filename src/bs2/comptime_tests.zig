@@ -1702,6 +1702,27 @@ test "a file receiver forwards a nested comptime record and its array snapshots"
     , "start", 42);
 }
 
+test "comptime block selects a type info statement switch before folding returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn weight(comptime T: type) u8 {
+        \\    comptime {
+        \\        switch (@typeInfo(T)) {
+        \\            .@"struct", .@"union" => {},
+        \\            else => return 5,
+        \\        }
+        \\        return 37;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime weight(struct {});
+        \\    const b = comptime weight(u8);
+        \\    return a - b;
+        \\}
+    , "start", 32);
+}
+
 test "comptime boolean switch builds a type list through the inline depth limit" {
     var s = Session.init(gpa);
     defer s.deinit();
