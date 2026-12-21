@@ -97766,6 +97766,7 @@ const RecordAttributes = struct {
         return switch (arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |e| .{ .enum_type = e },
             .inline_union => |u| blk: {
                 if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedCapture;

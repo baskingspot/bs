@@ -2080,6 +2080,19 @@ test "nested write follows a pointer in a shallow record" {
     , "start", 42);
 }
 
+test "field reflection preserves a packed struct captured by a factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = packed struct(u16) { value: u16 };
+        \\fn Row(comptime T: type) type { return struct { item: T }; }
+        \\export fn start() u8 {
+        \\    const Field = @FieldType(Row(Item), "item");
+        \\    return 40 + @sizeOf(Field);
+        \\}
+    , "start", 42);
+}
+
 test "reflected field types retain factory arguments across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
