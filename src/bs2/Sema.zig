@@ -26066,6 +26066,14 @@ pub const NamedParams = struct {
         return .{ .scalar = .{ .integer = params.records[index].?.carrier() } };
     }
 
+    pub fn capturedPointee(params: *NamedParams, d: Program.StructFields.Declaration) !Program.Element {
+        const s = params.sema;
+        const key = &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)];
+        if (s.incomplete_types.contains(key)) return .{ .incomplete = key };
+        const name = fileContainerName(d.file, d.inst) catch null;
+        return params.incompleteType(.init(s.files.by_path.getIndex(d.file.path).?, d.inst, name));
+    }
+
     pub fn capturedStruct(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
         const known = try file.program.recordType(inst);
         const s = params.sema;

@@ -21227,19 +21227,23 @@ test "local arrays use a generic packed element's stride" {
 test "a factory can capture a pointer to a declared record as its slice element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Entry = struct { n: u8 };
+        \\const Other = struct { n: u8 };
         \\fn List(comptime T: type) type {
         \\    return struct {
         \\        items: []T,
         \\        const empty: @This() = .{ .items = &.{} };
+        \\        fn read(self: *@This(), item: T) u8 { return item.n + @as(u8, @intCast(self.items.len)); }
         \\    };
         \\}
         \\export fn start() u8 {
-        \\    const list: List(*const Entry) = .empty;
-        \\    return @intCast(42 + list.items.len);
-        \\}
-    , "start", 42);
+        \\    var list: List(*const Entry) = .empty;
+        \\    const e:
+    ;
+    const tail = " = .{ .n = 42 }; return list.read(&e); }";
+    try tests.checkSource(&s, head ++ "Entry" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
 test "a local context captures a mutable slice of packed elements" {

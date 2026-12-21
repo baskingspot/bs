@@ -12566,6 +12566,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (arg == .type_arg and arg.type_arg == .vector_array) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
                 try sig.vectorArrayParameter(index, p, arg.type_arg.vector_array, .value);
+            } else if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .declared) {
+                if (@TypeOf(resolver) == @TypeOf(null) or decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
+                const ptr = arg.type_arg.single_pointer;
+                sig.passing[index] = .forSingle(ptr.writable, false);
+                sig.setElement(index, try resolver.capturedPointee(ptr.child.declared));
             } else if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar) {
                 const ptr = arg.type_arg.single_pointer;
                 if (ptr.optional) sig.optional_pointers.set(index);
