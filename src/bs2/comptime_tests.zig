@@ -11,6 +11,26 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "explicit comptime tag names require a known tag in the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime scope: @EnumLiteral()) u8 {
+        \\    const name: []const u8 = comptime @tagName(scope);
+        \\    return @intCast(name.len);
+        \\}
+        \\export fn start() u8 { return 10 * size(.ping) + size(.io); }
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const E = enum { a, long };
+        \\fn size(scope: E) u8 {
+        \\    const name: []const u8 = comptime @tagName(scope);
+        \\    return @intCast(name.len);
+        \\}
+        \\export fn start() u8 { return size(.a); }
+    , "start"));
+}
+
 test "factory conditional field selects a void default through a named field query" {
     var s = Session.init(gpa);
     defer s.deinit();

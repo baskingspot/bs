@@ -2027,6 +2027,7 @@ const Local = union(enum) {
     optional_union: Emitted,
     optional_tagged: Emitted,
     optional_tagged_slot: OptionalTaggedSlot,
+    tagged_slot: TaggedSlot,
     optional_presence: ir.Ref,
     union_status: CapturedError,
     slice_success: struct { set: error_sets.Set, value: Sequence },
@@ -15202,6 +15203,10 @@ const LayoutQuery = struct {
                 const found = try q.sema.caller.lookup(try p.declName(ref));
                 if (found != .sibling) break :alias;
                 const decl = p.zir.getDeclaration(found.sibling);
+                if (taggedSibling(p, found.sibling)) |child| if (namespace.captures(&p.zir, child).len != 0) {
+                    try q.sema.bindLocal(ref);
+                    break :alias;
+                };
                 const block = try PointerLayout.blockAlias(p, decl) orelse break :alias;
                 var walk: ScalarWalk = .specialization(q.file, c.factory);
                 const selected = try q.sema.selectedScalar(q.file, block, &walk, depth + 1, decl.src_node);
@@ -21738,7 +21743,13 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     // borrow does not require stack storage for a folded scalar result.
     if (use == .implicit and s.folded_return != null and (local.* == .boolean or local.* == .float)) return;
     if (local.* == .tuple or local.* == .anonymous) {
-        const fields = (if (local.* == .tuple) local.tuple.fields else local.anonymous.ty.fields) orelse return;
+        // Expanded runtime arguments can carry only the values. Recover their
+        // layout once here so every borrow sees the same address.
+        const fields = switch (local.*) {
+            .tuple => |t| t.fields orelse try s.inferFields(t.values, s) orelse return,
+            .anonymous => |a| a.ty.fields orelse return,
+            else => unreachable,
+        };
         // Keep non-scalar snapshots inline for references in discarded branches.
         for (fields) |field| if (field.ty == .vector or field.ty == .optional_schema) return;
         const slots = try s.arena.create(TupleStorage);
@@ -22379,6 +22390,11 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .tag_name) {
+                const name = try s.tagName(body[0], 0);
+                _ = try s.knownBytes(name.sequence);
+                return name;
+            }
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .field_ptr_named_load) {
                 const row = try s.indexedField(body[0], 0);
                 if (row != .record or row.record.frozen == null or row.record.writer != null or row.record.borrow != .none) return error.RuntimeArgument;
@@ -26582,6 +26598,25 @@ pub const NamedParams = struct {
                 }
                 return .{ .record = record };
             }
+            if (v.specialization) |fac| if (p.tag(ref.toIndex().?) == .field_ptr_load) {
+                const i = ref.toIndex().?;
+                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                if (try capturedSibling(p, fac, field.lhs)) |sibling| {
+                    const outer, const name = sibling;
+                    const owner_inst = try outer.memberStruct(p, name) orelse return error.UnsupportedSignature;
+                    const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner_inst), p.zir.nullTerminatedString(field.field_name_start)) orelse return error.MissingMember;
+                    const initializer = try Program.Factory.memberInitializer(p, member) orelse return error.UnsupportedSignature;
+                    const slot = Program.generic.captureSlot(p.zir, initializer) orelse return error.UnsupportedSignature;
+                    var child: Program.Factory = .init(outer.origin, owner_inst, &.{}, &.{});
+                    child.parent = outer;
+                    const arg = try child.capture(p, slot);
+                    if (arg != .frozen_union) return error.UnsupportedSignature;
+                    var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null };
+                    const ty = try params.reifiedUnionField(arg.frozen_union);
+                    variant.layout_only = ty.reified_union.storage.layout;
+                    return .layout_only;
+                }
+            };
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&p.zir, ref, null, &fields);
             if (v.enclosing) |e| if (e.parent) |parent| {
@@ -26619,9 +26654,9 @@ pub const NamedParams = struct {
             const zir = &def.file.program.zir;
             if (namespace.structIndex(zir, def.ref) != null or names.isThis(zir, def.ref)) {
                 const record = try params.fileRecord(ref, .value) orelse return error.UnsupportedSignature;
-                if (record.hasBorrow(.any) and (!v.slice_element or record.hasBorrow(.writable) or record.hasBorrow(.context))) return error.UnsupportedSignature;
+                if (record.hasBorrow(.any) and !v.slice_element) return error.UnsupportedSignature;
                 try v.sema.visit(reached.items);
-                if (record.hasBorrow(.scalar_pointer)) {
+                if (record.hasBorrow(.scalar_pointer) or record.hasBorrow(.writable) or record.hasBorrow(.context)) {
                     // A specialized return needs the inactive arm's storage,
                     // but cannot expose its indirect pointers to a store.
                     if (v.specialization == null or p.tag(ref.toIndex().?) != .field_ptr_load) return error.UnsupportedSignature;
@@ -35094,6 +35129,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 if (local == .optional_records) return .{ .optional_records = try s.snapshotOptionalRecords(local.optional_records) };
                 if (local == .optional_record_slot) return local.optional_record_slot.load(s);
                 if (local == .optional_tagged_slot) return local.optional_tagged_slot.load(s);
+                if (local == .tagged_slot) return local.tagged_slot.load(s);
                 if (local == .optional_record_storage) return s.loadOptionalStorage(local.optional_record_storage);
                 if (local == .record_pointer_slot) return s.loadRecordSlot(local.record_pointer_slot);
                 if (local == .optional_noreturn or local == .optional_record or local == .optional_union_slot) return local;
@@ -42814,6 +42850,13 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.assign(store, null);
             return null;
         }
+        if (local == .tagged_type) {
+            const tagged = local.tagged_type.tagged orelse return error.UnsupportedSignature;
+            const ptr = try s.stackSpace(tagged.layout);
+            _ = try s.initVariant(ptr, 0, tagged, store.rhs, null, 0, null);
+            try s.locals.put(s.arena, store.lhs, .{ .tagged_slot = .{ .ptr = ptr, .ty = tagged } });
+            return null;
+        }
         if (local == .union_type and local.union_type.kind == .tagged) {
             const u = local.union_type;
             if (store.rhs == .undef) {
@@ -46276,6 +46319,23 @@ fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     try s.bindMutableAggregate(ref, try s.aggregateInit(i, 0, null));
     return true;
 }
+
+const TaggedSlot = struct {
+    ptr: ir.Ref,
+    ty: *const Program.Record.Tagged,
+
+    fn load(slot: TaggedSlot, s: *Sema) !Local {
+        // A later iteration may have installed a borrow from this frame.
+        return s.snapshotVariant(slot.ptr, 0, slot.ty, true);
+    }
+
+    fn store(slot: TaggedSlot, s: *Sema, rhs: Inst.Ref, components: ?*aggregate.Stores) !void {
+        // A replacement can read the old payload or fail before committing.
+        const tmp = try s.stackSpace(slot.ty.layout);
+        _ = try s.initVariant(tmp, 0, slot.ty, rhs, components, 0, null);
+        try s.copyVariant(slot.ptr, tmp, slot.ty.layout);
+    }
+};
 
 // The successful call owns the payload. Clearing the local only clears its
 // pointer, so an earlier unwrap still names the original tagged value.
@@ -69553,6 +69613,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
     };
     const dest = if (s.locals.get(base)) |obj| blk: {
         if (obj == .optional_tagged_slot) return obj.optional_tagged_slot.store(s, inst.toRef(), components);
+        if (obj == .tagged_slot) return obj.tagged_slot.store(s, inst.toRef(), components);
         if (obj == .optional_record_storage) return s.assignOptionalLocal(obj.optional_record_storage, inst.toRef(), components);
         if (obj == .optional_record_slot) {
             const slot = obj.optional_record_slot;
@@ -69791,6 +69852,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_vector_slot) return dest.optional_vector_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tuple_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tuple_slot.tag, 0, .{ .integer = byte }, .zero, 0);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tagged_slot) return dest.optional_tagged_slot.store(s, store.rhs, null);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .tagged_slot) return dest.tagged_slot.store(s, store.rhs, null);
     if (s.locals.get(base_ref)) |dest| if (dest == .optional_record_storage) return s.assignOptionalLocal(dest.optional_record_storage, store.rhs, null);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_slot) {
         const slot = dest.optional_record_slot;
@@ -76638,7 +76700,7 @@ pub fn loopMemoryLocal(s: *Sema, ref: Inst.Ref) !bool {
     // An allocation declared inside the loop can be initialized later in
     // a nested branch. It has no incoming value to carry on the back edge.
     const local = s.locals.get(ref) orelse return !s.variables.contains(ref);
-    if (local == .optional_tagged_slot) return true;
+    if (local == .optional_tagged_slot or local == .tagged_slot) return true;
     if (local == .packed_ptr) return local.packed_ptr.writable;
     if (local == .union_slot) return local.union_slot.writable and !local.union_slot.ty.pointer_payload;
     if (local == .union_value) {
@@ -103283,6 +103345,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         return .{ .integer = .{ .literal = values[try record.fieldIndex(name)] } };
     }
     if (obj == .container_pointer) return s.loadPointer(try s.containerField(obj.container_pointer, name));
+    if (obj == .tagged_slot) return s.readVariant(i, try obj.tagged_slot.load(s), name);
     if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return s.readVariant(i, obj, name);
     if (obj == .incomplete_pointer) {
         const ptr = obj.incomplete_pointer;

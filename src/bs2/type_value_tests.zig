@@ -11,6 +11,66 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured tagged local keeps its old payload through replacement and loop back edges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const IO = struct { pub const Buffer = struct { bytes: []u8 }; };
+        \\fn Machine(comptime T: type) type {
+        \\    return struct {
+        \\        const State = union(enum) { idle, value: T, buffer: IO.Buffer };
+        \\        pub fn run(n: u8) u8 {
+        \\            var state: State = .idle;
+        \\            var i: u8 = 0;
+        \\            while (i < n) : (i += 1) {
+        \\                if (state == .idle) {
+        \\                    state = .{ .value = 40 };
+        \\                } else {
+        \\                    state = .{ .value = state.value + 1 };
+        \\                }
+        \\            }
+        \\            if (state == .idle) return 0;
+        \\            const old = state;
+        \\            state = .idle;
+        \\            if (state != .idle) return 1;
+        \\            return old.value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Machine(u8).run(0) != 0) return 2;
+        \\    return Machine(u8).run(3);
+        \\}
+    , "start", 42);
+}
+
+test "a sibling union sizes a projected alias in each factory specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Message(comptime T: type) type {
+        \\    return union(enum) {
+        \\        request: Request,
+        \\        none,
+        \\        pub const Request = struct { n: Params, pub const Params = T; };
+        \\        const State = union(enum) { request: Request.Params, other };
+        \\        pub fn size() u8 { return @sizeOf(State); }
+        \\    };
+        \\}
+        \\fn make(comptime T: type) type {
+        \\    var fields: [2]type = undefined;
+        \\    fields[0] = T;
+        \\    fields[1] = void;
+        \\    return @Union(.auto, enum(u8) { num = 9, other = 2 }, &.{"num", "other"}, &fields, &@splat(.{}));
+        \\}
+        \\export fn start() u8 {
+        \\    const small = Message(make(u8)).size();
+        \\    const big = Message(make(u64)).size();
+        \\    return small * 10 + big;
+        \\}
+    , "start", 54);
+}
+
 test "a mutable optional resolves a qualified union alias before its first assignment" {
     var s = Session.init(gpa);
     defer s.deinit();

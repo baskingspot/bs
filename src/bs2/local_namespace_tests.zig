@@ -5,6 +5,22 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "repeated erased tuple borrows share the slice and enum storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flag = enum(u8) { a = 1, b = 37 };
+        \\fn read(p: *const anyopaque, q: *const anyopaque) u8 {
+        \\    if (p != q) return 0;
+        \\    const x: *const struct { []const u8, u8 } = @ptrCast(@alignCast(p));
+        \\    return @intCast(x[0].len + x[1]);
+        \\}
+        \\fn send(args: anytype) u8 { return read(&args, &args); }
+        \\fn run(n: []const u8, m: Flag) u8 { return send(.{ n, m }); }
+        \\export fn start() u8 { return run("hello", .b); }
+    , "start", 42);
+}
+
 test "an anonymous callback captures each specialization without a local binding" {
     var s = Session.init(gpa);
     defer s.deinit();
