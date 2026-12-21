@@ -7,6 +7,36 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a guarded label break skips an inline early return and its fallthrough writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = struct { n: u8 };
+        \\inline fn parse(c: u8) Result {
+        \\    var n: u8 = 4;
+        \\    if (c < 5) report: {
+        \\        n = 7;
+        \\        if (c == 0 or c == 1) break :report;
+        \\        const data = [_]u8{ 2, 9 };
+        \\        for (data) |b| if (b == c) break :report;
+        \\        if (c <= 3) return .{ .n = 0 };
+        \\        n = 9;
+        \\    }
+        \\    return .{ .n = n };
+        \\}
+        \\fn run(c: u8) u8 { return parse(c).n + 1; }
+        \\export fn start() u8 {
+        \\    if (run(0) != 8) return 1;
+        \\    if (run(1) != 8) return 2;
+        \\    if (run(2) != 8) return 3;
+        \\    if (run(3) != 1) return 4;
+        \\    if (run(4) != 10) return 5;
+        \\    if (run(5) != 5) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "nested switch destructures labeled breaks under inline pointer captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

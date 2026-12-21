@@ -9530,6 +9530,7 @@ fn checkRuntimeSafety(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 
 const BreakScope = struct {
     target: Inst.Index,
+    inline_return: ?struct { taken: ir.Ref, skipped: [2]ir.Ref } = null,
     tuple: ?*TupleExits = null,
     continue_block: ?Inst.Index = null,
     statements: []const Ast.Node.Index = &.{},
@@ -9557,20 +9558,34 @@ const LabelTail = struct {
         s.variables = try incoming.clone(s.arena);
         const pending = s.early_returns.items.len;
         if (try s.statementsBeforeReturn(t.statements, t.body, result, depth + 1, t.scope)) return error.UnsupportedBody;
-        if (pending != s.early_returns.items.len or s.deferred.items.len != 0) return error.UnsupportedBody;
+        if (s.deferred.items.len != 0) return error.UnsupportedBody;
+        // Close returns inside the tail first. A break skips those returns
+        // even when the returned value itself would have been zero.
+        var tail_return: ?[2]ir.Ref = null;
+        if (pending != s.early_returns.items.len) {
+            const markers = t.scope.inline_return orelse return error.UnsupportedBody;
+            if (s.catch_label) |label| if (label.crosses(split) and s.early_returns.items[pending].split < label.pending.getLast().split) return error.UnsupportedBody;
+            const right = s.variables;
+            s.variables = incoming;
+            defer s.variables = right;
+            tail_return = try s.armReturns(pending, markers.taken, result.storage(), right);
+        }
         // Breaks within this tail must rejoin before the guard that skips it.
         if (s.catch_label) |label| while (label.crosses(split)) {
-            if (label.target != t.scope.target or returned != null) return error.UnsupportedBody;
+            if (label.target != t.scope.target) return error.UnsupportedBody;
             // A break can precede declarations local to the skipped tail.
             if (s.variables.count() < incoming.count()) return error.UnsupportedBody;
             s.variables.shrinkRetainingCapacity(incoming.count());
             s.runtime_depth -= 1;
-            try label.joinLast(s);
+            if (tail_return) |pair| {
+                tail_return = try label.joinReturning(s, t.scope.inline_return.?.skipped, pair);
+            } else try label.joinLast(s);
         };
-        if (returned) |a| {
+        if (returned != null or tail_return != null) {
+            const a = returned orelse t.scope.inline_return.?.skipped;
             const right = s.variables;
             s.variables = incoming;
-            const b = try s.armReturns(pending, a[0], result.storage(), right);
+            const b = tail_return orelse try s.armReturns(pending, a[0], result.storage(), right);
             var plan = try assignment_join.plan(incoming, left, right);
             const pair = try s.mergeReturns(split, yes, try s.endArm(b[0]), &plan, a, b);
             return s.resumeGuardedReturn(pair[0], pair[1]);
@@ -73819,6 +73834,12 @@ const CatchLabel = struct {
         try s.joinAssignments(edge.split, edge.yes, no, edge.left, s.variables);
     }
 
+    fn joinReturning(label: *CatchLabel, s: *Sema, skipped: [2]ir.Ref, returned: [2]ir.Ref) ![2]ir.Ref {
+        const edge = label.pending.pop().?;
+        var plan = try assignment_join.plan(s.variables, edge.left, s.variables);
+        return s.mergeReturns(edge.split, edge.yes, try s.endArm(returned[0]), &plan, skipped, returned);
+    }
+
     // Save breaks before joining the arms that execute the label's tail.
     // If all arms break, a statement takes its last break unconditionally;
     // a catch still needs a branch around the success value (status zero).
@@ -73972,6 +73993,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             try s.coerce(.{ .literal = 0 }, byte),
             try s.coerce(.{ .literal = 0 }, result.storage().integer()),
         } else null;
+        if (taken) |flag| scope.inline_return = .{ .taken = flag, .skipped = caught.? };
         // Error breaks carry a value, so leave them to breakArm rather than
         // the void-tail shortcut for ordinary labeled statements.
         const stmts = statements[0 .. statements.len - @intFromBool(explicit or scope.ends_continue)];
@@ -74005,10 +74027,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
                 break :blk try s.armReturns(inner, taken.?, result.storage(), live);
             };
             s.inline_result = null;
-            while (label.pending.pop()) |edge| {
-                var plan = try assignment_join.plan(s.variables, edge.left, s.variables);
-                returned = try s.mergeReturns(edge.split, edge.yes, try s.endArm(returned[0]), &plan, failure, returned);
-            }
+            while (label.pending.items.len != 0) returned = try label.joinReturning(s, failure, returned);
             try s.resumeGuardedReturn(returned[0], returned[1]);
             return false;
         }
