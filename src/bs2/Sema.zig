@@ -2844,7 +2844,7 @@ checking_defaults: std.ArrayList(*const Program.Record),
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
 spare_locals: std.array_hash_map.Auto(Inst.Ref, Local) = .empty,
 // A binding owns its slot even if another binding shares its SSA value.
-const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, extended: @FieldType(Local, "extended_slot"), enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
+const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, wide: IntegerSlot, extended: @FieldType(Local, "extended_slot"), enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
@@ -20353,6 +20353,11 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
         try s.const_addresses.put(s.arena, ref, .{ .extended = .{ .ptr = ptr, .ty = ty, .writable = false } });
         return;
     }
+    if (local.* == .wide) {
+        const slot = try s.stackWide(local.wide);
+        try s.const_addresses.put(s.arena, ref, .{ .wide = .{ .ptr = slot.ptr, .ty = slot.ty } });
+        return;
+    }
     if (local.* == .float or local.* == .boolean) {
         const ty: Program.Scalar = if (local.* == .float) .{ .float = s.values.items[local.float].width } else .boolean;
         const ptr = try s.stackScalar(ty, if (local.* == .float) local.float else local.boolean, ty.layout().alignment);
@@ -34495,6 +34500,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = null, .writable = writable, .local = addr.local, .base = addr.base } };
                 }
                 if ((ty.passing == .writable or ty.passing == .read_only) and ty.elem.toIndex() != null) {
+                    if (p.typeValue(ty.elem).wordPair()) |int|
+                        return s.singleConversion(i, cast.operand, depth, .scalar(.{ .integer = int }, ty.passing));
                     if (try s.reflectedPointerChild(try p.typeOperand(ty.elem))) |child|
                         return s.singleConversion(i, cast.operand, depth, .scalar(try child.scalar(), ty.passing));
                     if (cast.operand.toIndex()) |op| if (p.tag(op) == .optional_payload_unsafe) {
@@ -41371,6 +41378,7 @@ fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     }
     if (p.tag(i) == .ref) if (s.const_addresses.get(p.data(i).un_tok.operand)) |addr| {
         if (addr == .scalar) return .{ .scalar_ptr = addr.scalar };
+        if (addr == .wide) return .{ .pointer = .{ .ptr = addr.wide.ptr, .ty = addr.wide.ty, .writable = false, .local_storage = true } };
         if (addr == .extended) return .{ .extended_slot = addr.extended };
     };
     if (p.tag(i) != .optional_payload_unsafe_ptr) return null;

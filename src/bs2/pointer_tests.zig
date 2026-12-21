@@ -1883,6 +1883,23 @@ test "for break returns a writable element pointer or exits on exhaustion" {
     , "start", 1);
 }
 
+test "explicit wide integer pointers preserve binding identity and both words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u8 {
+        \\    if (@typeInfo(@TypeOf(p)).pointer.child != i65) return 1;
+        \\    return if (p.* == -18446744073709551616) 42 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const n: i65 = -18446744073709551616;
+        \\    const p: *const i65 = &n;
+        \\    if (p != &n) return 3;
+        \\    return read(p);
+        \\}
+    , "start", 42);
+}
+
 test "generic pointer parameters update both words of a wide integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
