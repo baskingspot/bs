@@ -60815,7 +60815,7 @@ const PointerLayout = struct {
                 record = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| enum_member: {
                     const scope = switch (err) {
                         error.UnknownNamespace => try namespace.lexicalScope(&p.zir, &p.decls, owner, path) orelse return err,
-                        error.ExpectedNamespace => if (variants == null) walk.container.? else return err,
+                        error.ExpectedNamespace => walk.container.?,
                         else => return err,
                     };
                     const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
@@ -60884,7 +60884,12 @@ const PointerLayout = struct {
                         // The signature outlives this analysis. Keep the declaring
                         // path, not the caller's spelling or a borrowed Enum.
                         var parts: [64][]const u8 = undefined;
-                        const declaring = try namespace.containerPath(&source_file.program.zir, ns.container, &parts);
+                        const declaring = namespace.containerPath(&source_file.program.zir, ns.container, &parts) catch |err| switch (err) {
+                            // A conditional alias has no direct declaration path.
+                            // Leave it to the signature's declaredVariants lookup.
+                            error.UnknownNamespace => return error.ExpectedNamespace,
+                            else => return err,
+                        };
                         try items[seen.count() - 1].resolve(arena, .{ .tag = .{
                             .file = source_file.path,
                             .inst = ns.container,

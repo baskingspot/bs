@@ -11,6 +11,22 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous union field carries a qualified enum payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Code = struct { const Op = struct { const Index = enum(u32) { _ }; }; };
+        \\const State = struct {
+        \\    n: u8,
+        \\    target: union(enum) { none, jump: Code.Op.Index } = .none,
+        \\};
+        \\export fn start() u8 {
+        \\    const st: State = .{ .n = 2, .target = .{ .jump = @fromBackingInt(40) } };
+        \\    return st.n + @as(u8, @intCast(@backingInt(st.target.jump)));
+        \\}
+    , "start", 42);
+}
+
 test "loop constant joins labeled record breaks from both arms" {
     var s = Session.init(gpa);
     defer s.deinit();
