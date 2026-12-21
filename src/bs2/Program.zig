@@ -9014,6 +9014,10 @@ pub const Signature = struct {
         return param.optional or p.tag(i) == .decl_val or (p.tag(i) == .field_ptr_load and !p.pointerSizeType(param.ty.ref));
     }
 
+    pub fn comptimeEnumReceiver(p: *const Program, param: generic.Parameter) bool {
+        return namedComptime(p, param) or (param.is_comptime and !param.optional and param.ty == .ref and names.isThis(&p.zir, param.ty.ref));
+    }
+
     fn errorParameter(sig: *Signature, index: usize) Scalar {
         sig.error_params.set(index);
         sig.aggregate_info[index] = .{ .error_type = null };
@@ -9226,7 +9230,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .unnamed_enum) {
-            if (!namedComptime(p, param)) return error.UnsupportedSignature;
+            if (!comptimeEnumReceiver(p, param)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .array_arg) {
@@ -9247,7 +9251,7 @@ pub const Signature = struct {
                 return;
             }
             // Named enums are resolved and observed when binding the instance.
-            if (namedComptime(p, param)) return;
+            if (comptimeEnumReceiver(p, param)) return;
             if (!param.is_comptime or param.ty != .enum_decl) return error.UnsupportedSignature;
             // A saved name survives reordering, but removal must recheck the call site.
             for (p.zir.getEnumDecl(param.ty.enum_decl).field_names) |field| {

@@ -21942,6 +21942,11 @@ fn parameterEnum(s: *Sema, param: Inst.Index, arg: Program.Argument) anyerror!Lo
         const named = try s.namedType(s.file, p.data(ref.toIndex().?).un_node.operand, null);
         if (named != .enum_type) return error.TypeMismatch;
         break :blk named.enum_type;
+    } else if (names.isThis(&p.zir, ref)) blk: {
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        const named = try params.signatureType(ref);
+        if (named != .enum_type) return error.TypeMismatch;
+        break :blk named.enum_type;
     } else if (p.tag(ref.toIndex().?) == .decl_val or p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
         const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
         const named = try params.namedComptimeType(ref);
@@ -88778,9 +88783,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const span = try sig.place(&frame.layout, 0);
                 frame.inputs[span.start] = try s.incompleteArgument(obj, first);
             }
-        } else if (spec != null and Program.Signature.namedComptime(callee, spec.?.params[0])) {
+        } else if (spec != null and Program.Signature.comptimeEnumReceiver(callee, spec.?.params[0])) {
             const param = spec.?.params[0];
-            const expected = try s.namedType(decl.file, param.ty.ref, null);
+            const expected = try named.signatureType(param.ty.ref);
             if (expected != .enum_type) return error.TypeMismatch;
             instance[0] = s.comptimeEnum(i, expected.enum_type, obj) catch |err| return s.argumentFailure(i, decl, 0, skip, err);
             try sig.specialize(callee, decl.decl, param, 0, &named);

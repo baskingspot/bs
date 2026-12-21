@@ -6839,7 +6839,7 @@ test "fallible tuple field type calls a comptime enum method" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Kind = enum { small, large,
-        \\    fn Type(k: Kind) type { return switch (k) { .small => u8, .large => u32 }; }
+        \\    fn Type(k: @This()) type { return switch (k) { .small => u8, .large => u32 }; }
         \\};
         \\fn read(comptime kind: Kind, n: u8) error{Bad}!struct { kind.Type(), usize } {
         \\    return .{ n, 5 };
