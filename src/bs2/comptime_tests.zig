@@ -11,6 +11,31 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "typed comptime field selection keeps the imported row identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("row.zig");
+        \\const T = struct { pub const rows = .{ .x = lib.make(5), .y = lib.make(37) }; };
+        \\fn sum(comptime Table: type) u32 {
+        \\    const rows = Table.rows;
+        \\    var n: u32 = 0;
+        \\    inline for (@typeInfo(@TypeOf(rows)).@"struct".field_names) |name| {
+        \\        const row: lib.Row = comptime @field(rows, name);
+        \\        n += row.number;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u32 { return sum(T); }
+        },
+        .{ .path = "row.zig", .bytes =
+        \\pub const Row = struct { number: u32, kind: union(enum) { a: void, T: type } };
+        \\pub fn make(comptime n: u32) Row { return Row{ .number = n, .kind = .a }; }
+        },
+    }, "start", 42);
+}
+
 test "imported comptime constructor preserves nested union discriminants" {
     var s = Session.init(gpa);
     defer s.deinit();

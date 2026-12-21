@@ -20756,6 +20756,11 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .field_ptr_named_load) {
+                const row = try s.indexedField(body[0], 0);
+                if (row != .record or row.record.frozen == null or row.record.writer != null or row.record.borrow != .none) return error.RuntimeArgument;
+                return row;
+            }
             // Keep the active tag of a frozen record selected directly or by @field.
             if (body.len == 2 or body.len == 4) projection: {
                 const root = body[body.len - 2];
@@ -48758,21 +48763,24 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     const local = s.locals.get(rhs);
     if (local) |v| {
         if (v != .record and v != .tuple) return null;
+    } else if (p.comptimeBody(rhs)) |body| {
+        if (body.len != 2 or p.tag(body[0]) != .field_ptr_named_load) return null;
     } else if (p.tag(op) != .array_init and p.tag(op) != .field_ptr_named_load) return null;
     const target = try p.typeOperand(dest);
-    if (p.tag(target.toIndex() orelse return null) != .decl_val) return null;
-    if (local == null and p.tag(op) == .field_ptr_named_load) {
+    if (local == null and p.tag(op) != .array_init) {
         // A comptime constructor may be the first use of this record. Check
         // its declaration without asking for a separate runtime layout.
-        const owner = namespace.structIndex(&p.zir, try s.directContainerType(target)) orelse return null;
+        const ty = try s.nominalLocal(target) orelse return null;
+        const owner = ty.nominal_type.structDeclaration() orelse return null;
         const source = try s.infer(rhs, depth + 1, null);
         if (source != .record or source.record.borrow != .none) return error.TypeMismatch;
         const actual = s.recordOwner(source.record.ty) orelse return error.TypeMismatch;
-        if (actual.file != s.file or actual.index != owner) return error.TypeMismatch;
+        if (actual.file != owner.file or actual.index != owner.inst) return error.TypeMismatch;
         var copy = try s.recordCopy(source.record);
         if (source.record.writer == null) copy.record.frozen = source.record.frozen;
         return copy;
     }
+    if (p.tag(target.toIndex() orelse return null) != .decl_val) return null;
     const ty = try s.contextRecordType(target) orelse return null;
     if (ty.kind == .tuple) return null;
     const source = local orelse try s.infer(rhs, depth + 1, null);
