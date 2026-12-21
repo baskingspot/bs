@@ -937,6 +937,16 @@ pub fn returnsOnExhaustion(tree: Ast, other: Node) bool {
     return tree.nodeTag(action) == .@"return";
 }
 
+/// Runtime loops lower the entire else block, including hints and work
+/// before the return. Unrolled loops require a single action instead.
+pub fn endsInReturn(tree: Ast, other: Node) bool {
+    const node = ungroup(tree, other);
+    var buf: [2]Node = undefined;
+    const body = tree.blockStatements(&buf, node) orelse return tree.nodeTag(node) == .@"return";
+    if (body.len == 0 or tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return false;
+    return tree.nodeTag(ungroup(tree, body[body.len - 1])) == .@"return";
+}
+
 pub fn continuesOuter(tree: Ast, other: Node) bool {
     const action = singleAction(tree, other) orelse return false;
     // The exhausted loop is out of scope. A label can select any enclosing

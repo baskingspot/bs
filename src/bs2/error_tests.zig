@@ -6834,6 +6834,27 @@ test "fallible named tuple results specialize the captured element type" {
     , "start", 42);
 }
 
+test "for expression breaks with an index or returns an error from else" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(target: usize) error{Missing}!usize {
+        \\    const count = for (0..5) |i| {
+        \\        if (i == target) break i + 1;
+        \\    } else {
+        \\        @branchHint(.cold);
+        \\        return error.Missing;
+        \\    };
+        \\    return count;
+        \\}
+        \\export fn start() usize {
+        \\    const a = find(3) catch return 1;
+        \\    _ = find(5) catch return a + 38;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "fallible tuple field type calls a comptime enum method" {
     var s = Session.init(gpa);
     defer s.deinit();

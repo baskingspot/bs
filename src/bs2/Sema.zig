@@ -70012,7 +70012,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (each == null or value != null) return error.UnsupportedBody;
             captures.unroll = true;
         }
-        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or !iteration.returnsOnExhaustion(p.tree, node))) {
+        if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or !iteration.endsInReturn(p.tree, node))) {
             const label = s.catch_label orelse return error.UnsupportedExpression;
             if (p.tree.nodeTag(node) != .@"break" or label.loop != s.loop_continue or label.errors_only or label.record_exit != null or
                 try p.voidTarget(updates.exhaustion[updates.exhaustion.len - 1]) != label.target) return error.UnsupportedExpression;
