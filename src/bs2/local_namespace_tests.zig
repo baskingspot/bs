@@ -380,11 +380,31 @@ test "an erased callback captures slice and enum parameter types across equal la
         \\}
         \\const Item = Box(u8);
         \\fn read(item: *Item, offset: u8) u8 { return item.n + offset; }
-        \\export fn start() u8 {
     ;
+    const direct = alias ++ "export fn start() u8 {";
     const tail = " item = Item.init(39); return run(read, .{ &item, 3 }); }";
-    try tests.checkSource(&s, alias ++ "var" ++ tail, "start", 42);
-    try testing.expectError(error.TypeMismatch, s.begin(alias ++ "const" ++ tail, "start"));
+    try tests.checkSource(&s, direct ++ "var" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(direct ++ "const" ++ tail, "start"));
+    const method = alias ++
+        \\const Group = struct {
+        \\    fn submit(_: *Group, f: anytype, args: ArgsTuple(@TypeOf(f))) u8 {
+        \\        return @call(.auto, f, args);
+        \\    }
+        \\};
+        \\fn forward(item: *
+    ;
+    const body_forward =
+        \\Item) u8 {
+        \\    var group: Group = .{};
+        \\    return group.submit(read, .{ item, 4 });
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item.init(39);
+        \\    return forward(&item);
+        \\}
+    ;
+    try tests.checkSource(&s, method ++ body_forward, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(method ++ "const " ++ body_forward, "start"));
     const handle = head ++
         \\const Item = struct { buf: []u8, context: ?*anyopaque };
         \\var saved: usize = 0;
