@@ -144,6 +144,57 @@ test "an inline return bypasses the guarded label's fallthrough value" {
     , "start", 42);
 }
 
+test "guarded labeled breaks carry slice descriptors past fallible calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(bytes: []const u8, fail: bool) ![]const u8 {
+        \\    if (fail) return error.Bad;
+        \\    return bytes;
+        \\}
+        \\fn choose(first: bool, fail: bool) !u8 {
+        \\    const bytes = pick: {
+        \\        if (first) {
+        \\            const part = try read("a1", fail);
+        \\            break :pick part;
+        \\        }
+        \\        const part = try read("bb2", fail);
+        \\        break :pick part;
+        \\    };
+        \\    return bytes[bytes.len - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((choose(true, true) catch 7) != 7 or (choose(false, true) catch 9) != 9) return 0;
+        \\    return (choose(true, false) catch 0) + (choose(false, false) catch 0);
+        \\}
+    , "start", 99);
+}
+
+test "guarded labeled breaks carry record snapshots past fallible calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\fn check(fail: bool) !void { if (fail) return error.Bad; }
+        \\inline fn choose(first: bool, fail: bool) !u8 {
+        \\    const pair = pick: {
+        \\        if (first) {
+        \\            try check(fail);
+        \\            break :pick Pair{ .a = 13, .b = 1 };
+        \\        }
+        \\        try check(fail);
+        \\        break :pick Pair{ .a = 21, .b = 7 };
+        \\    };
+        \\    return pair.a + pair.b;
+        \\}
+        \\fn run(first: bool, fail: bool) u8 { return choose(first, fail) catch 0; }
+        \\export fn start() u8 {
+        \\    if (run(true, true) != 0 or run(false, true) != 0) return 0;
+        \\    return run(true, false) + run(false, false);
+        \\}
+    , "start", 42);
+}
+
 test "guarded labeled breaks copy record values from either arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

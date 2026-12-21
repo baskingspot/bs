@@ -282,6 +282,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         }
         // Maker can spell out the Debug defaults for each module.
         if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
+        if (executable and std.mem.eql(u8, arg, "-fno-PIE")) continue;
         if (!translate and std.mem.eql(u8, arg, "-fsingle-threaded")) {
             pending.single_threaded = true;
         } else if (!translate and std.mem.eql(u8, arg, "-fno-single-threaded")) {
@@ -864,6 +865,15 @@ test "Maker can explicitly select threaded and unstripped modules" {
         try testing.expectEqual(single, cmd.build_exe.single_threaded);
     }
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fstrip", "app.zig" }));
+}
+
+test "Maker can explicitly request a fixed-address executable" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = try parse(a, &.{ "build-exe", "-Mroot=app.zig", "-fno-PIE", "--listen=-" });
+    try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", "-fPIE", "app.zig" }));
 }
 
 test "Maker can explicitly select the non-LLVM backend" {

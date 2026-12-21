@@ -274,6 +274,24 @@ test "a comptime switch selects a function table entry for a runtime call" {
     }, "start", 42);
 }
 
+test "a constant inferred from an imported enum member follows edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const defaults = @import("defaults.zig");
+        \\const Format = @import("types.zig").Format;
+        \\fn select(flag: bool) Format { return if (flag) .a else defaults.format; }
+        \\export fn start() u8 { return @intFromEnum(select(false)); }
+        },
+        .{ .path = "defaults.zig", .bytes = "const t = @import(\"types.zig\"); pub const format = t.Format.b;" },
+        .{ .path = "types.zig", .bytes = "pub const Format = enum(u8) { a = 7, b = 42 };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const t = @import(\"types.zig\"); pub const format = t.Format.a;";
+    try helpers.checkFiles(&s, &files, "start", 7);
+}
+
 test "a function table calls a re-exported factory with a caller enum" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -281,15 +299,16 @@ test "a function table calls a re-exported factory with a caller enum" {
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
         \\const Choice = enum { a, b };
-        \\const parsers = .{ .command = lib.ops.make(Choice) };
+        \\const parsers = .{ .command = lib.ops.make(Choice), .number = lib.ops.inc };
         \\fn apply(comptime table: anytype) u8 {
-        \\    const choice = table.command(1) catch return 0;
+        \\    const choice = table.command(table.number(0)) catch return 0;
         \\    return if (choice == .b) 42 else 1;
         \\}
         \\export fn start() u8 { return apply(parsers); }
         },
         .{ .path = "lib.zig", .bytes = "pub const ops = @import(\"ops.zig\");" },
         .{ .path = "ops.zig", .bytes =
+        \\pub fn inc(x: u8) u8 { return x + 1; }
         \\pub fn make(comptime T: type) fn(u8) error{Bad}!T {
         \\    return struct { fn parse(x: u8) error{Bad}!T { return if (x == 1) .b else error.Bad; } }.parse;
         \\}

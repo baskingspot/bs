@@ -1393,6 +1393,20 @@ test "inferred array literals use imported integer aliases for runtime elements"
     }, "start", 42);
 }
 
+test "typed sentinel pointer arrays initialize slice fields" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Args = struct { items: []const [*:0]const u8 };
+        \\export fn start() u8 {
+        \\    const empty: Args = .{ .items = &[_][*:0]const u8{} };
+        \\    const full: Args = .{ .items = &[_][*:0]const u8{ "a", "*" } };
+        \\    if (empty.items.len != 0 or full.items.len != 2) return 0;
+        \\    return full.items[1][0];
+        \\}
+    , "start", 42);
+}
+
 test "referenced inferred array literals snapshot runtime elements in slice fields" {
     var s = Session.init(gpa);
     defer s.deinit();

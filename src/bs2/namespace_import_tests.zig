@@ -5,6 +5,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file record exposes a private method through a public alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Counter = @import("Counter.zig");
+        \\export fn start() u8 {
+        \\    var c: Counter = .{ .n = 13 };
+        \\    c.add(29);
+        \\    return c.n;
+        \\}
+        },
+        .{ .path = "Counter.zig", .bytes =
+        \\n: u8,
+        \\pub const add = impl;
+        \\fn impl(self: *@This(), amount: u8) void { self.n += amount; }
+        },
+    }, "start", 42);
+}
+
 test "a forwarded factory result points to the caller's optional record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

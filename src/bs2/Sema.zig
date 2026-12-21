@@ -5854,10 +5854,14 @@ fn bindExtern(file: *const Files.File, decl: Program.Decl) !Files.Decl {
 }
 
 fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first: Inst.Index) !Files.Decl {
+    return s.resolveMethod(file, e, .{ .sibling = first });
+}
+
+fn resolveMethod(s: *Sema, file: *const Files.File, enclosing: ?Files.Decl.Enclosing, first: names.Binding) !Files.Decl {
     const p = &file.program;
     // An alias borrows the function's symbol and lexical scope. Once it
     // reaches a file declaration, its initializer cannot see siblings.
-    var binding: names.Binding = .{ .sibling = first };
+    var binding = first;
     const method = for (0..Program.alias_limit) |_| {
         const decl = switch (binding) {
             .sibling => |index| if (namespace.method(&p.zir, index)) |m| break m else p.zir.getDeclaration(index),
@@ -5873,7 +5877,7 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         };
         if (decl.linkage == .@"extern") {
             var bound = try bindExtern(file, decl);
-            if (binding == .sibling) bound.enclosing = e;
+            if (binding == .sibling) bound.enclosing = enclosing;
             return bound;
         }
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.ExpectedFunction;
@@ -5883,7 +5887,7 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         const root = ref.toIndex() orelse return error.ExpectedFunction;
         if (p.tag(root) == .block or p.tag(root) == .switch_block) {
             var alias: Files.Decl = .init(file, decl, p.zir.nullTerminatedString(decl.name));
-            if (binding == .sibling) alias.enclosing = e;
+            if (binding == .sibling) alias.enclosing = enclosing;
             var walk: ScalarWalk = .scoped(file, alias.enclosing);
             ref = try p.scalarBody(body);
             for (0..64) |depth| {
@@ -5897,9 +5901,10 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
             if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
         } else if (body.len != 2 or ref != body[0].toRef()) return error.ExpectedFunction;
         if (p.tag(ref.toIndex() orelse return error.ExpectedFunction) != .decl_val) return error.ExpectedFunction;
-        const scope = if (binding == .sibling) e.container() else null;
+        const scope = if (binding == .sibling) enclosing.?.container() else null;
         binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref));
     } else return error.NameTooDeep;
+    const e = enclosing.?;
     try s.checkDeclAttributes(file, method.decl);
     try p.checkDecl(method.decl);
     return .{
@@ -6395,8 +6400,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const index = file.program.decls.getIndex(target.start.decl) orelse return error.UnknownFunction;
         const method = file.declaration(index);
         if (!is_default and file != s.file and !method.decl.is_pub) return error.PrivateFunction;
-        try file.program.checkDecl(method.decl);
-        return method;
+        return s.resolveMethod(file, null, .{ .file = index });
     }
     // The constructor precedes each use. Replay has already rebound it to
     // this revision's file, captures and layout, even through a re-export.
@@ -10108,10 +10112,11 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         const taken = s.variables;
         const pointer_value = (left == .incomplete_pointer and !left.incomplete_pointer.optional) or (left == .record and left.record.borrow != .none);
         var records: RecordPointerPeers = .{};
-        var peers: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = left == .record and left.record.borrow == .none };
+        var peers: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = left == .sequence or (left == .record and left.record.borrow == .none) };
         const a = if (pointer_value) try records.arm(s, left) else try peers.join(s, left);
+        const address = pointer_value or peers.slice != null or peers.aggregate != null;
         const left_returns = pending != s.early_returns.items.len;
-        if (left_returns and !pointer_value) return error.UnsupportedBody;
+        if (left_returns and !address) return error.UnsupportedBody;
         const supplied: [3]ir.Ref = if (left_returns)
             try s.pointerReturns(left_exit.?, incoming, a, result)
         else if (s.inline_depth != 0)
@@ -10140,10 +10145,10 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         };
         const ty: Program.Scalar = if (pointer_value) .{ .integer = usize_type } else try peers.resolveLiterals(s);
         const right_returns = pending != s.early_returns.items.len;
-        const rhs = if (pointer_value and (left_returns or right_returns)) try s.pointerReturns(.{ .pending = pending, .taken = returning.?, .unused = unused }, incoming, right, result) else undefined;
+        const rhs = if (address and (left_returns or right_returns)) try s.pointerReturns(.{ .pending = pending, .taken = returning.?, .unused = unused }, incoming, right, result) else undefined;
         var plan = try assignment_join.plan(incoming, taken, s.variables);
         s.variables = incoming;
-        const joined = if (pointer_value and (left_returns or right_returns)) blk: {
+        const joined = if (address and (left_returns or right_returns)) blk: {
             const merged = try s.mergePointerReturns(edge.runtime, yes, &plan, supplied, rhs);
             try s.resumeGuardedReturn(merged[0], merged[1]);
             break :blk merged[2];
@@ -10163,7 +10168,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         };
         try s.bindConst(inst.toRef(), if (pointer_value) try records.finish(joined) else val: {
             peers.ref = joined;
-            break :val peers.result();
+            break :val try peers.loadResult(s, inst);
         });
         return s.locals.get(inst.toRef());
     };
@@ -18433,22 +18438,33 @@ fn enumConstant(s: *Sema, target: ?names.Path, order: u32, bound: Files.ScalarDe
     const p = &bound.file.program;
     const decl = bound.decl;
     if ((bound.index == null and bound.owner == null) or decl.kind != .@"const" or decl.linkage != .normal) return null;
-    const ty = decl.type_body orelse return null;
     const initializer = decl.value_body orelse return null;
-    // A builtin type cannot name an enum. Leave its initializer to the
-    // scalar walk, which can resolve conditions in the enclosing factory.
-    if ((try p.result(ty)).toIndex() == null) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var path: names.Path = undefined;
+    var member: []const u8 = undefined;
     // A failed selector probe must leave the declaring namespace last for recordConstant.
     const original_len = reached.items.len;
     var matched = false;
     defer if (!matched) reached.shrinkRetainingCapacity(original_len);
-    const body = s.files.selectedBody(s.arena, p, initializer, reached) catch |err| switch (err) {
-        error.UnsupportedExpression => return null,
-        else => return err,
-    };
-    if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
-    var fields: [names.max_fields][]const u8 = undefined;
-    const path = names.read(&p.zir, try p.scalarBody(ty), null, &fields) catch return null;
+    if (decl.type_body) |ty| {
+        if ((try p.result(ty)).toIndex() == null) return null;
+        const body = s.files.selectedBody(s.arena, p, initializer, reached) catch |err| switch (err) {
+            error.UnsupportedExpression => return null,
+            else => return err,
+        };
+        if (body.len != 2 or p.tag(body[0]) != .decl_literal or try p.result(body) != body[0].toRef()) return null;
+        path = names.read(&p.zir, try p.scalarBody(ty), null, &fields) catch return null;
+        const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+        member = p.zir.nullTerminatedString(field.field_name_start);
+    } else {
+        if (bound.owner != null or bound.field != null) return null;
+        const ref = try p.result(initializer);
+        if (p.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
+        Files.checkAlias(p, initializer[0 .. initializer.len - 1], ref) catch return null;
+        path = names.read(&p.zir, ref, null, &fields) catch return null;
+        member = path.fields[path.fields.len - 1];
+        path.fields = path.fields[0 .. path.fields.len - 1];
+    }
     const parent = if (bound.owner) |container| fileContainerName(bound.file, container) catch return null else "";
     const local = if (bound.owner) |container| blk: {
         if (path.start != .decl or path.fields.len != 0) return null;
@@ -18464,18 +18480,24 @@ fn enumConstant(s: *Sema, target: ?names.Path, order: u32, bound: Files.ScalarDe
         const name = try s.evaluation.symbols.print("{s}:{s}", .{ parent, path.start.decl });
         break :blk .{ TypeDefinition{ .file = bound.file, .ref = ref, .enum_name = name }, sibling };
     } else blk: {
-        const ty_def = try s.typeDefinition(bound.file, path, reached);
+        const ty_def = s.typeDefinition(bound.file, path, reached) catch |err| switch (err) {
+            error.OutOfMemory, error.MissingFile => return err,
+            else => if (decl.type_body == null) return null else return err,
+        };
         const name = ty_def.enum_name orelse return null;
         break :blk .{ ty_def, ty_def.file.program.decls.get(name) orelse return null };
     };
     const definition = owner.value_body orelse return null;
     if (definition.len != 2 or definition[0].toRef() != def.ref) return null;
-    const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+    if (decl.type_body == null) {
+        const zir = &def.file.program.zir;
+        if (try names.findMember(zir, .file, zir.typeDecls(def.extended().?), member) != null) return null;
+    }
     const read: ImportRead.EnumConstant = .{
         .file = def.file.path,
         .parent = parent,
         .definition = def.file.program.tree.getNodeSource(owner.src_node),
-        .member = p.zir.nullTerminatedString(field.field_name_start),
+        .member = member,
     };
     if (target) |source| try s.imports.append(s.arena, .{
         .read = .{ .target = source, .order = order, .query = .{ .enum_constant = read }, .result = true },
@@ -48451,15 +48473,18 @@ fn functionTable(s: *Sema, file: *const Files.File, body: []const Inst.Index, ro
     for (literal.fields, labels, values) |field, *label, *value| {
         const operand = field.operand.toIndex() orelse return null;
         const end = (std.mem.findScalar(Inst.Index, steps, operand) orelse return null) + 1;
-        const call = if (end == 1 and p.tag(operand) == .decl_val)
-            null
-        else
-            Program.generic.factoryCall(p.zir, steps[0..end], field.operand) catch return null;
+        const call = switch (p.tag(operand)) {
+            .decl_val, .field_ptr_load => blk: {
+                Files.checkAlias(p, steps[0..end], field.operand) catch return null;
+                break :blk null;
+            },
+            else => Program.generic.factoryCall(p.zir, steps[0..end], field.operand) catch return null,
+        };
         steps = steps[end..];
-        const callee, const index = if (p.tag(operand) == .field_call) blk: {
-            const receiver = p.zir.extraData(Inst.FieldCall, p.data(operand).pl_node.payload_index).data.obj_ptr;
+        const callee, const index = if (p.tag(operand) == .field_call or p.tag(operand) == .field_ptr_load) blk: {
+            const receiver = if (call != null) p.zir.extraData(Inst.FieldCall, p.data(operand).pl_node.payload_index).data.obj_ptr else field.operand;
             var fields: [names.max_fields][]const u8 = undefined;
-            const path = names.read(&p.zir, receiver, call.?.name, &fields) catch return null;
+            const path = names.read(&p.zir, receiver, if (call) |c| c.name else null, &fields) catch return null;
             var origin: Files.Origin = .empty;
             const target = s.files.bind(.call, s.arena, file, path, &reached, &origin) catch |err| switch (err) {
                 error.OutOfMemory, error.MissingFile => return err,
@@ -51805,6 +51830,11 @@ fn stringVector(s: *Sema, operand: Inst.Ref, depth: u32) !struct { ptr: ir.Ref, 
         return .{ .ptr = seq.ptr, .len = seq.len };
     }
     const value = try s.infer(operand, depth + 1, null);
+    if (value == .sequence and value.sequence.array_ptr) {
+        const seq = try s.coerceSequence(operand, value.sequence, .{ .elem = Local.string_pointer, .passing = .slice });
+        if (seq.local_storage) return error.UnsupportedBody;
+        return .{ .ptr = seq.ptr, .len = seq.len };
+    }
     if (value != .process or value.process.field != .vector) return error.TypeMismatch;
     return .{ .ptr = value.process.ptr, .len = value.process.len };
 }
