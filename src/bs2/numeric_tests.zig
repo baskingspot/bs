@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional return widens signed arms into an optional wide integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn signed(x: i64, negative: bool) ?i65 {
+        \\    if (x == 0) return null;
+        \\    return if (negative) -x else x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (signed(0, true) != null) return 1;
+        \\    if ((signed(17, true) orelse return 2) != -17) return 3;
+        \\    if ((signed(19, false) orelse return 4) != 19) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "anonymous array element uses an imported float field type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
