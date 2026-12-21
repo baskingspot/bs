@@ -2008,7 +2008,7 @@ const Local = union(enum) {
     record_array_info: @FieldType(Program.TypeValue, "record_array"),
     optional_info: Program.TypeValue,
     optional_reified_info: *const Reified,
-    sentinel_ptr: bool,
+    sentinel_ptr: ?TupleField,
     pointer_attrs: pointer.Attributes,
     pointer_size: pointer.Size,
     pointer_alignment: ?std.mem.Alignment,
@@ -33163,6 +33163,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
             if (value == .optional_present) return value.optional_present.*;
+            if (value == .sentinel_ptr) return .{ .comptime_default_payload = value.sentinel_ptr orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) };
             if (value == .default_ptr) {
                 const ty = value.default_ptr.ty;
                 if (ty == .nested_struct or ty == .array or ty == .array_pointer or (ty == .tuple_record and value.default_ptr.fixed.? == .record) or
@@ -33766,6 +33767,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (source == .comptime_default_payload) {
                     const dest = try types.singlePointer(ptr.dest, depth) orelse return error.TypeMismatch;
                     if (dest.writable or dest.is_volatile or dest.allow_zero or (dest.alignment orelse .@"1") != .@"1") return error.TypeMismatch;
+                    if (!ptr.flags.align_cast and dest.alignment == null) {
+                        if (source.comptime_default_payload.ty.scalar() catch null) |scalar|
+                            if (scalar.layout().alignment > 1) return error.TypeMismatch;
+                    }
                     return s.defaultPointer(source.comptime_default_payload, try s.typeBinding(dest.child));
                 }
                 if ((source == .sentinel_ptr or source == .default_ptr) and ptr.dest.toIndex() != null and p.tag(ptr.dest.toIndex().?) == .optional_type) {
@@ -33775,12 +33780,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         if (one.writable or one.is_volatile or one.allow_zero or one.alignment != null or one.child != .scalar) return error.UnsupportedExpression;
                         if (!ptr.flags.align_cast and one.child.scalar.layout().alignment > 1) return error.TypeMismatch;
                         const ty: Program.Result.OptionalSingle = .{ .child = .{ .scalar = one.child.scalar }, .passing = .read_only, .nested = false };
-                        if (source == .sentinel_ptr) {
-                            if (source.sentinel_ptr) return error.UnsupportedExpression;
-                            return .{ .optional_single = try s.nullSingle(ty) };
-                        }
-                        if (!std.meta.eql(try source.default_ptr.ty.scalar(), one.child.scalar)) return error.TypeMismatch;
-                        return .{ .optional_single = .{ .ty = ty, .ptr = try s.defaultAddress(source.default_ptr) } };
+                        const field = if (source == .sentinel_ptr) source.sentinel_ptr orelse return .{ .optional_single = try s.nullSingle(ty) } else source.default_ptr;
+                        if (!std.meta.eql(try field.ty.scalar(), one.child.scalar)) return error.TypeMismatch;
+                        return .{ .optional_single = .{ .ty = ty, .ptr = try s.defaultAddress(field) } };
                     }
                 }
                 if (source == .comptime_array and source.comptime_array.slice and source.comptime_array.slots == .numbers) {
@@ -78384,7 +78386,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .optional_single and local.optional_single.present == null and s.isDataAddress(local.optional_single.ptr)) return .{ .known = op == .neq };
     if (local == .optional_slice and local.optional_slice.present == null and s.isDataAddress(local.optional_slice.ptr)) return .{ .known = op == .neq };
     if (local == .default_ptr or local == .optional_present) return .{ .known = op == .neq };
-    if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
+    if (local == .sentinel_ptr) return .{ .known = (local.sentinel_ptr != null) == (op == .neq) };
     if (local == .reflected_type) return .{ .known = (local.reflected_type == null) == (op == .eq) };
     if (local == .error_names) return .{ .known = (local.error_names == null) == (op == .eq) };
     if (local == .optional_literal_string) return .{ .known = (local.optional_literal_string == null) == (op == .eq) };
@@ -97174,7 +97176,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             }
             if (ty.layer == .optional) return error.UnsupportedExpression;
             if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             if (std.mem.eql(u8, name, "attrs")) return info.pointerAttrs();
             return error.UnsupportedExpression;
         }
@@ -97185,7 +97187,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             else
                 .{ .function_type = try info.function_pointer_type.child(s) };
             if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             if (std.mem.eql(u8, name, "attrs")) return info.pointerAttrs();
             return error.UnsupportedExpression;
         }
@@ -97215,7 +97217,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 return .{ .type_value = ptr.child };
             }
             if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = ptr.size };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = ptr.sentinel != null };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) {
+                const bits = ptr.sentinel orelse return .{ .sentinel_ptr = null };
+                return .{ .sentinel_ptr = .{ .ty = ptr.child, .fixed = .{ .bits = bits } } };
+            }
             if (std.mem.eql(u8, name, "attrs")) return .{ .pointer_attrs = ptr.attrs };
             return error.UnsupportedExpression;
         }
@@ -97223,8 +97228,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const a = info.array_info;
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.ty.len } };
             if (std.mem.eql(u8, name, "sentinel_ptr")) {
-                const bits = a.sentinel orelse return .{ .sentinel_ptr = false };
-                return .{ .default_ptr = .{ .ty = try scalarTypeValue(a.ty.elem), .fixed = .{ .bits = bits } } };
+                const bits = a.sentinel orelse return .{ .sentinel_ptr = null };
+                return .{ .sentinel_ptr = .{ .ty = try scalarTypeValue(a.ty.elem), .fixed = .{ .bits = bits } } };
             }
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = try scalarTypeValue(a.ty.elem) };
@@ -97232,7 +97237,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .address_array_info) {
             const a = info.address_array_info;
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             const mode = a.elem.passing;
             if (mode.isMany()) return .{ .type_value = .{ .pointer = try .fromPassing(a.elem.child.?.integer, mode, null) } };
@@ -97241,7 +97246,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .record_array_info) {
             const a = info.record_array_info;
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .nominal_type = .{ .file = s.files.by_path.get(a.file).?, .index = a.inst } };
         }
@@ -97251,11 +97256,11 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (std.mem.eql(u8, name, "child")) return .{ .inline_array_type = .{ .elem = a.elem, .len = a.len } };
                 if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
                 if (std.mem.eql(u8, name, "attrs")) return info.pointerAttrs();
-                if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+                if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
                 return error.UnsupportedExpression;
             }
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len orelse return error.RuntimeArgument } };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return switch (a.elem) {
                 .scalar => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
@@ -97273,7 +97278,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .pair_array_type) {
             if (std.mem.eql(u8, name, "child")) return .{ .type_value = info.pair_array_type.lane.child() };
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = info.pair_array_type.len } };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = null };
             return error.UnsupportedExpression;
         }
         if (info == .vector_info) {

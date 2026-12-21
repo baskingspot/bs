@@ -485,6 +485,26 @@ test "external byte storage relocates a record with an opaque optional error pay
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "external relocation preserves a sentinel slice descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { name: [:0]const u8 };
+        \\fn move(dst: [*]align(8) u8, src: []u8) usize {
+        \\    const ptr: [*]Entry = @ptrCast(dst);
+        \\    const items: []Entry = @ptrCast(@alignCast(src));
+        \\    @memcpy(ptr[0..items.len], items);
+        \\    return items.len;
+        \\}
+        \\export fn start() usize {
+        \\    var src = [_]Entry{.{ .name = "abc" }};
+        \\    var dst: [1]Entry = undefined;
+        \\    const n = move(@ptrCast(&dst), @ptrCast(&src));
+        \\    return n + dst[0].name.len + dst[0].name[1];
+        \\}
+    , "start", 102);
+}
+
 test "external relocation preserves nested record slices and tagged payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -14598,6 +14598,24 @@ test "type function selects a for else return only on exhaustion" {
     , "start", 42);
 }
 
+test "a reflected pointer sentinel remains constant in a slice bound" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).pointer;
+        \\    if (info.sentinel_ptr) |ptr| {
+        \\        const end = @as(*align(1) const info.child, @ptrCast(ptr)).*;
+        \\        var buf = [_]u8{ 40, 40 };
+        \\        const view = buf[0..1 :end];
+        \\        return view[view.len];
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return read([:40]const u8) + read([]const u8); }
+    , "start", 42);
+}
+
 test "reflected array sentinel survives optional pointer cast and slice reification" {
     var s = Session.init(gpa);
     defer s.deinit();

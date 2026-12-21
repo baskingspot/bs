@@ -2744,6 +2744,12 @@ pub const Record = struct {
                 if (use != .many and use != .relocate and (slice.writable or !slice.elem.same(.byte))) return false;
                 found = true;
             },
+            .sentinel_slice => {
+                // The sentinel lives in the backing allocation, outside the
+                // two words that move with the record.
+                if (use != .relocate) return false;
+                found = true;
+            },
             .optional_storage => |opt| {
                 if (use == .read_only and opt.view != .read_only_bytes) return false;
                 if (use == .many and opt.view == .none) return false;
