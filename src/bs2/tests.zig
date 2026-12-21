@@ -5662,6 +5662,16 @@ test "inline ranges charge expanded back edges and require comptime continue" {
     try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
     try s.begin("export fn answer() usize { @setEvalBranchQuota(1001); inline for (0..1001) |_| {} return 0; }", "answer");
     s.cancel();
+    try checkSource(&s,
+        \\export fn answer() u8 {
+        \\    var n: u8 = 0;
+        \\    for (0..6) |_| {
+        \\        @setEvalBranchQuota(2000);
+        \\        n += 7;
+        \\    }
+        \\    return n;
+        \\}
+    , "answer", 42);
     const runtime = "export fn answer() usize { return run(1); } fn run(n: usize) usize { ";
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..n) |_| {} return n; }", "answer"));
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { comptime if (n == i) break; } return n; }", "answer"));

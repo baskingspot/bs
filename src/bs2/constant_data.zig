@@ -465,6 +465,7 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
+            .comptime_record => return error.UnsupportedSignature,
             .type_value, .slice, .incomplete, .wide_row, .enum_row, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .row => |ty| try writeRow(p, row, ty, operand),
             .wide_optional => |payload| try writeOptional(p, row, payload, operand),

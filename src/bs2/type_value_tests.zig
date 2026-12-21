@@ -11,6 +11,62 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional slice and type survive a tuple capture in a nested comptime block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { name: ?[]const u8, T: ?type };
+        \\inline fn score(comptime rows: anytype) u8 {
+        \\    comptime {
+        \\        if (rows[0].T == null or rows[1].T != null) return 0;
+        \\        return (rows[0].name orelse "").len + (rows[1].name orelse "x").len;
+        \\    }
+        \\}
+        \\export fn start() u8 { return 38 + score(.{Item{.name="abc",.T=u16},Item{.name=null,.T=null}}); }
+    , "start", 42);
+}
+
+test "a factory's empty many pointer preserves a comptime record child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Container(comptime T: type) type {
+        \\    return struct {
+        \\        const Row = struct { data: [*]const T, n: u8 };
+        \\        const empty = [0]T{};
+        \\        const row = Row{ .data = &empty, .n = 42 };
+        \\        ref: *const Row = &row,
+        \\        fn read() u8 { const self = @This(){}; return self.ref.n; }
+        \\    };
+        \\}
+        \\const Item = struct { n: type };
+        \\const C = Container(Item);
+        \\export fn start() u8 { return comptime C.read(); }
+    , "start", 42);
+}
+
+test "a sibling method mutates a slice of captured comptime records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { T: type, n: u8 };
+        \\fn Container(comptime V: type) type {
+        \\    return struct {
+        \\        fn fill(rows: anytype, values: []V) void { values[0] = rows[1]; values[1] = rows[0]; }
+        \\        inline fn read(comptime rows: anytype) u8 {
+        \\            comptime {
+        \\                var values: [rows.len]V = undefined;
+        \\                fill(rows, &values);
+        \\                return @sizeOf(values[0].T) + values[1].n;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\const C = Container(Item);
+        \\export fn start() u8 { return C.read(.{Item{.T=u8,.n=40},Item{.T=u16,.n=17}}); }
+    , "start", 42);
+}
+
 test "a metadata tuple retains a union and the slice of its imported alias" {
     var s = Session.init(gpa);
     defer s.deinit();

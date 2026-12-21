@@ -8,6 +8,66 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic result takes the packed factory type of a switch payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime T: type) type { return packed struct { a: T }; }
+        \\const A = Alpha(u8);
+        \\const U = union(enum) { a: A, b: A };
+        \\fn pass(T: type, v: T) T { return v; }
+        \\fn run(u: U) u8 { switch (u) { inline else => |v| return pass(@TypeOf(v), v).a } }
+        \\export fn probe() u8 { return run(.{.a=.{.a=42}}); }
+    , "probe", 42);
+}
+
+test "type switch distinguishes packed factory specializations from union captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime T: type) type { return packed struct { a: T }; }
+        \\const A = Alpha(u8);
+        \\const B = Alpha(u16);
+        \\const U = union(enum) { a: A, b: B };
+        \\fn choose(T: type) u8 { return switch (T) { A => 2, B => 40, else => 0 }; }
+        \\fn run(u: U) u8 { switch (u) { inline else => |v| return choose(@TypeOf(v)) } }
+        \\export fn probe() u8 { return run(.{.a=.{.a=1}}) + run(.{.b=.{.a=2}}); }
+    , "probe", 42);
+}
+
+test "recursive record method passes a tagged snapshot beside a scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn write(self: *R, n: u8, u: U) void {
+        \\        if (n != 0) return self.write(n-1, u);
+        \\        self.n = u.a;
+        \\    }
+        \\};
+        \\export fn probe() u8 { var r: R = .{.n=0}; r.write(3, .{.a=42}); return r.n; }
+    , "probe", 42);
+}
+
+test "recursive tagged result uses the declared error set with a union input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const Result = union(enum) {
+        \\    a: u8, b: u8,
+        \\    fn init(u: U, n: u8) error{Bad}!Result {
+        \\        if (n == 8) return error.Bad;
+        \\        if (n != 0) return init(u,n-1);
+        \\        return .{.a=u.a};
+        \\    }
+        \\};
+        \\export fn probe() u8 { const r = Result.init(.{.a=42}, 3) catch return 0; return r.a; }
+    , "probe", 42);
+}
+
 test "a captured packed array supplies a union slice of the same factory type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

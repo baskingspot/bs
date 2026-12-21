@@ -3047,6 +3047,7 @@ pub const Element = union(enum) {
     address: Address,
     callback: *const Signature,
     type_value,
+    comptime_record: StructFields.Declaration,
 
     pub const ConstIndirect = struct { record: *const Record, depth: u8, writable: bool };
     pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
@@ -3344,7 +3345,7 @@ pub const Element = union(enum) {
             .size = e.scalar.layout().size,
             .alignment = e.scalar.optional.scalar().layout().alignment,
         };
-        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .comptime_record or e == .callback or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -5887,6 +5888,13 @@ pub const StructFields = union(enum) {
         };
     }
 
+    pub fn comptimeElement(fields: StructFields) ?Element {
+        if (fields != .declared) return null;
+        const d = fields.declared;
+        if (d.schema().captures.len != 0 or !d.file.program.hasComptimeField(d.inst)) return null;
+        return .{ .comptime_record = d };
+    }
+
     pub const Reified = struct {
         site: Declaration,
         fields: []const Field,
@@ -7552,6 +7560,10 @@ pub const Factory = struct {
                     .inline_union => |u| if (@TypeOf(resolver) != @TypeOf(null)) try resolver.unionElement(u.file, u.index) else return error.UnsupportedSignature,
                     .inline_struct => |t| if (@TypeOf(resolver) != @TypeOf(null) and arg.packedDeclaration())
                         try resolver.capturedPackedElement(t.declared)
+                    else if (t.comptimeElement()) |child|
+                        // A many pointer can name an empty array without a runtime
+                        // layout. Slices must still borrow the interpreter's slots.
+                        if (many) child else return error.UnsupportedSignature
                     else
                         .{ .record = try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature },
                     else => return error.UnsupportedSignature,
