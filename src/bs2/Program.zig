@@ -8732,7 +8732,10 @@ pub const Signature = struct {
         if (child.toIndex()) |i| if (std.mem.findScalar(Inst.Index, params, i)) |index| {
             if (instance[index] == .record_type) return .{ .record = instance[index].record_type.record };
         };
-        const elem = try arrayTypeValue(instance, p, params, child);
+        var elem = try arrayTypeValue(instance, p, params, child);
+        if (@TypeOf(resolver) != @TypeOf(null) and elem == .ref) if (resolver.enclosing) |scope| if (scope.factory) |f| {
+            if (elem.ref.toIndex()) |i| elem = try f.capturedValueType(p, i) orelse elem;
+        };
         if (elem == .pointer and elem.pointer.size == .slice and !elem.pointer.attrs.is_volatile)
             return .{ .slice = try .fromInfo(elem.pointer) };
         if (elem == .vector) return .{ .vector = elem.vector };
