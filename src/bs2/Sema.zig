@@ -21623,9 +21623,10 @@ fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutpu
 fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-    // An inline runtime caller keeps the folded result, not the interpreter's
-    // graph. Nested evaluations still spend the same temporary allowance.
-    const temporary = s.inline_depth != 0 and s.evaluation.depth == 0 and s.folded_return == null and p.tag(i) == .block_comptime;
+    // A runtime expansion keeps the folded result, not the interpreter's
+    // graph. A queued specialization has the same lifetime as an inline one.
+    const expanded = s.inline_depth != 0 or s.inline_loop != null or s.caller.instance.len != 0;
+    const temporary = expanded and s.evaluation.depth == 0 and s.folded_return == null and p.tag(i) == .block_comptime;
     const saved_graph = if (temporary) try s.evaluation.budget.beginTemporaryExpression() else null;
     defer if (saved_graph) |graph| {
         s.evaluation.budget.graph = graph;

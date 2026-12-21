@@ -7042,6 +7042,22 @@ test "runtime inline bodies release explicit comptime graphs without refunding b
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "unrolled runtime calls keep each folded result and release its graph" {
+    const source =
+        \\fn leaf() u8 { return 7; }
+        \\fn mid() u8 { return leaf(); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (0..6) |_| n += comptime mid();
+        \\    return n;
+        \\}
+    ;
+    try checkLowerings(source, 6, 18);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "generic result alignments reuse only matching specializations" {
     const caller =
         \\fn view(comptime T: type, items: []align(8) T, comptime a: usize) error{Empty}![]align(if (a == 0) @alignOf(T) else a) T {
