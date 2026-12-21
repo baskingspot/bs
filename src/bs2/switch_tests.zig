@@ -89,6 +89,31 @@ test "record assignment checks the selected switch value across a dead continue"
     , "start", 42);
 }
 
+test "switch assignment replaces a union using its previous payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = union(enum) { left: u8, right: u8, stop };
+        \\const Box = struct { next: State };
+        \\fn step(input: State, boxes: []const Box, b: State) u8 {
+        \\    var state = input;
+        \\    state = switch (state) {
+        \\        .left => |n| boxes[n].next,
+        \\        .right => b,
+        \\        .stop => return 1,
+        \\    };
+        \\    return switch (state) { .left => |n| n, .right => |n| n + 10, .stop => 0 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = State{ .right = 7 };
+        \\    const b = State{ .left = 25 };
+        \\    const boxes = [_]Box{ .{ .next = .stop }, .{ .next = .{ .right = 7 } } };
+        \\    if (step(.stop, &boxes, b) != 1) return 0;
+        \\    return step(.{ .left = 1 }, &boxes, b) + step(a, &boxes, b);
+        \\}
+    , "start", 42);
+}
+
 test "builtin mode switch resolves legacy Optimize aliases to their tags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

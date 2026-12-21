@@ -29119,7 +29119,7 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
         .struct_init, .union_init => try s.aggregateInit(i, 0, null),
         .call, .field_call => try s.lowerCall(i, 0),
         .decl_literal => Local{ .enum_literal = try literalName(p, rhs) },
-        .deref, .elem_ptr_load, .field_ptr_load, .field_ptr_named_load, .enum_literal, .load, .optional_payload_safe => try s.infer(rhs, 0, null),
+        .deref, .elem_ptr_load, .field_ptr_load, .field_ptr_named_load, .enum_literal, .load, .optional_payload_safe, .switch_block => try s.infer(rhs, 0, null),
         else => return error.UnsupportedUnionValue,
     };
     if (value == .tagged_field) return .{ .union_slot = try s.taggedSlot(ty, value.tagged_field) };
@@ -105343,6 +105343,14 @@ const RecordPeers = struct {
     }
 };
 
+fn initUnionArm(s: *Sema, slot: UnionSlot, value: Local) !void {
+    const source: Local = if (value == .tagged_field)
+        .{ .union_slot = try s.taggedSlot(slot.ty, value.tagged_field) }
+    else
+        value;
+    try s.initUnionSlot(slot, source);
+}
+
 fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, initial: ArmContext, captured: ?UnionExpression) anyerror!Local {
     var context = initial;
     var sw = original;
@@ -105469,10 +105477,10 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
-        if (index == 0) union_peer = unionValueType(value);
+        if (index == 0) union_peer = if (value == .tagged_field) try s.unionShapeOf(value) else unionValueType(value);
         if (union_peer) |ty| {
             const slot = try s.unionSlot(ty, null);
-            try s.initUnionSlot(slot, value);
+            try s.initUnionArm(slot, value);
             arm.* = .{ .split = split, .yes = try s.endArm(slot.ptr) };
             try s.beginElse(split);
             continue;
@@ -105620,7 +105628,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         const other = try context.value(s, sw.fallback.result, depth + 1);
         if (s.early_returns.items.len != pending) return error.UnsupportedExpression;
         var slot = try s.unionSlot(ty, null);
-        try s.initUnionSlot(slot, other);
+        try s.initUnionArm(slot, other);
         var it = std.mem.reverseIterator(arms);
         while (it.next()) |arm| {
             if (arm.undef or arm.is_null) return error.UnsupportedExpression;
