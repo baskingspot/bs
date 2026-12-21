@@ -62618,6 +62618,10 @@ const PointerLayout = struct {
                 arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = try s.scalarBits(value, ty) } } };
                 continue;
             }
+            if (outer) |f| if (argument.len == 2 and ref == argument[0].toRef() and names.isThis(&p.zir, ref)) {
+                arg.* = .{ .inline_struct = .{ .declared = .{ .file = file, .inst = f.owner } } };
+                continue;
+            };
             if (outer) |f| if (argument.len == 2 and ref == argument[0].toRef()) if (Program.generic.captureSlot(p.zir, argument[0])) |slot| {
                 arg.* = try f.capture(p, slot);
                 if (arg.* != .type_arg and arg.* != .inline_struct and arg.* != .record_type) return error.TypeMismatch;
@@ -63611,6 +63615,25 @@ const PointerLayout = struct {
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
+                    if (tag == .call and order == .@"extern" and factory != null) {
+                        const call = try Program.generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
+                        if (call.count > 1) {
+                            const binding = try names.lookup(&p.zir, &p.decls, walk.container, call.name);
+                            if (binding != .file) return error.UnsupportedSignature;
+                            const target = file.declaration(binding.file);
+                            try p.checkDecl(target.decl);
+                            if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
+                            const args = try mixedArguments(s, file, walk.container, decl.fields_baseline_src_node, call, target, null, factory, &reached);
+                            const mark = s.values.items.len;
+                            defer s.rewindValues(mark);
+                            const inner = try layoutFactory(.{ .sema = s, .file = file, .enclosing = null }, binding.file, args);
+                            if (p.zir.getStructDecl(inner.owner).layout != .@"packed") return error.UnsupportedSignature;
+                            var nested: ScalarWalk = .specialization(file, &inner);
+                            const packed_layout = try externPacked(s, file, inner.owner, &nested, null, depth);
+                            try reached.appendSlice(s.arena, nested.reached.items);
+                            break :blk packed_layout;
+                        }
+                    }
                     // A size argument selects a specialization, not a type argument.
                     // Keep its fields for copies and method calls on the result.
                     if (tag == .call and order == .auto) {
