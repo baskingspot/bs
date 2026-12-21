@@ -9,6 +9,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum field selected by a comptime byte array in a switch arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Field = enum { x, y };
+        \\fn get(a: [2]u8, comptime name: []const u8) u8 {
+        \\    return switch (name[0]) {
+        \\        '0' => 0,
+        \\        else => a[@backingInt(@field(Field, &.{name[0]}))],
+        \\    };
+        \\}
+        \\export fn start() u8 { return get(.{ 1, 42 }, "y"); }
+    , "start", 42);
+}
+
 test "a packed container constant counts reflected enum values, not tag range" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8138,6 +8138,11 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         var keep_block = false;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
             .ref, .int, .dbg_stmt, .str, .array_cat => {},
+            .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type => if (p.tag(name) != .array_init_ref) return error.UnsupportedExpression,
+            .elem_ptr_load => {
+                const operands = try aggregate.referenceOperands(&p.zir, name) orelse return error.UnsupportedExpression;
+                if (std.mem.findScalar(Inst.Ref, operands, inst.toRef()) == null) return error.UnsupportedExpression;
+            },
             .decl_val => if (p.tag(name) != .call or p.zir.extraData(Inst.Call, p.data(name).pl_node.payload_index).data.callee != inst.toRef()) return error.UnsupportedExpression,
             .field_call => {
                 if (p.tag(name) != .tag_name or p.data(name).un_node.operand != inst.toRef()) return error.UnsupportedExpression;
