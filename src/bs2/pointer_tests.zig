@@ -10,6 +10,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try resolves a constructor through a qualified pointer destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn read(n: u8) error{Empty}!u8 {
+        \\    const item: *lib.Item = try .create(n);
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0)) |_| return 1 else |_| {}
+        \\    return read(42) catch return 2;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Item = struct {
+        \\    n: u8,
+        \\    var instance: Item = .{ .n = 0 };
+        \\    pub fn create(n: u8) error{Empty}!*Item {
+        \\        if (n == 0) return error.Empty;
+        \\        instance.n = n;
+        \\        return &instance;
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "fieldParentPtr resolves the enclosing type of an embedded base in a generic cast" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

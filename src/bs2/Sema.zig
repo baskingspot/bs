@@ -93111,6 +93111,14 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 scope = try s.constantMethodScope(record.?);
             } else if (try s.localUnion(field.lhs)) |u| {
                 scope = try s.containerMethodScope(u.file.path, u.owner);
+            } else if (try pointer.decode(&p.zir, field.lhs)) |ptr| {
+                // A try expression resolves the call before binding its
+                // payload. The pointer's child owns the constructor.
+                if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedExpression;
+                var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                const child = try params.pointerIdentity(try p.typeOperand(ptr.elem));
+                if (child != .incomplete or child.isOpaque()) return error.UnsupportedExpression;
+                scope = .{ .file_namespace = s.incomplete_types.get(child.incomplete.?) orelse return error.UnsupportedSignature };
             } else {
                 const elem = field.lhs.toIndex() orelse return error.UnsupportedExpression;
                 if (p.tag(elem) != .elem_type) return error.UnsupportedExpression;
