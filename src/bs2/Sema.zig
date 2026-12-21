@@ -52560,8 +52560,14 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             }
         };
     };
-    if (p.tag(i) == .field_ptr_named and obj == .incomplete_pointer) {
-        if (try s.pointedUnion(obj.incomplete_pointer)) |slot| return slot.field(s, name, i.toRef());
+    if (p.tag(i) == .field_ptr_named) {
+        const address = switch (obj) {
+            .incomplete_pointer => |ptr| try s.pointedUnion(ptr),
+            .union_slot => |slot| slot,
+            .union_value => |value| try value.fieldAddress(s, i, name),
+            else => null,
+        };
+        if (address) |slot| return slot.field(s, name, i.toRef());
     }
     // A different record may declare the same fields in another order.
     if (p.tag(i) == .field_ptr_named and obj == .record) {

@@ -7982,7 +7982,8 @@ pub fn backingQuery(p: *const Program, i: Inst.Index) ?struct { ty: Inst.Ref, ov
 /// outside comptime contexts. Never skip statements in that block.
 pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, name: Inst.Index } {
     const field = p.zir.extraData(Inst.FieldNamed, p.data(i).pl_node.payload_index).data;
-    var name = field.field_name.toIndex() orelse return error.UnsupportedExpression;
+    const original = field.field_name.toIndex() orelse return error.UnsupportedExpression;
+    var name = original;
     if (p.tag(name) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(name).pl_node.payload_index);
         const body = p.zir.bodySlice(block.end, block.data.body_len);
@@ -7991,12 +7992,18 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         // A captured name needs only the break carrying its outer reference.
         if (body.len == 1) return .{ .object = field.lhs, .name = name };
         if (body[body.len - 2] != name) return error.UnsupportedExpression;
+        var keep_block = false;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
             .ref, .int, .dbg_stmt, .str, .array_cat => {},
-            .field_call => if (p.tag(name) != .tag_name or p.data(name).un_node.operand != inst.toRef()) return error.UnsupportedExpression,
+            .field_call => {
+                if (p.tag(name) != .tag_name or p.data(name).un_node.operand != inst.toRef()) return error.UnsupportedExpression;
+                // stringView needs the comptime context to evaluate the method.
+                keep_block = true;
+            },
             .field_ptr => if (p.tag(name) != .elem_ptr_load or p.storeOperands(name).lhs != inst.toRef()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
+        if (keep_block) name = original;
     }
     return .{ .object = field.lhs, .name = name };
 }

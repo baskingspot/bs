@@ -10910,10 +10910,10 @@ test "unionInit resolves a comptime tag name independently of its backing intege
     , "start", 42);
 }
 
-test "unionInit selects a record by calling a method on an inline enum capture" {
+test "unionInit and field share the payload selected by a method on an inline enum capture" {
     var session = Session.init(gpa);
     defer session.deinit();
-    try tests.checkSource(&session,
+    const head =
         \\const Kind = enum { left, right };
         \\const E = enum(u8) { a = 19, b = 3, _,
         \\    fn side(x: E) Kind { return switch (x) { .a => .right, .b => .left, else => unreachable }; }
@@ -10924,16 +10924,29 @@ test "unionInit selects a record by calling a method on an inline enum capture" 
         \\    switch (x) {
         \\        inline .a, .b => |tag| {
         \\            u = @unionInit(U, @tagName(tag.side()), .{ .n = @backingInt(tag) });
+        \\            const p = &@field(u, @tagName(
+    ;
+    const tail =
+        \\.side()));
+        \\            if (tag == .a) {
+        \\                if (p != &u.right) return 0;
+        \\                p.n += 300;
+        \\            } else {
+        \\                if (p != &u.left) return 0;
+        \\                p.n += 7;
+        \\            }
         \\        },
         \\        else => return 0,
         \\    }
         \\    return switch (u) { .left => |p| p.n, .right => |p| p.n + 20 };
         \\}
         \\export fn answer() u8 {
-        \\    if (pick(.a) != 39 or pick(.b) != 3 or pick(@enumFromInt(8)) != 0) return 1;
+        \\    if (pick(.a) != 339 or pick(.b) != 10 or pick(@enumFromInt(8)) != 0) return 1;
         \\    return 42;
         \\}
-    , "answer", 42);
+    ;
+    try tests.checkSource(&session, head ++ "tag" ++ tail, "answer", 42);
+    try testing.expectError(error.RuntimeArgument, session.compile(head ++ "x" ++ tail, "answer"));
 }
 
 test "typed union payloads require the declared type and preserve field order" {
