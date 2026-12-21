@@ -31876,7 +31876,13 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         },
         .alloc_mut => return .{ .pointer = try s.scalarBorrow(ref, depth) orelse return error.UnsupportedExpression },
         .ref, .decl_ref => {
-            if (p.tag(i) == .ref) if (s.pointerLocal(ref)) |addr| return addr;
+            if (p.tag(i) == .ref) {
+                // Program.conditional skips the capture's debug binding. An
+                // addressed payload needs the same storage as a named const.
+                const operand = p.data(i).un_tok.operand;
+                if (operand.toIndex()) |source| if (p.tag(source) == .optional_payload_unsafe) try s.bindLocal(operand);
+                if (s.pointerLocal(ref)) |addr| return addr;
+            }
             const file_name = if (p.tag(i) == .decl_ref) blk: {
                 const name = try p.declName(ref);
                 const found = try s.caller.lookup(name);

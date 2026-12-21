@@ -5212,6 +5212,29 @@ test "reflected enum fields without defaults return null" {
     , "start", 17);
 }
 
+test "reflected defaults and sibling values have distinct const byte views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u16 = 0x1234 };
+        \\fn highByte(p: anytype) u8 {
+        \\    const bytes: *align(2) const [2]u8 = @ptrCast(p);
+        \\    return bytes[1];
+        \\}
+        \\fn compare(val: R) u8 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        \\        const field_val = @field(val, name);
+        \\        if (attr.defaultValue(F)) |default_val| {
+        \\            return highByte(&default_val) + highByte(&field_val);
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return compare(.{ .x = 0x1834 }); }
+    , "start", 42);
+}
+
 test "reflected optional fields distinguish missing defaults from null and false" {
     var s = Session.init(gpa);
     defer s.deinit();
