@@ -44,9 +44,7 @@ test "a fresh session reuses only demanded independent leaves after a source edi
     }
 }
 
-fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const Session.Source, expected: u8, reused: usize) ![]const u8 {
-    var s = Session.init(testing.allocator);
-    defer s.deinit();
+fn checkDiskImage(s: *Session, previous: []const u8, inputs: []const Session.Source, expected: u8) !void {
     var request: ?[]const u8 = try s.request("root.zig", "start");
     {
         const bytes = try testing.allocator.dupe(u8, previous);
@@ -61,8 +59,223 @@ fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const 
     const image = try s.finish();
     defer s.gpa.free(image);
     try tests.checkImage(inputs, "start", expected, image);
+}
+
+fn diskRevision(arena: std.mem.Allocator, previous: []const u8, inputs: []const Session.Source, expected: u8, reused: usize) ![]const u8 {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkDiskImage(&s, previous, inputs, expected);
     try testing.expectEqual(reused, s.committed.?.reused);
     return s.saveDeclarations(arena, 4096);
+}
+
+test "library closure skips lazy parsing only while the ordered reads still match" {
+    const root = "export fn start() u8 { return @import(\"std\").sum() + ";
+    const lib = "pub fn sum() u8 { return @import(\"a.zig\").read() + @import(\"b.zig\").read(); }";
+    const first = "pub fn read() u8 { return @import(\"c.zig\").n; }";
+    const second = "pub fn read() u8 { return 7; }";
+    const third = "pub const n: u8 = 11;";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, [:0]const u8, [:0]const u8, u8, usize }{
+        .{ root ++ "1; }", first, third, 19, 5 },
+        .{ root ++ "2; }", first, third, 20, 2 },
+        .{ root ++ "3; }", first, third, 21, 2 },
+        .{ root ++ "3; }", first, "pub const n: u8 = 12;", 22, 5 },
+        .{ root ++ "4; }", second, third, 18, 4 },
+        .{ root ++ "5; }", second, third, 19, 2 },
+    }) |step| {
+        const inputs = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:a.zig", .bytes = step[1] },
+            .{ .path = "std:b.zig", .bytes = second },
+            .{ .path = "std:c.zig", .bytes = step[2] },
+        };
+        const used = inputs[0..if (std.mem.eql(u8, first, step[1])) @as(usize, 5) else 4];
+        var session = Session.init(testing.allocator);
+        defer session.deinit();
+        try checkDiskImage(&session, saved, used, step[3]);
+        try testing.expectEqual(step[4], session.committed.?.files.parsed);
+        if (step[4] == 2) try testing.expectEqual(3, session.committed.?.reused);
+        saved = try session.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure reconstructs failed imports and never relinks a partial snapshot" {
+    const inputs = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").sum() + 1; }" },
+        .{ .path = "std:std.zig", .bytes = "pub fn sum() u8 { return @import(\"a.zig\").read(); }" },
+        .{ .path = "std:a.zig", .bytes = "pub fn read() u8 {\n    return @import(\"b.zig\").n;\n}" },
+        .{ .path = "std:b.zig", .bytes = "pub const n: u8 = 41;" },
+    };
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = try diskRevision(pool.allocator(), &.{}, &inputs, 42, 0);
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]enum { cancel, missing, syntax, retry }{ .cancel, .missing, .syntax, .retry }) |action| {
+        var path: ?[]const u8 = try s.request("root.zig", "start");
+        s.restoreDeclarations(saved);
+        for (inputs[0..3]) |file| {
+            try testing.expectEqualStrings(file.path, path.?);
+            path = try s.supplyAndGenerate(file.bytes);
+        }
+        try testing.expectEqualStrings(inputs[3].path, path.?);
+        try testing.expectEqual(2, s.state.discovering.snapshot.files.parsed);
+        try testing.expectError(error.Pending, s.finish());
+        switch (action) {
+            .cancel => s.cancel(),
+            .missing => {
+                try s.failRead(path.?, error.FileNotFound);
+                const d = s.diagnostic.?;
+                try testing.expectEqualStrings(inputs[3].path, d.file);
+                try testing.expectEqualStrings("unable to load \"b.zig\": FileNotFound", d.reason.lowering);
+                try testing.expectEqual(1, d.notes.len);
+                try testing.expectEqualStrings(inputs[2].path, d.notes[0].file.?);
+                try testing.expectEqualStrings("file imported here", d.notes[0].message);
+                try testing.expectEqual(2, d.notes[0].location.line);
+            },
+            .syntax => {
+                try testing.expectError(error.Syntax, s.supplyAndGenerate("pub const n = ;"));
+                try testing.expectEqualStrings(inputs[3].path, s.diagnostic.?.file);
+            },
+            .retry => {
+                try testing.expectEqual(null, try s.supplyAndGenerate(inputs[3].bytes));
+                try testing.expect(s.mayPerformIo());
+                const image = try s.finish();
+                defer s.gpa.free(image);
+                try tests.checkImage(&inputs, "start", 42, image);
+                break;
+            },
+        }
+        try testing.expect(s.state == .idle and s.committed == null);
+    }
+    // The snapshot after a hit has syntax only for root and std. Identical
+    // prefix bytes alone cannot justify reusing the previous library image.
+    var changed = inputs;
+    changed[3].bytes = "pub const n: u8 = 8;";
+    try tests.checkFiles(&s, &changed, "start", 9);
+}
+
+test "library closure checks root values even after a bare namespace binding" {
+    const lib =
+        \\pub fn get() u8 {
+        \\    const app = @import("root");
+        \\    return app.bias + @import("leaf.zig").n;
+        \\}
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]u8{ 1, 2, 7 }) |n| {
+        const root = try pool.allocator().printSentinel("pub const bias: u8 = {d}; export fn start() u8 {{ return @import(\"std\").get(); }}", .{n}, 0);
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 17;" },
+        }, 17 + n, 0);
+    }
+}
+
+test "library closure rechecks comptime callbacks and factory arguments" {
+    const lib =
+        \\pub fn Box(comptime n: u8) type {
+        \\    return struct {
+        \\        pub fn read(comptime f: anytype) u8 {
+        \\            return n + (comptime f()) + @import("leaf.zig").n;
+        \\        }
+        \\    };
+        \\}
+    ;
+    const before = "export fn start() u8 { return @import(\"std\").Box(";
+    const middle = ").read((struct { fn get() u8 { return ";
+    const after = "; } }).get); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ before ++ "5" ++ middle ++ "2" ++ after, 8, 3 },
+        .{ before ++ "5" ++ middle ++ "2" ++ after ++ "\n", 8, 2 },
+        .{ before ++ "5" ++ middle ++ "4" ++ after, 10, 3 },
+        .{ before ++ "8" ++ middle ++ "4" ++ after, 13, 3 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 1;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.files.parsed);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure checks error numbering and shared string storage" {
+    const lib =
+        \\pub fn read(s: []const u8) u8 {
+        \\    const other: []const u8 = "xy";
+        \\    const code: u8 = @intCast(@intFromError(error.Alpha));
+        \\    return code + @import("leaf.zig").n + @as(u8, if (s.ptr == other.ptr) 10 else 20);
+        \\}
+    ;
+    const call = "export fn start() u8 { return @import(\"std\").read(";
+    const ab = "const E = error{Alpha,Beta};" ++ call;
+    const ba = "const E = error{Beta,Alpha};" ++ call;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ ab ++ "\"xy\"); }", 18, 3 },
+        .{ ab ++ "\"xy\"); }\n", 18, 2 },
+        .{ ba ++ "\"xy\"); }", 19, 3 },
+        .{ ba ++ "\"xz\"); }", 29, 3 },
+        .{ ba ++ "\"xy\"); }", 19, 3 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+            .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+        }, step[1]);
+        try testing.expectEqual(step[2], s.committed.?.files.parsed);
+        saved = try s.saveDeclarations(pool.allocator(), 4096);
+    }
+}
+
+test "library closure yields a short manifest to independent leaves" {
+    const inputs = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "fn local() u8 { return 3; } export fn start() u8 { return local() + @import(\"std\").read(); }" },
+        .{ .path = "std:std.zig", .bytes = "pub fn read() u8 { return @import(\"leaf.zig\").n; }" },
+        .{ .path = "std:leaf.zig", .bytes = "pub const n: u8 = 7;" },
+    };
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var seed = Session.init(testing.allocator);
+    defer seed.deinit();
+    try checkDiskImage(&seed, &.{}, &inputs, 10);
+    const a = pool.allocator();
+    const saved = try seed.saveDeclarations(a, 4096);
+    const end = 4 + @as(usize, std.mem.readInt(u32, saved[0..4], .little));
+    try testing.expect(end > 4 and end < saved.len);
+    for ([_]usize{ 0, 1, 3, 4, end - 1, end, saved.len }) |limit| {
+        const limited = try seed.saveDeclarations(a, limit);
+        try testing.expect(limited.len <= limit);
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try checkDiskImage(&s, limited, &inputs, 10);
+        try testing.expectEqual(if (limit >= end) @as(usize, 2) else 3, s.committed.?.files.parsed);
+        if (limit == end - 1) {
+            // Changing the lazy constant leaves only local() reusable.
+            var changed = inputs;
+            changed[2].bytes = "pub const n: u8 = 11;";
+            _ = try diskRevision(a, limited, &changed, 14, 1);
+        }
+    }
+    _ = try diskRevision(a, saved[0 .. end - 1], &inputs, 10, 0);
 }
 
 test "library replay follows method calls and rebinds literals after application edits" {

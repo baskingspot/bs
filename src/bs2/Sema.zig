@@ -19229,7 +19229,13 @@ fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
 
 fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Query, origin: *Files.Origin) !bool {
     var reached: std.ArrayList(Files.Namespace) = .empty;
+    const prior_root = s.files.observations.root;
     const alias = try s.files.bindTarget(.alias, s.arena, s.file, null, target, &reached, origin);
+    // Binding the literal @import("root") reads no declaration. AstGen
+    // reuses the import reference at each use, which records its own reads.
+    if (query == .bind and target.fields.len == 0 and target.start == .import and
+        std.mem.eql(u8, target.start.import, "root") and !s.files.is_test)
+        s.files.observations.root = prior_root;
     const result = switch (query) {
         .layout, .enum_constant, .error_set, .zon, .type_name => unreachable,
         .bind => switch (alias) {

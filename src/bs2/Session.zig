@@ -11,6 +11,7 @@ const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const Pointer = @import("atom").Pointer;
 const TextReloc = @import("atom").TextReloc;
+const atom_cache = @import("atom_cache");
 const backend = @import("backend");
 const compile_log = @import("compile_log");
 const declaration_cache = @import("declaration_cache");
@@ -33,6 +34,8 @@ const Comptime = @import("Comptime.zig");
 const comptime_reference = @import("comptime_reference.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
+const LibraryClosure = @import("LibraryClosure.zig");
+const LibraryInput = @import("LibraryInput.zig");
 const LibraryReplay = @import("LibraryReplay.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
@@ -148,6 +151,20 @@ const Unit = struct {
         for (u.relocations, code.rel32) |*r, offset| r.offset = offset;
     }
 
+    fn atom(u: *const Unit, name: []const u8) Atom {
+        return .{
+            .name = name,
+            .file = u.file,
+            .alignment = u.alignment,
+            .calls = u.relocations,
+            .aliases = u.aliases.items,
+            .line = u.line,
+            .rows = u.rows,
+            .undefined_rip = u.undefined_rip,
+            .code = u.state.done,
+        };
+    }
+
     pub fn bindings(u: *const Unit) []const Sema.Dependency {
         return u.dependencies[0..u.relocations.len];
     }
@@ -178,6 +195,9 @@ const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     pending: std.heap.ArenaAllocator,
     restored: declaration_cache.Index = .empty,
+    seed: LibraryClosure.Seed = .{},
+    boundary: ?LibraryClosure.Boundary = null,
+    cached: ?LibraryClosure.Hit = null,
     prefix: ?LibraryReplay.Prefix = null,
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
@@ -231,6 +251,12 @@ const Snapshot = struct {
         selection: ?TestSelection,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
+        applications_first: bool = false,
+        cursor: usize = 0,
+        frontier: usize = 0,
+        probe: ?LibraryClosure.Probe = null,
+        buffered: Files.Inputs = .empty,
+        called_application: bool = false,
         literals: std.StringHashMapUnmanaged(struct { symbol: []const u8, offset: u32 = 0 }) = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
@@ -524,6 +550,7 @@ const Snapshot = struct {
         fn demand(q: *Queue, decl: Files.Decl, quota: u32) !void {
             if (decl.decl.linkage == .@"extern") return;
             if (q.recording) |*r| r.demand(decl, quota);
+            if (q.frontier != 0 and import_path.stdRelative(decl.file.path) == null) q.called_application = true;
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
@@ -712,12 +739,101 @@ const Snapshot = struct {
             slot.value_ptr.* = try init_data.encodeTable(a, symbol, pointers);
         }
 
-        fn next(q: *Queue, i: usize) ?usize {
+        fn closed(q: *const Queue, s: *const Snapshot) bool {
+            return !q.called_application and q.data_aliases.count() == 0 and !s.data_exports and
+                s.files.embeds.count() == 0 and s.files.zon.count() == 0;
+        }
+
+        // The library can observe more than the list of callees. In particular
+        // the first address for an equal string and the integer assigned to an
+        // error both depend on what the application discovered before this cut.
+        fn boundary(q: *const Queue, s: *const Snapshot, scratch: Allocator) ?LibraryClosure.Boundary {
+            if (!q.closed(s) or s.files.overlap != null or q.assembly.count() != 0 or q.weak_exports.count() != 0) return null;
+            var h: std.Build.Cache.HashHelper = .{};
+            h.addBytes(s.entry.?);
+            h.addBytes(s.files.root_module);
+            h.add(s.startup.args);
+            h.add(s.startup.result);
+            h.add(s.math);
+            h.add(q.needs_error_names);
+            h.add(q.needs_error_table);
+            h.add(@as(u3, @bitCast(q.panic_use)));
+            const root = &s.files.by_path.values()[0].program;
+            h.add(root.decls.count());
+            for (root.decls.keys(), root.decls.values()) |name, decl| {
+                if (decl.is_pub and std.mem.eql(u8, name, "panic")) return null;
+                h.addBytes(name);
+                h.add(decl.is_pub);
+            }
+            h.add(s.files.observed);
+            for (s.files.by_path.values()[0..s.files.observed]) |file| {
+                h.addBytes(file.path);
+                if (library(file.path) != null) h.addBytes(file.program.tree.source);
+            }
+            // Scanning names for an optional proof must not change whether an
+            // otherwise unused error set exhausts the compilation's budget.
+            var scan = s.files;
+            scan.coded_files = 0;
+            scan.codes = .empty;
+            const codes = scan.relocationCodes(scratch) catch return null;
+            h.addListOfBytes(codes.names.keys());
+            h.addListOfBytes(s.units.keys());
+            for (s.units.values()) |*unit| {
+                if (unit.output_facts.require_wait != null or unit.output_facts.joined != null) return null;
+                for (unit.dependencies) |*dep| if (dep.require_outputs.len != 0) return null;
+            }
+            h.add(q.work.count() - s.units.count());
+            for (q.work.values()) |*work| {
+                const f = &work.function;
+                if (import_path.stdRelative(f.decl.file.path) == null) continue;
+                h.addBytes(&(LibraryInput.key(&s.files, f.decl, scratch) orelse return null));
+                h.add(f.quota);
+            }
+            h.addBytes(std.mem.sliceAsBytes(q.seen_files.items));
+            h.add(q.seen_nested.count());
+            var nested = q.seen_nested.keyIterator();
+            while (nested.next()) |key| {
+                h.add(key[0]);
+                h.add(@backingInt(key[1]));
+            }
+            h.add(q.literals.count());
+            var literals = q.literals.iterator();
+            while (literals.next()) |literal| {
+                h.addBytes(literal.key_ptr.*);
+                h.addBytes(literal.value_ptr.symbol);
+                h.add(literal.value_ptr.offset);
+            }
+            var data: Io.Writer.Allocating = .init(scratch);
+            atom_cache.encode(&data.writer, .{ .atoms = &.{}, .data = s.data.values() }) catch return null;
+            h.addBytes(data.written());
+            return .{ .id = h.peekBin(), .units = s.units.count(), .files = s.files.observed, .data = s.data.count() };
+        }
+
+        fn next(q: *Queue) ?usize {
             if (q.retry) |index| {
                 q.retry = null;
                 return index;
             }
-            if (q.selection == null) return if (i < q.work.count()) i else null;
+            if (q.selection == null) {
+                // Finish the application's side of the dependency graph before
+                // analyzing library bodies. Keep encounter order on both sides.
+                if (q.applications_first) {
+                    while (q.cursor < q.work.count()) {
+                        const i = q.cursor;
+                        q.cursor += 1;
+                        if (import_path.stdRelative(q.work.values()[i].function.decl.file.path) == null) return i;
+                    }
+                    q.applications_first = false;
+                    q.frontier = q.cursor;
+                    q.cursor = 0;
+                }
+                while (q.cursor < q.work.count()) {
+                    const i = q.cursor;
+                    q.cursor += 1;
+                    if (i >= q.frontier or import_path.stdRelative(q.work.values()[i].function.decl.file.path) != null) return i;
+                }
+                return null;
+            }
             // Zig 0.17 swap-removes the first ready function. The next
             // declaration is already at the head when this body adds roots.
             if (q.functions.items.len != 0) return q.functions.swapRemove(0);
@@ -735,6 +851,7 @@ const Snapshot = struct {
             .scratch = scratch,
             .temporary = .init(s.arena.child_allocator),
             .graphs = @splat(.init(s.arena.child_allocator)),
+            .applications_first = s.output == .explicit or s.output == .implicit,
             .selection = selection,
             .failure = failure,
             .namespace_errors = .{ .arena = scratch },
@@ -1031,7 +1148,8 @@ const Snapshot = struct {
                 continue;
             }
             const retry = queue.retry != null;
-            const i = queue.next(s.units.count()) orelse {
+            const app = queue.applications_first;
+            const i = queue.next() orelse {
                 if (queue.demandPanic(s, session, scratch) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
                     return err;
@@ -1063,6 +1181,19 @@ const Snapshot = struct {
                 }
                 continue;
             };
+            if (s.files.observations.root) s.boundary = null;
+            if (app and !queue.applications_first and s.prefix != null and emission == .synchronous) {
+                s.boundary = queue.boundary(s, scratch);
+                if (s.boundary) |cut| {
+                    const candidate = LibraryClosure.Hit.open(a, scratch, s.seed.record, cut.id, &s.files) catch null;
+                    if (candidate) |hit| {
+                        queue.retry = i;
+                        queue.probe = .{ .hit = hit };
+                        s.files.observations = .{};
+                        return .{ .kind = .source, .path = queue.probe.?.next() };
+                    }
+                }
+            }
             s.files.reads_output_mode = false;
             if (!retry) s.files.observations = .{};
             const key = queue.work.keys()[i];
@@ -1373,6 +1504,7 @@ const Snapshot = struct {
             }
             try queue.addUnit(s, key, unit);
         }
+        if (s.files.observations.root or !queue.closed(s)) s.boundary = null;
         if (queue.needs_error_table) {
             const codes = try s.files.errorCodes(a);
             const name = error_flow.Codes.symbol;
@@ -1396,6 +1528,10 @@ const Snapshot = struct {
             const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
             try unit.aliases.append(a, .{ .name = name, .weak = true });
         }
+        // Only aliases owned by a cached atom survive a group hit.
+        if (s.boundary) |cut| for (s.units.values()[0..cut.units]) |*unit| {
+            if (unit.aliases.items.len != 0) s.boundary = null;
+        };
         try s.checkCallOutputs(session);
         // Use this revision's reachable storage, including globals recovered
         // by replay. A user module named os/linux.zig has a different owner.
@@ -1610,14 +1746,31 @@ pub fn restoreDeclarations(s: *Session, bytes: []const u8) void {
     if (s.committed != null) return;
     snapshot.prefix = .{};
     if (bytes.len == 0) return;
-    snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), bytes) catch return;
+    snapshot.seed = .split(bytes);
+    snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), snapshot.seed.declarations) catch return;
 }
 
 /// Evaluated units can outlive their temporary dependencies only with a
 /// complete transcript. Prefer the smaller, independent proof for leaves.
 pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]const u8 {
+    if (limit < 4) return &.{};
     const snapshot = &s.committed.?;
     var out: Io.Writer.Allocating = .init(arena);
+    try out.writer.writeInt(u32, 0, .little);
+    if (snapshot.cached) |*hit| {
+        if (hit.record.len <= limit - 4) try out.writer.writeAll(hit.record);
+    } else if (snapshot.boundary) |cut| {
+        const atoms = try arena.alloc(Atom, snapshot.units.count() - cut.units);
+        for (atoms, snapshot.units.keys()[cut.units..], snapshot.units.values()[cut.units..]) |*atom, name, *u| atom.* = u.atom(name);
+        const image: atom_cache.Image = .{ .atoms = atoms, .data = snapshot.data.values()[cut.data..] };
+        LibraryClosure.Seed.write(&out, limit, cut, &snapshot.files, snapshot.math, snapshot.startup.auxv, image) catch out.shrinkRetainingCapacity(4);
+    }
+    std.mem.writeInt(u32, out.written()[0..4], @intCast(out.written().len - 4), .little);
+    if (snapshot.cached != null and snapshot.seed.declarations.len <= limit - out.written().len) {
+        // A later edit may change the group but still reuse individual bodies.
+        try out.writer.writeAll(snapshot.seed.declarations);
+        return out.written();
+    }
     for (snapshot.units.keys(), snapshot.units.values()) |name, *u| {
         const leaf = u.plain_function and u.leaf() and !u.reads_error_codes and !u.reads_output_mode and u.observed_column == null and
             std.meta.eql(u.output_facts, Sema.OutputFacts.empty);
@@ -1652,6 +1805,7 @@ pub fn wantsBytes(s: *const Session) bool {
 /// End discovery at the failed read. Only the observed prefix has source sites.
 pub fn failRead(s: *Session, path: []const u8, err: anyerror) !void {
     defer s.rollback();
+    if (s.state.discovering.queue) |*q| if (q.probe != null) try s.resumeBuffered();
     const snapshot = &s.state.discovering.snapshot;
     const arena = snapshot.arena.allocator();
     const files = &snapshot.files;
@@ -1700,6 +1854,24 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
+    if (d.queue) |*q| if (q.probe) |*probe| {
+        const bytes = switch (input) {
+            .bytes => |b| b,
+            .syntax => |syntax| syntax.tree.source,
+        };
+        switch (try probe.observe(q.scratch, bytes)) {
+            .more => return probe.next(),
+            .miss => try s.resumeBuffered(),
+            .hit => {
+                const hit = &probe.hit;
+                d.snapshot.cached = hit.*;
+                d.snapshot.math = hit.math;
+                d.snapshot.startup.auxv = hit.group.auxv;
+                d.snapshot.reused += hit.group.image.atoms.len;
+                return s.complete();
+            },
+        }
+    };
     if (files.observed == 0) {
         files.output_mode = switch (d.snapshot.output) {
             .object => .Obj,
@@ -1731,7 +1903,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     // Unchanged Zig sources say nothing about this revision's embedded or ZON bytes.
     if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and
         std.mem.eql(u8, files.root_module, previous.root_module) and
-        s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
+        s.committed.?.cached == null and s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {
         // An identical prefix makes the same next demand. Freeze the eager
@@ -1753,6 +1925,25 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     }
     const resuming = d.queue != null;
     if (!resuming) d.queue = try d.snapshot.roots(d.selection, failure);
+    return s.resumeDiscovery(emission, resuming);
+}
+
+// Reconstruct the exact import site even when the first change is a failed
+// read. The mismatching input still belongs to the caller of supplyInput.
+fn resumeBuffered(s: *Session) !void {
+    const q = &s.state.discovering.queue.?;
+    const expected = q.probe.?.next();
+    q.buffered = q.probe.?.buffered;
+    q.probe = null;
+    const path = try s.resumeDiscovery(.synchronous, true) orelse return error.InvalidRecord;
+    if (!std.mem.eql(u8, path, expected)) return error.InvalidRecord;
+}
+
+fn resumeDiscovery(s: *Session, emission: Emission, resuming: bool) !?[]const u8 {
+    const d = &s.state.discovering;
+    const arena = d.snapshot.arena.allocator();
+    const files = &d.snapshot.files;
+    const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
     // A compilation that finishes in one supply can still use the stack.
     var buffer: [65536]u8 = undefined;
     var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
@@ -1787,15 +1978,22 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     }) |needed| {
         // The suspended analysis restarts when its missing input arrives.
         queue.namespace_errors.entries.clearRetainingCapacity();
-        if (needed.kind == .bytes) return needed.path;
+        if (queue.probe != null or needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = if (std.mem.eql(u8, needed.path, import_path.builtin))
             builtin_source
         else
-            files.embeds.get(needed.path) orelse return needed.path;
+            queue.buffered.get(needed.path) orelse files.embeds.get(needed.path) orelse return needed.path;
         try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, .{ .first = &s.diagnostic });
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
+    return s.complete();
+}
+
+fn complete(s: *Session) !?[]const u8 {
+    const d = &s.state.discovering;
+    const files = &d.snapshot.files;
+    const queue = &d.queue.?;
     if (try queue.logs.finish(queue.scratch)) |log| {
         try s.saveDiagnostic(log);
         return error.ComptimeError;
@@ -1805,6 +2003,9 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     files.retry = null;
     files.discovery = null;
     d.snapshot.restored = .empty;
+    const seed = &d.snapshot.seed;
+    seed.record = &.{};
+    seed.declarations = if (d.snapshot.cached != null) try d.snapshot.arena.allocator().dupe(u8, seed.declarations) else &.{};
     queue.deinit();
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
@@ -1944,7 +2145,7 @@ fn hasSyscall(input: ir.Function) bool {
 /// Treat reused and worker-issued code as opaque. The driver must also
 /// account for external link inputs.
 pub fn mayPerformIo(s: *const Session) bool {
-    if (s.state != .building) return true;
+    if (s.state != .building or s.state.building.cached != null) return true;
     for (s.state.building.units.values()) |*unit| switch (unit.state) {
         .ready => |input| if (hasSyscall(input.*)) return true,
         .issued, .done => if (unit.may_io) return true,
@@ -1999,7 +2200,10 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     defer scratch.deinit();
     const relocatable = attempt.output == .object or attempt.output == .library;
     const object_start = relocatable and attempt.entry != null;
-    const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
+    const tail: atom_cache.Image = if (attempt.cached) |*hit| hit.group.image else .{ .atoms = &.{}, .data = &.{} };
+    const atoms = try scratch.allocator().alloc(Atom, count + tail.atoms.len + @as(usize, @intFromBool(attempt.tests != null or object_start)));
+    if (tail.atoms.len != 0) @memcpy(atoms[count..], tail.atoms);
+    const cells = if (tail.data.len == 0) attempt.data.values() else try std.mem.concat(scratch.allocator(), Data, &.{ attempt.data.values(), tail.data });
     if (attempt.tests) |tests| {
         const logs = attempt.data.get(import_path.test_runner ++ ":log_err_count");
         atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator, logs);
@@ -2009,19 +2213,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
         atoms[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
     }
-    for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
-        atom.* = .{
-            .name = name,
-            .file = u.file,
-            .alignment = u.alignment,
-            .calls = u.relocations,
-            .aliases = u.aliases.items,
-            .line = u.line,
-            .rows = u.rows,
-            .undefined_rip = u.undefined_rip,
-            .code = u.state.done,
-        };
-    }
+    for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| atom.* = u.atom(name);
     const image = if (relocatable) object: {
         for (attempt.data.values()) |cell| if (cell.is_tls) return error.UnsupportedLinkInput;
         if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;
@@ -2038,10 +2230,10 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .unary => @embedFile("unary_math.o"),
         } }};
         const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
-        var resolved = try objects.resolveWithData(s.gpa, atoms, attempt.data.values(), inputs, archives, entry);
+        var resolved = try objects.resolveWithData(s.gpa, atoms, cells, inputs, archives, entry);
         defer resolved.deinit();
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, resolved.data, entry, attempt.startup);
-    } else try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), attempt.entry.?, attempt.startup);
+    } else try elf.linkExecutable(s.gpa, atoms, cells, attempt.entry.?, attempt.startup);
     if (s.state == .building) {
         if (s.committed) |*prev| prev.release(&attempt.files);
         s.committed = attempt.*;

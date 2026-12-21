@@ -328,7 +328,11 @@ A request names the root module, requested product (executable or tests), langua
 - Cancellation, exhaustion and infrastructure failure return distinct failures. Never report an older image as the result of a failed build. No partial build becomes a reuse baseline.
 - Observe work separately: record which units ran, which results were reused and which atoms changed. A compiler that always rebuilds can produce the right bytes and still fail the reuse contract.
 
-The first build is an edit from an empty snapshot. A command-line invocation can discard the session. An editor or test can retain it. Persistence is optional and comes later; no speed claim for incremental builds across processes follows from an in-memory session.
+The first build is an edit from an empty snapshot. An editor or test can retain the session. For pure Zig executables, separate invocations can reuse a successful build through an 8 MiB manifest. The driver checks the compiler, arguments, target, source bytes and output digest before returning the whole image. When an input changes, the session can still reuse independently keyed declarations.
+
+For executable builds, the session analyzes application and startup functions before library bodies. The pending library calls, their specializations, the visible root names, error numbering, shared data and namespace visits describe what the library can observe at that boundary. When the session can account for those inputs, it stores the library's native code, relocations, debug rows and data as a group. Opaque root reads, calls back into application code or an unrepresentable argument rule out group reuse.
+
+On a group hit, the driver supplies each later library source in the original demand order. The session checks the bytes without parsing them. At the first change it resumes ordinary analysis with the buffered prefix, so an obsolete import cannot cause a spurious error. A failed read reconstructs the current import site. A group that exceeds the budget yields its space to individual declarations. Measure process-to-process edits separately from retained sessions and unchanged executable hits.
 
 ## A result records three different relationships
 

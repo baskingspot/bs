@@ -16,6 +16,7 @@ test {
     _ = @import("in_comptime_tests.zig");
     _ = @import("instance_codec.zig");
     _ = @import("layout_query_tests.zig");
+    _ = @import("LibraryInput.zig");
     _ = @import("LibraryReplay.zig");
     _ = @import("linux_calls.zig");
     _ = @import("local_namespace_tests.zig");
