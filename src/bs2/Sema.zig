@@ -40834,6 +40834,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         const field = &fields[try s.tupleIndex(target.rhs, depth, fields.len)];
         if (use == .borrow) {
             if (field.fixed) return error.TypeMismatch;
+            if (field.ty == .slice) return .{ .slice = (try s.memberAddress(base.record, field.*, target.lhs)).descriptor };
             if (field.ty == .optional or field.ty == .optional_tag) {
                 const slot = try s.memberAddress(base.record, field.*, target.lhs);
                 return if (slot == .optional_slot) .{ .optional = slot.optional_slot } else .{ .optional_tag = slot.optional_tag_slot };

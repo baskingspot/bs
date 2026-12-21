@@ -14629,8 +14629,9 @@ test "reified tuples keep optional slices beside optional integers" {
         \\    row[0] = 2;
         \\    row[1] = null;
         \\    row[2] = null;
-        \\    if (row[2] != null) return 1;
-        \\    row[2] = "(";
+        \\    const slot = &row[2];
+        \\    if (slot.* != null) return 1;
+        \\    slot.* = "(";
         \\    if (row[1] != null) return 3;
         \\    return row[0].? + row[2].?[0];
         \\}
