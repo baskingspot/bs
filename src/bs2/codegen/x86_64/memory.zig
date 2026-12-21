@@ -6,6 +6,7 @@ const testing = std.testing;
 pub const Address = struct { base: u4, displacement: i32 };
 pub const Source = union(enum) { reg: u4, rbp: i32 };
 pub const AccumulatorOp = enum(u8) { add = 0x03, cmp = 0x3b };
+pub const Chunk = struct { offset: i32, size: enum(u8) { four = 4, eight = 8, sixteen = 16 } };
 
 pub const Instruction = union(enum) {
     lea_rax_rbp: i32,
@@ -20,8 +21,10 @@ pub const Instruction = union(enum) {
     movzx_eax_word: Address,
     load_eax: Address,
     load_rax: Address,
-    movups_xmm0_rcx: i32,
-    movups_rax_xmm0: i32,
+    load_xmm0_rcx: Chunk,
+    load_xmm1_rax: Chunk,
+    store_rax_xmm0: Chunk,
+    store_rcx_xmm1: Chunk,
     add_rax_m64_rcx: i32,
     store_al: Address,
     store_ax: Address,
@@ -65,8 +68,18 @@ pub fn encode(out: []u8, inst: Instruction) error{NoSpace}!usize {
         .movzx_eax_word => |a| based(out, "\x0f\xb7", a.base, a.displacement),
         .load_eax => |a| based(out, "\x8b", a.base, a.displacement),
         .load_rax => |a| based(out, "\x48\x8b", a.base, a.displacement),
-        .movups_xmm0_rcx => |d| based(out, "\x0f\x10", 1, d),
-        .movups_rax_xmm0 => |d| based(out, "\x0f\x11", 0, d),
+        inline .load_xmm0_rcx, .load_xmm1_rax, .store_rax_xmm0, .store_rcx_xmm1 => |c, tag| {
+            // MOVSS, MOVSD and MOVUPS share the opcode and differ by prefix.
+            const op = if (tag == .load_xmm0_rcx or tag == .load_xmm1_rax) "\x0f\x10" else "\x0f\x11";
+            const base = if (tag == .load_xmm0_rcx or tag == .store_rcx_xmm1) 1 else 0;
+            const n = switch (c.size) {
+                .four => try based(out, "\xf3" ++ op, base, c.offset),
+                .eight => try based(out, "\xf2" ++ op, base, c.offset),
+                .sixteen => try based(out, op, base, c.offset),
+            };
+            if (tag == .load_xmm1_rax or tag == .store_rcx_xmm1) out[if (c.size == .sixteen) @as(usize, 2) else 3] |= 8;
+            return n;
+        },
         .add_rax_m64_rcx => |d| based(out, "\x48\x03", 1, d),
         .store_al => |a| based(out, "\x88", a.base, a.displacement),
         .store_ax => |a| based(out, "\x66\x89", a.base, a.displacement),
@@ -149,8 +162,10 @@ test "GNU as --64 memory encodings and exact buffer bounds" {
         .{ .{ .movzx_eax_word = .{ .base = 0, .displacement = 127 } }, "\x0f\xb7\x40\x7f" },
         .{ .{ .load_eax = .{ .base = 0, .displacement = 128 } }, "\x8b\x80\x80\x00\x00\x00" },
         .{ .{ .load_rax = .{ .base = 12, .displacement = -2147483648 } }, "\x49\x8b\x84\x24\x00\x00\x00\x80" },
-        .{ .{ .movups_xmm0_rcx = 0 }, "\x0f\x10\x01" },
-        .{ .{ .movups_rax_xmm0 = 127 }, "\x0f\x11\x40\x7f" },
+        .{ .{ .load_xmm0_rcx = .{ .offset = 0, .size = .sixteen } }, "\x0f\x10\x01" },
+        .{ .{ .store_rax_xmm0 = .{ .offset = 127, .size = .sixteen } }, "\x0f\x11\x40\x7f" },
+        .{ .{ .load_xmm1_rax = .{ .offset = 16, .size = .eight } }, "\xf2\x0f\x10\x48\x10" },
+        .{ .{ .store_rcx_xmm1 = .{ .offset = 8, .size = .four } }, "\xf3\x0f\x11\x49\x08" },
         .{ .{ .add_rax_m64_rcx = 16 }, "\x48\x03\x41\x10" },
         .{ .{ .store_al = .{ .base = 13, .displacement = 0 } }, "\x41\x88\x45\x00" },
         .{ .{ .store_ax = .{ .base = 10, .displacement = -128 } }, "\x66\x41\x89\x42\x80" },

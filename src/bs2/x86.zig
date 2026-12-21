@@ -138,6 +138,72 @@ const Trace = struct {
     const saved = pcs + capacity * 8;
 };
 
+const ByteLoop = struct {
+    src: ir.Ref,
+    dst: ir.Ref,
+    bytes: u8,
+    swap: bool,
+
+    // Match a complete zero-based loop over two fixed byte views. Only
+    // widen one source line, with no other effects or carried values.
+    fn match(input: ir.Function, entry: ir.Block) ?ByteLoop {
+        if (entry.exit != .enter or entry.exit.enter.len != 1) return null;
+        const header = entry.exit.enter.target;
+        const guard = input.blocks[header];
+        const index = entry.end;
+        if (guard.end != index + 1 or guard.exit != .branch) return null;
+        const b = guard.exit.branch;
+        if (b.signed or b.op != .lt or b.lhs != index or b.yes != header + 1) return null;
+        const body = input.blocks[b.yes];
+        if (body.exit != .repeat or body.exit.repeat.target != header or body.exit.repeat.exits) return null;
+        const ops = input.values[guard.end..body.end];
+        if (ops.len != 10 and ops.len != 12) return null;
+        const start = input.values[input.arguments[entry.exit.enter.start]].kind;
+        const stop = input.values[b.rhs].kind;
+        if (start != .constant or start.constant != 0 or stop != .constant) return null;
+        if (stop.constant < 4 or stop.constant > 64 or stop.constant % 4 != 0) return null;
+        if (guard.line != entry.line or body.line != entry.line or input.values[index].line != entry.line) return null;
+        for (ops) |v| if (v.line != entry.line) return null;
+
+        // Both addresses must be invariant base + index * 1.
+        var bases: [2]ir.Ref = undefined;
+        for (&bases, [_]u32{ 0, 3 }) |*base, i| {
+            const mul = ops[i + 1].kind;
+            if (mul != .binary or mul.binary.lhs != index or mul.binary.rhs != guard.end + i or
+                mul.binary.pointer_check != .none or !unitStride(input.values, guard.end + i + 1)) return null;
+            const add = ops[i + 2].kind;
+            if (add != .binary or add.binary.op != .add or add.binary.bits != 0 or add.binary.pointer_check != .offset or
+                add.binary.lhs >= index or add.binary.rhs != guard.end + i + 1) return null;
+            base.* = add.binary.lhs;
+        }
+        const last = body.end - 1;
+        const inc = input.values[last].kind;
+        const one = input.values[last - 1].kind;
+        if (input.arguments[body.exit.repeat.start] != last or one != .constant or one.constant != 1 or
+            inc != .binary or inc.binary.op != .add or inc.binary.bits != 0 or inc.binary.pointer_check != .none or
+            inc.binary.lhs != index or inc.binary.rhs != last - 1) return null;
+
+        const swap = ops.len == 12;
+        const src = guard.end + 2;
+        const dst = guard.end + 5;
+        if (!reads(ops[6], src) or !writes(ops[ops.len - 3], dst, guard.end + 6)) return null;
+        if (swap and (!reads(ops[7], dst) or !writes(ops[8], src, guard.end + 7))) return null;
+        return .{ .src = bases[0], .dst = bases[1], .bytes = @intCast(stop.constant), .swap = swap };
+    }
+
+    fn reads(v: ir.Value, ptr: ir.Ref) bool {
+        if (v.width != .byte or v.kind != .load) return false;
+        const l = v.kind.load;
+        return !l.is_volatile and l.offset == 0 and l.ptr == ptr;
+    }
+
+    fn writes(v: ir.Value, ptr: ir.Ref, value: ir.Ref) bool {
+        if (v.width != .byte or v.kind != .store) return false;
+        const s = v.kind.store;
+        return !s.is_volatile and s.offset == 0 and s.ptr == ptr and s.value == value;
+    }
+};
+
 // A straight-line loop can test i < min(stop, len) once per trip. On
 // failure the original guard distinguishes normal exit from a bad index.
 // Both limits must already exist on entry, and nothing may precede the
@@ -1164,6 +1230,48 @@ const Emitter = struct {
         }
     }
 
+    fn byteLoop(e: *Emitter, loop: ByteLoop) !void {
+        // Fall back to the original checked loop on address wrap or overlap.
+        // In particular a partial overlap observes earlier byte stores.
+        const n: i32 = loop.bytes;
+        var slow: [3]usize = undefined;
+        for ([_]ir.Ref{ loop.src, loop.dst }, 0..) |ref, i| {
+            try e.load(ref);
+            try e.put(.{ .cmp_rax = -n });
+            try e.put(.{ .jcc_rel32 = .{ .condition = .above, .displacement = 0 } });
+            slow[i] = e.bytes.items.len;
+            if (i == 0) try e.put(.mov_rcx_rax);
+        }
+        // Shift the overlapping differences [1-n,n-1] down to [0,2n-2].
+        try e.put(.sub_rcx_rax);
+        try e.put(.mov_rax_rcx);
+        try e.put(.{ .add_rax_imm8 = @intCast(n - 1) });
+        try e.put(.{ .cmp_rax = 2 * n - 1 });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+        slow[2] = e.bytes.items.len;
+
+        try e.load(loop.src);
+        try e.put(.mov_rcx_rax);
+        try e.load(loop.dst);
+        var offset: i32 = 0;
+        while (offset < n) {
+            const left = n - offset;
+            const c: x86.memory.Chunk = .{ .offset = offset, .size = if (left >= 16) .sixteen else if (left >= 8) .eight else .four };
+            try e.memory(.{ .load_xmm0_rcx = c });
+            if (loop.swap) try e.memory(.{ .load_xmm1_rax = c });
+            try e.memory(.{ .store_rax_xmm0 = c });
+            if (loop.swap) try e.memory(.{ .store_rcx_xmm1 = c });
+            offset += @backingInt(c.size);
+        }
+        // Enter the ordinary header with the final counter or with zero.
+        try e.put(.{ .mov_eax = loop.bytes });
+        try e.put(.{ .jmp_rel32 = 0 });
+        const done = e.bytes.items.len;
+        for (slow) |after| try e.bind(after, done);
+        try e.put(.{ .mov_eax = 0 });
+        try e.bind(done, e.bytes.items.len);
+    }
+
     fn loopTransfer(e: *Emitter, first: ir.Ref, refs: []const ir.Ref) !void {
         if (refs.len == 1) return e.load(refs[0]);
         var buffer: copies.Buffer = undefined;
@@ -2129,8 +2237,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             var offset: i32 = 0;
                             const last: i32 = @intCast(bytes - 16);
                             while (true) : (offset = @min(offset + 16, last)) {
-                                try e.memory(.{ .movups_xmm0_rcx = offset });
-                                try e.memory(.{ .movups_rax_xmm0 = offset });
+                                try e.memory(.{ .load_xmm0_rcx = .{ .offset = offset, .size = .sixteen } });
+                                try e.memory(.{ .store_rax_xmm0 = .{ .offset = offset, .size = .sixteen } });
                                 if (offset == last) break;
                             }
                         },
@@ -2755,7 +2863,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 patches[if (j.len == 0) j.target else index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {
-                try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);
+                if (ByteLoop.match(input, block)) |loop| {
+                    try e.byteLoop(loop);
+                } else try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);
                 if (block.exit == .enter) if (loopLimit(input, t.target)) |len| {
                     // A single loop parameter travels in RAX.
                     if (t.len == 1) try e.put(.mov_r10_rax);
@@ -4175,6 +4285,86 @@ test "small poison stores touch exactly the requested bytes and return the origi
         try testing.expect(run(dst[1..].ptr) == dst[1..].ptr);
         try testing.expectEqualSlices(u8, &expected, &dst);
     }
+}
+
+test "fixed byte loops stream overlaps in order and stop exactly at a guard page" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const size = std.heap.pageSize();
+    const pages = try std.posix.mmap(null, 2 * size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(pages);
+    try std.process.protectMemory(@alignCast(pages[size..]), .{});
+    const buf = pages[size - 140 .. size];
+    for ([_]bool{ false, true }) |swap| for (0..66) |len| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const one: ir.Value = .{ .width = .qword, .kind = .{ .constant = 1 } };
+        var values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .constant = len } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+            one,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 4, .rhs = 5 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 6, .pointer_check = .offset } } },
+            one,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 4, .rhs = 8 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 9, .pointer_check = .offset } } },
+            .{ .width = .byte, .kind = .{ .load = .{ .ptr = 7, .offset = 0 } } },
+            .{ .width = .byte, .kind = .{ .load = .{ .ptr = 10, .offset = 0 } } },
+            .{ .width = .byte, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 12 } } },
+            .{ .width = .byte, .kind = .{ .store = .{ .ptr = 10, .offset = 0, .value = 11 } } },
+            one,
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 4, .rhs = if (swap) 15 else 13 } } },
+        };
+        if (!swap) @memmove(values[12..15], values[14..17]);
+        const end: ir.Ref = if (swap) 17 else 15;
+        for (values[4..end]) |*v| v.line = 7;
+        const input: ir.Function = .{
+            .values = values[0..end],
+            .arguments = &.{ 3, end - 1 },
+            .blocks = &.{
+                .{ .end = 4, .line = 7, .exit = .{ .enter = .carry(1, 0, 1) } },
+                .{ .end = 5, .line = 7, .exit = .{ .branch = .{ .lhs = 4, .rhs = 2, .op = .lt, .signed = false, .yes = 2, .no = 3 } } },
+                .{ .end = end, .line = 7, .exit = .{ .repeat = .carry(1, 1, 1) } },
+                .{ .end = end, .line = 9, .exit = .{ .ret = 4 } },
+            },
+            .result = .qword,
+        };
+        try input.validate();
+        const code = try emit(arena.allocator(), input);
+        if (len == 24) {
+            try testing.expect(std.mem.find(u8, code.bytes, "\xf2\x0f\x10\x41\x10") != null); // movsd 16(%rcx),%xmm0
+            try testing.expectEqual(7, code.rows[0].line_delta);
+            try testing.expectEqual(9, code.rows[1].line_delta);
+            values[11].kind.load.is_volatile = true;
+            try testing.expect(ByteLoop.match(input, input.blocks[0]) == null);
+            values[11].kind.load.is_volatile = false;
+            values[11].line = 8;
+            try testing.expect(ByteLoop.match(input, input.blocks[0]) == null);
+        }
+        const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(page);
+        @memcpy(page, code.bytes);
+        try std.process.protectMemory(page, .{ .read = true, .execute = true });
+        const run: *const fn ([*]u8, [*]u8) callconv(.c) usize = @ptrCast(page.ptr);
+        // One view ends at the inaccessible page. Sweep both directions
+        // through identical, partially overlapping, adjacent and gapped views.
+        for (0..len + 3) |gap| for ([_]bool{ false, true }) |reverse| {
+            const a = buf.len - len - if (reverse) 0 else gap;
+            const b = buf.len - len - if (reverse) gap else 0;
+            for (buf, 0..) |*byte, i| byte.* = @truncate(i * 37);
+            var expected = buf[0..140].*;
+            for (0..len) |i| {
+                const old = expected[a + i];
+                if (swap) expected[a + i] = expected[b + i];
+                expected[b + i] = old;
+            }
+            try testing.expectEqual(len, run(buf[a..].ptr, buf[b..].ptr));
+            try testing.expectEqualSlices(u8, &expected, buf);
+        };
+    };
 }
 
 test "fixed copies end at a guard page, preserve surrounding bytes and return the destination" {
