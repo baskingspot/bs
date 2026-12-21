@@ -199,6 +199,12 @@ const FrozenStorage = struct {
             std.mem.writeInt(u64, f.bytes.items[offset..][0..8], ptr, .little);
             return;
         }
+        const target, const complete = try f.stringTarget(g, ptr, len, sentinel);
+        try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target }, .string_descriptor = complete });
+        std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
+    }
+
+    fn stringTarget(f: *FrozenStorage, g: *const Graph, ptr: u64, len: u64, sentinel: bool) !struct { u32, bool } {
         // A const view can refer to mutable storage. Only anonymous string
         // inputs belong to this result, never stack slots or named globals.
         const input, const start = try g.stringInput(ptr);
@@ -210,13 +216,16 @@ const FrozenStorage = struct {
             target.value_ptr.* = @intCast(f.bytes.items.len);
             try f.bytes.appendSlice(g.arena, input);
         }
-        try f.slots.append(g.arena, .{
-            .offset = offset,
-            .target = .{ .interior = target.value_ptr.* + @as(u32, @intCast(start)) },
-            // Only a complete literal can be pooled by its visible bytes.
-            .string_descriptor = start == 0 and len + 1 == input.len and input[len] == 0,
-        });
-        std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
+        // Only a complete literal can be pooled by its visible bytes.
+        return .{ target.value_ptr.* + @as(u32, @intCast(start)), start == 0 and len + 1 == input.len and input[len] == 0 };
+    }
+
+    fn sealedBytes(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, len: u64, remaining: *usize) anyerror!?u32 {
+        const index = g.seals.types.get(ptr) orelse return null;
+        const source = parent.evaluation.snapshots.items[index];
+        if (source != .array or !source.array.elem.same(.byte) or source.array.len != len) return error.UnsupportedBody;
+        const target = try f.add(g, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } }, remaining);
+        return target;
     }
 
     fn stringSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: usize) !u32 {
@@ -280,6 +289,13 @@ const FrozenStorage = struct {
                 }
                 for (0..a.len) |i| {
                     const pos: u32 = @intCast(i * 16);
+                    const key = try g.mem.load(ptr + pos, 8);
+                    const len = try g.mem.load(ptr + pos + 8, 8);
+                    if (try f.sealedBytes(g, parent, key, len, remaining)) |target| {
+                        try f.slots.append(g.arena, .{ .offset = base + pos, .target = .{ .interior = target } });
+                        std.mem.writeInt(u64, f.bytes.items[base + pos + 8 ..][0..8], len, .little);
+                        continue;
+                    }
                     try f.string(g, ptr + pos, base + pos, false);
                 }
             },
@@ -405,6 +421,26 @@ pub const RecordOutput = struct {
             var base = start + field.offset;
             if (ty == .layout_only) ty = try parent.comptimeFactoryField(record, field_index);
             if (ty == .array_storage) ty = .{ .array = try parent.recordArrayField(record, field_index) };
+            const views = ty == .array and ty.array.elem.same(Sema.string_element);
+            const nested = record != out.ty and ty == .slice and !ty.slice.optional and !ty.slice.writable and ty.slice.elem.same(.byte) and ty.slice.alignment == null;
+            if (graph.file_initializer != null and rows_base == null and (views or nested)) {
+                if (storage.forwarded != null) return error.UnsupportedBody;
+                const count = if (views) ty.array.count() else 1;
+                if (count > remaining.*) return error.NoSpaceLeft;
+                remaining.* -= count;
+                for (0..count) |j| {
+                    const offset = base + @as(u32, @intCast(j)) * 16;
+                    const ptr = try mem.load(address + offset, 8);
+                    const len = try mem.load(address + offset + 8, 8);
+                    var word = Word.scalar(offset, .qword, 0);
+                    if (len == 0 and ptr == Sema.zeroSizeAddress(1)) {
+                        word.bits = ptr;
+                    } else word.interior = try storage.sealedBytes(graph, parent, ptr, len, remaining) orelse (try storage.stringTarget(graph, ptr, len, false))[0];
+                    try out.words.append(arena, word);
+                    try out.words.append(arena, .scalar(offset + 8, .qword, len));
+                }
+                continue;
+            }
             if (ty == .array and ty.array.elem == .record) {
                 const elem = ty.array.elem.record;
                 const count = ty.array.count();
@@ -475,6 +511,8 @@ pub const RecordOutput = struct {
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;
                 }
+                // A layout-only factory pointer relies on the seal for its pointee type.
+                if (field.ty == .layout_only) return error.UnsupportedBody;
                 // An inline constructor can forward a nested block's sealed
                 // table. Preserve its offsets together, never the graph address.
                 if (ptr >= Graph.table_base) {
@@ -568,11 +606,9 @@ pub const RecordOutput = struct {
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (rows_base) |offset| {
                     const ptr = try mem.load(address + base, 8);
-                    if (graph.seals.types.get(ptr)) |index| {
-                        const source = parent.evaluation.snapshots.items[index];
-                        const len = try mem.load(address + base + 8, 8);
-                        if (sentinel or source != .array or !source.array.elem.same(.byte) or source.array.len != len) return error.UnsupportedBody;
-                        const target = try storage.add(graph, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } }, remaining);
+                    const len = try mem.load(address + base + 8, 8);
+                    if (try storage.sealedBytes(graph, parent, ptr, len, remaining)) |target| {
+                        if (sentinel) return error.UnsupportedBody;
                         try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
                         try out.words.append(arena, .scalar(base + 8, .qword, len));
                         continue;

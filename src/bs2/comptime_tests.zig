@@ -1519,6 +1519,74 @@ test "a file initializer preserves a factory local result's captures" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const b = Builder(i8).make(25);" ++ tail, "start"));
 }
 
+test "a file receiver freezes nested byte views but rejects a local loan" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Inner = struct { views: [2][]const u8 };
+        \\const R = struct {
+        \\    inner: Inner,
+        \\    table: [*]const []const u8,
+        \\    fn get(self: R, i: usize) u8 {
+        \\        if (self.inner.views[0].ptr != self.table[0].ptr) return 1;
+        \\        return self.inner.views[i][1] + self.table[0][1];
+        \\    }
+        \\};
+        \\fn make(comptime input: anytype) R {
+        \\    var work: [2]u8 = .{ 7, input.n };
+        \\    const first = work;
+        \\    var rows: [1][]const u8 = undefined;
+        \\    rows[0] = &first;
+        \\    const table = rows;
+        \\    work[1] = 17;
+    ;
+    const tail =
+        \\    return R{ .inner = .{ .views = .{ &first, second } }, .table = &table };
+        \\}
+        \\const r = make(.{ .n = 35 });
+        \\export fn start() u8 { return r.get(1); }
+    ;
+    try tests.checkSource(&s, head ++ "const copy = work; const second = &copy;" ++ tail, "start", 52);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const second = &work;" ++ tail, "start"));
+}
+
+test "an immutable descriptor array lends the caller's slice through a factory alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        values: [2]Value,
+        \\        fn get(self: @This(), i: usize) Value { return self.values[i]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table([]const u8){ .values = .{ "bad", "a*" } };
+        \\    return table.get(1)[1];
+        \\}
+    , "start", 42);
+}
+
+test "a nested byte view can point at a call's array result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { text: []const u8 };
+        \\const R = struct {
+        \\    inner: Inner,
+        \\    fn get(self: R) u8 { return self.inner.text[1]; }
+        \\};
+        \\fn bytes(n: u8) [2]u8 { return .{ 1, n }; }
+        \\fn make(comptime input: anytype) R {
+        \\    const text = &bytes(input.n);
+        \\    return R{ .inner = .{ .text = text } };
+        \\}
+        \\const r = make(.{ .n = 42 });
+        \\export fn start() u8 { return r.get(); }
+    , "start", 42);
+}
+
 test "a file receiver forwards a nested comptime record and its array snapshots" {
     var s = Session.init(gpa);
     defer s.deinit();

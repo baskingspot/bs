@@ -7290,6 +7290,13 @@ pub const Factory = struct {
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         var expr = decl.value_body orelse return null;
+        if (expr.len == 2 and try p.result(expr) == expr[0].toRef()) if (generic.captureSlot(p.zir, expr[0])) |slot| {
+            if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), expr[0]) != null) return null;
+            const arg = try f.capture(p, slot);
+            if (arg != .type_arg or arg.type_arg != .pointer or arg.type_arg.pointer.size != .slice) return null;
+            try p.checkDecl(decl);
+            return Result.fromSlice(arg.type_arg.pointer);
+        };
         if (expr.len == 2 and p.tag(expr[0]) == .block and try p.result(expr) == expr[0].toRef()) {
             const block = expr[0];
             const seq = p.blockBody(block);

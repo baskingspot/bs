@@ -5915,6 +5915,23 @@ fn cloneResultFactory(s: *Sema, f: *const Program.Factory, depth: u32) anyerror!
     return factory;
 }
 
+// RecordOutput resolves each view against sealed arrays or literal input.
+// Other slice shapes still need the initializer's own ownership checks.
+fn snapshotViews(record: *const Program.Record) bool {
+    for (record.fields) |*field| {
+        var view = record.*;
+        view.fields = field[0..1];
+        if (!view.hasBorrow(.slice)) continue;
+        switch (field.ty) {
+            .record => |child| if (!snapshotViews(child)) return false,
+            .array => |a| if (!a.elem.same(string_element)) return false,
+            .slice => |v| if (v.writable or v.optional or v.alignment != null or !v.elem.same(.byte)) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Comptime.Initializer, outputs: *Comptime.Outputs) !ir.Function {
     const p = &s.file.program;
     const expected = initializer.ty;
@@ -6025,6 +6042,7 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             if (!view.hasBorrow(.slice)) continue;
             // RecordOutput checks the actual optional payload after execution.
             if (field.ty == .slice and field.ty.slice.optional) continue;
+            if ((field.ty == .record or field.ty == .array) and snapshotViews(&view)) continue;
             if (initializer.static_slices and field.ty == .slice and field.ty.slice.elem.same(.byte) and field.ty.slice.alignment == null) {
                 outputs.static_slices = true;
                 continue;
@@ -31976,7 +31994,18 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     try s.storeVector(try s.vectorSlots(ptr, child.vector), base);
                     return .{ .immutable_ptr = .{ .ptr = ptr, .child = child, .layout = layout, .local_storage = true } };
                 }
-                if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
+                if (base == .sequence and base.sequence.array) {
+                    var seq = base.sequence;
+                    // &call() owns its array result. A reference to a local
+                    // array, even through a const slice, is still a loan.
+                    if (s.freezing_return and s.query_depth == 0 and p.tag(i) == .ref and seq.elem.same(.byte) and seq.sentinel == null) seal: {
+                        const call = referenceBase(p, ref).toIndex() orelse break :seal;
+                        if (!error_flow.isCall(p.tag(call)) or s.locals.contains(call.toRef())) break :seal;
+                        const len = try seq.fixedLen(s);
+                        if (len != 0) seq.ptr = try s.sealSnapshot(seq.ptr, try seq.elem.layout().array(len), .{ .array = .{ .elem = seq.elem, .len = len } });
+                    }
+                    return arrayAddress(seq);
+                }
                 if (base == .record_list and base.record_list.array and p.tag(i) == .ref) return .{ .record_list = .{ .values = base.record_list.values, .owner = base.record_list.owner } };
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
                 if (literalNumber(base)) |n| {
@@ -49716,8 +49745,14 @@ fn addressedRecord(s: *Sema, child: *const Program.Record, i: Inst.Index) !aggre
 }
 
 pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usize) !Program.Record.FieldType {
-    if (record.factory != null or record.reified != null) return error.UnsupportedBody;
+    if (record.reified != null) return error.UnsupportedBody;
     const field = try PointerLayout.recordMember(s, record, index);
+    if (record.factory != null) {
+        const file = s.files.by_path.get(record.file).?;
+        const ptr = try pointer.decode(&file.program.zir, field.raw.ty) orelse return error.UnsupportedBody;
+        if (ptr.passing != .read_only) return error.UnsupportedBody;
+        return .{ .record_pointer = .{ .target = null, .writable = false } };
+    }
     const child = field.factory orelse return error.UnsupportedBody;
     const factory = child.factory orelse return error.UnsupportedBody;
     if (factory.nominal == null) return .{ .record = child };
@@ -99049,7 +99084,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .alignment = record.ty.fieldPointer(record.field_alignment, f),
             .writer = if (record.writable(base)) owner else .none,
             .local_storage = record.borrow == .none or record.local_projection,
-            .incoming_descriptors = a.elem == .address and record.whole_parameter and !record.borrows_local,
+            .incoming_descriptors = (a.elem == .address or a.elem.same(string_element)) and record.whole_parameter and !record.borrows_local,
             .columns = if (a.elem == .address) s.receiverColumns(record, base, a.len) else null,
         } },
         .tag => blk: {
