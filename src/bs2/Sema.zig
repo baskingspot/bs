@@ -74685,7 +74685,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
         if (stores.values.count() != 0) return error.UnsupportedBody;
         return s.endAggregateReturn(result);
     }
-    if (result.recordPayload() != null or result.arrayPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result == .plain_void or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result == .plain_void or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         ref = returnOperand(p, ref);
     }
     const pending = s.early_returns.items.len;
@@ -87069,10 +87069,21 @@ const CallArguments = struct {
     }
 };
 
+fn optionalUnionArgument(s: *Sema, call: Emitted) !Local {
+    const payload = try s.taggedCallValue(call);
+    const ty = try s.unionShapeOf(payload) orelse return error.UnsupportedSignature;
+    var slot = if (payload == .union_slot) payload.union_slot else try s.taggedSlot(ty, payload.tagged_field);
+    // The result buffer exists even on null. Only the returned address
+    // distinguishes a present payload from absence.
+    slot.ptr = call.value;
+    return .{ .optional_union_slot = slot };
+}
+
 fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.UnionArg, depth: u32) !UnionSlot {
-    const operand: Local = if (ref == .null_value) .null_value else try s.unionOperand(call, ref, u.fields, depth, .stored);
+    var operand: Local = if (ref == .null_value) .null_value else try s.unionOperand(call, ref, u.fields, depth, .stored);
     // A null address distinguishes absence from every possible union tag.
     if (u.optional and operand == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
+    if (u.optional and operand == .optional_tagged) operand = try s.optionalUnionArgument(operand.optional_tagged);
     if (u.optional and operand == .optional_union_slot) {
         if (operand.optional_union_slot.ty != u.fields) return error.TypeMismatch;
         return operand.optional_union_slot;
@@ -89820,16 +89831,7 @@ const ArgumentBinding = struct {
             if (value.optional_single.local_storage) frame.local.data = true;
             return named.inlineLocal(index, value);
         }
-        if (!param.is_comptime and value == .optional_tagged) {
-            const call = value.optional_tagged;
-            const payload = try s.taggedCallValue(call);
-            const ty = try s.unionShapeOf(payload) orelse return error.UnsupportedSignature;
-            var slot = if (payload == .union_slot) payload.union_slot else try s.taggedSlot(ty, payload.tagged_field);
-            // The result buffer exists even on null. Only the returned
-            // address distinguishes a present payload from absence.
-            slot.ptr = call.value;
-            value = .{ .optional_union_slot = slot };
-        }
+        if (!param.is_comptime and value == .optional_tagged) value = try s.optionalUnionArgument(value.optional_tagged);
         if (!param.is_comptime and value == .optional_union_slot) {
             if (value.optional_union_slot.borrows_local) frame.local.data = true;
             return named.inlineLocal(index, value);

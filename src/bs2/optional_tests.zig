@@ -57,6 +57,22 @@ test "record return copies an optional union alongside a union call" {
     , "start", 42);
 }
 
+test "optional tagged call passes both null and present variants to a typed parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { on, off, other: u8 };
+        \\fn mode(n: u8) ?Mode {
+        \\    return switch (n) { 0 => null, 1 => .on, else => .off };
+        \\}
+        \\fn read(m: ?Mode) u8 {
+        \\    const v = m orelse return 2;
+        \\    return switch (v) { .on => 10, .off => 30, .other => 0 };
+        \\}
+        \\export fn start() u8 { return read(mode(0)) + read(mode(1)) + read(mode(2)); }
+    , "start", 42);
+}
+
 test "orelse block ending in a noreturn call preserves a fallible optional enum" {
     var s = Session.init(gpa);
     defer s.deinit();
