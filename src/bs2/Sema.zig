@@ -57175,6 +57175,8 @@ fn recordCopy(s: *Sema, record: RecordValue) !Local {
     copy.context_owner = record.contextOwner();
     copy.writer = null;
     copy.borrow = .none;
+    // The copy owns its slot. Its fields still borrow the same backing storage.
+    copy.local_projection = false;
     copy.field_alignment = null;
     try s.copyRecordFields(copy.ptr, record);
     return .{ .record = copy };

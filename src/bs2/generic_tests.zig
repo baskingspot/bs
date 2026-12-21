@@ -3173,6 +3173,29 @@ test "reflected optional union fields forward through nested generic calls" {
     , "start", 40);
 }
 
+test "reflected record copies in argument tuples follow field renames" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "b", "tail", "b" }, .{ 133, 136, 133 }) |field, expected| {
+        const source =
+            \\const Leaf = struct { bytes: []const u8 };
+            \\fn read(args: anytype) u8 {
+            \\    return args[1].bytes[0] + @as(u8, @intCast(args[0].len));
+            \\}
+            \\fn sum(x: Pair) u8 {
+            \\    var n: u8 = 0;
+            \\    inline for (@typeInfo(Pair).@"struct".field_names) |name| {
+            \\        n += read(.{name, @field(x, name)});
+            \\    }
+            \\    return n;
+            \\}
+            \\export fn start() u8 { return sum(.{ .a = .{ .bytes = "A" }, .
+        ++ field ++ " = .{ .bytes = \"B\" } }); }\n" ++
+            "const Pair = struct { a: Leaf, " ++ field ++ ": Leaf };";
+        try tests.checkSource(&s, source, "start", expected);
+    }
+}
+
 test "selected struct field keeps the captured union tag across edits" {
     const source =
         \\fn List(comptime T: type) type {
