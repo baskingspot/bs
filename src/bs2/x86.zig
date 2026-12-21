@@ -22,6 +22,15 @@ fn isMultiply(op: ir.Op) bool {
     return op == .mul or op == .mul_high or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
 }
 
+// A byte index already is its offset. Only checked full-width MUL is
+// eligible: wrapping products can supply flags to a following overflow.
+fn unitStride(values: []const ir.Value, index: usize) bool {
+    const v = values[index];
+    const b = v.kind.binary;
+    return v.width == .qword and b.op == .mul and b.bits == 0 and
+        values[b.rhs].kind == .constant and values[b.rhs].kind.constant == 1;
+}
+
 fn inverse(op: std.math.CompareOperator) std.math.CompareOperator {
     return switch (op) {
         .eq => .neq,
@@ -170,9 +179,34 @@ const Frame = struct {
     args_intact: bool = true,
     variadic: ?sysv.Arguments = null,
     rax: ?ir.Ref = null,
+    free: u16 = 0,
+
+    // Scalar leaf instructions use RAX, RCX and RDX as scratch.
+    // Give each home a distinct caller-save register for the whole function.
+    // Any unknown clobber or operation needing an addressable slot opts out.
+    fn available(input: ir.Function) u16 {
+        if (input.floats) |abi| if (abi.snapshots().count() != 0) return 0;
+        var regs: u16 = (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 7) | (1 << 6);
+        for (input.values) |v| switch (v.kind) {
+            .shift, .bounds => regs &= ~@as(u16, 1 << 10), // Exact shifts and loopLimit save RAX in R10.
+            .parameter, .constant, .loop_param, .merge, .binary, .unary, .bit_count, .overflow, .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .check_exact, .narrow, .narrow_signed, .load, .store, .data => {},
+            else => return 0,
+        };
+        return regs;
+    }
+
+    // The frame size limit leaves the bottom 16 displacements unused.
+    fn register(slot: i32) ?u4 {
+        return if (slot < -0x7fff_fff0) @truncate(@as(u32, @bitCast(slot))) else null;
+    }
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
         if (f.slots[ref] != 0) return;
+        if (f.free != 0) {
+            f.slots[ref] = std.math.minInt(i32) + @as(i32, @ctz(f.free));
+            f.free &= f.free - 1;
+            return;
+        }
         f.size += if (f.values[ref].width == .qword) @as(u32, 8) else 4;
         if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
         f.slots[ref] = -@as(i32, @intCast(f.size));
@@ -209,6 +243,7 @@ const Frame = struct {
 
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
+        f.free = available(input);
         var outgoing: u32 = 0;
         var incoming: sysv.Arguments = .empty;
         const floats_in = input.floats orelse ir.FloatAbi.empty;
@@ -244,7 +279,15 @@ const Frame = struct {
                             // The IR reads a pointer. Only register values need a local copy.
                             if (loc == .xmm) f.size += 16;
                             try f.reserve(index);
-                        } else if (loc == .stack) f.slots[i] = 16 + 8 * @as(i32, loc.stack);
+                        } else if (loc == .stack) {
+                            f.slots[i] = 16 + 8 * @as(i32, loc.stack);
+                        } else if (f.free != 0 and loc == .gp and loc.gp != 2 and loc.gp != 3) {
+                            // Parameters precede every reservation. Keep the incoming home.
+                            const gp = [_]u4{ 7, 6, 2, 1, 8, 9 };
+                            const reg = gp[loc.gp];
+                            f.free &= ~(@as(u16, 1) << reg);
+                            f.slots[i] = std.math.minInt(i32) + @as(i32, reg);
+                        }
                         continue;
                     },
                     .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) {
@@ -380,9 +423,9 @@ const Frame = struct {
                         if (f.values[s.count].kind != .constant) try f.reserve(s.count);
                     },
                     .binary => |b| {
-                        if (isMultiply(b.op) or b.op.unsignedDivision() or b.op.signedDivision()) {
+                        if ((isMultiply(b.op) and f.rax != b.rhs) or b.op.unsignedDivision() or b.op.signedDivision()) {
                             try f.use(b.lhs, false);
-                            try f.reserve(b.rhs);
+                            if (!unitStride(f.values, i)) try f.reserve(b.rhs);
                         } else if (f.values[b.rhs].kind == .constant) {
                             try f.use(b.lhs, false);
                         } else {
@@ -551,17 +594,27 @@ const Emitter = struct {
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
         const slot = e.frame.slots[ref];
+        if (Frame.register(slot)) |reg| return e.move(ref, reg, 1);
         try e.put(if (e.frame.values[ref].width == .qword) .{ .load_rcx_rbp = slot } else .{ .load_ecx_rbp = slot });
+    }
+
+    fn move(e: *Emitter, ref: usize, src: u4, dst: u4) !void {
+        try e.explicit(if (e.frame.values[ref].width == .qword)
+            .{ .movq = .{ .src = src, .dst = dst } }
+        else
+            .{ .movl_reg = .{ .src = src, .dst = dst } });
     }
 
     fn store(e: *Emitter, ref: usize) !void {
         const slot = e.frame.slots[ref];
+        if (Frame.register(slot)) |reg| return e.move(ref, 0, reg);
         try e.put(if (e.frame.values[ref].width == .qword) .{ .store_rax_rbp = slot } else .{ .store_eax_rbp = slot });
     }
 
     fn load(e: *Emitter, ref: ir.Ref) !void {
         const v = e.frame.values[ref];
         const slot = e.frame.slots[ref];
+        if (Frame.register(slot)) |reg| return e.move(ref, reg, 0);
         if (slot != 0) return e.put(if (v.width == .qword) .{ .load_rax_rbp = slot } else .{ .load_eax_rbp = slot });
         try e.materialize(v);
     }
@@ -1408,8 +1461,11 @@ const Emitter = struct {
                 try e.put(.inc_rax);
             }
         } else if (isMultiply(op)) {
-            try e.load(lhs);
-            try e.loadRcx(rhs);
+            if (unitStride(e.frame.values, index)) return e.load(lhs);
+            // An unreserved rhs is already in RAX. MUL is commutative.
+            const swap = e.frame.slots[rhs] == 0;
+            try e.load(if (swap) rhs else lhs);
+            try e.loadRcx(if (swap) lhs else rhs);
             // MUL and IMUL agree on the low bits, but not on overflow.
             const next = index + 1;
             const signed = op == .mul_signed or op == .mul_sat_signed or
@@ -1434,6 +1490,9 @@ const Emitter = struct {
                     .qword => unreachable,
                 },
             });
+        } else if (add and operand == .constant and operand.constant <= 127) {
+            try e.load(lhs);
+            try e.put(.{ .add_rax_imm8 = @intCast(operand.constant) });
         } else {
             if (operand == .constant) {
                 // Qword immediates sign-extend from 32 bits. Keep the full rhs.
@@ -1576,8 +1635,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     const rel32 = try arena.alloc(usize, e.frame.relocations);
     try e.put(.push_rbp);
     try e.put(.mov_rbp_rsp);
-    if (e.frame.size != 0) {
-        try e.put(.{ .sub_rsp = e.frame.size });
+    if (e.frame.size != 0) try e.put(.{ .sub_rsp = e.frame.size });
+    {
         if (input.trace == .owner) {
             const base = e.frame.trace_base;
             try e.put(.{ .store_r15_rbp = base + Trace.saved });
@@ -1602,6 +1661,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
             if (slot >= 0 or (v.kind != .parameter and v.kind != .constant)) continue;
+            if (v.kind == .parameter and Frame.register(slot) != null) switch (e.frame.incoming[i]) {
+                .gp => |reg| if (reg != 2 and reg != 3) continue,
+                else => {},
+            };
             if (v.kind == .parameter and input.floats != null and input.floats.?.snapshots().isSet(i)) {
                 switch (e.frame.incoming[i]) {
                     .xmm => |reg| {
@@ -2270,7 +2333,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
             }
             if (slot != 0) try e.store(i);
-            if (v.line) |line| try e.record(offset_before, line);
+            if (v.line) |line| {
+                if (offset_before == e.bytes.items.len and v.kind == .binary and unitStride(input.values, i))
+                    try e.rowAt(offset_before, line)
+                else
+                    try e.record(offset_before, line);
+            }
         }
         start = block.end;
         const exit_offset = e.bytes.items.len;
@@ -2704,6 +2772,7 @@ test "loop updates reuse dead parameter slots but preserve later reads and paral
             try testing.expectEqual(expected, run());
         }
         try testing.expectEqual(later == 3, slots[2] == slots[4]);
+        try testing.expectEqual(0, frame.size);
     }
 }
 
