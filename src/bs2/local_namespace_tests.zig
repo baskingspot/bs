@@ -345,7 +345,7 @@ test "an erased callback captures slice and enum parameter types across equal la
         \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
         \\    return @Tuple(&fields);
         \\}
-        \\fn run(comptime f: anytype, args: ArgsTuple(@TypeOf(f))) u8 {
+        \\pub fn run(comptime f: anytype, args: ArgsTuple(@TypeOf(f))) u8 {
         \\    const Args = @TypeOf(args);
         \\    const Handler = struct {
         \\        fn invoke(ctx: *const anyopaque) u8 {
@@ -401,6 +401,22 @@ test "an erased callback captures slice and enum parameter types across equal la
     ;
     try tests.checkSource(&s, handle ++ body, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(handle ++ "saved = @intFromPtr(item.buf.ptr);" ++ body, "start"));
+    const batch =
+        \\const Batch = struct {
+        \\    rows: [][2]u8,
+        \\    n: u8,
+        \\    fn read(b: Batch) u8 { return b.n; }
+        \\};
+        \\export fn start() u8 {
+    ;
+    const rows = " data = [_][2]u8{.{ 7, 9 }}; return @import(\"run.zig\").run(Batch.read, .{Batch{ .rows = &data, .n = 42 }}); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = batch ++ "var" ++ rows },
+        .{ .path = "run.zig", .bytes = head },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = batch ++ "const" ++ rows;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     const tags =
         \\const Item = struct { n: u8 };
         \\const Index = enum(u8) { none = 255, _ };

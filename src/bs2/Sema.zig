@@ -57447,8 +57447,11 @@ const PointerLayout = struct {
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
             const child = view.elem.toIndex() orelse return null;
             if (owner.program.tag(child) == .array_type or owner.program.tag(child) == .array_type_sentinel) {
-                const query: LayoutQuery = .{ .sema = s, .file = owner };
+                // An erased callback can copy this field in a different file.
+                var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
+                const query = try PointerLayout.fieldQuery(s, owner, &walk);
                 const elem = try query.element(view.elem);
+                try s.visit(walk.reached.items);
                 if (elem != .row) return null;
                 return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
             }
