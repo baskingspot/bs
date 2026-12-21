@@ -19378,6 +19378,89 @@ test "a scalar store inside a zero-trip loop cannot initialize an output" {
     , "start"));
 }
 
+test "errdefer reads a scalar written on every return of a payload call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u8 };
+        \\
+    ;
+    const parse =
+        \\fn parse(out: *usize, fail: bool) error{Bad}!Item {
+    ;
+    const tail =
+        \\    if (fail) return error.Bad;
+        \\    out.* = 7;
+        \\    return Item{ .n = 2 };
+        \\}
+        \\fn read(out: *usize, fail: bool) error{Bad}!void {
+        \\    var n: usize = undefined;
+        \\    errdefer out.* = 1 + n;
+        \\    const item = try parse(&n, fail);
+        \\    out.* = n + item.n;
+        \\}
+        \\export fn start() usize {
+        \\    var a: usize = 0;
+        \\    var b: usize = 0;
+        \\    read(&a, false) catch return 1;
+        \\    read(&b, true) catch return a + b;
+        \\    return 2;
+        \\}
+    ;
+    inline for (.{ "", "inline " }) |mode| {
+        const source = head ++ mode ++ parse;
+        try tests.checkSource(&s, source ++ "errdefer out.* = 32;" ++ tail, "start", 42);
+        inline for (.{ "", "errdefer out.* = undefined;", "if (fail) return error.Bad; out.* = 32;", "errdefer out.* = out.* + 1;" }) |body|
+            try testing.expectError(error.Uninitialized, s.begin(source ++ body ++ tail, "start"));
+        try tests.checkSource(&s, source ++ "out.* = 33;" ++ tail, "start", 43);
+    }
+}
+
+test "expanded loop outputs require stores on break, failure and exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn scan(input: []const u8, end: *usize) error{Bad}!void {
+        \\    var seen = false;
+        \\    for (input, 0..) |c, i| {
+    ;
+    const body =
+        \\        if (c == '!') return error.Bad;
+        \\        if (seen) {
+        \\            end.* = end.* + 1;
+        \\            break;
+        \\        }
+    ;
+    const tail =
+        \\}
+        \\fn read(input: []const u8, out: *usize) error{Bad}!void {
+        \\    var n: usize = undefined;
+        \\    errdefer out.* = 40 + n;
+        \\    try scan(input, &n);
+        \\    out.* = n;
+        \\}
+        \\export fn start() usize {
+        \\    var n: usize = 0;
+        \\    read("ab", &n) catch return 0;
+        \\    if (n != 1) return 1;
+        \\    read("", &n) catch return 2;
+        \\    if (n != 0) return 3;
+        \\    read("a!", &n) catch return n + 1;
+        \\    return 4;
+        \\}
+    ;
+    const failure = "errdefer end.* = i;";
+    const transition = "end.* = i;";
+    const advance = "seen = true; }";
+    const exhausted = "else end.* = input.len;";
+    try tests.checkSource(&s, head ++ failure ++ body ++ transition ++ advance ++ exhausted ++ tail, "start", 42);
+    inline for (.{
+        head ++ body ++ transition ++ advance ++ exhausted ++ tail,
+        head ++ failure ++ body ++ advance ++ exhausted ++ tail,
+        head ++ failure ++ body ++ transition ++ advance ++ tail,
+    }) |source| try testing.expectError(error.Uninitialized, s.begin(source, "start"));
+}
+
 test "a failed try never defines the output for a catch or an errdefer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

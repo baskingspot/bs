@@ -1302,6 +1302,7 @@ pub fn readAddresses(f: ir.Function) Inputs {
 // forwarded store remains conditional on the current callee's proof.
 pub const Output = struct {
     slot: u8,
+    all_returns: bool = false,
     source: union(enum) { store: ir.Width, forward: struct { binding: u32, slot: u8 } },
 
     pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs, arrays: Inputs, error_void: bool) ![]const Output {
@@ -1314,6 +1315,7 @@ pub const Output = struct {
         // value. Never certify a copy from a potentially undefined input.
         if (!error_void and candidates.count() != writable.count()) return &.{};
         if (candidates.count() == 0) return &.{};
+        var all_returns = candidates;
         var sources: [ir.max_arguments]?Output = @splat(null);
         const missing = try scratch.alloc(Inputs, f.blocks.len);
         @memset(missing, .empty);
@@ -1358,6 +1360,7 @@ pub const Output = struct {
             switch (block.exit) {
                 .ret => |ref| {
                     const status = f.values[ref].kind;
+                    all_returns = all_returns.differenceWith(pending);
                     if (!error_void or (!block.returns_error and (status != .constant or status.constant == 0))) candidates = candidates.differenceWith(pending);
                 },
                 .branch => |b| {
@@ -1373,7 +1376,10 @@ pub const Output = struct {
         }
         var outputs: std.ArrayList(Output) = .empty;
         var slots = candidates.iterator(.{});
-        while (slots.next()) |slot| if (sources[slot]) |source| try outputs.append(arena, source);
+        while (slots.next()) |slot| if (sources[slot]) |*source| {
+            source.all_returns = all_returns.isSet(slot);
+            try outputs.append(arena, source.*);
+        };
         return outputs.items;
     }
 };

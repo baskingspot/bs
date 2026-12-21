@@ -1666,7 +1666,7 @@ const Snapshot = struct {
         return true;
     }
 
-    fn writesOutput(s: *const Snapshot, first: TextReloc, slot: u8, width: ir.Width) bool {
+    fn writesOutput(s: *const Snapshot, first: TextReloc, slot: u8, width: ir.Width, all_returns: bool) bool {
         var edge = first;
         var input = slot;
         for (0..s.units.count()) |_| {
@@ -1674,6 +1674,7 @@ const Snapshot = struct {
             const callee = s.units.getPtr(edge.target) orelse return false;
             for (callee.retention.outputs) |output| {
                 if (output.slot != input) continue;
+                if (all_returns and !output.all_returns) return false;
                 switch (output.source) {
                     .store => |size| return size == width,
                     .forward => |forward| {
@@ -2150,7 +2151,7 @@ const Snapshot = struct {
         // A fallible callback's output is only guaranteed on success. The
         // join returns no status, so it cannot discharge that requirement.
         return callback.kind == .call and callback.kind.call.result == .plain_void and
-            s.writesOutput(wrapper.relocations[body.packet_call], 0, .dword);
+            s.writesOutput(wrapper.relocations[body.packet_call], 0, .dword, false);
     }
 
     // Recheck the resolved graph, including reused callers. A body edit
@@ -2207,7 +2208,7 @@ const Snapshot = struct {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
                 if (dep.require_managed) |site| if (s.resultStorage(r) != .managed) return s.rejectRetention(session, name, site);
-                for (dep.require_outputs) |proof| if (!s.writesOutput(r, proof.slot, proof.width)) {
+                for (dep.require_outputs) |proof| if (!s.writesOutput(r, proof.slot, proof.width, proof.all_returns)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                     return error.Uninitialized;
                 };

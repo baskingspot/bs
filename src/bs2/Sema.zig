@@ -2478,7 +2478,7 @@ pub const Retention = struct {
 };
 
 pub const Dependency = struct {
-    pub const Output = struct { slot: u8, width: ir.Width, site: Location };
+    pub const Output = struct { slot: u8, width: ir.Width, all_returns: bool, site: Location };
 
     pub const Reads = struct {
         site: Location,
@@ -8916,7 +8916,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         if (linux_calls.packetCall(input, s.bindings.items)) |binding| s.retention.linux_body = .{ .packet_call = binding };
     }
     if (inputs == null and !info.signature.variadic and !info.signature.c_abi) {
-        if (writable_outputs.count() != 0 and (result == .error_void or result == .scalar or result == .plain_void))
+        if (writable_outputs.count() != 0 and (result.fallible() or result == .scalar or result == .plain_void))
             s.retention.outputs = try call_borrow.Output.analyze(s.arena, s.symbols, input, s.bindings.items, writable_outputs, array_outputs, result == .error_void);
         s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
@@ -56118,9 +56118,9 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
     return .{ .ty = ty, .ref = ref, .comptime_depth = s.runtime_depth };
 }
 
-// Demand a store at the read, not when taking an address. An ordinary
-// call must dominate the read in this block; a try must enter it on success.
-fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
+// Demand a store at the read, not when taking an address. A cleanup on
+// the failure edge needs a stronger proof than a read after try.
+fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8, all_returns: bool } {
     if (s.evaluation.depth != 0 or s.query_depth != 0) return null;
     const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
     if (s.word_outputs == null) {
@@ -56134,9 +56134,12 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
     const c = s.values.items[binding.call_ref.?].kind.call;
     const args = s.arguments.items[c.start..][0..c.len];
     const sig = &binding.dependency.kind.call;
+    var all_returns = false;
     if (binding.try_split) |split| {
-        if (s.in_loop) return null;
-        if (sig.result != .error_void or s.blocks.items[split].exit.branch.no != s.blocks.items.len) return null;
+        const arms = s.blocks.items[split].exit.branch;
+        all_returns = arms.yes == s.blocks.items.len;
+        if (!all_returns and (s.in_loop or arms.no != s.blocks.items.len)) return null;
+        if (!sig.result.fallible()) return null;
         if (std.mem.countScalar(ir.Ref, args, slot) != 1) return null;
     } else {
         if (sig.result != .scalar and sig.result != .plain_void) return null;
@@ -56152,7 +56155,12 @@ fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
         if (!writer) return null;
     }
     const output = std.mem.findScalar(ir.Ref, args, slot) orelse return null;
-    return .{ .binding = binding, .slot = @intCast(output) };
+    return .{ .binding = binding, .slot = @intCast(output), .all_returns = all_returns };
+}
+
+fn expandedOutput(s: *Sema, slot: ir.Ref, ty: Program.Scalar) !bool {
+    if (s.evaluation.depth != 0 or s.query_depth != 0) return false;
+    return call_borrow.WordOutputs.expanded(s.arena, s.values.items, s.blocks.items, s.arguments.items, slot, ty.storage());
 }
 
 // A spawn passes the address in a packet, not in the call's argument list.
@@ -56225,15 +56233,16 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
             if (try s.callOutput(slot)) |output| {
                 const required = &output.binding.dependency.require_outputs;
                 for (required.*) |proof| {
-                    if (proof.slot == output.slot) break;
+                    if (proof.slot == output.slot and (!output.all_returns or proof.all_returns)) break;
                 } else {
                     const proofs = try s.arena.alloc(Dependency.Output, required.len + 1);
                     @memcpy(proofs[0..required.len], required.*);
-                    proofs[required.len] = .{ .slot = output.slot, .width = current.ty.storage(), .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+                    proofs[required.len] = .{ .slot = output.slot, .width = current.ty.storage(), .all_returns = output.all_returns, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
                     required.* = proofs;
                 }
                 return s.loadScalar(slot, current.ty);
             }
+            if (try s.expandedOutput(slot, current.ty)) return s.loadScalar(slot, current.ty);
             // Defer one possible status read until the full CFG (including
             // back edges and all address uses) is available. Never set ref.
             if (s.status_read == null and s.evaluation.depth == 0 and s.query_depth == 0 and current.ty.integer.bits() == 32 and
@@ -65189,6 +65198,11 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         const previous = s.return_site;
         defer s.return_site = previous;
         if (s.evaluation.depth != 0) s.return_site = .{ .file = s.file, .span = p.tree.nodeToSpan(node) };
+        if (edge == .runtime and s.query_depth == 0 and s.evaluation.depth == 0 and
+            (s.inline_depth == 0 or call.ty == .error_slice or call.ty == .error_void))
+        {
+            if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
+        }
         if (bare_codes) |codes| {
             try s.checkPropagation(result.?, call, node);
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = raw } });
@@ -65209,9 +65223,6 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
         if (s.query_depth == 0 and s.evaluation.depth == 0) {
-            if (s.inline_depth == 0 or call.ty == .error_slice or call.ty == .error_void) {
-                if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
-            }
             if (call.stderr_lock) |lock| s.bindings.items[lock.clear].stderr_loan = .{
                 .receiver = lock.receiver,
                 .success = s.blocks.items[edge.runtime].exit.branch.no,
@@ -74944,7 +74955,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
             if (s.query_depth == 0 and v.ref == null and v.loop_scratch == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
-                (v.uninitialized_slot == null or (!s.possibleThreadOutput(v.uninitialized_slot.?) and try s.callOutput(v.uninitialized_slot.?) == null)))
+                (v.uninitialized_slot == null or (!s.possibleThreadOutput(v.uninitialized_slot.?) and try s.callOutput(v.uninitialized_slot.?) == null and !try s.expandedOutput(v.uninitialized_slot.?, v.ty))))
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };

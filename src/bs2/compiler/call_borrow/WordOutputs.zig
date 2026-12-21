@@ -103,6 +103,133 @@ pub fn rewind(w: *WordOutputs, len: usize) void {
     w.* = .{ .slots = w.slots };
 }
 
+// In an expansion there is no call to summarize. Follow only paths still
+// missing a full store. The loop's return/break flags and switch tags can
+// exclude paths even when the store and read occur in different iterations.
+const Tags = u64;
+const any_tag = std.math.maxInt(Tags);
+
+fn tag(value: u64) Tags {
+    return if (value < 64) @as(Tags, 1) << @intCast(value) else any_tag;
+}
+
+const Path = struct {
+    ref: ?ir.Ref = null,
+    tags: Tags = 0,
+
+    fn include(p: *Path, ref: ?ir.Ref, tags: Tags) void {
+        if (tags == 0) return;
+        if (p.tags == 0) p.ref = ref;
+        if (p.ref != ref) p.* = .{ .tags = any_tag } else p.tags |= tags;
+    }
+
+    fn possible(p: Path, facts: []const Tags, ref: ir.Ref) Tags {
+        return if (p.ref == ref) p.tags else facts[ref];
+    }
+};
+
+pub fn expanded(arena: std.mem.Allocator, values: []const ir.Value, blocks: []const ir.Block, args: []const ir.Ref, slot: ir.Ref, width: ir.Width) !bool {
+    // Only exact private stores count. A later discard or an alias could
+    // invalidate a store even on a path we stopped following.
+    if (std.mem.findScalar(ir.Ref, args, slot) != null) return false;
+    var stored = false;
+    var poisoned = false;
+    for (values[slot..]) |v| switch (v.kind) {
+        .alloc, .constant, .data, .merge, .loop_param, .load, .trace_push, .trace_restore, .trace_save, .bounds, .overflow, .check_overflow => {},
+        .store => |st| {
+            if (st.value == slot) return false;
+            if (st.ptr == slot) {
+                if (st.offset != 0 or v.width != width) return false;
+                stored = true;
+            }
+        },
+        .poison => |p| if (p.dst == slot) {
+            if (poisoned or stored or p.local != null) return false;
+            poisoned = true;
+        },
+        .binary => |b| if (b.lhs == slot or b.rhs == slot) return false,
+        .shift => |b| if (b.operand == slot or b.count == slot) return false,
+        .narrow => |n| if (n.operand == slot) return false,
+        .copy, .widen, .widen_signed => |r| if (r == slot) return false,
+        .copy_bytes => |c| if (c.dst == slot or c.src == slot) return false,
+        .call => |c| if (c.target == slot or c.abi.extended_result != null) return false,
+        else => return false,
+    };
+    if (!stored) return false;
+    const origin = for (blocks, 0..) |b, i| {
+        if (b.end > slot) break i;
+    } else blocks.len;
+    for (blocks[origin..]) |b| if (b.exit == .jump and b.exit.jump.len == 1 and b.exit.jump.value == slot) return false;
+    const incoming = try arena.alloc(Path, blocks.len + 1);
+    defer arena.free(incoming);
+    const facts = try arena.alloc(Tags, values.len);
+    defer arena.free(facts);
+    for (values, facts, 0..) |v, *set, i| set.* = switch (v.kind) {
+        .constant => |c| tag(c),
+        // The prefix doesn't include the inputs of earlier joins, or the
+        // future back edges of a loop whose body is still being lowered.
+        .merge => if (i < slot) any_tag else 0,
+        .loop_param => |p| if (i < slot or p.back == 0) any_tag else 0,
+        else => any_tag,
+    };
+    // Back edges only add possibilities. Give up rather than rely on a
+    // partial fixed point if the loop has a long chain of states.
+    for (0..64) |_| {
+        @memset(incoming, .{});
+        incoming[origin].tags = any_tag;
+        var changed = false;
+        var first: usize = slot;
+        for (origin..blocks.len + 1) |i| {
+            const path = incoming[i];
+            const end = if (i == blocks.len) values.len else blocks[i].end;
+            defer first = end;
+            if (path.tags == 0) continue;
+            for (values[first..end]) |v| switch (v.kind) {
+                .store => |st| if (st.ptr == slot) break,
+                .load => |l| if (l.ptr == slot) return false,
+                else => {},
+            } else {
+                if (i == blocks.len) return false;
+                switch (blocks[i].exit) {
+                    .ret, .trap => {},
+                    .branch => |b| {
+                        const lhs = path.possible(facts, b.lhs);
+                        const rhs = facts[b.rhs];
+                        if ((b.op == .eq or b.op == .neq) and lhs != any_tag and @popCount(rhs) == 1) {
+                            incoming[if (b.op == .eq) b.yes else b.no].include(b.lhs, lhs & rhs);
+                            incoming[if (b.op == .eq) b.no else b.yes].include(b.lhs, lhs & ~rhs);
+                        } else {
+                            incoming[b.yes].include(null, any_tag);
+                            incoming[b.no].include(null, any_tag);
+                        }
+                    },
+                    .jump => |j| {
+                        if (j.target == 0) continue; // open arm
+                        const base = blocks[j.target - 1].end;
+                        for (0..j.len) |k| {
+                            const arg = if (j.len == 1) j.value else args[j.value + k];
+                            facts[base + k] |= path.possible(facts, arg);
+                        }
+                        incoming[j.target].include(null, any_tag);
+                    },
+                    .enter, .repeat => |t| {
+                        if (t.target <= origin) continue;
+                        const base = blocks[t.target - 1].end;
+                        for (args[t.start..][0..t.len], 0..) |arg, k| {
+                            const old = facts[base + k];
+                            facts[base + k] |= path.possible(facts, arg);
+                            if (t.target <= i and old != facts[base + k]) changed = true;
+                        }
+                        incoming[t.target].include(null, any_tag);
+                    },
+                }
+            }
+        }
+        if (!changed) return true;
+    }
+    return false;
+}
+
 const TestBinding = struct { call_ref: ?ir.Ref, try_split: ?ir.Ref = null };
 const word: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .scalar = true, .size = 8, .alignment = 8 } } };
 
