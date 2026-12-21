@@ -2521,7 +2521,7 @@ test "expanded operation stores keep both tags and reject borrowed descriptors" 
     defer s.deinit();
     const head =
         \\const List = struct { const Element = struct { i: u32 }; };
-        \\const Payload = struct { value: u32, bytes: []List.Element };
+        \\const Payload = struct { value: u32, bytes: []List.Element, data: []u8 = &.{} };
         \\const Op = union(enum) {
         \\    skip, action: Payload,
         \\    const Storage = union {
@@ -2560,13 +2560,15 @@ test "expanded operation stores keep both tags and reject borrowed descriptors" 
         \\    var items: [1]Op.Storage = undefined;
         \\    var b = Batch.init(&items);
         \\    b.add(op);
-    ++ tail ++
+        \\    return @intCast(items[0].submission.op.action.bytes.len * 10 + items[0].submission.op.action.data.len);
+        \\}
         \\export fn start() u32 {
-        \\    var messages: [1]List.Element = undefined;
-        \\    return submit(.{ .action = .{ .value = 33, .bytes = &messages } });
+        \\    var messages: [2]List.Element = undefined;
+        \\    var data: [7]u8 = undefined;
+        \\    return submit(.{ .action = .{ .value = 33, .bytes = &messages, .data = &data } });
         \\}
     ;
-    try tests.checkSource(&s, head[0..start] ++ forward, "start", 42);
+    try tests.checkSource(&s, head[0..start] ++ forward, "start", 27);
     // A body-only edit invalidates the constructor's slice proof.
     const end = comptime std.mem.find(u8, head, ", .userdata").?;
     try testing.expectError(error.UnsupportedBody, s.begin(head[0..end] ++ "[0..0]" ++ head[end..start] ++ forward, "start"));

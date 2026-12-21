@@ -239,8 +239,16 @@ pub fn freshStorage(values: []const ir.Value, args: []const ir.Ref, blocks: []co
     if (inputs[2] <= storage or values[inputs[2]].kind != .alloc) return null;
     for (values[storage + 1 .. base], storage + 1..) |v, i| switch (v.kind) {
         .alloc, .constant, .copy, .load => {},
+        .binary => |b| if (b.op != .add or values[b.rhs].kind != .constant) return null,
         .call => if (i != ref) return null,
-        .store => |st| if (st.ptr <= ref or values[st.ptr].kind != .alloc) return null,
+        .store => |st| {
+            // Copying a later slice field can use a separate field address.
+            // The entire write must stay inside a post-call allocation.
+            const dst = (ir.baseAddress(values, st.ptr) catch return null) orelse return null;
+            if (dst.base <= ref or values[dst.base].kind != .alloc) return null;
+            const end = dst.offset +| st.offset +| (@backingInt(v.width) / 8);
+            if (end > values[dst.base].kind.alloc.size) return null;
+        },
         else => return null,
     };
     return .{ .call = ref, .storage = storage };
