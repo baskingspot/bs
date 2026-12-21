@@ -11,6 +11,35 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for reads a local table of type and slice fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const Row = struct { label: []const u8, T: type };
+        \\    const rows = [_]Row{
+        \\        .{ .label = "ab", .T = struct { n: u16 } },
+        \\        .{ .T = struct { n: u64 }, .label = "xyz" },
+        \\    };
+        \\    var total: usize = 0;
+        \\    inline for (rows) |row| total += row.label.len * @sizeOf(row.T);
+        \\    return total;
+        \\}
+    , "start", 28);
+}
+
+test "index a local table of type and integer fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const Row = struct { T: type, n: u8 };
+        \\    const rows = [_]Row{ .{ .T = u32, .n = 7 }, .{ .T = u8, .n = 2 } };
+        \\    return @sizeOf(rows[0].T) + rows[1].n;
+        \\}
+    , "start", 6);
+}
+
 test "a nested field calls an imported factory through a sibling alias" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -13782,6 +13782,9 @@ const LayoutQuery = struct {
             };
             if (p.tag(i) == .field_ptr_load) {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                // Resolve a captured row's field before the layout query falls
+                // back to scalar types: the field can name a nominal struct.
+                if (try q.sema.findLocal(referenceBase(p, field.lhs))) |base| if (base == .anonymous) try q.sema.bindLocal(ref);
                 if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child") and try q.sema.infoOwner(field.lhs) != null)
                     try q.sema.bindLocal(ref);
             }
@@ -44327,7 +44330,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const dest = aggregate.Stores.destination(&p.zir, i);
             if (p.tag(dest.toIndex().?) == .alloc) {
-                if (try s.comptimeRows(type_ref, operands, stores)) |rows| return rows;
+                if (try s.comptimeRows(type_ref, operands, stores, 0)) |rows| return rows;
             }
             const array = try query.arrayValue(ty, operands, node);
             if (array.elem.rowInfo() != null or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
@@ -44943,6 +44946,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
     };
     if (declared == null or declared.? == literal.ty) {
         if (try LiteralView.shape(s, literal.ty)) |dims| return LiteralView.init(s, dims, literal.operands, null, depth);
+        if (!referenced) if (try s.comptimeRows(literal.ty, literal.operands, null, depth)) |rows| return rows;
         if (!referenced) if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
             const array = try p.arrayType(literal.ty);
             if (try s.enumTarget(array.elem_type)) |e| {
@@ -45088,25 +45092,40 @@ fn referencedFunctionArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
     return functionPrototype(p, try pointer.plainChild(&p.zir, ptr));
 }
 
-fn comptimeRows(s: *Sema, ty: Inst.Ref, operands: []const Inst.Ref, stores: *aggregate.Stores) !?Local {
+fn comptimeRows(s: *Sema, ty: Inst.Ref, operands: []const Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !?Local {
     const p = &s.file.program;
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
     const array = try p.arrayType(ty);
     const elem = try p.typeOperand(array.elem_type);
-    if (p.tag(elem.toIndex() orelse return null) != .decl_val) return null;
-    const index = p.decls.getIndex(try p.declName(elem)) orelse return null;
-    const decl = p.decls.values()[index];
-    const owner = namespace.container(&p.zir, decl) orelse return null;
-    if (p.data(owner).extended.opcode != .struct_decl or !comptimeField(p, owner.toRef())) return null;
-    if (try p.integer(array.len) != operands.len) return error.ArrayLengthMismatch;
-    try p.checkDecl(decl);
-    try s.reads.append(s.arena, .declSource(p, index));
+    const owner = if (namespace.structIndex(&p.zir, elem)) |local| blk: {
+        if (!comptimeField(p, elem)) return null;
+        break :blk local;
+    } else blk: {
+        if (p.tag(elem.toIndex() orelse return null) != .decl_val) return null;
+        const index = p.decls.getIndex(try p.declName(elem)) orelse return null;
+        const decl = p.decls.values()[index];
+        const container = namespace.container(&p.zir, decl) orelse return null;
+        if (!comptimeField(p, container.toRef())) return null;
+        try p.checkDecl(decl);
+        try s.reads.append(s.arena, .declSource(p, index));
+        break :blk container;
+    };
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (try query.length(array.len, 0) != operands.len) return error.ArrayLengthMismatch;
     const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(owner).field_names.len);
     const rows = try s.arena.alloc(Local, operands.len);
     for (rows, operands) |*row, operand| {
         const i = operand.toIndex() orelse return error.TypeMismatch;
-        if (p.tag(i) != .validate_ptr_struct_init) return error.UnsupportedExpression;
-        row.* = try s.typeRecord(p, owner, try stores.record(&p.zir, i, fields), 0);
+        const items = if (stores) |st| blk: {
+            if (p.tag(i) != .validate_ptr_struct_init) return error.UnsupportedExpression;
+            break :blk try st.record(&p.zir, i, fields);
+        } else blk: {
+            const literal = try aggregate.structInit(&p.zir, i, fields);
+            const actual = try p.typeOperand(literal.ty);
+            if (actual != elem and p.tag(actual.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
+            break :blk literal.fields;
+        };
+        row.* = try s.typeRecord(p, owner, items, depth + 1);
     }
     return .{ .record_list = .{ .values = rows, .owner = .{ .file = s.file, .index = owner } } };
 }
@@ -53467,7 +53486,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         view.view = true;
         return .{ .union_array = view };
     }
-    if (base == .record_list and op == .elem_ptr_load) {
+    if (base == .record_list and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const rows = base.record_list.values;
         return rows[s.tupleIndex(start_ref, depth, rows.len) catch |err| return s.selectionFailure(i, base, err)];
     }
