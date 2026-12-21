@@ -17427,6 +17427,44 @@ test "entry methods reload captured tuple pointers to local records" {
     try tests.checkSource(&s, direct, "start", 42);
 }
 
+test "entry methods reload mixed captured tuple fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn consume(comptime f: anytype, args: anytype) u8 { return f(args[0], args[1]); }
+        \\inline fn put(comptime f: anytype, args: anytype, bytes: []u8) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct {
+        \\        header: usize,
+        \\        args: Args,
+        \\        fn entry(raw: usize) callconv(.c) u8 {
+        \\            const self = @as(*@This(), @ptrFromInt(raw));
+        \\            return consume(f, self.args);
+        \\        }
+        \\    };
+        \\    const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\    p.* = .{ .header = 9, .args = args };
+    ;
+    const tail =
+        \\    return Instance.entry(@intFromPtr(p));
+        \\}
+        \\fn run(i: usize) u8 {
+        \\    const State = struct {
+        \\        n: u8,
+        \\        fn read(t: *@This(), index: usize) u8 { return t.n + @as(u8, @intCast(index)); }
+        \\    };
+        \\    var t = State{ .n = 37 };
+        \\    var bytes: [24]u8 align(8) = undefined;
+        \\    return put(State.read, .{ &t, i }, &bytes);
+        \\}
+        \\export fn start() u8 { return run(5); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    // The header and pointer each occupy eight bytes. Change the low byte
+    // of the index independently of the compiler's tuple field lookup.
+    try tests.checkSource(&s, head ++ "bytes[16] = 11;" ++ tail, "start", 48);
+}
+
 test "returned projections keep their nested type, offset and lifetime" {
     const head =
         \\const box = @import("box.zig");

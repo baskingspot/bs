@@ -5850,7 +5850,7 @@ pub const Argument = union(enum) {
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     enum_table: struct { param: usize, len: usize, bytes: []const u8 },
     captured_enum: struct { owner: []const u8, member: []const u8 },
-    tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null, record: ?*const Record = null },
+    tuple_layout: struct { layout: Layout, record: ?*const Record = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
@@ -5895,7 +5895,6 @@ pub const Argument = union(enum) {
     inferred_single: struct { ty: Result.Single, external: bool = false },
     inferred_packed_pointer: PackedPointer,
 
-    pub const TuplePointer = struct { offset: u32, record: *const Record, writable: bool, symbol: ?[]const u8 };
     // Only expanded calls need the wide payload. Keep it out of the
     // instance array retained for every specialized runtime function.
     pub const InlineOptional = struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } };

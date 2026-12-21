@@ -420,11 +420,6 @@ pub const Decl = struct {
                     }
                     try name.writer.writeByte(';');
                 };
-                if (tuple.pointers) |fields| for (fields) |field| {
-                    const r = field.record;
-                    try name.writer.print("*{d}:{d}:{s}{d}:{s}", .{ @intFromBool(field.writable), r.file.len, r.file, r.name.len, r.name });
-                    if (field.symbol) |symbol| try name.writer.print(":{d}:{s}", .{ symbol.len, symbol });
-                };
             },
             inline .array_arg, .vector_array_arg => |a, tag| {
                 try writeType(&name.writer, if (tag == .array_arg) .{ .array = .{ .ty = a.ty, .sentinel = null } } else .{ .vector_array = a.ty });

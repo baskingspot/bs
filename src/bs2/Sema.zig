@@ -62338,18 +62338,12 @@ const CapturedRecord = struct {
             if (!std.mem.eql(u8, field.raw.name, name)) continue;
             const slot = Program.generic.captureSlot(s.file.program.zir, field.raw.type_body[0]) orelse return error.UnsupportedExpression;
             const tuple = q.frozenTuple(c.inst, slot) orelse return error.UnsupportedCapture;
-            if (tuple.record) |record| {
-                const source = try s.recordParameter(record, try s.fieldPtr(ptr.ptr, base));
-                return source.tuple_storage.snapshot(s);
-            }
-            const pointers = tuple.pointers orelse return error.UnsupportedExpression;
-            const values = try s.arena.alloc(Local, pointers.len);
-            for (pointers, values) |p, *value| {
-                _ = try s.observeRecord(p.record);
-                const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = base + p.offset } } });
-                value.* = recordBorrow(.{ .record = p.record }, addr, p.writable, false);
-            }
-            return .{ .tuple = .{ .values = values, .inferred = true } };
+            const record = tuple.record orelse return error.UnsupportedExpression;
+            for (record.fields) |member| if (member.ty == .record_pointer) {
+                _ = try s.observeRecord(member.ty.record_pointer.captured.?);
+            };
+            const source = try s.recordParameter(record, try s.fieldPtr(ptr.ptr, base));
+            return source.tuple_storage.snapshot(s);
         }
         return error.MissingMember;
     }
@@ -77627,6 +77621,25 @@ fn forwardedRecord(s: *const Sema, elem: Program.Element) ?Program.Argument.Reco
     return null;
 }
 
+// Local records can share a file, name and layout across instantiations.
+fn capturedPointeeSymbol(s: *const Sema, record: *const Program.Record) !?[]const u8 {
+    if (s.forwardedRecord(.{ .record = record })) |ty| return ty.symbol;
+    if (record.factory != null or record.reified != null) return null;
+    var frame: ?*const Sema = s;
+    while (frame) |current| : (frame = current.inline_parent) {
+        // A body-resolved layout lives in the declaring frame's reads.
+        if ((current.file.program.local_records.types.get(record.inst) orelse null) != record and
+            current.observedRecord(record.inst) != record) continue;
+        if (current.caller.enclosing) |scope| if (scope.owner == record.inst) return scope.prefix;
+        for (current.namespaces.items, 0..) |ns, ordinal| {
+            if (ns.owner != record.inst) continue;
+            const prefix = try current.localPrefix(ordinal);
+            return prefix;
+        }
+    }
+    return null;
+}
+
 // A field projection can retain the child's layout without its lookup path.
 // Recover the declaring path by identity, never by the unqualified field name.
 fn nestedRecordSymbol(s: *Sema, file: *const Files.File, inst: Inst.Index) !?[]const u8 {
@@ -90159,8 +90172,9 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
             error.UnsupportedCapture, error.UnsupportedSignature => return .fixed,
             else => return err,
         };
-        var result: Program.Argument = .{ .tuple_layout = .{ .layout = shape.layout } };
+        const result: Program.Argument = .{ .tuple_layout = .{ .layout = shape.layout } };
         const arg = s.locals.get(try p.result(p.blockBody(i))) orelse Local.void_value;
+        if (arg == .tuple and arg.tuple.values.len != shape.fields.len) return result;
         // Methods taking the captured tuple by value need its logical fields,
         // including defaults that occupy no space in the argument slot.
         typed_tuple: {
@@ -90199,7 +90213,20 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
                         break :blk .{ .record = child };
                     },
                     .tuple_pointer => |ptr| blk: {
-                        if (arg == .tuple and arg.tuple.values[index] == .enum_slot) break :blk .{ .enum_pointer = ptr };
+                        if (arg == .tuple) {
+                            const v = arg.tuple.values[index];
+                            if (v == .enum_slot) break :blk .{ .enum_pointer = ptr };
+                            if (v != .record or v.record.borrow == .none or v.record.field_alignment != null) break :typed_tuple;
+                            const record = v.record.ty;
+                            if (ptr.mutable != (v.record.borrow == .writable) or ptr.inst != record.inst or !std.mem.eql(u8, ptr.file, record.file)) return error.TypeMismatch;
+                            if (!record.fileOwned()) {
+                                const symbol = try s.capturedPointeeSymbol(record) orelse break :typed_tuple;
+                                const saved = try s.symbols.create(Program.Argument.RecordType);
+                                saved.* = .{ .record = record, .symbol = symbol };
+                                schema[index].ty.tuple_pointer.specialization = saved;
+                            }
+                            break :blk .{ .record_pointer = .{ .target = null, .captured = record, .writable = ptr.mutable } };
+                        }
                         // Reflected parameters already resolved caller-local pointees.
                         const member = (param orelse break :typed_tuple).fields[index].ty;
                         if (member != .record_pointer and member != .enum_pointer) break :typed_tuple;
@@ -90232,33 +90259,6 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
             record.tuple_schema = schema;
             return .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
         }
-        if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return result;
-        for (arg.tuple.values) |v| {
-            if (v != .record or v.record.borrow == .none or v.record.field_alignment != null) return result;
-        }
-        const pointers = try s.symbols.alloc(Program.Argument.TuplePointer, shape.offsets.len);
-        for (pointers, shape.offsets, arg.tuple.values) |*ptr, offset, v| {
-            const record = v.record.ty;
-            // Local records can share a file, name and layout across instantiations.
-            const symbol = if (record.fileOwned()) null else identity: {
-                if (s.forwardedRecord(.{ .record = record })) |ty| break :identity ty.symbol;
-                if (record.factory != null or record.reified != null) return result;
-                var frame: ?*const Sema = s;
-                while (frame) |current| : (frame = current.inline_parent) {
-                    // A body-resolved layout lives in the declaring frame's
-                    // reads rather than the file's local record table.
-                    if ((current.file.program.local_records.types.get(record.inst) orelse null) != record and
-                        current.observedRecord(record.inst) != record) continue;
-                    if (current.caller.enclosing) |scope| if (scope.owner == record.inst) break :identity scope.prefix;
-                    for (current.namespaces.items, 0..) |ns, ordinal| {
-                        if (ns.owner == record.inst) break :identity try current.localPrefix(ordinal);
-                    }
-                }
-                return result;
-            };
-            ptr.* = .{ .offset = offset, .record = record, .writable = v.record.borrow == .writable, .symbol = symbol };
-        }
-        result.tuple_layout.pointers = pointers;
         return result;
     }
     if (value == .source_location) return .{ .source_location = value.source_location };
