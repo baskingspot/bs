@@ -24198,8 +24198,8 @@ pub const NamedParams = struct {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         var selectors: [names.max_fields - 1][]const u8 = undefined;
         const lhs, const first = try factoryProjectionBase(p, field, &selectors);
-        if (first == selectors.len) return null;
         const ptr = lhs.toIndex() orelse return null;
+        if (first == selectors.len and (use != .signature or p.tag(ptr) != .ref)) return null;
         var f = factory;
         const base = switch (p.tag(ptr)) {
             .ref => p.data(ptr).un_tok.operand.toIndex() orelse return null,
@@ -24219,7 +24219,16 @@ pub const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const name = p.zir.nullTerminatedString(field.field_name_start);
         const member = try s.capturedTypeMember(params.file, try f.capture(p, slot), selectors[first..], name, &reached);
-        if (use == .record_field and try Program.Factory.structDecl(&member.file.program, member.decl, .layout_only) == null) return null;
+        const child = try Program.Factory.structDecl(&member.file.program, member.decl, .layout_only);
+        if (use == .record_field and child == null) return null;
+        // A nested record can capture the outer type's arguments. Resolve
+        // its fields in the declaring file with that specialization.
+        if (member.factory) |parent| if (child) |inst| {
+            var named: NamedParams = .{ .sema = s, .file = member.file, .enclosing = null, .call = &reached };
+            const record = try parent.childRecord(s.symbols, &member.file.program, inst, name, &named);
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .record = record };
+        };
         const enclosing: ?names.Container = if (member.owner) |owner| .{ .owner = owner, .scope = .file } else null;
         var origin: Files.Origin = .empty;
         const ty = try s.files.memberType(s.arena, member.file, enclosing, .decl(name), &reached, &origin);
@@ -62797,7 +62806,8 @@ const PointerLayout = struct {
                     try checkFactory(&pair.file.program.zir, pair.owner);
                     const enclosing = try s.factoryScope(pair.file, try pair.specialize(s, element.?));
                     const ns: Files.Namespace = .init(s.files.by_path.getIndex(pair.file.path).?, pair.owner, null);
-                    return try siblingLayout(s, ns, enclosing, output.sibling, reached);
+                    const layout = try siblingLayout(s, ns, enclosing, output.sibling, reached);
+                    return layout;
                 }
                 if (destination == null) return null;
                 const info = try typeFactoryInfo(s, callee, target.index);
@@ -76189,14 +76199,14 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 return s.returnBlock(i, stmts, p.blockBody(i), result, depth);
             }
             const cond = try p.conditional(i);
-            const arms = p.tree.fullIf(node);
-            const yes_node = if (arms) |a| a.ast.then_expr else node;
+            const arms = p.tree.fullIf(syntax);
+            const yes_node = if (arms) |a| a.ast.then_expr else syntax;
             const no_node = if (arms) |a|
-                a.ast.else_expr.unwrap() orelse node
-            else if (p.tree.nodeTag(node) == .@"orelse" or p.tree.nodeTag(node) == .@"catch")
-                p.tree.nodeData(node).node_and_node[1]
+                a.ast.else_expr.unwrap() orelse syntax
+            else if (p.tree.nodeTag(syntax) == .@"orelse" or p.tree.nodeTag(syntax) == .@"catch")
+                p.tree.nodeData(syntax).node_and_node[1]
             else
-                node;
+                syntax;
             const outer = s.trace_targets;
             defer s.trace_targets = outer;
             _ = try s.saveTrace(cond.no);

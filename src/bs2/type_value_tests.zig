@@ -11,6 +11,23 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local method parameter selects a nested record from a captured factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Lib(comptime T: type) type {
+        \\    return struct { pub const Item = struct { x: T }; };
+        \\}
+        \\export fn start() u8 {
+        \\    const Alias = Lib(u16);
+        \\    const R = struct {
+        \\        pub fn read(k: Alias.Item) u8 { return @intCast(k.x - 256); }
+        \\    };
+        \\    return R.read(.{ .x = 298 });
+        \\}
+    , "start", 42);
+}
+
 test "local method captures a type info switch payload per specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -34,6 +34,26 @@ test "returned union switch borrows a captured record or its field" {
     , "start", 42);
 }
 
+test "returned switch prong with an optional capture and explicit error return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Bad, Other };
+        \\fn read(comptime T: type, k: u8, v: ?f64) E!T {
+        \\    return switch (k) {
+        \\        1 => if (v) |x| @as(T, @floatCast(x)) else return E.Bad,
+        \\        else => E.Other,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(f32, 1, null)) |_| return 1 else |err| if (err != E.Bad) return 2;
+        \\    if (read(f32, 2, 9.0)) |_| return 3 else |err| if (err != E.Other) return 4;
+        \\    const v = read(f32, 1, 42.0) catch return 5;
+        \\    return @intFromFloat(v);
+        \\}
+    , "start", 42);
+}
+
 test "comptime slice length switch dispatches single, grouped and fallback arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
