@@ -15505,7 +15505,11 @@ fn capturedTypeMember(s: *Sema, file: *const Files.File, arg: Program.Argument, 
     };
     for (selectors) |selector| {
         if (owner.factory != null) return error.UnsupportedCapture;
-        owner = try s.namespaceMember(file, owner, selector, reached);
+        owner = switch (try s.namespaceMember(file, owner, selector, reached)) {
+            .nominal_type => |t| t,
+            .factory => |e| .{ .file = e.factory_file.?, .index = e.owner, .factory = e.factory },
+            else => unreachable,
+        };
     }
     return nominalDeclaration(file, owner, name);
 }
@@ -94626,7 +94630,7 @@ fn nestedNamespace(s: *Sema, caller: *const Files.File, t: NominalType, name: []
         return try s.nominalRecordMember(bound) orelse err;
     };
     try s.visit(reached.items);
-    return .{ .nominal_type = child };
+    return child;
 }
 
 fn nominalRecordMember(s: *Sema, bound: Files.ScalarDecl) !?Local {
@@ -94640,7 +94644,7 @@ fn nominalRecordMember(s: *Sema, bound: Files.ScalarDecl) !?Local {
     return s.recordConstant(bound, &walk);
 }
 
-fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !NominalType {
+fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !Local {
     const zir = &owner.file.program.zir;
     const index = try names.findMember(zir, .file, zir.typeDecls(owner.index), name) orelse return error.MissingMember;
     if (owner.file != caller and !zir.getDeclaration(index).is_pub) return error.PrivateFunction;
@@ -94653,11 +94657,11 @@ fn namespaceMember(s: *Sema, caller: *const Files.File, owner: NominalType, name
         const call = (try alias.file.program.result(alias.decl.value_body.?)).toIndex().?;
         const value = try s.fileTypeCall(alias, call) orelse return error.ExpectedNamespace;
         if (value != .factory) return error.ExpectedNamespace;
-        return .{ .file = value.factory.factory_file.?, .index = value.factory.owner, .factory = value.factory.factory };
+        return value;
     }
     const ty = resolved.ty;
     const child = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.ExpectedNamespace;
-    return .{ .file = ty.file, .index = child };
+    return .{ .nominal_type = .{ .file = ty.file, .index = child } };
 }
 
 fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {

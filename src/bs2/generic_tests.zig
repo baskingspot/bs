@@ -5562,6 +5562,33 @@ test "a factory reads nested constants in the type argument's namespace" {
     try testing.expectError(error.ExpectedNamespace, s.compile(source ++ "pub const Row = 4; };", "start"));
 }
 
+test "a re-exported factory keeps its options in a comptime argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const Options = struct { width: comptime_int };
+        \\fn Cell(comptime opts: Options) type {
+        \\    return struct { pub const width = opts.width; };
+        \\}
+        \\pub const Box = struct { pub const Row = Item; };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\fn read(comptime n: usize) usize { return n; }
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        fn size() usize { return read(T.Row.width); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Make(@import("lib.zig").Box).size(); }
+        },
+        .{ .path = "lib.zig", .bytes = lib ++ "pub const Item = Cell(.{ .width = 42 });" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ "pub const Item = Cell(.{ .width = 17 });";
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "a factory checks visibility at each selector of an imported type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
