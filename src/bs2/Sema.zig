@@ -28267,7 +28267,10 @@ fn unionPayloadDiagnostic(s: *Sema, u: *const UnionType, site: Ast.Node.Index, s
 
 fn initializerUnion(s: *Sema, target: Inst.Ref) !?*const UnionType {
     if (try s.localUnion(target)) |ty| return ty;
-    if (s.file.program.tag(target.toIndex() orelse return null) != .field_ptr_load) return null;
+    switch (s.file.program.tag(target.toIndex() orelse return null)) {
+        .decl_val, .field_ptr_load => {},
+        else => return null,
+    }
     var walk: ScalarWalk = .lexical(s);
     const t = try s.nominalType(s.file, target, &walk) orelse return null;
     if (!t.isTaggedUnion()) return null;

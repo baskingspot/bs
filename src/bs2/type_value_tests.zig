@@ -9834,6 +9834,30 @@ test "a tagged union payload names an imported root record" {
     }, "start", 42);
 }
 
+test "conditional union literals follow a local alias to an imported declaration" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const Event = @import("tags.zig").Event;
+        \\fn parse(release: bool, code: u8) u8 {
+        \\    const event: Event = if (release) .{ .release = code } else .{ .press = code };
+        \\    switch (event) {
+        \\        .press => |k| return k,
+        \\        .release => |k| return k + 1,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (parse(false, 12) != 12) return 1;
+        \\    return parse(true, 41);
+        \\}
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "tags.zig", .bytes = "pub const Event = union(enum) { press: u8, release: u8, idle };" },
+    }, "start", 42);
+}
+
 test "imported union fields preserve sibling slices in a selected record initializer" {
     var session = Session.init(gpa);
     defer session.deinit();
