@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested switch breaks join union values from inline pointer captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) { a: u8, b: u8 };
+        \\const Payload = union { n: u8, other: u32 };
+        \\const Output = union(enum) { b: Payload, a: Payload };
+        \\fn read(left: bool, mode: u8) u8 {
+        \\    var x: Input = .{ .b = 7 };
+        \\    if (left) x = .{ .a = 3 };
+        \\    const y = out: switch (x) {
+        \\        inline else => |*p, tag| switch (mode) {
+        \\            0 => {
+        \\                p.* += 1;
+        \\                break :out @unionInit(Output, @tagName(tag), .{ .n = p.* });
+        \\            },
+        \\            1 => {
+        \\                const n = p.* + 2;
+        \\                break :out @unionInit(Output, @tagName(tag), .{ .n = n });
+        \\            },
+        \\            else => unreachable,
+        \\        },
+        \\    };
+        \\    return switch (y) { .a => |v| v.n + 10, .b => |v| v.n };
+        \\}
+        \\export fn answer() u8 {
+        \\    if (read(true, 0) != 14 or read(true, 1) != 15) return 1;
+        \\    if (read(false, 0) != 8 or read(false, 1) != 9) return 2;
+        \\    return 0;
+        \\}
+    , "answer", 0);
+}
+
 test "switch initializes a qualified packed result from a literal or capture" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
