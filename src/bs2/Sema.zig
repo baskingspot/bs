@@ -62971,9 +62971,7 @@ const CapturedRecord = struct {
                         // Only a direct argument loan lets the frame proof follow
                         // this address through the packet and reject publication.
                         if (r.borrow == .none or s.values.items[r.ptr].kind != .alloc) return error.UnsupportedBody;
-                        for (s.retention.loan_roots.items) |root| {
-                            if (root == .storage and root.storage == r.ptr) break;
-                        } else return error.UnsupportedBody;
+                        if (!s.lentStorage(r.ptr)) return error.UnsupportedBody;
                     }
                     if (r.borrow == .none) {
                         try s.copyRecordFields(try s.fieldPtr(ptr, offset), r);
@@ -80817,6 +80815,13 @@ fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
     try s.retention.loan_roots.append(s.symbols, root);
 }
 
+fn lentStorage(s: *const Sema, ptr: ir.Ref) bool {
+    for (s.retention.loan_roots.items) |root| {
+        if (root == .storage and root.storage == ptr) return true;
+    }
+    return false;
+}
+
 // A plain record call returns its hidden result address. Require a fresh
 // slot immediately before the call, not a forwarded destination. This
 // proves ownership of the record alone, never of its fields' referents.
@@ -80954,6 +80959,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 .writable = r.borrow == .writable,
                 .local = r.borrows_local,
                 .local_address = r.local_projection,
+                .tuple_address = if (r.borrows_local) null else r.ptr,
             });
         },
         .captured_error => |e| {
@@ -82359,6 +82365,7 @@ const RecordPointer = struct {
     // The sequence already contributes its borrow through LocalArguments.
     local_sequence: bool = false,
     local_address: bool = false,
+    tuple_address: ?ir.Ref = null,
     recovered_field: bool = false,
     owned: bool = false,
     owns_table: bool = false,
@@ -83552,6 +83559,7 @@ fn includeSequence(s: *const Sema, args: *CallArguments, arg: Inst.Ref, seq: Seq
 
 fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, result: ?Program.Result) !CallBorrow {
     var sources = local;
+    var lent_inline = false;
     var local_record_pointer = false;
     var recovered_inputs: call_borrow.Inputs = .empty;
     var local_addresses: usize = 0;
@@ -83596,14 +83604,25 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
                     else => break false,
                 }
             } else !ty.hasInlineArray() else false;
-            if (!row) sources.data = true;
+            // A tuple lends the whole allocation, including its inline bytes.
+            // Don't count those bytes again as an independent argument to
+            // its context. The frame checks publication through the callback.
+            if (arg.tuple_address != null and arg.ty.?.hasBorrow(.writable_context) and
+                !local.data and !local.table and !local.writable_table and s.lentStorage(arg.tuple_address.?) and
+                for (records) |*other| {
+                    if (other != arg and (other.value_slot == null or other.writable or other.local or other.local_address)) break false;
+                } else true)
+            {
+                arg.local = false;
+                lent_inline = true;
+            } else if (!row) sources.data = true;
         }
         if (arg.local and arg.ty != null and arg.ty.?.hasBorrow(.record_address)) local_record_pointer = true;
         local_addresses += @intFromBool(arg.local_address);
     }
     const record = if (result) |ty| ty.recordPayload() else null;
     var plan = try call_borrow.plan(records, sources, record);
-    if (local_record_pointer) plan.local = true;
+    if (local_record_pointer or lent_inline) plan.local = true;
     // An incoming record address can become another argument's link even
     // when the pointed-to record itself contains no local borrows.
     if (local_addresses != 0) for (records, 0..) |arg, i| {
@@ -85062,6 +85081,7 @@ const CallArguments = struct {
                         .writable = writable,
                         .local = address.local,
                         .local_address = address.local,
+                        .tuple_address = if (op.value != null and op.value.?.* == .record and !op.value.?.record.borrows_local and address.base == null) address.ptr else null,
                         .recovered_field = address.recovered_field,
                         .address_slot = slot,
                         .temporary_slot = if (address.temporary) slot else null,

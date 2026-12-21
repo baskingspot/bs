@@ -7724,6 +7724,31 @@ test "an owned loop receiver still needs a non-retaining context on every revisi
     try tests.checkSource(&s, consume, "start", 43);
 }
 
+test "tuple dispatch lends inline bytes alongside options but rejects publication on replay" {
+    const source =
+        \\const Sink = struct { saved: ?[]u8 };
+        \\const Buffer = struct { ctx: *anyopaque, bytes: [2]u8 };
+        \\const Options = struct { delta: u8 };
+        \\fn dispatch(comptime f: anytype, args: anytype) void { @call(.auto, f, args); }
+        \\fn forward(ctx: *anyopaque) u8 {
+        \\    var b = Buffer{ .ctx = ctx, .bytes = .{ 31, 7 } };
+        \\    dispatch(change, .{ &b, Options{ .delta = 11 } });
+        \\    return b.bytes[0];
+        \\}
+        \\export fn start() u8 { var sink = Sink{ .saved = null }; return forward(&sink); }
+        \\fn change(b: *Buffer, opts: Options) void {
+        \\    b.bytes[0] += opts.delta;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\    const sink: *Sink = @ptrCast(@alignCast(b.ctx));
+        \\    sink.saved = &b.bytes;
+        \\}
+    , "start"));
+}
+
 test "an owned receiver can mutate inline bytes but cannot publish them through its context" {
     const source =
         \\const Sink = struct { saved: ?[]u8 };
