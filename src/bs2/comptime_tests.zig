@@ -35,6 +35,31 @@ test "repeated frozen receivers do not expand every array element per use" {
     try tests.checkSource(&s, head ++ "64" ++ tail, "start", 42);
 }
 
+test "mutable local copies a comptime file record method result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Point = @import("Point.zig");
+        \\export fn start() u8 {
+        \\    var position = comptime Point.origin.reflect();
+        \\    const other = position;
+        \\    position.xy[0] += 10;
+        \\    if (other.xy[0] != 13 or Point.origin.xy[0] != 19) return 1;
+        \\    return @intCast(position.xy[0] + position.xy[1]);
+        \\}
+        },
+        .{ .path = "Point.zig", .bytes =
+        \\const Point = @This();
+        \\xy: [2]u64,
+        \\pub const origin: Point = .{ .xy = .{ 19, 13 } };
+        \\pub fn reflect(p: Point) Point {
+        \\    return .{ .xy = .{ p.xy[1], p.xy[0] } };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "comptime record arrays preserve overlapping string views" {
     var s = Session.init(gpa);
     defer s.deinit();

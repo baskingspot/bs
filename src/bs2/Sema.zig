@@ -17651,6 +17651,7 @@ fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Loc
     // even though the linker supplies its final bits.
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .int, .negate, .float, .float128 => {},
+        .validate_array_init_result_ty, .array_init_elem_type, .array_init => {},
         .decl_literal, .enum_literal => {},
         .validate_ref_ty, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_val => {
@@ -38758,7 +38759,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         }
         const tag = s.file.program.tag(rhs.toIndex() orelse return error.UnsupportedBody);
         // Payloads, selected constants and indexed elements can alias existing storage.
-        if (s.locals.contains(rhs) or tag == .block or tag == .decl_val or tag == .switch_block_err_union or
+        if (s.locals.contains(rhs) or tag == .block or tag == .block_comptime or tag == .decl_val or tag == .switch_block_err_union or
             tag == .elem_ptr_load or tag == .optional_payload_safe or tag == .optional_payload_unsafe)
         {
             try s.bindMutableAggregate(dest, try s.recordCopy(value.record));
