@@ -89339,7 +89339,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var union_frame = ordinary and expansion == null and !inline_only and spec == null and decl.enclosing == null and skip == 0 and
         (sig.result == .plain_void or sig.result == .error_void) and for (named.unions[0..sig.count], 0..) |param, n|
     {
-        const u = param orelse break false;
+        const u = param orelse {
+            // A recursive edge needs a frame even with other runtime arguments.
+            if (named.vectors[n] != null or decl.file != s.caller.file or !std.mem.eql(u8, decl.symbol, s.caller.symbol)) break false;
+            continue;
+        };
         if (sig.passing[n] != .value or u.optional or u.fields.kind != .tagged or u.fields.comptime_payload) break false;
     } else true;
     if (namespace_receiver) |original| {

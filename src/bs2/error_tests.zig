@@ -185,6 +185,21 @@ test "a returned switch stores a record or an error literal" {
     , "start", 42);
 }
 
+test "recursive try passes a tagged union alongside a writable pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = union(enum) { initial, hit: struct { n: u8 } };
+        \\fn walk(out: *u8, state: State) error{Bad}!void {
+        \\    const n = switch (state) { .initial => @as(u8, 3), .hit => |h| h.n };
+        \\    if (n == 0) return;
+        \\    out.* += 14;
+        \\    try walk(out, .{ .hit = .{ .n = n - 1 } });
+        \\}
+        \\export fn start() u8 { var n: u8 = 0; walk(&n, .initial) catch return 1; return n; }
+    , "start", 42);
+}
+
 test "forward an optional anyerror pointer to a generic writer" {
     var s = Session.init(gpa);
     defer s.deinit();
