@@ -1194,6 +1194,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 }
                 if (body.len != 2) return error.UnsupportedSignature;
                 const child = zir.instructions.get(@backingInt(body[0]));
+                if (child.tag == .optional_type and child.data.un_node.operand == .anyerror_type)
+                    return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 if (child.tag == .ptr_type) {
                     const inner = try typeExpr(zir, child_expr, elem, params);
                     if (inner == .slice and inner.slice.isString()) return .{ .pointer = .{ .child = .{ .ref = .slice_const_u8_type }, .writable = ptr.flags.is_mutable } };

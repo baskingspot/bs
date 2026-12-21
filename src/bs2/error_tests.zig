@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forward an optional anyerror pointer to a generic writer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(comptime clear: bool, dest: *?anyerror) void {
+        \\    if (clear) dest.* = null else dest.* = error.Bad;
+        \\}
+        \\fn check(p: *const ?anyerror) bool { return p.* != null; }
+        \\fn forward(out: *?anyerror) void { write(false, out); }
+        \\export fn start() u8 {
+        \\    var last: ?anyerror = null;
+        \\    forward(&last);
+        \\    if (!check(&last) or last.? != error.Bad) return 1;
+        \\    write(true, &last);
+        \\    return if (last == null) 37 else 2;
+        \\}
+    , "start", 37);
+}
+
 test "fallible factory result points to a captured pointer slot" {
     var s = Session.init(gpa);
     defer s.deinit();

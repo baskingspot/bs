@@ -9479,6 +9479,13 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.many) .forMany(!ptr.writable, ptr.many_sentinel != null) else .forSingle(ptr.writable, false);
+            if (ptr.child == .ref) if (ptr.child.ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+                if (param.optional or ptr.many or ptr.aligned != null or sig.c_abi) return error.UnsupportedSignature;
+                const saved = try p.errorParameterType(i, resolver) orelse return error.UnsupportedSignature;
+                sig.scalars[index] = sig.errorParameter(index);
+                sig.aggregate_info[index] = .{ .error_type = saved };
+                return;
+            };
             if (ptr.aligned) |inst| sig.alignments[index] = blk: {
                 const a = (try pointer.aligned(&p.zir, p.data(inst).ptr_type)).alignment;
                 // The many-pointer query depends only on the factory capture,
@@ -10693,6 +10700,7 @@ pub const Signature = struct {
                 continue;
             }
             if (a.error_params.isSet(index)) {
+                if (a.passing[index] != b.passing[index]) return false;
                 const x = a.aggregate_info[index].error_type;
                 const y = b.aggregate_info[index].error_type;
                 if ((x == null) != (y == null) or (x != null and !x.?.same(y.?.*))) return false;
@@ -12871,9 +12879,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (nested == null) nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
         }
-        if (decl.linkage == .normal and !c_abi and (passing == .read_only or passing == .writable)) if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+        if (decl.linkage == .normal and !c_abi and (passing == .read_only or passing == .writable)) if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type or
+            (p.tag(i) == .optional_type and p.data(i).un_node.operand == .anyerror_type and sig.alignments[index] == null))
+        {
             const saved = try p.errorParameterType(i, resolver) orelse return error.UnsupportedSignature;
-            if (saved.* != .error_scalar or saved.error_scalar.payload != .integer or saved.errors() != null) return error.UnsupportedSignature;
+            if (saved.* != .optional_error and (saved.* != .error_scalar or saved.error_scalar.payload != .integer or saved.errors() != null)) return error.UnsupportedSignature;
             sig.passing[index] = passing;
             sig.scalars[index] = sig.errorParameter(index);
             sig.aggregate_info[index] = .{ .error_type = saved };

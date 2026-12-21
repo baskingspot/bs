@@ -32266,6 +32266,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 return s.readPointer(base.pointer, i);
             }
             if (base == .optional_slot) return s.loadOptional(base.optional_slot.ptr, 0, base.optional_slot.ty);
+            if (base == .optional_error_slot) return base.optional_error_slot.load(s);
             if (base == .optional_record_storage) return s.loadOptionalStorage(base.optional_record_storage);
             if (base == .scalar_ptr) return s.readPointer(base.scalar_ptr, i);
             if (base == .lane_ptr) return base.lane_ptr.slot.loadLane(s);
@@ -39777,7 +39778,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             const set = closedSet(local.optional_error_type);
             const slot: OptionalErrorSlot = .{
                 .codes = if (set) |closed| try closed.fieldCodes(s.arena) else null,
-                .ptr = try s.stackSpace(if (set != null) Program.ErrorSet.layout else (Program.Scalar{ .integer = usize_type }).layout()),
+                .ptr = try s.stackSpace(Program.ErrorSet.layout),
             };
             try slot.store(s, store.rhs);
             try s.locals.put(s.arena, store.lhs, .{ .optional_error_slot = slot });
@@ -49102,21 +49103,21 @@ fn storePair(s: *Sema, ptr: ir.Ref, offset: u32, first: ir.Ref, second: ir.Ref) 
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + 8, .value = second } } });
 }
 
-// Closed locals share the record field encoding. An open local spills its
-// private identity word; that address cannot escape as a Zig *?anyerror.
+// Keep addressable ?anyerror locals in the same two-byte format as fields.
+// Only the loaded value uses the frame's error identity representation.
 const OptionalErrorSlot = struct {
     ptr: ir.Ref,
     codes: ?*ErrorNames,
+    writable: bool = true,
 
     fn load(slot: OptionalErrorSlot, s: *Sema) !Local {
         if (slot.codes) |codes| return .{ .optional_error = try s.loadFieldError(slot.ptr, 0, codes) };
-        return .{ .optional_identity = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 0 } } }) };
+        return s.loadAnyerror(slot.ptr, 0, true);
     }
 
     fn store(slot: OptionalErrorSlot, s: *Sema, rhs: Inst.Ref) !void {
-        if (slot.codes) |codes| return s.storeField(slot.ptr, 0, null, .{ .optional_error = codes }, rhs, 0);
-        const value = try s.optionalErrorWord(null, try s.infer(rhs, 0, null));
-        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = slot.ptr, .offset = 0, .value = value } } });
+        if (!slot.writable) return error.TypeMismatch;
+        return s.storeField(slot.ptr, 0, null, if (slot.codes) |codes| .{ .optional_error = codes } else .optional_anyerror, rhs, 0);
     }
 };
 
@@ -64486,7 +64487,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         _ = try s.optionalNever(store.rhs, 0);
         return;
     };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_error_slot) return dest.optional_error_slot.store(s, store.rhs);
+    if (s.locals.get(base_ref)) |dest| if (dest == .optional_error_slot) return dest.optional_error_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .error_slot) {
         const slot = dest.error_slot;
         const value = try s.convertError(try s.infer(store.rhs, 0, null), .{ .members = slot.codes.names.keys() }, .implicit);
@@ -73516,6 +73517,7 @@ fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) 
 
 fn decodeErrorParameter(s: *Sema, param: Program.Parameter, ty: Program.Result, word: ir.Ref) !Local {
     if (param.passing == .value) return s.decodeErrorWord(ty, word);
+    if (ty == .optional_error) return .{ .optional_error_slot = .{ .ptr = word, .codes = null, .writable = param.passing == .writable } };
     const status = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 0 } } });
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 8 } } });
     return .{ .error_union_pointer = .{ .status = status, .payload = .{
@@ -73528,6 +73530,12 @@ fn decodeErrorParameter(s: *Sema, param: Program.Parameter, ty: Program.Result, 
 }
 
 fn errorPointerArgument(s: *Sema, param: Program.Parameter, dest: Program.Result, arg: Inst.Ref, codes: ?*ErrorNames) !ir.Ref {
+    if (dest == .optional_error) {
+        const local = s.locals.get(arg) orelse return error.TypeMismatch;
+        if (local != .optional_error_slot or local.optional_error_slot.codes != null) return error.TypeMismatch;
+        if (param.passing == .writable and !local.optional_error_slot.writable) return error.TypeMismatch;
+        return local.optional_error_slot.ptr;
+    }
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const variable = s.variables.get(arg) orelse return error.TypeMismatch;
     const slot = variable.error_type orelse return error.TypeMismatch;
