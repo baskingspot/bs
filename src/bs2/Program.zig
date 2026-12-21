@@ -6276,7 +6276,20 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record or arg.* == .inferred_union) return error.UnsupportedSignature;
-            if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
+            if (arg.* == .record_type and !arg.record_type.record.fileOwned()) {
+                const r = arg.record_type.record;
+                if (r.kind != .tuple or r.factory != null or r.reified != null or r.tuple_schema != null or r.literal.len != 0) return error.UnsupportedSignature;
+                const fields = try arena.dupe(Record.Field, r.fields);
+                for (fields) |*field| {
+                    if (field.fixed or field.default_body != null or field.ty != .slice or field.ty.slice.elem != .scalar) return error.UnsupportedSignature;
+                    field.name = try arena.dupe(u8, field.name);
+                }
+                const record = try arena.create(Record);
+                record.* = r.*;
+                record.file = try arena.dupe(u8, r.file);
+                record.fields = fields;
+                arg.record_type = .{ .record = record, .symbol = try arena.dupe(u8, arg.record_type.symbol) };
+            }
             if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
                 // A queued query may borrow a local layout cached by this file,

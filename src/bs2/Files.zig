@@ -508,6 +508,16 @@ pub const Decl = struct {
         try writeScalar(writer, array.ty.elem);
     }
 
+    pub fn tupleArgument(arena: Allocator, record: *const Program.Record, fields: []const Program.TupleField) !Program.Argument.RecordType {
+        var name: Io.Writer.Allocating = .init(arena);
+        try name.writer.writeAll(":tuple:");
+        for (fields) |field| {
+            try writeType(&name.writer, field.ty);
+            try name.writer.writeByte(';');
+        }
+        return .{ .record = record, .symbol = try name.toOwnedSlice() };
+    }
+
     pub fn reifiedArgument(arena: Allocator, info: *const Program.StructFields.Reified) !Program.Argument.RecordType {
         if (info.storage != .record) return error.UnsupportedSignature;
         const site = info.site;

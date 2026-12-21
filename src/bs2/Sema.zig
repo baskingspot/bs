@@ -24067,7 +24067,7 @@ pub const NamedParams = struct {
             if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
             const body = decl.value_body orelse return err;
             const call = (try p.result(body)).toIndex() orelse return err;
-            if (p.tag(call) != .call) return err;
+            if (p.tag(call) != .call and p.tag(call) != .field_call) return err;
             if (try params.factoryResult(i.toRef())) |record| return .{ .record = record };
             try p.checkDecl(decl);
             const target = PointerLayout.aliasFactory(s, params.file, body, call, &reached) catch |failure| {
@@ -39838,6 +39838,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             var params: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = s.caller.enclosing };
             const record = try params.declaredRecord(decl);
             try s.bindMutableAggregate(store.lhs, .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
+            return null;
+        };
+        if (local == .factory) if (store.rhs.toIndex()) |i| if (p.tag(i) == .decl_literal) {
+            const value = try s.factoryLiteral(p, local.factory.*, try literalName(p, store.rhs), 0);
+            try s.bindMutableAggregate(store.lhs, value);
             return null;
         };
         if ((local == .factory or local == .struct_type) and store.rhs == .undef) {
@@ -59670,7 +59675,10 @@ const PointerLayout = struct {
             return child.passing == .slice and child.elem == .u8_type;
         }
         const path = ty.record_slice.target orelse return false;
-        if (body.len != 9 or path.start != .decl or path.fields.len != 0 or p.tag(body[1]) != .extended or
+        if (path.start != .decl or path.fields.len != 0) return false;
+        if (body.len == 7 and p.tag(body[1]) == .decl_val and array.elem_type == body[1].toRef())
+            return std.mem.eql(u8, try p.declName(array.elem_type), path.start.decl);
+        if (body.len != 9 or p.tag(body[1]) != .extended or
             p.data(body[1]).extended.opcode != .this or p.tag(body[2]) != .ref or p.data(body[2]).un_tok.operand != body[1].toRef() or
             p.tag(body[3]) != .field_ptr_load or array.elem_type != body[3].toRef()) return false;
         const field = p.zir.extraData(Inst.Field, p.data(body[3]).pl_node.payload_index).data;
@@ -80897,6 +80905,13 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         const token = p.data(inst).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
         try s.recordMismatch(p.tree.tokenToSpan(token), ty, obj);
     }
+    if (obj == .tuple and ty.kind == .tuple) {
+        const fields = try s.parameterFields(ty);
+        for (fields) |field| if (field.ty != .pointer or field.fixed != null) return error.TypeMismatch;
+        const converted = try s.coerceTuple(fields, obj);
+        obj = .{ .tuple_storage = try s.storeFields(fields, converted.tuple.values, .tuple) };
+        obj.tuple_storage.parameter = ty;
+    }
     if (obj == .tuple_storage and (p.tag(inst) == .load or obj.tuple_storage.parameter == ty) and ty.kind == .tuple) {
         const slots = obj.tuple_storage;
         if (!std.meta.eql(slots.layout, ty.layout)) return error.TypeMismatch;
@@ -86094,7 +86109,10 @@ const CallArguments = struct {
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
     fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded }) !bool {
-        if (s.in_loop or a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (a.local.table or a.local.writable_table or a.local_scalar) return false;
+        const reads = mode == .expanded and sig.result == .error_void;
+        if (s.in_loop and !reads) return false;
+        if (reads and (!a.local.data or !a.local_bytes.subsetOf(a.read_only_bytes))) return false;
         var accounted = a.records.items.len + @as(usize, @intFromBool(sig.result.indirectLayout() != null));
         var storage = false;
         if (mode == .direct) {
@@ -86108,7 +86126,9 @@ const CallArguments = struct {
             var bytes = a.local_bytes.iterator(.{});
             while (bytes.next()) |slot| {
                 const ptr = s.values.items[a.inputs[slot]].kind;
-                if (ptr == .call) {
+                if (reads) {
+                    if (ptr != .load) return false;
+                } else if (ptr == .call) {
                     if (ptr.call.target != null) return false;
                     if (!a.read_only_bytes.isSet(slot) or sig.result.recordPayload() == null) return false;
                 } else {
@@ -86123,7 +86143,7 @@ const CallArguments = struct {
         if (accounted != a.layout.count) return false;
         for (a.records.items) |arg| {
             if (arg.ty == null or arg.temporary_slot != null) return false;
-            if (arg.local and (mode == .direct or arg.value_slot != null)) return false;
+            if (arg.local and (reads or mode == .direct or arg.value_slot != null)) return false;
             if (arg.value_slot != null) continue;
             const slot = arg.address_slot orelse return false;
             if (!arg.local_address or !arg.owned) return false;
@@ -88053,6 +88073,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 checked_storage = true;
             } else if (args.tuple != null and frame.loadsPacket(s, sig.result)) {
                 s.retention.check_packet = true;
+                s.retention.lent_inputs = .full;
+            } else if (sig.result == .error_void and result_borrow.recovered_inputs.count() == 0 and try frame.lendsInlineStorage(s, sig, .expanded)) {
+                // No payload can carry a borrow. Recheck the loaded bytes and
+                // every incoming address across the loop's back edge on replay.
                 s.retention.lent_inputs = .full;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
@@ -93870,6 +93894,14 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;
                 if (arg == .inline_struct and arg.inline_struct == .reified) {
                     frozen[index] = .{ .record_type = try Files.Decl.reifiedArgument(s.symbols, arg.inline_struct.reified) };
+                    continue;
+                }
+                if (arg == .inline_struct and arg.inline_struct == .tuple) {
+                    const fields = arg.inline_struct.tuple.fields orelse return error.UnsupportedSignature;
+                    for (fields) |field| if (field.fixed != null or field.ty != .pointer) return error.UnsupportedSignature;
+                    var binding = named.*;
+                    const record = try binding.parameterTuple(params[index], child.baseline, fields);
+                    frozen[index] = .{ .record_type = try Files.Decl.tupleArgument(s.symbols, record, fields) };
                     continue;
                 }
                 if (arg == .inline_local) {

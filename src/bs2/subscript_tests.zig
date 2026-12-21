@@ -3658,6 +3658,29 @@ test "a slice of named records gets an empty slice default at the call site" {
     , "start", 42);
 }
 
+test "copy a nested record with a typed empty slice default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { id: u8 };
+        \\const Other = struct { id: u8 };
+        \\const Registry = struct { items: []Item = &[_]
+    ;
+    const tail =
+        \\{} };
+        \\const Parsed = struct { value: Registry };
+        \\fn get(parsed: Parsed) Registry { return parsed.value; }
+        \\export fn start() u8 {
+        \\    if (get(.{ .value = .{} }).items.len != 0) return 1;
+        \\    var buf = [_]Item{.{ .id = 42 }};
+        \\    const result = get(.{ .value = .{ .items = &buf } });
+        \\    return result.items[0].id;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Item" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "borrowed slice projections read the live descriptor even with a default" {
     const head =
         \\const U = union(enum) { a: u8, b: u8 };

@@ -354,6 +354,16 @@ pub fn build(b: *std.Build) void {
             \\const lib = @import("lib.zig");
             \\const std = @import("std");
             \\const linux = std.os.linux;
+            \\const pairs = std.StaticStringMap(struct { []const u8, []const u8 }).initComptime(.{
+            \\    .{ "longer", .{ "first", "*" } },
+            \\    .{ "a", .{ "second", "!" } },
+            \\});
+            \\const Set = std.StringHashMapUnmanaged(void);
+            \\fn emptySet() !Set {
+            \\    var set: Set = .empty;
+            \\    if (set.count() != 0) return error.Bad;
+            \\    return set;
+            \\}
             \\fn first(bytes: []const u8) u8 {
             \\    const V = @Vector(16, u8);
             \\    const matches = @as(V, bytes[0..16].*) == @as(V, @splat('x'));
@@ -390,6 +400,9 @@ pub fn build(b: *std.Build) void {
             \\}
             \\pub fn main(init: std.process.Init.Minimal) u8 {
             \\    if (!comptime checkRange()) return 64;
+            \\    if (pairs.get("longer").?.@"1"[0] != 42 or pairs.get("a").?.@"0".len != 6) return 65;
+            \\    const set = emptySet() catch return 66;
+            \\    if (set.count() != 0) return 67;
             \\    if (first("................") != 16) return 8;
             \\    if (first("...............x") != 15) return 9;
             \\    if (first("...x.......x....") != 3) return 10;
