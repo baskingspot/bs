@@ -5522,6 +5522,41 @@ test "a factory initializes an empty slice of its captured enum" {
     , "start", 0);
 }
 
+test "a computed slice element retains the outer factory's tuple fields across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        n: usize,
+        \\        fn Child(comptime field: []const u8) type { return @FieldType(T, field); }
+        \\        fn items(self: @This(), comptime field: []const u8) []Child(field) {
+        \\            const F = Child(field);
+        \\            if (self.n == @sizeOf(F)) return &[_]F{};
+        \\            unreachable;
+        \\        }
+        \\    };
+        \\}
+        \\fn Map(comptime K: type) type {
+        \\    return struct {
+        \\        const Data = struct { key: K, value: u32 };
+        \\        list: Table(Data),
+        \\        fn read(self: @This()) usize { return self.list.items("key").len; }
+        \\    };
+        \\}
+        \\const Key = struct { []const u8,
+    ;
+    const tail =
+        \\};
+        \\export fn start() usize {
+        \\    const m: Map(Key) = .{ .list = .{ .n = 32 } };
+        \\    return m.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]const u8" ++ tail, "start", 0);
+    try tests.checkSource(&s, head ++ "[]const u8, []const u8" ++ tail, "start", error.ReachedUnreachable);
+}
+
 test "reflected fields retain a recursive struct captured by the outer factory" {
     var s = Session.init(gpa);
     defer s.deinit();

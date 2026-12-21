@@ -12485,6 +12485,13 @@ const LayoutQuery = struct {
                     const attrs: RecordAttributes = .{ .owner = decl, .index = index, .factory = owner.factory };
                     const field_type = try attrs.fieldType(s);
                     if (field_type == .type_value) return .{ .ty = field_type.type_value };
+                    // A tuple argument's site can be the factory parameter,
+                    // not a type declaration. Keep its specialized fields.
+                    if (field_type == .record_type and field_type.record_type.record.kind == .tuple) {
+                        const result = try s.arena.create(Local);
+                        result.* = field_type;
+                        return .{ .resolved = result };
+                    }
                     return .{ .nominal = s.nominalIdentity(field_type) orelse return error.UnsupportedCapture };
                 }
                 return error.MissingMember;
