@@ -11,6 +11,110 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime reflection rebuilds a pointer to the same nominal child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn read(ptr: anytype) u8 {
+        \\    const T = comptime @typeInfo(@TypeOf(ptr)).pointer.child;
+        \\    if (comptime @TypeOf(ptr) == *T) return ptr.n;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .n = 42 };
+        \\    return read(&item);
+        \\}
+    , "start", 42);
+}
+
+test "comptime reflection obtains the child type of a runtime pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ptr: anytype) u8 {
+        \\    const T = comptime @typeInfo(@TypeOf(ptr)).pointer.child;
+        \\    return @sizeOf(T);
+        \\}
+        \\export fn start() u8 {
+        \\    const n: u16 = 1;
+        \\    return read(&n);
+        \\}
+    , "start", 2);
+}
+
+test "comptime reflection counts empty and populated imported member literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\fn count(comptime T: type) u8 {
+        \\    comptime {
+        \\        var n: u8 = 0;
+        \\        for (@typeInfo(@TypeOf(T.fields)).@"struct".field_names) |_| n += 1;
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return comptime count(rows.Pair) - count(rows.Empty); }
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\pub const Pair = struct { pub const fields = .{ .x = true, .y = false }; };
+        \\pub const Empty = struct { pub const fields = .{}; };
+        },
+    }, "start", 2);
+}
+
+test "comptime block iterates a captured type slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime seen: []const type) u8 {
+        \\    comptime {
+        \\        var total: u8 = 0;
+        \\        const all = seen ++ &[_]type{u32};
+        \\        for (all) |T| total += @sizeOf(T);
+        \\        return total;
+        \\    }
+        \\}
+        \\export fn start() u8 { return comptime size(&.{ u16, u64 }); }
+    , "start", 14);
+}
+
+test "comptime union arguments preserve named enum payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { low = 3, high = 45 };
+        \\const Choice = union(enum) { kind: Kind, other: void };
+        \\fn read(comptime choice: Choice) u8 { return @backingInt(choice.kind); }
+        \\export fn start() u8 {
+        \\    return read(.{ .kind = .high }) - read(.{ .kind = .low });
+        \\}
+    , "start", 42);
+}
+
+test "comptime member predicates filter inline field names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    a: u8, b: u8,
+        \\    pub const selected = .{ .b = true };
+        \\};
+        \\export fn start() u8 {
+        \\    const row = Row{ .a = 3, .b = 42 };
+        \\    if (comptime @hasField(Row, "selected")) return 1;
+        \\    if (comptime !@hasDecl(Row, "selected")) return 2;
+        \\    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        \\        if (comptime !@hasField(@TypeOf(Row.selected), name)) continue;
+        \\        return @field(row, name);
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "comptime anonymous struct holds direct and factory functions" {
     var s = Session.init(gpa);
     defer s.deinit();

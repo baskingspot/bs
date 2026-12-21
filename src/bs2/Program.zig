@@ -6052,13 +6052,14 @@ pub const Argument = union(enum) {
     // its ordinal or storage bytes: even an extern union has an active field.
     pub const UnionArg = struct {
         member: []const u8,
-        payload: union(enum) { empty, scalar: ScalarArgument, string: String, type_value: TypeValue },
+        payload: union(enum) { empty, scalar: ScalarArgument, string: String, type_value: TypeValue, enum_arg: []const u8 },
         // A captured @This() refers to the union, not the returned namespace.
         self_owner: ?Inst.Index = null,
 
         fn same(a: UnionArg, b: UnionArg) bool {
             if (a.self_owner != b.self_owner or !std.mem.eql(u8, a.member, b.member)) return false;
             return switch (a.payload) {
+                .enum_arg => |name| b.payload == .enum_arg and std.mem.eql(u8, name, b.payload.enum_arg),
                 .string => |str| b.payload == .string and Argument.sameCapture(.{ .string = str }, .{ .string = b.payload.string }),
                 else => std.meta.eql(a.payload, b.payload),
             };
@@ -6353,6 +6354,7 @@ pub const Argument = union(enum) {
             if (arg.* == .explicit_error_integer) try arg.explicit_error_integer.errors.copyMembers(arena);
             if (arg.* == .union_arg) {
                 arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
+                if (arg.union_arg.payload == .enum_arg) arg.union_arg.payload.enum_arg = try arena.dupe(u8, arg.union_arg.payload.enum_arg);
                 if (arg.union_arg.payload == .string) {
                     const str = &arg.union_arg.payload.string;
                     str.base = try arena.dupe(u8, str.base);

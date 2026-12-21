@@ -334,6 +334,7 @@ pub const Decl = struct {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
                 switch (u.payload) {
                     .empty => try name.writer.writeByte('z'),
+                    .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
                     .scalar => |v| try writeValue(&name.writer, v),
                     .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
                     .type_value => |ty| {

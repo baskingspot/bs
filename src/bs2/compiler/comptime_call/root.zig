@@ -235,7 +235,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             } else if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .switch_block_err_union, .array_init => {},
+        .switch_block_err_union, .array_init, .has_field, .has_decl => {},
         .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
         .shl, .shr, .shl_sat, .shl_exact, .shr_exact => {},
         .int, .int_big, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
@@ -257,7 +257,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
 fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, builtin_call, scalar }) error{UnsupportedBody}!void {
     const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
-        .typeof_builtin, .type_info => if (kind != .scalar) return error.UnsupportedBody,
+        .typeof_builtin, .type_info, .has_field, .has_decl, .str => if (kind != .scalar) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .validate_struct_init_result_ty, .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
