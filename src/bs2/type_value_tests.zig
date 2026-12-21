@@ -14348,6 +14348,35 @@ test "a tuple return type counts frozen file records independently of runtime in
     , "start", 42);
 }
 
+test "inline iteration captures distinct frozen record copies at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Slot(comptime T: type) type { return struct { n: T, label: []const u8 }; }
+        \\fn make(comptime s: []const u8) [s.len]Slot(u8) {
+        \\    return .{ .{ .n = 7, .label = "first" }, .{ .n = 35, .label = "last" } };
+        \\}
+        \\const slots = make("ab");
+        \\fn number(n: u8) u8 { return n; }
+        \\fn read(comptime T: type, comptime rows: []const Slot(T)) u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for (rows) |row| {
+    ;
+    const tail =
+        \\        sum += n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return read(u8, &slots); }
+    ;
+    try tests.checkSource(&s, head ++ "const n = comptime number(row.n);" ++ tail, "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(head ++
+        \\var copy = row;
+        \\copy.n += sum;
+        \\const n = comptime number(copy.n);
+    ++ tail, "start"));
+}
+
 test "comptime type arrays preserve optional enum identity in a tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

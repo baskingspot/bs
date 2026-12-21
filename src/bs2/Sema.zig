@@ -119,6 +119,8 @@ const RecordValue = struct {
     borrows_local: bool = false,
     // A frozen array owns its nested string descriptors, even after a row copy.
     frozen_row: bool = false,
+    // An immutable row copy has its own address but can replay its initializer.
+    frozen_source: ?ir.Ref = null,
     // Only this address, never a copy, is backed by an incoming field pointer.
     recovered_input: ?ir.Ref = null,
     // Only refine the constructor's own borrows. A later setter may have
@@ -5342,7 +5344,8 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         else => if (view) |seq| &seq.ptr else null,
     };
     if (literal_ptr) |ptr| {
-        if (try outer.staticAddress(ptr.*)) |addr| {
+        const source = if (local == .record) local.record.frozen_source orelse ptr.* else ptr.*;
+        if (try outer.staticAddress(source)) |addr| {
             const base = outer.values.items[addr.base].kind;
             if (base == .data) literal: {
                 const dep = &outer.bindings.items[base.data].dependency;
@@ -5362,6 +5365,11 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
                 const address = try s.captureLiteral(addr.base, kind);
                 if (descriptors) s.bindings.items[s.values.items[address].kind.data].string_descriptors = true;
                 ptr.* = try s.fieldPtr(address, @intCast(addr.offset));
+                if (local == .record and local.record.frozen_source != null) {
+                    const copy = try s.recordCopy(captured_view.record);
+                    try s.locals.put(s.arena, ref, copy);
+                    return copy;
+                }
                 if (view) |seq| {
                     seq.len = try s.coerce(.{ .literal = try seq.fixedLen(outer) }, usize_type);
                     seq.sentinel = seq.exactSentinel(outer);
@@ -53029,7 +53037,10 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
                 const dep = &s.bindings.items[base.data].dependency.kind;
                 record.frozen_row = dep.* == .data and dep.data.storage == .frozen;
             }
-            break :blk if (projection != null) .{ .record = record } else s.recordCopy(record);
+            if (projection != null) break :blk .{ .record = record };
+            var copy = try s.recordCopy(record);
+            if (record.frozen_row and seq.writer == .none) copy.record.frozen_source = ptr;
+            break :blk copy;
         },
         .extended => |ty| s.loadExtended(ptr, ty),
         .wide_integer => |int| s.loadWide(ptr, int.ty),
@@ -59270,6 +59281,7 @@ fn recordCopy(s: *Sema, record: RecordValue) !Local {
     var copy = record;
     copy.init_end = 0;
     copy.frozen = null;
+    copy.frozen_source = null;
     copy.backing = null;
     copy.ptr = try s.stackSpace(record.ty.layout);
     copy.context_owner = record.contextOwner();
