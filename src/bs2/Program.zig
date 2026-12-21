@@ -9712,6 +9712,7 @@ pub const Signature = struct {
                 if (arg_type.type_arg != .ref) return error.UnsupportedSignature;
                 break :blk arg_type.type_arg.ref;
             };
+            if (child == .anyopaque_type and !ptr.many and !param.optional) return sig.setElement(index, .{ .incomplete = null });
             sig.scalars[index] = if (ptr.many) .{ .integer = try intType(child) } else try Scalar.fromElementRef(child);
             if (ptr.many_sentinel) |source| {
                 const bits = if (source == .parameter) blk: {

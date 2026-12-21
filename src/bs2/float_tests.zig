@@ -38,11 +38,11 @@ test "mutable and const slice parameters preserve imported float aliases" {
     const source =
         \\const Float = @import("types.zig").Float;
         \\fn write(data: []Float) void { data[1] = 42.75; }
-        \\fn read(data: []const Float) u8 { return @intFromFloat(data[1]); }
+        \\fn read(data: []const Float) error{Empty}!Float { return data[1]; }
         \\export fn start() u8 {
         \\    var data = [_]f64{ 3, 9 };
         \\    write(&data);
-        \\    return read(&data);
+        \\    return @intFromFloat(read(&data) catch return 0);
         \\}
     ;
     try tests.checkFiles(&s, &.{

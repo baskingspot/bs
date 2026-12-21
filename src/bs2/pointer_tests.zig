@@ -10,6 +10,18 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic functions take opaque context pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn store(comptime T: type, ctx: *anyopaque, value: T) void {
+        \\    const p: *T = @ptrCast(@alignCast(ctx));
+        \\    p.* = value;
+        \\}
+        \\export fn start() u8 { var n: u8 = 1; store(u8, &n, 42); return n; }
+    , "start", 42);
+}
+
 test "nested stores through a tagged field check the active record before writing" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23021,7 +23033,10 @@ test "mutable tagged union slice from a factory field" {
         \\    const items: []const Item = &.{ .{ .a = 11 }, .{ .b = 2 } };
         \\    var buf: Buffer(5) = undefined;
         \\    buf.count = items[1].b;
-        \\    return @intCast(writeRead(&buf.items) + buf.count);
+        \\    if (writeRead(&buf.items) != 40) return 0;
+        \\    const copy = buf.items;
+        \\    buf.items[4] = .{ .a = 5 };
+        \\    return copy[4].b + buf.count;
         \\}
     };
     const item: Session.Source = .{ .path = "item.zig", .bytes =

@@ -25255,7 +25255,7 @@ pub const NamedParams = struct {
             return if (optional) .{ .optional_tagged = tagged } else .{ .tagged = tagged };
         }
         if (value == .enum_type) return params.enumResult(value.enum_type, optional);
-        if (wrapper == .plain and value == .parameter_scalar and (value.parameter_scalar == .float or value.parameter_scalar == .boolean))
+        if (!optional and value == .parameter_scalar and (value.parameter_scalar == .float or value.parameter_scalar == .boolean))
             return .{ .scalar = value.parameter_scalar };
         if (value != .integer) return error.UnsupportedSignature;
         const int = value.integer;
@@ -59638,6 +59638,10 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
         .scalar, .wide_integer, .wide_optional, .enumeration, .slice, .row, .wide_row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .named_address => |ptr| if (ptr.writable or !seq.local_storage) return error.UnsupportedBody,
+        .union_storage => |u| {
+            const tagged = u.tagged orelse return error.UnsupportedBody;
+            if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedBody;
+        },
         // Only an immutable array still has the descriptors checked at initialization.
         .record => |record| if (record.hasBorrow(.any) and
             (record.kind != .tuple or seq.writer != .none or !seq.nonlocal_children)) return error.UnsupportedBody,
