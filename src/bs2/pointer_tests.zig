@@ -43,7 +43,10 @@ test "optional row pointer copies preserve null and both const qualifiers" {
         \\    if (first) out.* = @ptrFromInt(@intFromPtr(&a)) else out.* = @ptrFromInt(@intFromPtr(&b));
         \\}
         \\export fn start() u8 {
-        \\    const p = slot(*?*const [2]u8, true) catch return 1;
+        \\    const p = slot(
+    ;
+    const middle =
+        \\, true) catch return 1;
         \\    const q = slot(
     ;
     const tail =
@@ -57,9 +60,13 @@ test "optional row pointer copies preserve null and both const qualifiers" {
         \\    return 42;
         \\}
     ;
-    try tests.checkSource(&s, head ++ "*?*const [2]u8" ++ tail, "start", 42);
+    const plain = head ++ "*?*const [2]u8" ++ middle;
+    const terminated = head ++ "*?*const [2:0]u8" ++ middle;
+    try tests.checkSource(&s, terminated ++ "*?*const [2:0]u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(terminated ++ "*?*const [2:1]u8" ++ tail, "start"));
+    try tests.checkSource(&s, plain ++ "*?*const [2]u8" ++ tail, "start", 42);
     inline for (.{ "*?*const [3]u8", "*?*[2]u8", "*const ?*const [2]u8" }) |dest| {
-        try testing.expectError(error.TypeMismatch, s.begin(head ++ dest ++ tail, "start"));
+        try testing.expectError(error.TypeMismatch, s.begin(plain ++ dest ++ tail, "start"));
     }
 }
 

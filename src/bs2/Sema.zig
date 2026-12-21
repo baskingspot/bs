@@ -12806,8 +12806,8 @@ const LayoutQuery = struct {
             };
             if (ty == .array_pointer) {
                 const a = ty.array_pointer;
-                if (a.sentinel != null or a.allow_zero or a.alignment != null) return error.UnsupportedExpression;
-                return .{ .single_pointer = .{ .child = .{ .array = a.ty }, .writable = a.mode == .writable, .is_volatile = false, .alignment = null, .optional = true } };
+                if (a.allow_zero or a.alignment != null) return error.UnsupportedExpression;
+                return .{ .single_pointer = .{ .child = .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } }, .writable = a.mode == .writable, .is_volatile = false, .alignment = null, .optional = true } };
             }
             if (ty != .single_pointer) return try optionalScalarType(ty) orelse return error.UnsupportedExpression;
             if (ty.single_pointer.optional) return error.UnsupportedExpression;
@@ -36090,7 +36090,7 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
                 .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
                 .address => |a| try s.typeSpelling(singleAddressType(a)),
                 .vector => |v| try s.typeSpelling(.{ .vector = v.expand() }),
-                .array => |a| try s.typeSpelling(.{ .array = .{ .ty = a, .sentinel = null } }),
+                .array => |a| try s.typeSpelling(.{ .array = a }),
                 .pointer => |p| try s.typeSpelling(.{ .pointer = p }),
                 .incomplete => |id| blk: {
                     if (ptr.allow_zero) return error.UnsupportedExpression;
@@ -78835,7 +78835,7 @@ fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
         .child = switch (a.pointee()) {
             .address => |child| .{ .address = child },
             .vector => .{ .vector = .{ .len = a.len, .lane = a.child.? } },
-            .row => |row| .{ .array = row.leaf },
+            .row => |row| .{ .array = .{ .ty = row.leaf, .sentinel = row.sentinel } },
             .slice => |slice| .{ .pointer = pointer.Info.fromPassing(slice.child.integer, .forSlice(!slice.writable, false), null) catch unreachable },
             .scalar => |child| .{ .scalar = child },
             .incomplete => |id| .{ .incomplete = id },
@@ -78872,7 +78872,7 @@ fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
             .scalar => |child| .{ .scalar = child },
             .address => |child| .{ .address = child },
             .vector => |v| .{ .vector = .{ .len = v.len, .lane = try v.storageLane() } },
-            .row => |r| if (r.rows == null and r.sentinel == null) .{ .array = r.leaf } else return null,
+            .row => |r| if (r.rows == null) .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } else return null,
             .slice => |slice| if (slice.child == .integer and !slice.optional and slice.sentinel == null)
                 .{ .pointer = try pointer.Info.fromPassing(slice.child.integer, .forSlice(!slice.writable, false), slice.alignment) }
             else
@@ -96095,7 +96095,11 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
         } },
         .single_pointer => |ptr| blk: {
             if (ptr.optional) {
-                if (ptr.child == .array) return .{ .optional_info = Program.Result.arrayPointer(ptr.child.array, if (ptr.writable) .writable else .read_only).typeValue() };
+                if (ptr.child == .array) {
+                    var child = Program.Result.arrayPointer(ptr.child.array.ty, if (ptr.writable) .writable else .read_only);
+                    child.array_sentinel = ptr.child.array.sentinel;
+                    return .{ .optional_info = child.typeValue() };
+                }
                 var child = binding.type_value;
                 child.single_pointer.optional = false;
                 break :blk .{ .optional_info = child };
@@ -96116,7 +96120,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
                     .scalar => |scalar| try scalarTypeValue(scalar),
                     .address => |a| singleAddressType(a),
                     .vector => |v| .{ .vector = v.expand() },
-                    .array => |a| .{ .array = .{ .ty = a, .sentinel = null } },
+                    .array => |a| .{ .array = a },
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
                     .incomplete => |id| if (id == null) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,

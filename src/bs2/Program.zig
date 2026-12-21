@@ -2939,12 +2939,13 @@ pub const Element = union(enum) {
         optional: bool,
         len: u32 = 0, // String length, array length or vector lane count.
         sequence: SequenceKind = .vector,
+        sentinel: ?u64 = null,
         // Each inner single pointer contributes its own writable and optional
         // bits, nearest first. The terminal is 1 for T, 2 for ?T, 3 for a sequence.
         layers: u16 = 1,
 
-        const SequenceKind = enum(u7) { vector, array, slice, mutable_slice };
-        const Flags = packed struct(u8) { optional: bool, sequence: SequenceKind };
+        const SequenceKind = enum(u6) { vector, array, slice, mutable_slice };
+        const Flags = packed struct(u8) { optional: bool, sequence: SequenceKind, has_sentinel: bool };
 
         pub fn fromVector(v: Vector, passing: pointer.Passing, optional: bool) !Address {
             const a: Address = .{ .child = try v.storageLane(), .passing = passing, .optional = optional, .layers = 3, .len = v.len };
@@ -2966,6 +2967,7 @@ pub const Element = union(enum) {
                 .identity = inner.identity,
                 .len = inner.len,
                 .sequence = inner.sequence,
+                .sentinel = inner.sentinel,
                 .passing = passing,
                 .optional = optional,
                 .layers = (inner.layers << 2) | (@as(u16, @intFromBool(inner.optional)) << 1) | @intFromBool(inner.passing.writableSingle()),
@@ -2979,7 +2981,7 @@ pub const Element = union(enum) {
         pub fn pointee(a: Address) Element {
             if (a.layers == 3) return switch (a.sequence) {
                 .vector => .{ .vector = (Vector.Numeric{ .len = a.len, .lane = a.child.? }).expand() },
-                .array => .{ .row = .{ .leaf = .{ .elem = a.child.?, .len = a.len }, .rows = null } },
+                .array => .{ .row = .{ .leaf = .{ .elem = a.child.?, .len = a.len }, .rows = null, .sentinel = a.sentinel } },
                 .slice, .mutable_slice => .{ .slice = .{ .child = .{ .integer = a.child.?.integer }, .writable = a.sequence == .mutable_slice, .optional = false } },
             };
             if (a.layers == 2) return .{ .scalar = .{ .optional = .{ .integer = a.child.?.integer } } };
@@ -2988,6 +2990,7 @@ pub const Element = union(enum) {
                 .identity = a.identity,
                 .len = a.len,
                 .sequence = a.sequence,
+                .sentinel = a.sentinel,
                 .passing = .forSingle(a.layers & 1 != 0, false),
                 .optional = a.layers & 2 != 0,
                 .layers = a.layers >> 2,
@@ -5262,7 +5265,7 @@ pub const TypeValue = union(enum) {
     const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: FixedArray, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
+        child: union(enum) { scalar: Scalar, vector: Vector.Numeric, array: ArrayType, empty_tuple, type_value, pointer: pointer.Info, address: Element.Address, incomplete: ?*const Inst.Data },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -5286,7 +5289,7 @@ pub const TypeValue = union(enum) {
             return switch (ptr.child) {
                 .address => |a| a.wrap(passing, ptr.optional),
                 .vector => |v| .fromVector(v.expand(), passing, ptr.optional),
-                .array => |a| .{ .child = a.elem, .passing = passing, .optional = ptr.optional, .layers = 3, .sequence = .array, .len = a.len },
+                .array => |a| .{ .child = a.ty.elem, .passing = passing, .optional = ptr.optional, .layers = 3, .sequence = .array, .len = a.ty.len, .sentinel = a.sentinel },
                 .pointer => |p| if (p.size == .slice and p.sentinel == null and !p.attrs.is_volatile and !p.attrs.allow_zero and p.attrs.alignment == null)
                     .{ .child = .{ .integer = p.child }, .passing = passing, .optional = ptr.optional, .layers = 3, .sequence = if (p.attrs.is_const) .slice else .mutable_slice }
                 else
@@ -8125,7 +8128,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, flags: Element.Address.Flags, layers: u16, len: u32, identity: ?*const Inst.Data }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, flags: Element.Address.Flags, layers: u16, len: u32, leaf: extern union { identity: ?*const Inst.Data, sentinel: u64 } }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -10298,7 +10301,14 @@ pub const Signature = struct {
             sig.address_params.set(index);
             if (elem.address.child) |scalar| sig.scalars[index] = scalar else sig.incomplete.set(index);
             // The outer passing mode describes the table, not its entries.
-            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .flags = .{ .optional = elem.address.optional, .sequence = elem.address.sequence }, .layers = elem.address.layers, .len = elem.address.len, .identity = elem.address.identity } };
+            const a = elem.address;
+            sig.aggregate_info[index] = .{ .address = .{
+                .passing = @backingInt(a.passing),
+                .flags = .{ .optional = a.optional, .sequence = a.sequence, .has_sentinel = a.sentinel != null },
+                .layers = a.layers,
+                .len = a.len,
+                .leaf = if (a.sentinel) |n| .{ .sentinel = n } else .{ .identity = a.identity },
+            } };
             return;
         }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
@@ -10398,7 +10408,8 @@ pub const Signature = struct {
                 .sequence = info.address.flags.sequence,
                 .layers = info.address.layers,
                 .len = info.address.len,
-                .identity = info.address.identity,
+                .identity = if (info.address.flags.has_sentinel) null else info.address.leaf.identity,
+                .sentinel = if (info.address.flags.has_sentinel) info.address.leaf.sentinel else null,
             } },
             .passing = sig.passing[index],
             .alignment = sig.alignments[index],
