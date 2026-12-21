@@ -6907,7 +6907,7 @@ test "discovery observations follow nested reads and memo hits across callers" {
     const file = files.by_path.get("std:reader.zig").?;
     files.discovery = .{ .arena = a };
     const cases = [_]struct { []const u8, Files.Observations }{
-        .{ "absent", .{ .membership = .{ .name = "missing", .present = false } } },
+        .{ "absent", .{ .membership = &.{.{ .name = "missing", .present = false }} } },
         .{ "clean", .{} },
         .{ "identity", .{ .error_codes = true } },
         .{ "code", .{ .error_codes = true } },
@@ -6965,7 +6965,7 @@ test "root membership checks visibility and keeps other root reads broad" {
     for (0..3) |pass| {
         if (pass == 2) files.discovery.?.bindings.clearRetainingCapacity();
         _ = try files.bind(.alias, a, file, .decl("Choice"), &reached, &origin);
-        try testing.expectEqualDeep(Files.Observations{ .membership = .{ .name = "flag", .present = true } }, files.observations);
+        try testing.expectEqualDeep(Files.Observations{ .membership = &.{.{ .name = "flag", .present = true }} }, files.observations);
         if (pass == 0) files.observations = .{};
     }
     const positive = files.observations.take();
@@ -6974,11 +6974,23 @@ test "root membership checks visibility and keeps other root reads broad" {
         try testing.expect((try observeFunction(&files, a, file, name)).root);
     }
     const negative = try observeFunction(&files, a, file, "absent");
-    try testing.expectEqualDeep(Files.Observations{ .membership = .{ .name = "extra", .present = false } }, negative);
+    try testing.expectEqualDeep(Files.Observations{ .membership = &.{.{ .name = "extra", .present = false }} }, negative);
     try testing.expect(!negative.validRoot(&.empty));
     files.observations = negative;
-    files.observations.merge(positive);
-    try testing.expect(!files.observations.validRoot(&files));
+    files.mergeObservations(positive);
+    const both = files.observations;
+    try testing.expect(both.validRoot(&files));
+    for ("abcdef") |c| {
+        const name = try a.dupe(u8, &.{c});
+        files.mergeObservations(.{ .membership = &.{.{ .name = name, .present = false }} });
+    }
+    files.mergeObservations(both);
+    try testing.expectEqual(Files.Observations.limit, files.observations.membership.?.len);
+    try testing.expect(files.observations.validRoot(&files));
+    files.mergeObservations(.{ .membership = &.{.{ .name = "overflow", .present = false }} });
+    files.mergeObservations(positive);
+    try testing.expect(files.observations.root);
+    try testing.expectEqual(2, both.membership.?.len);
     files.observations = positive;
     try testing.expectError(error.UnknownFunction, files.bind(.alias, a, file, .decl("Broken"), &reached, &origin));
     try testing.expect(!files.observations.validRoot(&files));
@@ -6992,6 +7004,7 @@ test "root membership checks visibility and keeps other root reads broad" {
         _ = try analysisRoot(&fresh, a, case[0]);
         try testing.expectEqual(case[1], positive.validRoot(&fresh));
         try testing.expectEqual(case[2], negative.validRoot(&fresh));
+        try testing.expectEqual(case[1] and case[2], both.validRoot(&fresh));
     }
 }
 

@@ -96,6 +96,156 @@ test "library replay follows method calls and rebinds literals after application
     }, 111, 3);
 }
 
+test "library replay restores separate method instances and follows only demanded specializations" {
+    const lib =
+        \\const Box = struct {
+        \\    fn plus(comptime T: type, comptime bias: T, x: T) T { return x + bias; }
+        \\};
+        \\pub fn pair(x: u8) u8 { return Box.plus(u8, 2, x) + Box.plus(u8, 7, x); }
+        \\pub fn single(comptime bias: u8, x: u8) u8 { return Box.plus(u8, bias, x); }
+    ;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "pair(10)", 29, 0 },
+        .{ "pair(14)", 37, 3 },
+        .{ "single(7, 8)", 15, 1 },
+        .{ "single(7, 11)", 18, 2 },
+        .{ "single(2, 11)", 13, 0 },
+    }) |step| {
+        const call, const expected, const reused = step;
+        const root = try pool.allocator().printSentinel("export fn start() u8 {{ return @import(\"std\").{s}; }}", .{call}, 0);
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, expected, reused);
+    }
+}
+
+test "library replay checks each public root name and keeps value reads broad" {
+    const lib =
+        \\const root = @import("root");
+        \\pub fn flags() u8 {
+        \\    const a: u8 = if (@hasDecl(root, "panic")) 8 else 1;
+        \\    return a + @as(u8, if (@hasDecl(root, "options")) 4 else 2);
+        \\}
+        \\pub fn value() u8 { return if (@hasDecl(root, "options")) root.options else 0; }
+    ;
+    const root = "const std = @import(\"std\"); export fn start() u8 { return std.flags() + std.value(); }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ root, 3, 0 },
+        .{ root ++ "const options: u8 = 7;", 3, 2 },
+        .{ root ++ "pub const options: u8 = 7;", 12, 0 },
+        .{ root ++ "pub const options: u8 = 9;", 14, 1 },
+        .{ root ++ "pub const options: u8 = 9; pub const panic = false;", 21, 0 },
+        .{ root ++ "pub const options: u8 = 9; const panic = false;", 14, 0 },
+    }) |step| {
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = step[0] },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, step[1], step[2]);
+    }
+}
+
+test "library replay restores aggregate literals and private callbacks in binding order" {
+    const lib =
+        \\const T = struct { a: *const fn() u8 = left, b: *const fn() u8, n: u8 };
+        \\const R = struct { ops: *const T };
+        \\fn left() u8 { return 19; }
+        \\fn right() u8 { return 83; }
+        \\fn ops() R { return .{ .ops = &T{ .n = 2, .b = &right } }; }
+        \\fn names() []const []const u8 { return &.{ "a", "a\x00b" }; }
+        \\pub fn read(i: usize, text: []const u8) u8 {
+        \\    const p = ops().ops;
+        \\    const s = names()[i];
+        \\    if (s.ptr != text.ptr) return 1;
+        \\    return p.b() - p.a() + p.n + @as(u8, @intCast(s.len));
+        \\}
+    ;
+    const root = "const std = @import(\"std\"); export fn start() u8 { return std.read(";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ root ++ "0, \"a\"); }", 67, 0 },
+        .{ root ++ "1, \"a\\x00b\"); }", 69, 5 },
+        .{ root ++ "0, \"a\"); }", 67, 5 },
+    }) |step| {
+        const source, const expected, const reused = step;
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, expected, reused);
+    }
+    _ = try diskRevision(pool.allocator(), saved, &.{
+        .{ .path = "root.zig", .bytes = root ++ "0, \"a\"); }" },
+        .{ .path = "std:std.zig", .bytes = "\n" ++ lib },
+    }, 67, 2);
+}
+
+test "library replay inserts named children before their table and shares later literals" {
+    const lib =
+        \\const R = struct { n: u8, name: []const u8 };
+        \\const Items = struct {
+        \\    pub const a: R = .{ .n = 42, .name = "xyz" };
+        \\    pub const b: R = .{ .n = 4, .name = "abc" };
+        \\};
+        \\fn list(comptime T: type) []const *const R {
+        \\    const names = @typeInfo(T).@"struct".decl_names;
+        \\    var ptrs: [names.len]*const R = undefined;
+        \\    for (names, 0..) |name, i| ptrs[i] = &@field(T, name);
+        \\    const final = ptrs;
+        \\    return &final;
+        \\}
+        \\pub fn read(i: usize) u8 {
+        \\    const rows = comptime list(Items);
+        \\    if (rows[0] != &Items.a) return 0;
+        \\    if (rows[1].name.ptr != "abc".ptr) return 1;
+        \\    return rows[i].n + rows[i].name[2];
+        \\}
+    ;
+    const root = "export fn start() u8 { return @import(\"std\").read(";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var saved: []const u8 = &.{};
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ root ++ "0); }", 164, 0 },
+        .{ root ++ "1); }", 103, 1 },
+    }) |step| {
+        const source, const expected, const hits = step;
+        saved = try diskRevision(pool.allocator(), saved, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "std:std.zig", .bytes = lib },
+        }, expected, hits);
+    }
+}
+
+test "library replay keeps callback order when the first table user disappears" {
+    const lib =
+        \\const T = struct { get: *const fn () u8 };
+        \\const table: T = .{ .get = read };
+        \\fn read() u8 { return 19; }
+        \\fn more() u8 { return 4; }
+        \\pub fn first() u8 { return table.get(); }
+        \\pub fn second() u8 { return table.get() + more(); }
+    ;
+    const root = "const std = @import(\"std\"); export fn start() u8 { return ";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = try diskRevision(pool.allocator(), &.{}, &.{
+        .{ .path = "root.zig", .bytes = root ++ "std.first() + std.second(); }" },
+        .{ .path = "std:std.zig", .bytes = lib },
+    }, 42, 0);
+    _ = try diskRevision(pool.allocator(), saved, &.{
+        .{ .path = "root.zig", .bytes = root ++ "std.second(); }" },
+        .{ .path = "std:std.zig", .bytes = lib },
+    }, 23, 3);
+}
+
 test "library replay remembers root reads before lazy imports restart analysis" {
     const read =
         \\const root = @import("root");

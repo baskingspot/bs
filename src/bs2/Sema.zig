@@ -12401,7 +12401,7 @@ const LayoutQuery = struct {
         if (path != null or names.isThis(&p.zir, ref)) {
             const result = if (query.kind == .declaration and args.literal != null) blk: {
                 const outer = s.files.observations.take();
-                defer s.files.observations.merge(outer);
+                defer s.files.mergeObservations(outer);
                 const start = walk.reached.items.len;
                 const value = try s.lookupMember(q.file, path, query, walk, params, depth);
                 s.files.rootMembership(p, walk.container, ref, walk.reached.items[start..], query.name, value.present);
@@ -27264,7 +27264,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
         // Let the interpreter report the exact site on exhaustion.
         if (ctx.budget.branches.left < hit.branches or ctx.budget.graph.remaining == 0)
             return s.evaluate(owner, root, decl.src_node);
-        s.files.observations.merge(hit.observations);
+        s.files.mergeObservations(hit.observations);
         try ctx.budget.chargeLowering();
         ctx.budget.branches.left -= hit.branches;
         try s.visit(hit.reached);
@@ -27274,7 +27274,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
         } };
     }
     const outer = s.files.observations.take();
-    defer s.files.observations.merge(outer);
+    defer s.files.mergeObservations(outer);
     const before = ctx.budget;
     const start = s.evaluations.items.len;
     const val = try s.evaluate(owner, root, decl.src_node);
@@ -91590,7 +91590,7 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     // edits because even a helper can change which exits are reachable.
     try s.visit(&.{});
     if (cache.get(decl.symbol)) |hit| {
-        s.files.observations.merge(hit.observations);
+        s.files.mergeObservations(hit.observations);
         if (!ranked and hit.set.members.len > 1) return error.UnsupportedSignature;
         return hit.set;
     }
@@ -91605,7 +91605,7 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     const key = .{ decl.file, decl.decl.src_node };
     if (depth == 0) if (shared) |d| {
         if (d.frame_errors.get(key)) |hit| {
-            s.files.observations.merge(hit.observations);
+            s.files.mergeObservations(hit.observations);
             if (!ranked and hit.set.members.len > 1) return error.UnsupportedSignature;
             return hit.set;
         }
@@ -91614,7 +91614,7 @@ fn inferredFrameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!?Progr
     // Analyze with runtime parameters and a private quota, never the
     // caller's arguments or capture order. Only the names escape.
     const outer = s.files.observations.take();
-    defer s.files.observations.merge(outer);
+    defer s.files.mergeObservations(outer);
     const scratch = s.evaluation.scratch;
     var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
     if (decl.instance.len != 0) evaluation.budget.branches.raise(s.evaluation.budget.branches.quota);

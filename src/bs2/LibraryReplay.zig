@@ -12,6 +12,7 @@ const Inst = @import("frontend").Zir.Inst;
 const import_path = @import("import_path");
 const namespace = @import("local_namespace");
 
+const Table = @import("constant_data.zig").Table;
 const Locator = @import("DeclLocator.zig");
 const Files = @import("Files.zig");
 const Sema = @import("Sema.zig");
@@ -23,9 +24,9 @@ pub const Prefix = struct {
     // could retain a whole lowering arena's worth of them per declaration.
     remaining: usize = 4 << 20,
 
-    pub fn key(p: *Prefix, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
+    pub fn key(p: *Prefix, scratch: Allocator, files: *const Files, decl: Files.Decl, quota: u32) ?Cache.BinDigest {
         if (import_path.stdRelative(decl.file.path) == null or files.is_test or files.embeds.count() != 0) return null;
-        _ = Locator.save(decl) orelse return null;
+        const target = Locator.Target.capture(scratch, decl) orelse return null;
         // The owner and its methods can read any earlier library file. A
         // library import cannot select an application module except via root.
         for (files.by_path.values()[p.count..files.observed]) |file| {
@@ -37,6 +38,7 @@ pub const Prefix = struct {
         var hash = p.hash;
         hash.addBytes(decl.file.path);
         hash.addBytes(decl.symbol);
+        hash.addBytes(target.arguments);
         hash.add(quota);
         return hash.peekBin();
     }
@@ -49,8 +51,15 @@ pub const Saved = struct {
 
 // An unrelated application import can change every file index.
 const Visit = struct { file: []const u8, container: u32, name: ?[]const u8 };
-const Demand = struct { file: []const u8, symbol: []const u8, quota: u32, locator: ?Locator };
-const Reference = struct { kind: enum { call, address, literal }, offset: u32, value: []const u8 };
+const Demand = struct { file: []const u8, symbol: []const u8, quota: u32, target: ?Locator.Target };
+const Reference = struct {
+    kind: enum { call, address, literal, aggregate },
+    offset: u32,
+    value: []const u8,
+    table: ?*const Table = null,
+};
+
+const SlotKind = enum { interior, descriptor, callback, named };
 
 pub const Transcript = struct {
     membership: @FieldType(Files.Observations, "membership"),
@@ -74,15 +83,14 @@ pub const Transcript = struct {
             const inst: Inst.Index = @fromBackingInt(v.container);
             if (namespace.containerIndex(zir, inst.toRef()) == null) return null;
         }
-        for (t.demands) |d| {
-            const file = library(files, d.file) orelse return null;
-            if (d.locator) |locator| _ = locator.resolve(file, d.symbol) orelse return null;
-        }
+        for (t.demands) |d| _ = library(files, d.file) orelse return null;
         var end: usize = 0;
         for (t.references) |r| {
             if (r.offset < end or r.offset > code_len or code_len - r.offset < 4) return null;
             end = @as(usize, r.offset) + 4;
             if (r.kind != .literal and r.value.len == 0) return null;
+            if ((r.kind == .aggregate) != (r.table != null)) return null;
+            if (r.table != null and std.mem.findScalar(u8, r.value, 0) != null) return null;
         }
         return t;
     }
@@ -116,6 +124,7 @@ pub const Recorder = struct {
             switch (b.dependency.kind) {
                 .call => if (b.decl.decl.linkage == .@"extern") return null,
                 .string => |str| if (str != .literal or b.dependency.target != null) return null,
+                .literal_aggregate => |table| if (table.public != null or b.dependency.is_tls) return null,
                 else => return null,
             }
         }
@@ -163,7 +172,7 @@ pub const Recorder = struct {
             .file = decl.file.path,
             .symbol = decl.symbol,
             .quota = quota,
-            .locator = Locator.save(decl),
+            .target = Locator.Target.capture(r.arena, decl),
         }) catch {
             r.failed = true;
         };
@@ -172,12 +181,17 @@ pub const Recorder = struct {
     pub fn save(r: *const Recorder, arena: Allocator, sema: *const Sema, relocations: []const TextReloc, remaining: *usize) ?Saved {
         if (r.failed or r.files.observations.root or r.files.observations.error_codes) return null;
         const references = r.arena.alloc(Reference, relocations.len) catch return null;
-        for (references, relocations, sema.bindings.items) |*ref, rel, b| {
-            const kind = b.dependency.kind;
+        for (references, relocations, sema.bindings.items) |*ref, rel, *b| {
+            const kind = &b.dependency.kind;
             ref.* = .{
-                .kind = if (kind == .string) .literal else if (rel.kind == .code_address) .address else .call,
+                .kind = switch (kind.*) {
+                    .string => .literal,
+                    .literal_aggregate => .aggregate,
+                    else => if (rel.kind == .code_address) .address else .call,
+                },
                 .offset = @intCast(rel.offset),
-                .value = if (kind == .string) kind.string.literal else rel.target,
+                .value = if (kind.* == .string) kind.string.literal else rel.target,
+                .table = if (kind.* == .literal_aggregate) &kind.literal_aggregate else null,
             };
         }
         const trace: Transcript = .{
@@ -186,7 +200,7 @@ pub const Recorder = struct {
             .demands = r.demands.items,
             .references = references,
         };
-        var w: Writer = .{ .out = .init(r.arena) };
+        var w: Writer = .{ .out = .init(r.arena), .queries = sema.queries.items, .demands = trace.demands };
         w.put(trace) catch return null;
         if (w.out.written().len > @min(Writer.limit, remaining.*)) return null;
         const bytes = arena.dupe(u8, w.out.written()) catch return null;
@@ -199,9 +213,48 @@ pub const Recorder = struct {
 // u32 indices and one-byte tags. No process pointers or struct padding.
 const Writer = struct {
     out: std.Io.Writer.Allocating,
+    queries: []const Sema.Binding = &.{},
+    demands: []const Demand = &.{},
+    callback_indices: std.StringHashMapUnmanaged(u32) = .empty,
+
+    // Preserve initializer order, including default callbacks after explicit
+    // fields. Queue.table sorts the finished pointers only after interning.
+    fn table(w: *Writer, t: *const Table, child: bool) anyerror!void {
+        if (t.public != null or t.slots.len > limit / 9) return error.UnsupportedTable;
+        try w.put(t.bytes);
+        try w.put(t.alignment);
+        try w.put(@as(u32, @intCast(t.slots.len)));
+        for (t.slots) |slot| {
+            if (w.out.written().len >= limit) return error.TooLarge;
+            try w.put(slot.offset);
+            switch (slot.target) {
+                .interior => |offset| {
+                    try w.put(@as(SlotKind, if (slot.string_descriptor) .descriptor else .interior));
+                    try w.put(offset);
+                },
+                .callback, .evaluated => {
+                    const symbol = if (slot.target == .callback) w.queries[slot.target.callback].decl.symbol else slot.target.evaluated;
+                    // A table may contain thousands of callbacks. Index only
+                    // bodies that need the mapping from query to demand.
+                    if (w.callback_indices.count() == 0) {
+                        for (w.demands, 0..) |d, i| try w.callback_indices.put(w.out.allocator, d.symbol, @intCast(i));
+                    }
+                    try w.put(SlotKind.callback);
+                    try w.put(w.callback_indices.get(symbol) orelse return error.UnsupportedTable);
+                },
+                .named => |named| {
+                    if (child) return error.UnsupportedTable;
+                    try w.put(SlotKind.named);
+                    try w.put(named.symbol orelse return error.UnsupportedTable);
+                    try w.table(named, true);
+                },
+            }
+        }
+    }
 
     fn put(w: *Writer, value: anytype) !void {
         const T = @TypeOf(value);
+        if (T == *const Table) return w.table(value, false);
         const out = &w.out.writer;
         switch (@typeInfo(T)) {
             .@"struct" => |s| inline for (s.field_names) |name| try w.put(@field(value, name)),
@@ -229,6 +282,55 @@ const Reader = struct {
     arena: Allocator,
     bytes: []const u8,
     remaining: usize,
+    demands: []const Demand = &.{},
+
+    fn table(r: *Reader, name: ?[]const u8) anyerror!*const Table {
+        const bytes = try r.get([]const u8);
+        const alignment = try r.get(u32);
+        const n = try r.get(u32);
+        if (bytes.len == 0 or alignment == 0 or !std.math.isPowerOfTwo(alignment) or
+            n > bytes.len / 8 or n > r.bytes.len / 9 or n > r.remaining / @sizeOf(Table.Slot)) return error.InvalidRecord;
+        r.remaining -= n * @sizeOf(Table.Slot);
+        const slots = try r.arena.alloc(Table.Slot, n);
+        const used: []bool = if (n == 0) &.{} else try r.arena.alloc(bool, bytes.len);
+        @memset(used, false);
+        for (slots) |*slot| {
+            const offset = try r.get(u32);
+            const kind = try r.get(SlotKind);
+            const width: usize = if (kind == .descriptor) 16 else 8;
+            if (offset > bytes.len or width > bytes.len - offset) return error.InvalidRecord;
+            for (used[offset..][0..width]) |*occupied| {
+                if (occupied.*) return error.InvalidRecord;
+                occupied.* = true;
+            }
+            slot.* = .{ .offset = offset, .string_descriptor = kind == .descriptor, .target = switch (kind) {
+                .interior, .descriptor => blk: {
+                    const target = try r.get(u32);
+                    if (target >= bytes.len) return error.InvalidRecord;
+                    if (kind == .descriptor) {
+                        const len = std.mem.readInt(u64, bytes[offset + 8 ..][0..8], .little);
+                        if (len >= bytes.len - target or bytes[target + len] != 0) return error.InvalidRecord;
+                    }
+                    break :blk .{ .interior = target };
+                },
+                .callback => blk: {
+                    const i = try r.get(u32);
+                    if (i >= r.demands.len) return error.InvalidRecord;
+                    const symbol = r.demands[i].symbol;
+                    if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidRecord;
+                    break :blk .{ .evaluated = symbol };
+                },
+                .named => blk: {
+                    const symbol = try r.get([]const u8);
+                    if (name != null or symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidRecord;
+                    break :blk .{ .named = try r.table(symbol) };
+                },
+            } };
+        }
+        const t = try r.arena.create(Table);
+        t.* = .{ .bytes = bytes, .alignment = alignment, .symbol = name, .slots = slots };
+        return t;
+    }
 
     fn take(r: *Reader, n: usize) ![]const u8 {
         if (n > r.bytes.len) return error.InvalidRecord;
@@ -238,6 +340,7 @@ const Reader = struct {
     }
 
     fn get(r: *Reader, comptime T: type) !T {
+        if (T == *const Table) return r.table(null);
         switch (@typeInfo(T)) {
             .@"struct" => |s| {
                 var value: T = undefined;
@@ -251,6 +354,7 @@ const Reader = struct {
                 r.remaining -= n * @sizeOf(p.child);
                 const items = try r.arena.alloc(p.child, n);
                 for (items) |*item| item.* = try r.get(p.child);
+                if (T == []const Demand) r.demands = items;
                 return items;
             },
             .optional => |o| return if (try r.get(bool)) try r.get(o.child) else null,
@@ -265,6 +369,39 @@ const Reader = struct {
         }
     }
 };
+
+test "library replay rejects malformed aggregate slots before discovery" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: [26]u8 = @splat(0);
+    data[24] = 'a';
+    for ([_]struct { u32, u32, u8, bool }{
+        .{ 16, 24, 1, true },
+        .{ 12, 24, 1, false }, // overlaps the descriptor length
+        .{ 19, 24, 1, false }, // partial pointer
+        .{ 16, 24, 2, false }, // no trailing zero
+        .{ 16, 26, 1, false }, // outside the table
+    }) |case| {
+        const offset, const target, const len, const valid = case;
+        data[8] = len;
+        const slots = [_]Table.Slot{
+            .{ .offset = offset, .target = .{ .interior = 0 } },
+            .{ .offset = 0, .target = .{ .interior = target }, .string_descriptor = true },
+        };
+        const table: Table = .{ .alignment = 8, .bytes = &data, .slots = &slots };
+        const refs = [_]Reference{.{ .kind = .aggregate, .value = "table", .offset = 0, .table = &table }};
+        const trace: Transcript = .{ .membership = null, .visits = &.{}, .demands = &.{}, .references = &refs };
+        var w: Writer = .{ .out = .init(a) };
+        try w.put(trace);
+        const bytes = w.out.written();
+        const result = Transcript.read(a, bytes, &.empty, 4);
+        if (valid) {
+            try testing.expectEqualDeep(table, result.?.references[0].table.?.*);
+            for (0..bytes.len) |i| try testing.expect(Transcript.read(a, bytes[0..i], &.empty, 4) == null);
+        } else try testing.expect(result == null);
+    }
+}
 
 test "library replay requires complete and disjoint relocations within code" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

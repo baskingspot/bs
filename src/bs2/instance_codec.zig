@@ -1,0 +1,324 @@
+//! One length-delimited instance in a checksummed, compiler-specific manifest.
+//! Union tags are local to that compiler. Never serialize an instruction index.
+
+const std = @import("std");
+const Reader = std.Io.Reader;
+const Writer = std.Io.Writer;
+const testing = std.testing;
+
+const Diagnostic = @import("diagnostic").Diagnostic;
+const ir = @import("ir");
+const Memory = @import("memory").Memory;
+const pointer = @import("pointer_type");
+const Int = @import("types").Int;
+
+const Comptime = @import("Comptime.zig");
+const Files = @import("Files.zig");
+const Program = @import("Program.zig");
+const Argument = Program.Argument;
+const Sema = @import("Sema.zig");
+
+pub const max_bytes = 4096;
+
+/// Returns a view of buffer, or null for a cache miss (including no space).
+pub fn encode(buffer: []u8, args: []const Argument) ?[]const u8 {
+    var w = Writer.fixed(buffer[0..@min(buffer.len, max_bytes)]);
+    write(&w, args) catch return null;
+    return w.buffered();
+}
+
+fn write(w: *Writer, args: []const Argument) !void {
+    if (args.len > ir.max_arguments) return error.Unsupported;
+    try w.writeByte(@intCast(args.len));
+    var fields_left: usize = ir.max_arguments;
+    var names_left: usize = 64;
+    for (args) |arg| {
+        try w.writeByte(@backingInt(std.meta.activeTag(arg)));
+        switch (arg) {
+            .fixed, .void_value, .null_enum => {},
+            .literal => |n| try w.writeInt(i136, n, .little),
+            .enum_arg => |name| try writeBytes(w, name),
+            .string => |s| {
+                if (s.start > s.base.len or s.len > s.base.len - s.start) return error.Unsupported;
+                try writeBytes(w, s.base);
+                try w.writeInt(u16, @intCast(s.start), .little);
+                try w.writeInt(u16, @intCast(s.len), .little);
+            },
+            .type_arg => |ty| {
+                try w.writeByte(@backingInt(std.meta.activeTag(ty)));
+                switch (ty) {
+                    .ref => |ref| try w.writeByte(try builtinType(@backingInt(ref))),
+                    .small => |int| try writeInt(w, int),
+                    else => return error.Unsupported,
+                }
+            },
+            .inferred => |ty| try writeScalar(w, ty),
+            .inferred_pointer => |ptr| try writePointer(w, ptr),
+            .value_arg => |v| {
+                if (v.value != .bits) return error.Unsupported;
+                try writeScalar(w, v.ty);
+                try w.writeInt(u64, v.value.bits, .little);
+            },
+            .tuple => |fields| {
+                if (fields.len > fields_left) return error.Unsupported;
+                fields_left -= fields.len;
+                try w.writeByte(@intCast(fields.len));
+                for (fields) |field| {
+                    try w.writeByte(@backingInt(std.meta.activeTag(field)));
+                    switch (field) {
+                        .void_value => {},
+                        .literal => |n| try w.writeInt(i136, n, .little),
+                        .runtime => |ty| try writeScalar(w, ty),
+                        .slice => |ptr| {
+                            if (ptr.size != .slice) return error.Unsupported;
+                            try writePointer(w, ptr);
+                        },
+                        .captured_error => |set| {
+                            if (set.owners.len != 0 or set.members.len > names_left) return error.Unsupported;
+                            names_left -= set.members.len;
+                            try w.writeByte(@intCast(set.members.len));
+                            for (set.members) |name| try writeBytes(w, name);
+                        },
+                        else => return error.Unsupported,
+                    }
+                }
+            },
+            else => return error.Unsupported,
+        }
+    }
+}
+
+fn writeBytes(w: *Writer, bytes: []const u8) !void {
+    if (bytes.len > max_bytes) return error.Unsupported;
+    try w.writeInt(u16, @intCast(bytes.len), .little);
+    try w.writeAll(bytes);
+}
+
+fn builtinType(n: u32) !u8 {
+    const Ref = @FieldType(Program.TypeValue, "ref");
+    if (n > @backingInt(Ref.void_type)) return error.Unsupported;
+    return @intCast(n);
+}
+
+fn integer(n: i32) !Int {
+    if (n < @backingInt(Int.c_char) or n > @backingInt(Int.c_ulonglong)) return error.Unsupported;
+    const int: Int = @fromBackingInt(@intCast(n));
+    if (int.bits() > 128) return error.Unsupported;
+    return int;
+}
+
+fn writeInt(w: *Writer, int: Int) !void {
+    _ = try integer(@backingInt(int));
+    try w.writeInt(i32, @backingInt(int), .little);
+}
+
+fn writeScalar(w: *Writer, ty: Program.Scalar) !void {
+    try w.writeByte(@backingInt(std.meta.activeTag(ty)));
+    switch (ty) {
+        .boolean => {},
+        .integer => |int| try writeInt(w, int),
+        .float => |width| if (width != .byte) try w.writeByte(@backingInt(width)) else return error.Unsupported,
+        else => return error.Unsupported,
+    }
+}
+
+fn writePointer(w: *Writer, ptr: pointer.Info) !void {
+    try writeInt(w, ptr.child);
+    if (ptr.size == .slice and ptr.attrs.allow_zero and ptr.sentinel != null) return error.Unsupported;
+    const mode = ptr.passing();
+    const alignment: u8 = if (ptr.attrs.alignment) |a| @backingInt(a) else 255;
+    if (!std.meta.eql(ptr, try makePointer(ptr.child, mode, alignment))) return error.Unsupported;
+    try w.writeByte(@backingInt(mode));
+    try w.writeByte(alignment);
+}
+
+fn makePointer(child: Int, mode: pointer.Passing, alignment: u8) !pointer.Info {
+    if (alignment != 255 and alignment >= 29) return error.Unsupported;
+    return pointer.Info.fromPassing(child, mode, if (alignment == 255) null else @fromBackingInt(@intCast(alignment)));
+}
+
+/// All slices live in arena, including strings. Discard the attempt arena on
+/// failure. A malformed record is a miss; allocation failure propagates.
+pub fn decode(arena: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, InvalidRecord }![]const Argument {
+    if (bytes.len > max_bytes) return error.InvalidRecord;
+    var r = Reader.fixed(bytes);
+    return read(arena, &r) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidRecord,
+    };
+}
+
+fn read(arena: std.mem.Allocator, r: *Reader) ![]const Argument {
+    var args_left: usize = ir.max_arguments;
+    var fields_left: usize = ir.max_arguments;
+    var names_left: usize = 64;
+    const args = try arena.alloc(Argument, try count(r, &args_left));
+    for (args) |*arg| arg.* = switch (try tag(r, std.meta.Tag(Argument))) {
+        .fixed => .fixed,
+        .void_value => .void_value,
+        .null_enum => .null_enum,
+        .literal => .{ .literal = try literal(r) },
+        .enum_arg => .{ .enum_arg = try readBytes(arena, r) },
+        .string => blk: {
+            const base = try readBytes(arena, r);
+            const start = try r.takeInt(u16, .little);
+            const len = try r.takeInt(u16, .little);
+            if (start > base.len or len > base.len - start) return error.InvalidRecord;
+            break :blk .{ .string = .{ .base = base, .start = start, .len = len } };
+        },
+        .type_arg => .{ .type_arg = switch (try tag(r, std.meta.Tag(Program.TypeValue))) {
+            .ref => .{ .ref = @fromBackingInt(try builtinType(try r.takeByte())) },
+            .small => .{ .small = try integer(try r.takeInt(i32, .little)) },
+            else => return error.InvalidRecord,
+        } },
+        .inferred => .{ .inferred = try readScalar(r) },
+        .inferred_pointer => .{ .inferred_pointer = try readPointer(r) },
+        .value_arg => .{ .value_arg = .{ .ty = try readScalar(r), .value = .{ .bits = try r.takeInt(u64, .little) } } },
+        .tuple => blk: {
+            const fields = try arena.alloc(Argument.Field, try count(r, &fields_left));
+            for (fields) |*field| field.* = switch (try tag(r, std.meta.Tag(Argument.Field))) {
+                .void_value => .void_value,
+                .literal => .{ .literal = try literal(r) },
+                .runtime => .{ .runtime = try readScalar(r) },
+                .slice => slice: {
+                    const ptr = try readPointer(r);
+                    if (ptr.size != .slice) return error.InvalidRecord;
+                    break :slice .{ .slice = ptr };
+                },
+                .captured_error => names: {
+                    const members = try arena.alloc([]const u8, try count(r, &names_left));
+                    for (members) |*name| name.* = try readBytes(arena, r);
+                    break :names .{ .captured_error = .{ .members = members, .owners = &.{} } };
+                },
+                else => return error.InvalidRecord,
+            };
+            break :blk .{ .tuple = fields };
+        },
+        else => return error.InvalidRecord,
+    };
+    if (r.bufferedLen() != 0) return error.InvalidRecord;
+    return args;
+}
+
+fn count(r: *Reader, left: *usize) !usize {
+    const n = try r.takeByte();
+    if (n > left.* or n > r.bufferedLen()) return error.InvalidRecord;
+    left.* -= n;
+    return n;
+}
+
+fn tag(r: *Reader, comptime T: type) !T {
+    return std.enums.fromInt(T, try r.takeByte()) orelse error.InvalidRecord;
+}
+
+fn literal(r: *Reader) !Int.Literal {
+    return std.math.cast(Int.Literal, try r.takeInt(i136, .little)) orelse error.InvalidRecord;
+}
+
+fn readBytes(arena: std.mem.Allocator, r: *Reader) ![]const u8 {
+    return arena.dupe(u8, try r.take(try r.takeInt(u16, .little)));
+}
+
+fn readScalar(r: *Reader) !Program.Scalar {
+    return switch (try tag(r, std.meta.Tag(Program.Scalar))) {
+        .boolean => .boolean,
+        .integer => .{ .integer = try integer(try r.takeInt(i32, .little)) },
+        .float => switch (try tag(r, ir.Width)) {
+            .byte => error.InvalidRecord,
+            else => |width| .{ .float = width },
+        },
+        else => error.InvalidRecord,
+    };
+}
+
+fn readPointer(r: *Reader) !pointer.Info {
+    const child = try integer(try r.takeInt(i32, .little));
+    const mode = try tag(r, pointer.Passing);
+    return makePointer(child, mode, try r.takeByte());
+}
+
+test "instance codec owns sliced strings, error codes and tuple fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ptr = try pointer.Info.fromPassing(ir.Width.byte.integer(), .mutable_slice_z, .@"8");
+    const args = [_]Argument{
+        .{ .enum_arg = "default" },
+        .{ .string = .{ .base = "x{t}\x00", .start = 1, .len = 3 } },
+        .{ .tuple = &.{
+            .{ .captured_error = .{ .members = &.{ "Unexpected", "OutOfMemory" }, .owners = &.{} } },
+            .{ .slice = ptr },
+            .{ .runtime = .{ .float = .dword } },
+            .{ .literal = std.math.minInt(Int.Literal) },
+        } },
+        .{ .inferred_pointer = ptr },
+        .{ .inferred = .{ .integer = .isize } },
+        .{ .type_arg = .{ .small = try Int.init(.unsigned, 31) } },
+    };
+    var buf: [max_bytes]u8 = undefined;
+    const bytes = encode(&buf, &args).?;
+    for (0..bytes.len) |n| try testing.expectError(error.InvalidRecord, decode(arena.allocator(), bytes[0..n]));
+    try testing.expectError(error.InvalidRecord, decode(arena.allocator(), buf[0 .. bytes.len + 1]));
+    const got = try decode(arena.allocator(), bytes);
+    @memset(&buf, 0);
+    try testing.expectEqualStrings("default", got[0].enum_arg);
+    try testing.expectEqualDeep(args[1].string, got[1].string);
+    try testing.expectEqualDeep(args[2].tuple[0].captured_error, got[2].tuple[0].captured_error);
+    for (args[2].tuple[1..], got[2].tuple[1..]) |want, actual| try testing.expectEqual(want, actual);
+    for (args[3..], got[3..]) |want, actual| try testing.expectEqual(want, actual);
+}
+
+test "instance codec refuses program references and invalid or excessive records" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [max_bytes]u8 = undefined;
+    try testing.expect(encode(&buf, &.{.{ .type_arg = .{ .ref = @fromBackingInt(5000) } }}) == null);
+    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .captured_error = .{ .members = &.{"E"}, .owners = &.{1} } }} }}) == null);
+    try testing.expect(encode(&buf, &.{.{ .tuple = &.{.{ .indirect = .{ .ref = .none } }} }}) == null);
+    try testing.expect(encode(buf[0..1], &.{.fixed}) == null);
+    try testing.expectError(error.InvalidRecord, decode(a, &.{ 1, 255 }));
+    const full: [ir.max_arguments]Argument = @splat(.fixed);
+    const valid = encode(&buf, &full).?;
+    try testing.expectEqual(full.len, (try decode(a, valid)).len);
+    buf[0] += 1;
+    buf[valid.len] = buf[1];
+    try testing.expectError(error.InvalidRecord, decode(a, buf[0 .. valid.len + 1]));
+    const bytes = encode(&buf, &.{.{ .string = .whole("abc") }}).?;
+    buf[bytes.len - 2] = 4;
+    try testing.expectError(error.InvalidRecord, decode(a, bytes));
+}
+
+test "instance codec reconstructs generic calls for fresh analysis" {
+    const source =
+        \\fn plus(comptime T: type, comptime bias: T, x: T) T { return bias + x; }
+        \\fn format(comptime fmt: []const u8, args: anytype) u8 { return @intCast(fmt.len + args[0]); }
+        \\export fn start(x: u8) u8 { return plus(u8, 17, x) + format("abc", .{x}); }
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(testing.allocator, &.empty);
+    try files.enqueue(a, Files.root);
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(testing.allocator, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
+    const file = files.by_path.get(Files.root).?;
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    var evaluation = Comptime.init(testing.allocator, a, a);
+    var caller = Sema.init(a, a, &files, start, &evaluation);
+    _ = try caller.analyze(null);
+    try testing.expectEqual(2, caller.bindings.items.len);
+    for (caller.bindings.items, [_][]const u8{ "plus", "format" }, [_]u64{ 42, 28 }) |binding, name, expected| {
+        var buf: [max_bytes]u8 = undefined;
+        const args = try decode(a, encode(&buf, binding.decl.instance).?);
+        var decl = file.declaration(file.program.decls.getIndex(name).?);
+        try decl.instantiate(a, args);
+        try testing.expectEqualStrings(binding.decl.symbol, decl.symbol);
+        var fresh = Comptime.init(testing.allocator, a, a);
+        var callee = Sema.init(a, a, &files, decl, &fresh);
+        const body = try callee.analyze(null);
+        var mem = Memory.initArena(a);
+        const data: []const u64 = if (args[0] == .string) &.{try mem.input(args[0].string.base, 1)} else &.{};
+        try testing.expectEqual(expected, try body.executeMemory(&.{25}, &.{}, try a.alloc(u64, body.values.len), 100, &mem, data));
+    }
+}

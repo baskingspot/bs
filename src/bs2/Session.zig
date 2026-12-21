@@ -535,24 +535,32 @@ const Snapshot = struct {
             if (is_library) {
                 const bytes = try a.dupe(u8, hit.transcript);
                 const trace = LibraryReplay.Transcript.read(scratch, bytes, &s.files, hit.code.len) orelse return false;
-                // A specialization with snapshot-local arguments can only be
-                // replayed if a fresh caller already supplied the declaration.
-                for (trace.demands) |d| {
-                    if (d.locator != null) continue;
-                    const current = q.work.getPtr(d.symbol) orelse return false;
-                    if (current.function.decl.file != s.files.by_path.get(d.file).?) return false;
+                // Resolve the whole batch before touching reachability. A
+                // snapshot-local instance still needs a fresh caller.
+                const targets = try scratch.alloc(Files.Decl, trace.demands.len);
+                for (trace.demands, targets) |d, *target| {
+                    const file = s.files.by_path.get(d.file).?;
+                    if (q.work.getPtr(d.symbol)) |current| {
+                        if (current.function.decl.file != file) return false;
+                        target.* = current.function.decl;
+                    } else {
+                        const capture = d.target orelse return false;
+                        target.* = capture.resolve(q.scratch, file, d.symbol) orelse return false;
+                    }
                 }
                 for (trace.visits) |v| try q.reach(s, s.files.by_path.getIndex(v.file).?, @fromBackingInt(v.container), v.name);
-                for (trace.demands) |d| {
-                    const target = if (d.locator) |locator| locator.resolve(s.files.by_path.get(d.file).?, d.symbol).? else q.work.getPtr(d.symbol).?.function.decl;
-                    try q.demand(target, d.quota);
-                }
+                for (trace.demands, targets) |d, target| try q.demand(target, d.quota);
                 relocations = try a.alloc(TextReloc, trace.references.len);
                 for (trace.references, relocations, 0..) |r, *rel, i| {
                     rel.* = .call(r.value, r.offset);
                     switch (r.kind) {
                         .call => {},
                         .address => rel.kind = .code_address,
+                        .aggregate => {
+                            // Callback demands already ran in transcript order.
+                            try q.table(s, r.value, r.table.?.*, &.{});
+                            rel.* = .data(r.value, r.offset, 0, 0);
+                        },
                         .literal => {
                             const slot = try q.literals.getOrPut(q.scratch, r.value);
                             if (!slot.found_existing) {
@@ -641,7 +649,14 @@ const Snapshot = struct {
                 try q.table(s, child.symbol.?, child.*, &.{});
             };
             const slot = try s.data.getOrPut(a, symbol);
-            if (slot.found_existing) return;
+            if (slot.found_existing) {
+                // This caller may become the first user after an edit. Its
+                // queries run too late to reproduce the initializer's order.
+                if (q.recording) |*r| for (init_data.slots) |field| {
+                    if (field.target == .callback) r.demand(queries[field.target.callback].decl, 0);
+                };
+                return;
+            }
             const pointers = try a.alloc(Pointer, init_data.slots.len);
             for (pointers, init_data.slots) |*ptr, field| {
                 ptr.* = switch (field.target) {
@@ -1037,7 +1052,7 @@ const Snapshot = struct {
             const source = caller.source();
             const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
                 (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
-            const library_id = if (s.prefix) |*prefix| prefix.key(&s.files, caller, quota) else null;
+            const library_id = if (s.prefix) |*prefix| prefix.key(scratch, &s.files, caller, quota) else null;
             if (s.restored.count() != 0) {
                 if (plain and try queue.restore(s, scratch, caller, quota, declaration_cache.key(file.path, key, source), false)) continue;
                 if (library_id) |id| if (try queue.restore(s, scratch, caller, quota, id, true)) continue;

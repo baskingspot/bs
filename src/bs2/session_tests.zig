@@ -14,6 +14,7 @@ test {
     _ = @import("generic_tests.zig");
     _ = @import("import_tests.zig");
     _ = @import("in_comptime_tests.zig");
+    _ = @import("instance_codec.zig");
     _ = @import("layout_query_tests.zig");
     _ = @import("LibraryReplay.zig");
     _ = @import("linux_calls.zig");

@@ -82,9 +82,12 @@ pub const FrameErrors = struct { set: Program.ErrorSet, observations: Observatio
 
 pub const Observations = struct {
     root: bool = false,
-    /// Borrows the literal from the querying file's ZIR. A broad root read wins.
-    membership: ?struct { name: []const u8, present: bool } = null,
+    /// Immutable discovery slices shared with memos. Names borrow std ZIR.
+    membership: ?[]const Membership = null,
     error_codes: bool = false,
+
+    const Membership = struct { name: []const u8, present: bool };
+    pub const limit = 8;
 
     // A memo must record even reads already made by its first caller.
     pub fn take(o: *Observations) Observations {
@@ -93,27 +96,53 @@ pub const Observations = struct {
         return outer;
     }
 
-    pub fn merge(o: *Observations, other: Observations) void {
-        o.root = o.root or other.root;
-        o.error_codes = o.error_codes or other.error_codes;
-        if (other.membership) |incoming| {
-            if (o.membership) |prior| {
-                if (prior.present != incoming.present or !std.mem.eql(u8, prior.name, incoming.name)) o.root = true;
-            } else o.membership = incoming;
+    fn combine(arena: Allocator, a: []const Membership, b: []const Membership) ?[]const Membership {
+        const longer, const shorter = if (a.len >= b.len) .{ a, b } else .{ b, a };
+        var buf: [limit]Membership = undefined;
+        var n = longer.len;
+        for (shorter) |read| {
+            for (longer) |prior| {
+                if (!std.mem.eql(u8, read.name, prior.name)) continue;
+                if (read.present != prior.present) return null;
+                break;
+            } else {
+                if (n == limit) return null;
+                buf[n] = read;
+                n += 1;
+            }
         }
-        if (o.root) o.membership = null;
+        if (n == longer.len) return longer;
+        @memcpy(buf[0..longer.len], longer);
+        return arena.dupe(Membership, buf[0..n]) catch null;
     }
 
     /// Check only the root dependency. The caller validates the other inputs.
     pub fn validRoot(o: Observations, files: *const Files) bool {
         if (o.root) return false;
-        const read = o.membership orelse return true;
-        if (files.is_test or files.observed == 0) return false;
+        const reads = o.membership orelse return true;
+        if (reads.len == 0 or reads.len > limit or files.is_test or files.observed == 0) return false;
         const p = &files.by_path.values()[0].program;
-        const present = names.hasDecl(&p.zir, &p.decls, .main_struct_inst, read.name) catch return false;
-        return present == read.present;
+        for (reads) |read| {
+            const present = names.hasDecl(&p.zir, &p.decls, .main_struct_inst, read.name) catch return false;
+            if (present != read.present) return false;
+        }
+        return true;
     }
 };
+
+pub fn mergeObservations(files: *Files, other: Observations) void {
+    const o = &files.observations;
+    o.error_codes = o.error_codes or other.error_codes;
+    if (o.root or other.root) {
+        o.root = true;
+        o.membership = null;
+    } else if (other.membership) |incoming| {
+        if (o.membership) |prior| {
+            o.membership = Observations.combine(files.discovery.?.arena, prior, incoming);
+            o.root = o.membership == null;
+        } else o.membership = incoming;
+    }
+}
 
 /// Narrow only the isolated owner lookup after @hasDecl succeeds. A visit to
 /// file zero alone is insufficient: root.Self could currently be @This().
@@ -130,8 +159,11 @@ pub fn rootMembership(files: *Files, p: *const Program, scope: ?names.Container,
             if (!p.isImport(alias, "root")) return;
         },
     }
+    const cache = files.discovery orelse return;
+    const reads = cache.arena.alloc(Observations.Membership, 1) catch return;
+    reads[0] = .{ .name = name, .present = present };
     files.observations.root = false;
-    files.observations.membership = .{ .name = name, .present = present };
+    files.observations.membership = reads;
 }
 
 const FactoryKey = struct { *const Inst.Data, ?*const File, Inst.Ref };
@@ -875,7 +907,7 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
         .has_decl => {
             const args = try p.memberArgs(i);
             const outer = files.observations.take();
-            defer files.observations.merge(outer);
+            defer files.mergeObservations(outer);
             const start = budget.reached.items.len;
             const ty = try files.predicateDecl(.member_type, p, args.owner, budget);
             const owner = &ty.file.program;
@@ -1068,14 +1100,14 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         const cache = &files.discovery.?;
         const key = .{ p, i };
         if (cache.arms.get(key)) |arm| {
-            files.observations.merge(arm.observations);
+            files.mergeObservations(arm.observations);
             try reached.appendSlice(scratch, arm.reached);
             body = arm.body;
             continue;
         }
         const start = reached.items.len;
         const outer = files.observations.take();
-        defer files.observations.merge(outer);
+        defer files.mergeObservations(outer);
         body = try files.selectedArm(p, i, &budget);
         const visits = try Namespace.saveVisits(cache.arena, reached.items[start..]);
         try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits, .observations = files.observations });
@@ -1492,7 +1524,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
         var buf: [128]u8 = undefined;
         const key = bindingKey(&buf, kind, caller, target) orelse break :cacheable;
         if (cache.bindings.get(key)) |hit| {
-            files.observations.merge(hit.observations);
+            files.mergeObservations(hit.observations);
             try reached.appendSlice(scratch, hit.reached);
             origin.* = hit.origin;
             return @field(hit.result, @tagName(kind));
@@ -1500,7 +1532,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
         if (cache.bindings.count() >= 1024) break :cacheable;
         const start = reached.items.len;
         const outer = files.observations.take();
-        defer files.observations.merge(outer);
+        defer files.mergeObservations(outer);
         const result = try files.bindTarget(kind, scratch, caller, null, target, reached, origin);
         const value = if (kind == .scalar) result else if (result == .ns) result.ns else null;
         try cache.bindings.put(cache.arena, try cache.arena.dupe(u8, key), .{
