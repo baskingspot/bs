@@ -11,6 +11,37 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic returns use the record layout selected by each inline iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn fill(comptime T: type) T {
+        \\    var value: T = undefined;
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attr| {
+        \\        if (!attr.@"comptime") @field(value, name) = @as(F, @sizeOf(F));
+        \\    }
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    const Input = struct { R: type };
+        \\    const inputs = [_]Input{
+        \\        .{ .R = struct { a: u8, b: u16 } },
+        \\        .{ .R = struct { a: u32, b: u8 } },
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    inline for (inputs) |input| {
+        \\        const r = fill(input.R);
+        \\        sum += @intCast(r.a * 10 + r.b);
+        \\    }
+        \\    return sum;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 53);
+    const before, const after = comptime std.mem.cut(u8, source, "return value;").?;
+    try testing.expectError(error.TypeMismatch, s.compile(before ++ "return 42;" ++ after, "start"));
+}
+
 test "fallible generic optional array output separates present, null and error" {
     var s = Session.init(gpa);
     defer s.deinit();

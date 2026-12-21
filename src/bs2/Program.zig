@@ -9818,8 +9818,12 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
-        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and spec.result == .parameter and sig.instance[spec.result.parameter].packedDeclaration()) {
-            sig.result = try resolver.packedTypeResult(spec.result, sig.instance);
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and spec.result == .parameter and sig.instance[spec.result.parameter] == .inline_struct) {
+            const arg = sig.instance[spec.result.parameter];
+            sig.result = if (arg.packedDeclaration())
+                try resolver.packedTypeResult(spec.result, sig.instance)
+            else
+                .{ .record = try resolver.runtimeStruct(arg.inline_struct) };
             return;
         }
         if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
