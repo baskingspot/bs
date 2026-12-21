@@ -777,8 +777,9 @@ const Variable = struct {
                 (slot.ty == .error_scalar and slot.ty.indirectLayout() != null and slot.ty.errors() != null))
             {
                 if (try s.unionSource(rhs, slot)) |call| {
-                    try checkStoredPayload(slot.ty, v.enum_type, call);
+                    try s.checkStoredPayload(slot.ty, v.enum_type, call);
                     try s.checkPropagation(slot.ty, call, s.baseline);
+                    if (slot.ty == .error_record) slot.borrows_local = slot.borrows_local or call.borrows_local;
                     if (slot.payload_ptr) |ptr| {
                         if (call.result_ptr == null) return error.UnsupportedExpression;
                         if (ptr != call.result_ptr) try s.copyPresentPayload(ptr, call, .shared);
@@ -798,7 +799,8 @@ const Variable = struct {
             if (slot.ty == .error_record) {
                 if (slot.ty.error_record.wrapper == .optional and rhs == .null_value) return s.packPayload(try s.coerce(.{ .literal = 1 }, byte));
                 const r = try s.recordOperand(rhs, slot.ty.error_record.payload, 0);
-                if (r.borrows_local) return error.UnsupportedBody;
+                if (r.borrows_local) try s.checkErrorRecordBorrow(slot.ty);
+                slot.borrows_local = slot.borrows_local or r.borrows_local;
                 try s.copyRecordFields(slot.payload_ptr.?, r);
                 return s.add(try s.constant(0, v.ty.integer));
             }
@@ -827,7 +829,7 @@ const Variable = struct {
                 const value = try s.infer(rhs, 0, null);
                 if (value != .fallible) return error.UnsupportedExpression;
                 const call = value.fallible;
-                try checkStoredPayload(slot.ty, v.enum_type, call);
+                try s.checkStoredPayload(slot.ty, v.enum_type, call);
                 const mapped = try s.forwardLocal(call, cast.rhs.toIndex() orelse return error.TypeMismatch, slot.ty, &slot.codes);
                 if (slot.payload_ptr) |ptr| {
                     const bits = try s.unpackPayload(mapped.value, ty.payload.storage());
@@ -66880,7 +66882,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             if (codes.open or call.nominalPayload() or success.operand_is_ref) return error.UnsupportedBody;
             const dest = use.stored;
             if (dest.ty.record) |r| {
-                try checkStoredPayload(.{ .error_record = .{ .payload = r, .errors = dest.errors() } }, null, call);
+                try s.checkStoredPayload(.{ .error_record = .{ .payload = r, .errors = dest.errors() } }, null, call);
             } else if (call.ty != .error_scalar or call.ty.error_scalar.payload != .integer) return error.TypeMismatch;
             const capture = (sw.payload_capture_placeholder.unwrap() orelse block).toRef();
             s.runtime_depth += 1;
@@ -67391,7 +67393,7 @@ fn catchFallback(s: *Sema, unwrap: error_flow.Catch, depth: u32) !ValueBranch {
         s.runtime_depth += @intFromBool(failed == .runtime);
         defer s.runtime_depth -= @intFromBool(failed == .runtime);
         var next = try s.emitCall(rhs, depth + 1);
-        try checkStoredPayload(first.ty, first.payload_enum, next);
+        try s.checkStoredPayload(first.ty, first.payload_enum, next);
         // A success has zero status in either error set. Only the fallback's
         // error codes can reach the outer catch.
         if (failed == .runtime) {
@@ -67538,7 +67540,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultU
     defer s.runtime_depth -= @intFromBool(failed == .runtime);
     const call = try s.emitCall(next, depth + 1);
     try s.checkCatchResult(call, use);
-    if (first.ty != .error_never) try checkStoredPayload(first.ty, first.payload_enum, call);
+    if (first.ty != .error_never) try s.checkStoredPayload(first.ty, first.payload_enum, call);
     var status = try s.errorStatus(call);
     if (failed == .runtime) {
         const yes = try s.endArm(status);
@@ -73262,7 +73264,7 @@ fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) 
     const value = try s.infer(arg, depth, payload);
     const word, const identity = switch (value) {
         .identity_union => |v| blk: {
-            try checkStoredPayload(dest, null, v.call);
+            try s.checkStoredPayload(dest, null, v.call);
             break :blk .{ v.call.value, v.identity };
         },
         .error_literal, .error_identity, .captured_error => .{ try s.coerce(.{ .literal = 1 }, usize_type), try s.errorIdentity(value) },
@@ -73523,7 +73525,7 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, cas
     var ty = target;
     const word = if (local == .fallible) blk: {
         const call = local.fallible;
-        checkStoredPayload(ty, dest_type.payload_enum, call) catch |err| {
+        s.checkStoredPayload(ty, dest_type.payload_enum, call) catch |err| {
             if (err == error.TypeMismatch and dest_type.payload_enum == null and !call.nominalPayload())
                 return s.payloadMismatch(cast_site orelse return err, ty, call.ty);
             return err;
@@ -73642,7 +73644,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     };
     if (value == .fallible) {
         const call = value.fallible;
-        try checkStoredPayload(result, s.return_enum, call);
+        try s.checkStoredPayload(result, s.return_enum, call);
         try s.checkPropagation(result, call, node);
         try s.returnFallibleCall(try s.forwardLocal(call, i, result, s.error_names), result);
         return true;
@@ -73787,11 +73789,17 @@ fn sequenceReturnMismatch(s: *Sema, result: Program.Result, call: Emitted, node:
     return err;
 }
 
-fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: Emitted) !void {
+// Copying an ordinary runtime payload copies its pointers, not their backing.
+// Interpreter and query storage cannot leave the evaluation this way.
+fn checkErrorRecordBorrow(s: *Sema, result: Program.Result) !void {
+    if (result.error_record.wrapper != .plain or s.interpretedReturn()) return error.UnsupportedBody;
+}
+
+fn checkStoredPayload(s: *Sema, result: Program.Result, enumeration: ?*const Enum, call: Emitted) !void {
     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty) or enumeration != call.payload_enum) return error.TypeMismatch;
     if (result == .error_record) {
         if (!result.error_record.wrapper.same(call.ty.error_record.wrapper) or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
-        if (call.recordValue().borrows_local) return error.UnsupportedBody;
+        if (call.recordValue().borrows_local) try s.checkErrorRecordBorrow(result);
     } else if (result == .error_vector) {
         if (!result.sameSequencePayload(call.ty)) return error.TypeMismatch;
     } else if (result == .error_wide) {
@@ -73833,6 +73841,7 @@ fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Nod
 }
 
 fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
+    if (result == .error_record) s.inline_borrows_local = s.inline_borrows_local or call.borrows_local;
     if (s.return_site) |*site| if (s.error_names == null) {
         site.errors = call.ty.errors();
     };
@@ -74477,7 +74486,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     } else if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) {
                         return error.TypeMismatch;
                     } else if (result == .error_record or result == .error_scalar or result == .error_wide) {
-                        try checkStoredPayload(result, s.return_enum, call);
+                        try s.checkStoredPayload(result, s.return_enum, call);
                     } else if (result == .error_tagged) {
                         if (call.ty.error_tagged.optional != result.error_tagged.optional) return error.TypeMismatch;
                         if (!call.ty.error_tagged.payload.sameType(result.error_tagged.payload)) return error.TypeMismatch;
@@ -75018,7 +75027,7 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
             const value = try s.infer(ref, depth + 1, null);
             if (value != .fallible) return error.TypeMismatch;
             const call = value.fallible;
-            try checkStoredPayload(.{ .error_record = .{ .payload = ty, .errors = inner.errors } }, null, call);
+            try s.checkStoredPayload(.{ .error_record = .{ .payload = ty, .errors = inner.errors } }, null, call);
             const errors = call.ty.errors() orelse return error.UnsupportedSignature;
             if (!errors.explicit().eql(inner.errors.explicit())) return error.TypeMismatch;
             try s.copyPresentPayload(s.return_ptr.?, call, .shared);
@@ -75028,7 +75037,7 @@ fn returnConverted(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.No
         const optional = result == .optional_record or fallible_optional;
         if (fallible_optional) if (s.locals.get(ref)) |value| if (value == .optional_union) {
             const inner = value.optional_union;
-            try checkStoredPayload(result, s.return_enum, inner);
+            try s.checkStoredPayload(result, s.return_enum, inner);
             try s.copyPresentPayload(s.return_ptr.?, inner, .shared);
             return s.endReturn(try s.packPayload(inner.value));
         };
@@ -77072,7 +77081,7 @@ fn errorUnionArgument(s: *Sema, arg: Inst.Ref, ty: Program.Scalar, depth: u32, o
     var codes: ErrorNames = .empty;
     var value = try s.inferredCall(arg, depth, &codes) orelse try s.infer(arg, depth, ty);
     if (value == .fallible) {
-        try checkStoredPayload(try .errorScalar(ty, null), null, value.fallible);
+        try s.checkStoredPayload(try .errorScalar(ty, null), null, value.fallible);
         if (codes.open) {
             const saved = try s.arena.create(ErrorNames);
             saved.* = codes;
@@ -77101,7 +77110,7 @@ fn indirectErrorArgument(s: *Sema, arg: Inst.Ref, dest: Program.Result, depth: u
         const input = try s.inferredCall(arg, depth, &codes) orelse try s.infer(arg, depth, null);
         if (input == .fallible) {
             if (codes.open) return error.TypeMismatch;
-            try checkStoredPayload(dest, null, input.fallible);
+            try s.checkStoredPayload(dest, null, input.fallible);
             break :blk input;
         }
         if (input == .error_literal) return .{ .fallible = .{

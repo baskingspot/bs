@@ -6149,6 +6149,35 @@ test "error record locals initialize once and preserve earlier payloads across s
     , "start", 14);
 }
 
+test "error record locals preserve live pointers across assignment and forwarding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { p: *anyopaque };
+        \\inline fn wrap(p: *u8) error{Bad}!R {
+        \\    const value = R{ .p = p };
+        \\    var result: error{Bad}!R = error.Bad;
+        \\    result = value;
+        \\    return result;
+        \\}
+        \\fn read() error{Bad}!u8 {
+        \\    var x: u8 = 12;
+        \\    var y: u8 = 3;
+        \\    var r: error{Bad}!R = error.Bad;
+        \\    const value = R{ .p = &x };
+        \\    r = value;
+        \\    const first = try r;
+        \\    r = wrap(&y);
+        \\    const a: *u8 = @ptrCast(first.p);
+        \\    const b: *u8 = @ptrCast((try r).p);
+        \\    a.* += 1;
+        \\    b.* += 2;
+        \\    return x + 10 * y;
+        \\}
+        \\export fn start() u8 { return read() catch 99; }
+    , "start", 63);
+}
+
 test "error record locals distinguish outer failure, null and nested success" {
     var s = Session.init(gpa);
     defer s.deinit();
