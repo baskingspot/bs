@@ -543,7 +543,7 @@ const Emitter = struct {
         e.bytes.items.len += try x86.memory.encode(e.bytes.unusedCapacitySlice(), inst);
     }
 
-    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
+    fn compare(e: *Emitter, b: ir.Branch, invert: bool) !x86.Condition {
         try e.load(b.lhs);
         try e.loadRcx(b.rhs);
         try e.put(switch (e.frame.values[b.lhs].width) {
@@ -552,9 +552,8 @@ const Emitter = struct {
             .dword => .cmp_eax_ecx,
             .qword => .cmp_rax_rcx,
         });
-        const invert = b.yes == next;
         const op = if (invert) inverse(b.op) else b.op;
-        const condition: x86.Condition = switch (op) {
+        return switch (op) {
             .eq => .eq,
             .neq => .ne,
             .gt => if (b.signed) .greater else .above,
@@ -562,6 +561,11 @@ const Emitter = struct {
             .lt => if (b.signed) .less else .below,
             .lte => if (b.signed) .less_equal else .below_equal,
         };
+    }
+
+    fn branch(e: *Emitter, b: ir.Branch, next: usize, patches: []usize) !void {
+        const invert = b.yes == next;
+        const condition = try e.compare(b, invert);
         try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
         patches[if (invert) b.no else b.yes] = e.bytes.items.len;
         const other = if (invert) b.yes else b.no;
@@ -1626,6 +1630,25 @@ fn loadedInRax(block: []const ir.Value, index: usize) bool {
     };
 }
 
+// Two constant-only arms delivering opposite booleans to a byte merge
+// need only SETcc. Keep any distinct arm lines and all executable work.
+fn booleanMerge(input: ir.Function, index: usize, b: ir.Branch) ?bool {
+    if (b.yes != index + 1 or b.no != index + 2) return null;
+    const split = input.blocks[index];
+    var bits: [2]u64 = undefined;
+    for (input.blocks[index + 1 .. index + 3], &bits) |arm, *bit| {
+        if (arm.line != null and arm.line != split.line) return null;
+        if (arm.exit != .jump or arm.exit.jump.target != index + 3 or arm.exit.jump.len != 1) return null;
+        const v = input.values[arm.exit.jump.value];
+        if (v.kind != .constant or v.kind.constant > 1) return null;
+        bit.* = v.kind.constant;
+    }
+    const end = input.blocks[b.no].end;
+    if (bits[0] == bits[1] or input.values[end].width != .byte) return null;
+    for (input.values[split.end..end]) |v| if (v.kind != .constant) return null;
+    return bits[0] == 0;
+}
+
 pub fn emit(arena: Allocator, input: ir.Function) !Code {
     var e: Emitter = .{ .arena = arena, .frame = .{
         .values = input.values,
@@ -1701,7 +1724,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     const patches: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
     var start: usize = 0;
     var guarded: ?usize = null;
-    for (input.blocks, 0..) |block, index| {
+    var index: usize = 0;
+    while (index < input.blocks.len) : (index += 1) {
+        const block = input.blocks[index];
         const here = e.bytes.items.len;
         if (start < block.end and input.values[start].kind == .merge) {
             const m = input.values[start].kind.merge;
@@ -1930,7 +1955,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.bitScan(r.reverse, r.empty);
                     } else {
                         try e.put(if (r.op == .And) .{ .cmp_eax = @intCast(mask.width.mask()) } else .test_eax_eax);
-                        try e.put(if (r.op == .And) .sete_al else .setne_al);
+                        try e.put(.{ .setcc_al = if (r.op == .And) .eq else .ne });
                     }
                 },
                 inline .store, .atomic_store => |s, tag| {
@@ -2285,7 +2310,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .shift => |s| try e.emitShift(v.width, s.op, s.operand, s.count),
                 .binary => try e.binary(i, guard),
                 // Spilling the low result uses MOV, which preserves OF and CF.
-                .overflow => |sign| try e.put(if (sign == .signed) .seto_al else .setc_al),
+                .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
                 .copy => |ref| try e.load(ref),
                 .widen => |ref| {
                     try e.load(ref);
@@ -2377,7 +2402,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     guarded = block.end;
                     continue;
                 }
-                try e.branch(b, index + 1, patches);
+                if (booleanMerge(input, index, b)) |invert| {
+                    try e.put(.{ .setcc_al = try e.compare(b, invert) });
+                    // Both edges fall through with the merge value in AL.
+                    patches[b.yes] = 0;
+                    patches[b.no] = 0;
+                    start = input.blocks[b.no].end;
+                    index += 2;
+                } else try e.branch(b, index + 1, patches);
             },
             .jump => |j| {
                 const first = input.blocks[j.target - 1].end;
@@ -2421,6 +2453,51 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (block.line) |line| try e.record(exit_offset, line);
     }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
+}
+
+test "native boolean merges match Debug Zig for both polarities and preserve distinct lines" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (std.enums.values(std.math.CompareOperator)) |op| {
+        for ([_]bool{ false, true }) |signed| for ([_]bool{ false, true }) |invert| {
+            var blocks = [_]ir.Block{
+                .{ .end = 2, .line = 1, .exit = .{ .branch = .{ .lhs = 0, .rhs = 1, .op = op, .signed = signed, .yes = 1, .no = 2 } } },
+                .{ .end = 3, .exit = .{ .jump = .{ .target = 3, .value = 2 } } },
+                .{ .end = 4, .exit = .{ .jump = .{ .target = 3, .value = 3 } } },
+                .{ .end = 5, .exit = .{ .ret = 4 } },
+            };
+            const input: ir.Function = .{
+                .values = &.{
+                    .{ .width = .byte, .kind = .{ .parameter = 0 } },
+                    .{ .width = .byte, .kind = .{ .parameter = 1 } },
+                    .{ .width = .byte, .kind = .{ .constant = @intFromBool(!invert) } },
+                    .{ .width = .byte, .kind = .{ .constant = @intFromBool(invert) } },
+                    .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 1, .no = 2 } } },
+                },
+                .arguments = &.{},
+                .blocks = &blocks,
+                .result = .byte,
+            };
+            try input.validate();
+            const code = try emit(arena.allocator(), input);
+            blocks[1].line = 2;
+            const separate = try emit(arena.allocator(), input);
+            try testing.expectEqual(2, separate.rows[1].line_delta);
+            try testing.expect(code.bytes.len < separate.bytes.len);
+            const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+            defer std.posix.munmap(page);
+            @memcpy(page, code.bytes);
+            try std.process.protectMemory(page, .{ .read = true, .execute = true });
+            const run: *const fn (u8, u8) callconv(.c) u8 = @ptrCast(page.ptr);
+            const edges = [_]u8{ 0, 1, 127, 128, 255 };
+            for (edges) |a| for (edges) |b| {
+                const result = if (signed) std.math.compare(@as(i8, @bitCast(a)), op, @as(i8, @bitCast(b))) else std.math.compare(a, op, b);
+                try testing.expectEqual(@as(u8, @intFromBool(result != invert)), run(a, b));
+            };
+        };
+    }
 }
 
 test "native error trace crosses a call, counts dropped PCs and preserves R15" {

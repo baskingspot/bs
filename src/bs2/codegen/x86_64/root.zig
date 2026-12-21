@@ -12,7 +12,8 @@ test {
     _ = naked;
 }
 
-pub const Condition = enum { eq, ne, below, above, below_equal, above_equal, less, greater, less_equal, greater_equal };
+// Jcc and SETcc share the low opcode nibble.
+pub const Condition = enum(u8) { overflow = 0, below = 2, above_equal = 3, eq = 4, ne = 5, below_equal = 6, above = 7, less = 12, greater_equal = 13, less_equal = 14, greater = 15 };
 pub const Scalar = enum(u8) { single = 0xf3, double = 0xf2 };
 pub const RoundMode = enum(u8) { floor = 1, ceil = 2, trunc = 3 };
 pub const Xmm = enum(u8) { xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7 };
@@ -48,8 +49,7 @@ pub const Instruction = union(enum) {
     call_rax,
     jnc_rel8: i8,
     jno_rel8: i8,
-    seto_al,
-    setc_al,
+    setcc_al: Condition,
     je_rel8: i8,
     jnz_rel8: i8,
     jbe_rel8: i8,
@@ -114,8 +114,6 @@ pub const Instruction = union(enum) {
     punpcklbw_xmm0_xmm1,
     pmovmskb_eax_xmm0,
     test_eax_eax,
-    sete_al,
-    setne_al,
     movd_xmm_eax: Xmm,
     movq_xmm_rax: Xmm,
     movd_eax_xmm: Xmm,
@@ -288,22 +286,12 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .call_rax => put(out, "\xff\xd0"),
         .jnc_rel8 => |d| immediate(out, "\x73", d),
         .jno_rel8 => |d| immediate(out, "\x71", d),
-        .seto_al => put(out, "\x0f\x90\xc0"),
-        .setc_al => put(out, "\x0f\x92\xc0"),
+        .setcc_al => |cc| put(out, &.{ 0x0f, 0x90 | @backingInt(cc), 0xc0 }),
         .je_rel8 => |d| immediate(out, "\x74", d),
         .jnz_rel8 => |d| immediate(out, "\x75", d),
         .jbe_rel8 => |d| immediate(out, "\x76", d),
         .jcc_rel32 => |j| switch (j.condition) {
-            .eq => immediate(out, "\x0f\x84", j.displacement),
-            .ne => immediate(out, "\x0f\x85", j.displacement),
-            .below => immediate(out, "\x0f\x82", j.displacement),
-            .above => immediate(out, "\x0f\x87", j.displacement),
-            .below_equal => immediate(out, "\x0f\x86", j.displacement),
-            .above_equal => immediate(out, "\x0f\x83", j.displacement),
-            .less => immediate(out, "\x0f\x8c", j.displacement),
-            .greater_equal => immediate(out, "\x0f\x8d", j.displacement),
-            .less_equal => immediate(out, "\x0f\x8e", j.displacement),
-            .greater => immediate(out, "\x0f\x8f", j.displacement),
+            inline else => |cc| immediate(out, &.{ 0x0f, 0x80 | @backingInt(cc) }, j.displacement),
         },
         .jmp_rel32 => |d| immediate(out, "\xe9", d),
         .ud2 => put(out, "\x0f\x0b"),
@@ -468,8 +456,6 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .punpcklbw_xmm0_xmm1 => put(out, "\x66\x0f\x60\xc1"),
         .pmovmskb_eax_xmm0 => put(out, "\x66\x0f\xd7\xc0"),
         .test_eax_eax => put(out, "\x85\xc0"),
-        .sete_al => put(out, "\x0f\x94\xc0"),
-        .setne_al => put(out, "\x0f\x95\xc0"),
         .movd_xmm_eax => |reg| put(out, &.{ 0x66, 0x0f, 0x6e, 0xc0 | (@backingInt(reg) << 3) }),
         .movq_xmm_rax => |reg| put(out, &.{ 0x66, 0x48, 0x0f, 0x6e, 0xc0 | (@backingInt(reg) << 3) }),
         .movd_eax_xmm => |reg| put(out, &.{ 0x66, 0x0f, 0x7e, 0xc0 | (@backingInt(reg) << 3) }),
@@ -615,8 +601,8 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .punpcklbw_xmm0_xmm1, "\x66\x0f\x60\xc1" },
         .{ .pmovmskb_eax_xmm0, "\x66\x0f\xd7\xc0" },
         .{ .test_eax_eax, "\x85\xc0" },
-        .{ .sete_al, "\x0f\x94\xc0" },
-        .{ .setne_al, "\x0f\x95\xc0" },
+        .{ .{ .setcc_al = .eq }, "\x0f\x94\xc0" },
+        .{ .{ .setcc_al = .ne }, "\x0f\x95\xc0" },
         .{ .{ .movd_xmm_eax = .xmm1 }, "\x66\x0f\x6e\xc8" },
         .{ .{ .movq_xmm_rax = .xmm0 }, "\x66\x48\x0f\x6e\xc0" },
         .{ .{ .movd_eax_xmm = .xmm0 }, "\x66\x0f\x7e\xc0" },
@@ -645,8 +631,8 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .{ .add_al = 0xfe }, "\x04\xfe" },
         .{ .{ .jnc_rel8 = 2 }, "\x73\x02" },
         .{ .{ .jno_rel8 = 2 }, "\x71\x02" },
-        .{ .seto_al, "\x0f\x90\xc0" },
-        .{ .setc_al, "\x0f\x92\xc0" },
+        .{ .{ .setcc_al = .overflow }, "\x0f\x90\xc0" },
+        .{ .{ .setcc_al = .below }, "\x0f\x92\xc0" },
         .{ .{ .je_rel8 = 2 }, "\x74\x02" },
         .{ .{ .jcc_rel32 = .{ .condition = .less, .displacement = 1 } }, "\x0f\x8c\x01\x00\x00\x00" },
         .{ .{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 1 } }, "\x0f\x8d\x01\x00\x00\x00" },
