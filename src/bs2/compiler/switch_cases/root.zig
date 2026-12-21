@@ -1566,7 +1566,7 @@ const Reader = struct {
                 }
                 if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression;
             },
-            .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
+            .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .float_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_node, .elem_ptr_load => {},

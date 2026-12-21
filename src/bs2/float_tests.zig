@@ -11,6 +11,27 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional float from a switch of bit casts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn decode(tag: u8, v: u64) ?f64 {
+        \\    return switch (tag) {
+        \\        1 => @as(f64, @floatCast(@as(f16, @bitCast(@as(u16, @intCast(v)))))),
+        \\        2 => @as(f64, @floatCast(@as(f32, @bitCast(@as(u32, @intCast(v)))))),
+        \\        3 => @as(f64, @bitCast(v)),
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (decode(1, 0x3e00).? != 1.5) return 1;
+        \\    if (decode(2, 0xc0100000).? != -2.25) return 2;
+        \\    if (decode(3, 0x4008000000000000).? != 3) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "mutable and const slice parameters preserve imported float aliases" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
