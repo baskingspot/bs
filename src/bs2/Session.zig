@@ -13,6 +13,7 @@ const Pointer = @import("atom").Pointer;
 const TextReloc = @import("atom").TextReloc;
 const backend = @import("backend");
 const compile_log = @import("compile_log");
+const declaration_cache = @import("declaration_cache");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const NamespaceErrors = @import("diagnostic").NamespaceErrors;
 const elf = @import("elf");
@@ -133,6 +134,7 @@ const Unit = struct {
     evaluated: bool,
     reads_error_codes: bool,
     reads_output_mode: bool,
+    plain_function: bool,
     panic_use: Sema.PanicUse,
     state: Scheduler.State,
     may_io: bool = true,
@@ -157,6 +159,10 @@ const Unit = struct {
         return u.dependencies[u.relocations.len..];
     }
 
+    fn leaf(u: *const Unit) bool {
+        return !u.evaluated and u.dependencies.len == 0 and u.scalars.len == 0 and u.imports.len == 0 and u.reads.len == 0;
+    }
+
     fn valid(u: Unit, source: []const u8, decl: Program.Decl) bool {
         if (u.observed_column) |column| {
             if (u.line != decl.src_line + 1 or column != decl.src_column) return false;
@@ -169,6 +175,7 @@ const Unit = struct {
 const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     pending: std.heap.ArenaAllocator,
+    restored: declaration_cache.Index = .empty,
     files: Files = .empty,
     units: std.array_hash_map.String(Unit) = .empty,
     data: std.array_hash_map.String(Data) = .empty,
@@ -951,6 +958,36 @@ const Snapshot = struct {
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
+            const plain = work == .function and caller.enclosing == null and caller.instance.len == 0 and quota == 0 and
+                (s.entry == null or !std.mem.eql(u8, key, s.entry.?));
+            if (plain and s.restored.count() != 0) {
+                if (s.restored.get(declaration_cache.key(file.path, key, source))) |hit| {
+                    try queue.addUnit(s, key, .{
+                        .file = file.path,
+                        .source = source,
+                        .line = decl.src_line + 1,
+                        .alignment = if (try file.program.declAlignment(decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
+                        .instance_quota = 0,
+                        .observed_column = null,
+                        .rows = try a.dupe(Atom.Row, hit.rows),
+                        .undefined_rip = hit.undefined_rip,
+                        .reads = &.{},
+                        .scalars = &.{},
+                        .imports = &.{},
+                        .dependencies = &.{},
+                        .relocations = &.{},
+                        .output_facts = .empty,
+                        .evaluated = false,
+                        .reads_error_codes = false,
+                        .reads_output_mode = false,
+                        .plain_function = true,
+                        .panic_use = @bitCast(hit.panic_use),
+                        .state = .{ .done = try a.dupe(u8, hit.code) },
+                    });
+                    s.reused += 1;
+                    continue;
+                }
+            }
             const old = if (session.committed) |*prev| blk: {
                 // Changing just a type alias can move main between the four
                 // startup words and an ordinary record parameter.
@@ -966,7 +1003,7 @@ const Snapshot = struct {
                 (old.?.observed_column == null or std.mem.eql(u8, session.committed.?.files.root_module, s.files.root_module)) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
                 (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
-            if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
+            if (valid and old.?.leaf()) {
                 // A leaf has no demands to replay. Its output summary must
                 // still outlive the previous snapshot.
                 var unit = old.?.*;
@@ -1221,6 +1258,7 @@ const Snapshot = struct {
                 .evaluated = evaluated,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
+                .plain_function = plain and evaluation.queries.items.len == 0 and sema.export_aliases.count() == 0,
                 .panic_use = if (reuse) old.?.panic_use else sema.panic_use,
                 .state = undefined,
             };
@@ -1467,6 +1505,35 @@ pub fn setModules(s: *Session, modules: import_path.Modules) void {
     d.snapshot.files.modules = modules;
 }
 
+/// The driver verified the enclosing executable manifest for this invocation.
+/// Borrow it until the last supply or cancellation. A live session has richer
+/// proofs, so only seed a fresh one. A malformed index is a cold start.
+pub fn restoreDeclarations(s: *Session, bytes: []const u8) void {
+    const snapshot = &s.state.discovering.snapshot;
+    assert(snapshot.files.observed == 0);
+    if (bytes.len == 0 or s.committed != null) return;
+    snapshot.restored = declaration_cache.decode(snapshot.pending.allocator(), bytes) catch return;
+}
+
+/// Store only results whose complete proof fits the leaf format. In particular
+/// an evaluated unit has already discarded its temporary dependency list.
+pub fn saveDeclarations(s: *const Session, arena: Allocator, limit: usize) ![]const u8 {
+    const snapshot = &s.committed.?;
+    var out: Io.Writer.Allocating = .init(arena);
+    for (snapshot.units.keys(), snapshot.units.values()) |name, *u| {
+        if (!u.plain_function or !u.leaf() or u.reads_error_codes or u.reads_output_mode or u.observed_column != null or
+            !std.meta.eql(u.output_facts, Sema.OutputFacts.empty)) continue;
+        const result: declaration_cache.Leaf = .{
+            .code = u.state.done,
+            .rows = u.rows,
+            .undefined_rip = u.undefined_rip,
+            .panic_use = @bitCast(u.panic_use),
+        };
+        try result.append(&out, limit, declaration_cache.key(u.file, name, u.source));
+    }
+    return out.written();
+}
+
 /// When the main module is inside std, check both import closures for
 /// ownership. Reading std for that check does not select its tests.
 pub fn setOverlappingRoots(s: *Session, main_dir: []const u8, std_dir: []const u8) !void {
@@ -1636,6 +1703,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     files.overlap = null;
     files.retry = null;
     files.discovery = null;
+    d.snapshot.restored = .empty;
     queue.work.deinit(s.gpa);
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();

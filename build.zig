@@ -253,6 +253,9 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.import_table.get("x86_64").?.addImport("ir", ir);
     bs2.addImport("scheduler", domains.add("session/scheduler"));
+    const declaration_cache = domains.add("session/declaration_cache");
+    declaration_cache.addImport("atom", atom);
+    bs2.addImport("declaration_cache", declaration_cache);
 
     // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
     // the frontend out of the other leaf and component tests.

@@ -8,6 +8,42 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fresh session reuses only demanded independent leaves after a source edit" {
+    const keep = "fn keep(n: u8) u8 {\nreturn n + 3;\n}\n";
+    const change = "fn change() u8 { return 7; }\n";
+    const observed = "fn observed() u8 { return comptime value(); }\n";
+    const start = "export fn start() u8 { return keep(change()) + observed(); }\n";
+    const first = start ++ keep ++ change ++ observed ++ "fn value() u8 { return 32; }";
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const saved = blk: {
+        var seed = Session.init(testing.allocator);
+        defer seed.deinit();
+        try tests.checkSource(&seed, first, "start", 42);
+        break :blk try seed.saveDeclarations(pool.allocator(), 4096);
+    };
+    const edited = "fn value() u8 { return 13; }\n" ++ start ++ observed;
+    for ([_]struct { source: [:0]const u8, reused: usize, result: u8 }{
+        .{ .source = edited ++ change ++ keep, .reused = 2, .result = 23 },
+        .{ .source = edited ++ keep ++ "fn change() u8 { return 8; }", .reused = 1, .result = 24 },
+        .{ .source = "export fn start() u8 { return keep(9); }\n" ++ change ++ keep, .reused = 1, .result = 12 },
+    }) |step| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", "start");
+        const bytes = try testing.allocator.dupe(u8, saved);
+        {
+            defer testing.allocator.free(bytes);
+            s.restoreDeclarations(bytes);
+            try testing.expect(try s.supplyAndGenerate(step.source) == null);
+        }
+        const actual = try s.finish();
+        defer testing.allocator.free(actual);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = step.source }}, "start", step.result, actual);
+        try testing.expectEqual(step.reused, s.committed.?.reused);
+    }
+}
+
 test "an evaluated caller keeps its relocations across callee pointer stores" {
     const caller =
         \\const Sink = struct { saved: []const u8 };

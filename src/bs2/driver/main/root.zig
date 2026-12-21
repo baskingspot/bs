@@ -278,6 +278,7 @@ const Revision = struct {
     reading: ?[]const u8,
     inputs: std.ArrayList(u8),
     input_hash: ?std.Build.Cache.HashHelper = null,
+    declarations: []const u8 = &.{},
     cc_errors: Io.Writer.Allocating,
     objects: []const Session.LinkInput = &.{},
     archives: []const Session.LinkInput = &.{},
@@ -373,6 +374,7 @@ const Revision = struct {
         };
         r.graph = opts.graph;
         session.setModules(r.graph.modules);
+        session.restoreDeclarations(r.declarations);
         if (opts.listen != null and opts.listen.?.docs != null and r.zig_lib_dir == null)
             r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
         // Startup diagnostics can refer to std even for a self-contained root.
@@ -403,7 +405,12 @@ const Revision = struct {
 
     fn emit(r: *Revision, session: *Session) ![]u8 {
         if (r.root.len == 0) return Session.writeArchive(session.gpa, null, r.objects);
-        return session.finishWithInputs(r.objects, r.archives);
+        const image = try session.finishWithInputs(r.objects, r.archives);
+        if (r.input_hash != null) {
+            const limit = executable_cache.Entry.remaining(r.inputs.items);
+            r.declarations = session.saveDeclarations(r.arena, limit) catch &.{};
+        }
+        return image;
     }
 
     /// The reply belongs to this update's arena, including any diagnostic
@@ -646,6 +653,7 @@ const Host = struct {
         if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return null;
         const data = try cwd.readFileAlloc(io, path, arena, .limited(executable_cache.max_size));
         const entry = executable_cache.Entry.decode(path, data) orelse return null;
+        r.declarations = entry.declarations;
         var hash: std.Build.Cache.HashHelper = .{};
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
         while (paths.next()) |input| {
@@ -712,6 +720,7 @@ const Host = struct {
             .sources = hash.peekBin(),
             .uses_library = r.zig_lib_dir != null,
             .inputs = r.inputs.items,
+            .declarations = r.declarations,
         };
         const data = try entry.encode(r.arena, path);
         try publish(h.process.io, path, data, .cache, .Obj);
@@ -913,7 +922,11 @@ test "fresh Maker sessions revalidate the watched files and the published execut
     process.environ_map = try arena.create(std.process.Environ.Map);
     process.environ_map.* = try testing.environ.createMap(arena);
     const host: Host = .{ .process = process };
-    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub fn main() u8 { return @import(\"lib.zig\").value; }" });
+    const app =
+        \\pub fn main() u8 { return @import("lib.zig").value + stable(); }
+        \\fn stable() u8 { return 7; }
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = app });
     const leaf = "pub const value = 42;";
     try tmp.dir.writeFile(io, .{ .sub_path = "lib.zig", .data = leaf });
     const Change = enum { initial, unchanged, edit, missing, restore, corrupt, remove, permissions, manifest };
@@ -943,6 +956,10 @@ test "fresh Maker sessions revalidate the watched files and the published execut
         const artifact = result.artifact orelse return error.MissingArtifact;
         try testing.expectEqual(change == .unchanged, artifact.cache_hit);
         try testing.expectEqual(artifact.cache_hit, session.committed == null);
+        if (session.committed) |snapshot| {
+            const reuse = change != .initial and change != .manifest;
+            try testing.expectEqual(@as(usize, @intFromBool(reuse)), snapshot.reused);
+        }
         if (change == .initial) original = artifact.digest;
         if (change == .edit) try testing.expect(!std.mem.eql(u8, &original, &artifact.digest));
         if (change == .restore) try testing.expectEqual(original, artifact.digest);

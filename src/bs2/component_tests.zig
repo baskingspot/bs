@@ -13,6 +13,7 @@ pub const cli = @import("driver/cli/root.zig");
 pub const elf = @import("link/elf/root.zig");
 pub const elf_relocatable = @import("link/elf_relocatable/root.zig");
 pub const objects = @import("link/objects/root.zig");
+pub const declaration_cache = @import("session/declaration_cache/root.zig");
 
 comptime {
     testing.refAllDecls(@This());

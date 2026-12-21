@@ -1,4 +1,4 @@
-//! A successful Maker executable can outlive its compiler session. The driver
+//! A successful executable can outlive its compiler session. The driver
 //! checks the current source bytes and executable against these two digests.
 //! Damage, a different invocation or an oversized record means a cache miss.
 
@@ -38,9 +38,11 @@ pub const Entry = struct {
     uses_library: bool = false,
     /// Maker's NUL-separated watch list, borrowed from the encoded entry.
     inputs: []const u8,
+    /// Independently keyed results for the next edit, even on an image miss.
+    declarations: []const u8 = &.{},
 
     const size = Cache.bin_digest_len;
-    const header = 3 * size + 1;
+    const header = 3 * size + 4 + 1;
 
     fn checksum(e: Entry, path: []const u8) Digest {
         var hash: Cache.HashHelper = .{};
@@ -49,21 +51,31 @@ pub const Entry = struct {
         hash.add(e.sources);
         hash.add(e.uses_library);
         hash.addBytes(e.inputs);
+        hash.addBytes(e.declarations);
         return hash.peekBin();
     }
 
+    pub fn remaining(inputs: []const u8) usize {
+        return (max_size - header) -| inputs.len;
+    }
+
     pub fn encode(e: Entry, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
-        if (e.inputs.len > max_size - header) return error.RecordTooLarge;
-        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), &.{@intFromBool(e.uses_library)}, e.inputs });
+        if (e.inputs.len > max_size - header or e.declarations.len > remaining(e.inputs)) return error.RecordTooLarge;
+        var count: [4]u8 = undefined;
+        std.mem.writeInt(u32, &count, @intCast(e.inputs.len), .little);
+        return std.mem.concat(gpa, u8, &.{ &e.output, &e.sources, &e.checksum(path), &count, &.{@intFromBool(e.uses_library)}, e.inputs, e.declarations });
     }
 
     pub fn decode(path: []const u8, bytes: []const u8) ?Entry {
         if (bytes.len <= header or bytes.len > max_size or bytes[header - 1] > 1) return null;
+        const count = std.mem.readInt(u32, bytes[3 * size ..][0..4], .little);
+        if (count > bytes.len - header) return null;
         const entry: Entry = .{
             .output = bytes[0..size].*,
             .sources = bytes[size..][0..size].*,
             .uses_library = bytes[header - 1] == 1,
-            .inputs = bytes[header..],
+            .inputs = bytes[header..][0..count],
+            .declarations = bytes[header + count ..],
         };
         if (!std.mem.eql(u8, &entry.checksum(path), bytes[2 * size .. 3 * size])) return null;
         var paths = std.mem.splitScalar(u8, entry.inputs, 0);
@@ -106,7 +118,7 @@ test "each resolved input and argument boundary contributes to the invocation" {
 }
 
 test "a manifest belongs to one invocation and rejects truncation and damaged fields" {
-    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .inputs = "\x01app.zig\x00\x01src/two words.zig" };
+    const entry: Entry = .{ .output = @splat(42), .sources = @splat(7), .inputs = "\x01app.zig\x00\x01src/two words.zig", .declarations = "\x00\x01other.zig\xff" };
     const bytes = try entry.encode(testing.allocator, "one");
     defer testing.allocator.free(bytes);
     try testing.expectEqualDeep(entry, Entry.decode("one", bytes).?);
