@@ -77178,6 +77178,7 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
 }
 
 fn scopedEffect(tree: Ast, action: Ast.Node.Index, scope: enum { restricted, cleanup, loop_body }) bool {
+    if (tree.nodeTag(action) == .@"defer") return scopedEffect(tree, tree.nodeData(action).node, if (scope == .restricted) .restricted else .cleanup);
     if (tree.fullSwitch(action)) |sw| {
         for (sw.ast.cases) |case| {
             const target = tree.fullSwitchCase(case).?.ast.target_expr;

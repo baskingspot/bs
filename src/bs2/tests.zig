@@ -4057,6 +4057,27 @@ test "an empty assignment restores the defaults of a local record" {
     , "start", 31);
 }
 
+test "a nested defer runs at each loop cleanup before the outer defer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn mark(p: *u32, n: u32) void { p.* = p.* * 10 + n; }
+        \\export fn start() u32 {
+        \\    var log: u32 = 0;
+        \\    for (0..2) |i| {
+        \\        defer mark(&log, 3);
+        \\        defer {
+        \\            defer mark(&log, 2);
+        \\            mark(&log, 1);
+        \\        }
+        \\        if (i == 0) continue;
+        \\        mark(&log, 4);
+        \\    }
+        \\    return log;
+        \\}
+    , "start", 1234123);
+}
+
 test "a deferred loop uses its own counter and advances the enclosing loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
