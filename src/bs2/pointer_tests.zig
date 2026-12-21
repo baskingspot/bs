@@ -23350,3 +23350,144 @@ test "a byte pointer can relocate an error code alongside a slice" {
         \\}
     , "start", 42);
 }
+
+test "an address through an unwrapped pointer field aliases the original record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { base: u32 };
+        \\const State = struct { node: ?*Node };
+        \\fn pick(s: *State) u32 {
+        \\    const base = &s.node.?.base;
+        \\    base.* += 2;
+        \\    return base.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var node: Node = .{ .base = 19 };
+        \\    var s: State = .{ .node = &node };
+        \\    const n = pick(&s);
+        \\    return @intCast(n + node.base);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled break joins a writable record address with a pointer parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32, flag: bool };
+        \\fn pick(r: *R, flag: bool) u32 {
+        \\    var buf: R = undefined;
+        \\    const obj = if (flag) data: {
+        \\        buf = r.*;
+        \\        buf.flag = true;
+        \\        break :data &buf;
+        \\    } else r;
+        \\    obj.n += 1;
+        \\    return if (obj.flag) obj.n else r.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: R = .{ .n = 13, .flag = false };
+        \\    const a = pick(&x, true);
+        \\    const b = pick(&x, false);
+        \\    return @intCast(a + b + x.n);
+        \\}
+    , "start", 42);
+}
+
+test "a record pointer variable can follow a parent field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u32 };
+        \\const Link = struct { parent: *R };
+        \\fn pick(a: *R, link: *Link) u32 {
+        \\    var r = a;
+        \\    r = link.parent;
+        \\    r.x += 2;
+        \\    return r.x;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: R = .{ .x = 2 };
+        \\    var b: R = .{ .x = 18 };
+        \\    var link: Link = .{ .parent = &b };
+        \\    const n = pick(&a, &link);
+        \\    return @intCast(n + a.x + b.x);
+        \\}
+    , "start", 42);
+}
+
+test "try rebinds a record pointer only on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { x: u32 };
+        \\fn get(r: *R, bad: bool) error{Bad}!*R { if (bad) return error.Bad; return r; }
+        \\fn pick(a: *R, b: *R, bad: bool) error{Bad}!u32 {
+        \\    var r = a;
+        \\    r = try get(b, bad);
+        \\    r = try get(r, bad);
+        \\    r.x += 2;
+        \\    return r.x;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: R = .{ .x = 1 };
+        \\    var b: R = .{ .x = 17 };
+        \\    const n = pick(&a, &b, false) catch 0;
+        \\    const m = pick(&a, &b, true) catch 3;
+        \\    return @intCast(n + m + a.x + b.x);
+        \\}
+    , "start", 42);
+}
+
+test "a pointer label joins an orelse exit and a guarded exit with effects" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(x: ?u8, a: *const R, b: *const R) error{Bad}!u8 {
+        \\    const ptr = blk: {
+        \\        const v = x orelse break :blk a;
+        \\        const y = v + 1;
+        \\        if (y == 3) {
+        \\            try check(y);
+        \\            break :blk a;
+        \\        }
+        \\        try check(y);
+        \\        break :blk b;
+        \\    };
+        \\    return ptr.n;
+        \\}
+        \\fn check(y: u8) error{Bad}!void { if (y == 4) return error.Bad; }
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 3 };
+        \\    const b = R{ .n = 31 };
+        \\    return (pick(null, &a, &b) catch 0) + (pick(2, &a, &b) catch 0) +
+        \\        (pick(3, &a, &b) catch 5) + (pick(1, &a, &b) catch 0);
+        \\}
+    , "start", 42);
+}
+
+test "nested slice assignment preserves the declared record element and writability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Lib = struct { pub const Point = struct { x: u32 }; };
+        \\const Point = Lib.Point;
+        \\const Command = union(enum) { polygon: Poly, pub const Poly = struct { vertices: []Point }; };
+        \\fn Header(comptime T: type) type { return struct { data: T, count: usize }; }
+        \\fn make(comptime T: type, points: []Point) error{Bad}!Header(T) {
+        \\    return .{ .data = .{ .vertices = points }, .count = 1 };
+        \\}
+        \\fn draw(points: []Point) error{Bad}!void {
+        \\    var h = try make(Command.Poly, points[0..0]);
+        \\    h.data.vertices = points;
+        \\    for (h.data.vertices) |*p| p.x += 2;
+        \\}
+        \\export fn start() u32 {
+        \\    var points = [_]Point{.{ .x = 40 }};
+        \\    draw(&points) catch return 1;
+        \\    return points[0].x;
+        \\}
+    , "start", 42);
+}

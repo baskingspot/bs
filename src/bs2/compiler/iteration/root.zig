@@ -579,6 +579,14 @@ pub fn discardedFallback(tree: Ast, node: Node, remaining: []const Node) bool {
     return (tree.nodeTag(node) == .@"orelse" or tree.nodeTag(node) == .@"catch") and remaining.len != 0 and discardRhs(tree, remaining[0]) == node;
 }
 
+// With a result pointer the switch arms contain the stores.
+pub fn assignedSwitch(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index, remaining: []const Node) bool {
+    const z: Reader = .{ .zir = zir };
+    if (remaining.len == 0 or tree.nodeTag(remaining[0]) != .assign or discardRhs(tree, remaining[0]) != null) return false;
+    if (z.tag(body[0]) != .switch_block or z.data(body[0]).pl_node.src_node.toAbsolute(baseline) != tree.nodeData(remaining[0]).node_and_node[1]) return false;
+    return body.len == 1 or z.tag(body[1]) != .store_node or z.bin(body[1]).rhs != body[0].toRef();
+}
+
 // AstGen pushes the discard into each prong, leaving no check after the switch.
 pub fn discardedSwitch(tree: Ast, zir: Zir, inst: Inst.Index, baseline: Node, remaining: []const Node) ?Node {
     if (remaining.len == 0) return null;
@@ -672,6 +680,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                     continue;
                 }
                 if (scope == .inline_body) continue;
+                if (assignedSwitch(tree, zir, baseline, body[pos..], statements[n..])) {
+                    n += 1;
+                    continue;
+                }
                 if (tag != .switch_block_err_union and destructureBlock(tree, node, statements[n..])) {
                     // Each exit stores directly to the destinations. Sema
                     // checks those stores against the bindings below.

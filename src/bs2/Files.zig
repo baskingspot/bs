@@ -59,6 +59,7 @@ coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(FactoryKey, *const Inst.Data),
 discovery: ?struct {
     arena: Allocator,
+    missing_module: ?struct { file: *const File, literal: []const u8 } = null,
     frame_errors: std.AutoHashMapUnmanaged(struct { *const File, Ast.Node.Index }, FrameErrors) = .empty,
     enum_bodies: std.AutoHashMapUnmanaged(struct { *const File, Inst.Index, usize }, struct {
         observations: Observations,
@@ -337,7 +338,6 @@ pub const File = struct {
         file.imports = .empty;
         file.named = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
-        const std_file = import_path.stdRelative(path);
         for (file.program.imports) |literal| {
             if (specialModule(literal)) continue;
             if (import_path.lookup(modules, path, literal)) |target| {
@@ -345,17 +345,16 @@ pub const File = struct {
                 continue;
             }
             const resolved = import_path.resolve(a, path, literal) catch |err| {
-                if (failure.first.* != null and err != error.OutOfMemory) return error.Lowering;
-                const message = switch (err) {
+                switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.NamedModule => if (std_file != null) continue else try a.print("no module named '{s}' available within module '{s}'", .{
-                        literal, if (import_path.named(path)) |n| n.module else files.root_module,
-                    }),
-                    error.OutsidePackage => "import of file outside module path",
-                    error.ForbiddenSeparator => return error.UnsupportedImport,
-                };
+                    // Only binding a named import requires the dependency to exist.
+                    error.NamedModule => continue,
+                    error.OutsidePackage, error.ForbiddenSeparator => {},
+                }
+                if (failure.first.* != null) return error.Lowering;
+                if (err == error.ForbiddenSeparator) return error.UnsupportedImport;
                 const span = file.program.importSite(literal);
-                var d = Diagnostic.at(path, file.program.lines.location(span.main).?, .{ .lowering = message });
+                var d = Diagnostic.at(path, file.program.lines.location(span.main).?, .{ .lowering = "import of file outside module path" });
                 d.span = .{ .start = span.start, .main = span.main, .end = span.end };
                 failure.first.* = try d.clone(gpa);
                 return error.UnsupportedImport;
@@ -1591,7 +1590,10 @@ pub fn bindTarget(files: *Files, comptime request: BindKind, scratch: Allocator,
                 // File zero owns test discovery, but the runner owns the root namespace.
                 files.observations.root = true;
                 break :blk if (files.is_test) import_path.test_runner else files.by_path.keys()[0];
-            } else file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
+            } else file.named.get(literal) orelse file.imports.get(literal) orelse {
+                if (files.discovery) |*d| d.missing_module = if (specialModule(literal)) null else .{ .file = file, .literal = literal };
+                return error.UnsupportedImport;
+            };
             if (import_path.isMain(path)) files.observations.root = true;
             if (import_path.isZon(path)) return error.ExpectedNamespace;
             const index = files.by_path.getIndex(path) orelse {

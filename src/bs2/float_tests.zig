@@ -2658,3 +2658,15 @@ test "unsupported float signatures and implicit reinterpretation stay rejected" 
     try testing.expectError(error.DivisionByZero, s.begin(prefix ++ "0.0 / 0.0" ++ suffix, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var d: f64 = 1.0; d += 1; const y: f32 = d; return @intFromBool(y == 0); }", "start"));
 }
+
+test "float arrays preserve row stride across return and argument passing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matrix(x: f32) [2][3]f32 {
+        \\    return .{ .{ 1, -x, 3 }, .{ 4, 5, x } };
+        \\}
+        \\fn apply(m: [2][3]f32) f32 { return m[1][2] - m[0][1] + m[1][0]; }
+        \\export fn start() u8 { return @intFromFloat(apply(matrix(19))); }
+    , "start", 42);
+}

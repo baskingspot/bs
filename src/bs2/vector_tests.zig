@@ -4664,3 +4664,35 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const v: @Vector(8, u8) = @splat(1); return @intFromBool(@reduce(.Or, v == @as(@Vector(16, u8), @splat(1)))); }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(mask ++ "return @bitCast(@as(@Vector(8, bool), matches)); }", "main"));
 }
+
+test "a shuffle evaluates its mask call without taking the missing field trap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = packed struct { a: u8, b: u8 };
+        \\fn mask(T: type, field: []const u8) [2]i32 {
+        \\    inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
+        \\        if (name[0] == field[0]) return .{ i, i + 2 };
+        \\    }
+        \\    @compileError("missing " ++ field);
+        \\}
+        \\export fn start() u8 {
+        \\    const v: @Vector(4, u8) = .{ 1, 40, 3, 2 };
+        \\    const r = @shuffle(u8, v, undefined, mask(Pair, "b"));
+        \\    return r[0] + r[1];
+        \\}
+    , "start", 42);
+}
+
+test "a file constant preserves an inferred vector returned by a generic call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type, value: T) @Vector(4, T) { return @splat(value); }
+        \\const values = fill(u16, 21);
+        \\export fn start() u8 {
+        \\    const doubled = values + values;
+        \\    return @intCast(doubled[2]);
+        \\}
+    , "start", 42);
+}

@@ -9693,3 +9693,141 @@ test "a union expression prong continues the enclosing for without reading a pay
         \\export fn start() u8 { return sum(&.{ .{ .take = 40 }, .skip, .{ .take = 2 } }); }
     , "start", 42);
 }
+
+test "a negated f128 switch arm keeps both words of the peer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sign = enum { negative, positive };
+        \\fn pick(sign: Sign, x: f128) u8 {
+        \\    const value = switch (sign) { .negative => -x, .positive => x };
+        \\    return if (value == -2.5) 12 else if (value == 3.5) 30 else 0;
+        \\}
+        \\export fn start() u8 { return pick(.negative, 2.5) + pick(.positive, 3.5); }
+    , "start", 42);
+}
+
+test "a void switch prong can leave the result undefined" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(n: *u8) void { n.* += 2; }
+        \\fn pick(x: u8) u8 {
+        \\    var n = x;
+        \\    switch (x) { 1, 2 => add(&n), else => undefined }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return pick(1) + pick(39); }
+    , "start", 42);
+}
+
+test "a switch infers an undefined fallback from a tuple record call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { u32, u32 };
+        \\fn pair(x: u32) Pair { return .{ x, x + 1 }; }
+        \\fn pick(x: u32) u32 {
+        \\    const cursor = switch (x) { 19, 20 => pair(x), else => undefined };
+        \\    if (x == 0) return 3;
+        \\    return cursor[0] + cursor[1];
+        \\}
+        \\export fn start() u8 { return @intCast(pick(19) + pick(0)); }
+    , "start", 42);
+}
+
+test "a tagged field switch can return a new record or forward its input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8, c };
+        \\const R = struct {
+        \\    u: U,
+        \\    n: u8,
+        \\    fn normalize(r: R) R {
+        \\        return switch (r.u) {
+        \\            .a => |x| .{ .u = .{ .b = x }, .n = r.n + 2 },
+        \\            else => r,
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const a: R = .{ .u = .{ .a = 1 }, .n = 10 };
+        \\    const b: R = .{ .u = .c, .n = 30 };
+        \\    const changed = a.normalize();
+        \\    if (changed.u.b != 1) return 0;
+        \\    return changed.n + b.normalize().n;
+        \\}
+    , "start", 42);
+}
+
+test "switch assignment follows try through casts into distinct record fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Color = struct { x: f32, y: f32 };
+        \\fn read(n: u32) error{Bad}!u32 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn paint(p: *Color, flag: bool, n: u32) error{Bad}!void {
+        \\    p.* = switch (flag) {
+        \\        true => Color{
+        \\            .x = @as(f32, @floatFromInt(try read(n))) / 2.0,
+        \\            .y = @as(f32, @bitCast(try read(0x40000000))),
+        \\        },
+        \\        false => return error.Bad,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var c = Color{ .x = 0, .y = 0 };
+        \\    paint(&c, true, 80) catch return 1;
+        \\    paint(&c, true, 0) catch return @intFromFloat(c.x + c.y);
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "switch assignment follows try through a signed backing integer conversion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Unit = enum(i32) { _ };
+        \\fn read(n: i8) error{Bad}!i8 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn decode(flag: bool, n: i8) error{Bad}!i32 {
+        \\    const unit: Unit = switch (flag) {
+        \\        true => @fromBackingInt(@intCast(try read(n))),
+        \\        false => @fromBackingInt(@intCast(try read(-2))),
+        \\    };
+        \\    return @backingInt(unit);
+        \\}
+        \\export fn start() u32 {
+        \\    const a = decode(true, 40) catch return 1;
+        \\    const b = decode(false, 0) catch return 2;
+        \\    _ = decode(true, 0) catch return @intCast(a - b);
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "grouped prongs capture the same qualified enum through distinct type instructions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { const E = enum(u32) { _, }; };
+        \\const Loc = union(enum) { none, first: P.E, second: P.E, other: P.E };
+        \\fn read(v: Loc) !?P.E {
+        \\    return switch (v) {
+        \\        .none, .other => null,
+        \\        .first, .second => |val| val,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const val = read(.{ .second = @fromBackingInt(42) }) catch return 0;
+        \\    return @backingInt(val.?);
+        \\}
+    , "start", 42);
+}

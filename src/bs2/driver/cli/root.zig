@@ -260,7 +260,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             run_args = args[i + 1 ..];
             break;
         }
-        if (!translate and std.mem.eql(u8, arg, "-fno-llvm")) continue;
+        // Maker can spell out the Debug defaults for each module.
+        if (!translate and (std.mem.eql(u8, arg, "-fno-llvm") or
+            std.mem.eql(u8, arg, "-fno-single-threaded") or std.mem.eql(u8, arg, "-fno-strip"))) continue;
         if (std.mem.eql(u8, arg, "-target")) {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
@@ -809,6 +811,19 @@ test "test listener builds without running and keeps filters for check-only upda
     try testing.expectEqualStrings("cache", check.listen.?.cache_dir);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "alpha", "beta" }), check.filters);
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "test", "app.zig", "--listen=-", "-femit-bin=foo" }));
+}
+
+test "Maker can explicitly select threaded and unstripped modules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "-fno-single-threaded", "-fno-strip" }) |flag| {
+        const cmd = try parse(a, &.{ "build-exe", flag, "-Mroot=app.zig" });
+        try testing.expectEqualStrings("app.zig", cmd.build_exe.root);
+    }
+    for ([_][]const u8{ "-fsingle-threaded", "-fstrip" }) |flag| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", flag, "app.zig" }));
+    }
 }
 
 test "Maker can explicitly select the non-LLVM backend" {

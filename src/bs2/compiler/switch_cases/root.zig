@@ -1154,6 +1154,8 @@ const Reader = struct {
 
     fn statementArm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
         const operand = try r.result(body, .@"break");
+        if (operand == .undef and body.len == 1 and r.mode == .returns and r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block)
+            return .init(body, operand, index);
         // Bare control flow supplies the break operand. selectedStatements
         // lowers the producer and checks that its live paths yield void.
         if (operand != .void_value) {
@@ -1645,9 +1647,20 @@ const Reader = struct {
                         },
                         .struct_init => {
                             const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
-                            if (init.data.fields_len == 1 and r.zir.extraData(Inst.StructInit.Item, init.end).data.init == ref) ref = user.toRef();
+                            var cursor = init.end;
+                            for (0..init.data.fields_len) |_| {
+                                const field = r.zir.extraData(Inst.StructInit.Item, cursor);
+                                if (field.data.init == ref) {
+                                    ref = user.toRef();
+                                    break;
+                                }
+                                cursor = field.end;
+                            }
                         },
-                        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
+                        .float_from_int, .bitcast, .int_cast, .from_backing_int => {
+                            if (r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs == ref) ref = user.toRef();
+                        },
+                        .add, .sub, .mul, .div, .addwrap, .subwrap, .mulwrap => {
                             const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
                             if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
                         },
@@ -1701,7 +1714,7 @@ const Reader = struct {
                     inst.data.un_node.operand;
                 if (ty != record_type) return error.UnsupportedExpression;
             } else if (r.mode != .return_expression) {
-                const init = value.toIndex() orelse return error.UnsupportedExpression;
+                const init = source.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
             },
             .union_init => if (source != i.toRef()) return error.UnsupportedExpression,

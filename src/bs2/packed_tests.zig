@@ -4181,3 +4181,16 @@ test "reject invalid defaults, fields, enum types and bit widths" {
         try testing.expectError(case[1], s.begin(src, "start"));
     }
 }
+
+test "a nested field address needs only the undefined packed host's type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Pair = packed struct { lo: u7, hi: u8 };
+        \\    const Host = packed struct { pad: u9, pair: Pair };
+        \\    const host: Host = undefined;
+        \\    return @intFromBool(@TypeOf(&host.pair.hi) == *align(4:16:4) const u8);
+        \\}
+    , "start", 1);
+}

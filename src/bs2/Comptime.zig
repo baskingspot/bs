@@ -109,7 +109,7 @@ pub const Vector = union(enum) {
         }
     }
 };
-pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool };
+pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool, payload_enum: ?*const Enum = null };
 
 // Borrowed only while lowering the suspended machine's callee. A parameter
 // can name an immutable string without making its virtual address a constant.
@@ -729,6 +729,7 @@ fn readInto(mem: *const memory.Memory, ptr: u64, bytes: []u8) !void {
 
 pub const Outputs = struct {
     returned: bool,
+    payload_enum: ?*const Enum = null,
     static_slices: bool = false,
     result: union(enum) {
         direct: Result,
@@ -1448,6 +1449,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .bits = if (graph.outputs.result == .direct and global == null) bits else 0,
         .global = global,
         .returned = graph.outputs.returned,
+        .payload_enum = graph.outputs.payload_enum,
     };
 }
 

@@ -2607,6 +2607,29 @@ test "lookup points at the source spelling in tests, field reads and namespace p
     }
 }
 
+test "missing named modules are diagnosed only when used" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "const lib = @import(\"lib.zig\"); export fn answer() u8 { return lib.read(); }";
+    const prefix = "const opt = @import(\"unknown\");\n";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = prefix ++ "pub fn read() u8 { return 42; }" },
+    };
+    try helpers.checkFiles(&s, &files, "answer", 42);
+    for ([_][:0]const u8{
+        prefix ++ "pub fn read() u8 { return opt.value(); }",
+        prefix ++ "comptime { _ = opt; } pub fn read() u8 { return 42; }",
+    }) |source| {
+        files[1].bytes = source;
+        try testing.expectError(error.UnsupportedImport, s.compileFiles(&files, "answer"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("lib.zig", d.file);
+        try testing.expectEqualStrings("\"unknown\"", source[d.span.start..d.span.end]);
+        try testing.expectEqualStrings("no module named 'unknown' available within module 'root'", d.reason.lowering);
+    }
+}
+
 test "canonical requests collapse aliases and cycles without admitting package escapes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2616,7 +2639,7 @@ test "canonical requests collapse aliases and cycles without admitting package e
         \\const b = @import("sub/x/../lib.zig");
         \\export fn answer() u8 { return a.leaf() + b.leaf(); }
     ;
-    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std:std.zig", "unknown", "../../outside.zon", "/abs.zon", "std:fake.zon" }) |bad| {
+    for ([_][:0]const u8{ "../../outside.zig", "/abs.zig", "std:std.zig", "../../outside.zon", "/abs.zon", "std:fake.zon" }) |bad| {
         _ = try s.request("app.zig", "answer");
         try testing.expectEqualStrings("sub/lib.zig", (try s.supply(root)).?);
         const src = try gpa.printSentinel("const bad = @import(\"{s}\");", .{bad}, 0);
@@ -2626,10 +2649,7 @@ test "canonical requests collapse aliases and cycles without admitting package e
         const d = s.diagnostic.?;
         try testing.expectEqualStrings("sub/lib.zig", d.file);
         try testing.expectEqualStrings(bad, src[d.span.start + 1 .. d.span.end - 1]);
-        try testing.expectEqualStrings(if (std.mem.eql(u8, bad, "unknown"))
-            "no module named 'unknown' available within module 'root'"
-        else
-            "import of file outside module path", d.reason.lowering);
+        try testing.expectEqualStrings("import of file outside module path", d.reason.lowering);
     }
     _ = try s.request("app.zig", "answer");
     try testing.expectEqualStrings("sub/lib.zig", (try s.supply(root)).?);

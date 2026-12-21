@@ -8995,8 +8995,12 @@ pub const Signature = struct {
             if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
                 const row = try p.arrayType(array.elem);
                 const width = try dimension(instance, p, array.params, row.len, 0);
-                const ty = try arrayTypeValue(instance, p, array.params, row.elem_type);
-                const leaf = try FixedArray.init(try ty.integer(), width);
+                const scalar = try (try arrayTypeValue(instance, p, array.params, row.elem_type)).scalar();
+                const leaf: FixedArray = switch (scalar) {
+                    .integer => |int| try .init(int, width),
+                    .float => .{ .elem = scalar, .len = std.math.cast(u32, width) orelse return error.UnsupportedSignature },
+                    else => return error.UnsupportedSignature,
+                };
                 break :elem .{ .row = .{ .leaf = leaf, .rows = null } };
             };
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingArray(array.elem)) |ty| {
@@ -9567,7 +9571,7 @@ pub const Signature = struct {
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
                 else if (try p.factorySliceInteger(param.ty.slice.elem, resolver)) |integer_elem|
                     integer_elem
-                else if (try p.resultRecord(param.ty.slice.elem, resolver, null)) |record|
+                else if (try p.sliceParameterRecord(param.ty.slice.elem, resolver, null)) |record|
                     Element{ .record = record }
                 else if (@TypeOf(resolver) == @TypeOf(null) or param.is_comptime)
                     return error.UnsupportedSignature
@@ -10244,11 +10248,6 @@ pub const Signature = struct {
             sig.result = if (spec.wrapper == .optional) .{ .optional_callback = callback } else .{ .callback = callback };
             return;
         }
-        if (spec.result == .struct_decl) {
-            if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
-            sig.result = .{ .record = try resolver.signatureRecord(decl, spec.result.struct_decl, sig.instance) };
-            return;
-        }
         if (spec.wrapper != .fallible) if (sig.constantFloatType(p, spec.result)) |ref| {
             if (ref == .comptime_float_type) return error.UnsupportedSignature;
             sig.result = if (spec.wrapper == .optional) .{ .optional_wide = .{ .extended = ref } } else .{ .extended = ref };
@@ -10280,6 +10279,15 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
+        if (spec.result == .struct_decl) {
+            if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper == .optional or spec.optional_payload) return error.UnsupportedSignature;
+            const record = try resolver.signatureRecord(decl, spec.result.struct_decl, sig.instance);
+            sig.result = if (spec.wrapper == .fallible)
+                .{ .error_record = .{ .payload = record, .errors = set } }
+            else
+                .{ .record = record };
+            return;
+        }
         if (spec.wrapper == .fallible) {
             const number: ?Inst.Ref = if (sig.comptimeInt(spec.result)) .comptime_int_type else sig.constantFloatType(p, spec.result);
             if (number) |ref| {
@@ -11387,6 +11395,15 @@ fn factoryRecordExpr(p: *const Program, decl: Decl, expr: []const Inst.Index, re
     const call = try generic.factoryCall(p.zir, expr, ref);
     const record = try computedRecord(decl, call, &.{}, resolver);
     return record;
+}
+
+fn sliceParameterRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
+    // A slice borrows its elements. Their fields need not be returnable.
+    if (@TypeOf(resolver) != @TypeOf(null) and context == null) if (ref.toIndex()) |i| {
+        if (p.tag(i) == .decl_val) if (try resolver.siblingType(ref, .parameter)) |sibling|
+            return if (sibling == .record) sibling.record else null;
+    };
+    return p.resultRecord(ref, resolver, context);
 }
 
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
@@ -13320,7 +13337,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and passing.isSlice() and param_body.len >= 2)
                 if (try p.factoryRecordExpr(decl, param_body[0 .. param_body.len - 2], ref, resolver)) |record| break :blk .{ .record = record };
             if (passing.isSlice()) if (try p.factorySliceInteger(ref, resolver)) |integer_elem| break :blk integer_elem;
-            if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
+            if (self orelse try p.sliceParameterRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
             if (@TypeOf(resolver) != @TypeOf(null) and passing == .mutable_slice and decl.linkage == .normal)
                 break :blk try resolver.mutableSliceElement(ref);
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .slice or decl.linkage != .normal) return error.UnsupportedSignature;

@@ -15856,3 +15856,122 @@ test "generic bare error results preserve the declared set when forwarded" {
     try tests.checkSource(&s, head ++ ", Lost" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
 }
+
+test "catch captures the merged errors of a void switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first() error{First}!void { return error.First; }
+        \\fn second() error{Second}!void { return error.Second; }
+        \\fn read(n: u8) u8 {
+        \\    _ = switch (n) { 0 => first(), 1 => second(), else => {} } catch |err| {
+        \\        return if (err == error.First) 30 else 10;
+        \\    };
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0) != 30 or read(1) != 10 or read(2) != 2) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "noreturn calls leave a fallible void switch without contributing status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn stop() noreturn { unreachable; }
+        \\fn check() error{Bad}!void { return error.Bad; }
+        \\fn read(n: u8) u8 {
+        \\    _ = switch (n) {
+        \\        0, 1 => stop(),
+        \\        2 => {},
+        \\        3 => check(),
+        \\        else => stop(),
+        \\    } catch |err| return if (err == error.Bad) 40 else 0;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return read(2) + read(3); }
+    , "start", 42);
+}
+
+test "void switch peers preserve distinct inferred call errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first() !void { return error.Zed; }
+        \\fn second() !void { return error.Alpha; }
+        \\fn read(n: u8) u8 {
+        \\    _ = switch (n) { 0 => first(), 1 => second(), else => {} } catch |err| {
+        \\        return if (err == error.Zed) 11 else 29;
+        \\    };
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0) != 11 or read(1) != 29) return 0;
+        \\    return 40 + read(2);
+        \\}
+    , "start", 42);
+}
+
+test "a void switch with an empty inferred error set still accepts catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn ok() !void {}
+        \\fn read(n: u8) u8 {
+        \\    _ = switch (n) { 0 => ok(), else => {} } catch |err| {
+        \\        _ = @errorName(err);
+        \\        return 1;
+        \\    };
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return read(0); }
+    , "start", 42);
+}
+
+test "comptime try preserves the enum type for the next call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try compile(&s,
+        \\const E = enum(i18) {
+        \\    other = -1, _,
+        \\    fn init(n: u32) error{Invalid}!E {
+        \\        if (n > 100) return error.Invalid;
+        \\        const v: i17 = @intCast(n);
+        \\        return @fromBackingInt(v);
+        \\    }
+        \\};
+        \\fn read(e: E) u8 { return @intCast(@backingInt(e)); }
+        \\test {
+        \\    const v = comptime try E.init(42);
+        \\    const n = comptime read(v);
+        \\    if (n != 42) return error.Fail;
+        \\}
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+}
+
+test "try propagates a generic helper's inferred errors into a bare set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn check(comptime code: u8, n: u8) !void {
+        \\    if (n != code) return error.Invalid;
+        \\}
+        \\fn run(n: u8) error{Other
+    ;
+    const body =
+        \\} {
+        \\    try check(5, n);
+        \\    return error.Other;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(5) != error.Other or run(4) != error.Invalid) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ", Invalid" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "start"));
+}

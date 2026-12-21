@@ -26738,3 +26738,237 @@ test "factory Self result stores an imported optional record" {
         .{ .path = "lib.zig", .bytes = "pub const Item = struct { n: u32 };" },
     }, "start", 42);
 }
+
+test "a generic slice of nested unions resolves a sibling record payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Info = struct { n: u32, extra: ?u32 = null };
+        \\    const Choice = union(enum) { item: Info, discard };
+        \\};
+        \\fn empty(comptime T: type) []const T { return &.{}; }
+        \\export fn start() u8 { return @intCast(empty(Outer.Choice).len + 42); }
+    , "start", 42);
+}
+
+test "a local factory record uses the body's resolver for both fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u32 };
+        \\const cap = 3;
+        \\fn Buffer(comptime T: type, comptime N: usize) type {
+        \\    return struct { items: [N]T = undefined, count: u32 };
+        \\}
+        \\export fn start() u32 {
+        \\    const Helper = struct { points: Buffer(Point, cap), widths: Buffer(f32, cap) };
+        \\    var tmp = Helper{ .points = .{ .count = 2 }, .widths = .{ .count = 39 } };
+        \\    tmp.points.count += 1;
+        \\    return tmp.points.count + tmp.widths.count;
+        \\}
+    , "start", 42);
+}
+
+test "fallible anonymous return records preserve distinct captured slice elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(comptime A: type, a: []A, comptime B: type, b: []B) !struct { first: []A, second: []B } {
+        \\    if (a.len == 0) return error.Empty;
+        \\    return .{ .first = a, .second = b };
+        \\}
+        \\export fn start() u32 {
+        \\    var a = [_]u8{40};
+        \\    var b = [_]u32{2};
+        \\    const p = pair(u8, &a, u32, &b) catch return 1;
+        \\    _ = pair(u8, a[0..0], u32, &b) catch return p.first[0] + p.second[0];
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "anonymous return records capture a tagged union slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = union(enum) { value: u32, empty };
+        \\fn view(comptime T: type, items: []T) !struct { nodes: []T } {
+        \\    if (items.len == 0) return error.Empty;
+        \\    return .{ .nodes = items };
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Node{ .empty, .{ .value = 42 } };
+        \\    const result = view(Node, &nodes) catch return 1;
+        \\    return switch (result.nodes[1]) { .value => |n| n, .empty => 0 };
+        \\}
+    , "start", 42);
+}
+
+test "anonymous record fields can call imported forwarding factories" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("wrap.zig");
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return size(struct { item: lib.Wrap(struct { data: u32 }) }); }
+        },
+        .{ .path = "wrap.zig", .bytes =
+        \\pub fn Wrap(comptime T: type) type { return Triple(u8, T, u16); }
+        \\fn Triple(comptime A: type, comptime B: type, comptime C: type) type {
+        \\    return struct { a: A, b: B, c: C };
+        \\}
+        },
+    }, "start", 8);
+}
+
+test "nested loops assign both tags and payloads through indexed fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Arg = union(enum) { a: u8, b: u8 };
+        \\const Row = struct { arg: Arg };
+        \\fn run(flags: [2]bool) u8 {
+        \\    var n: u8 = 0;
+        \\    for (0..1) |_| {
+        \\        var rows: [2]Row = undefined;
+        \\        for (flags, 0..) |f, i| {
+        \\            rows[i].arg = switch (f) {
+        \\                true => .{ .a = 40 },
+        \\                false => .{ .b = 2 },
+        \\            };
+        \\        }
+        \\        n += rows[0].arg.a + rows[1].arg.b;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(.{ true, false }); }
+    , "start", 42);
+}
+
+test "a switch capture forwards a record pointer into a nested payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u8 };
+        \\const Input = struct { src: union(enum) { pt: *const Point, none } };
+        \\const Payload = struct { underlying: *const Point, y: u8 };
+        \\const Row = struct { arg: union(enum) { pt: Payload, none: void } };
+        \\fn run(inputs: [1]Input) u8 {
+        \\    var rows: [1]Row = undefined;
+        \\    for (inputs, 0..) |op, i| {
+        \\        rows[i].arg = switch (op.src) {
+        \\            .pt => |p| .{ .pt = .{ .underlying = p, .y = 2 } },
+        \\            .none => .{ .none = {} },
+        \\        };
+        \\    }
+        \\    return rows[0].arg.pt.underlying.x + rows[0].arg.pt.y;
+        \\}
+        \\export fn start() u8 {
+        \\    const pt = Point{ .x = 40 };
+        \\    return run(.{.{ .src = .{ .pt = &pt } }});
+        \\}
+    , "start", 42);
+}
+
+test "a projected record keeps its slice across a union switch initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { bytes: []const u8 };
+        \\const Pattern = union(enum) { r: R, empty };
+        \\const Row = struct { arg: union(enum) { r: R, none: u8, ptr: *const u8 } };
+        \\fn read(rows: [1]Row) u8 {
+        \\    return rows[0].arg.r.bytes[1];
+        \\}
+        \\fn relay(p: *const Pattern) u8 {
+        \\    return read(.{.{ .arg = switch (p.*) {
+        \\        .empty => .{ .none = 0 },
+        \\        .r => .{ .r = p.r },
+        \\    } }});
+        \\}
+        \\export fn start() u8 {
+        \\    const p: Pattern = .{ .r = .{ .bytes = "a*" } };
+        \\    return relay(&p);
+        \\}
+    , "start", 42);
+}
+
+test "a labeled loop break takes its enum type from the exhaustion path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Precision = enum(u16) { low = 1, high = 300 };
+        \\const Options = struct { precision: Precision };
+        \\fn pick(flags: [2]u8, options: Options) u8 {
+        \\    const p = blk: {
+        \\        for (flags) |f| {
+        \\            if (f != 0) break :blk .high;
+        \\        }
+        \\        break :blk options.precision;
+        \\    };
+        \\    return if (p == .high) 40 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(.{ 0, 1 }, .{ .precision = .low }) + pick(.{ 0, 0 }, .{ .precision = .low });
+        \\}
+    , "start", 42);
+}
+
+test "a typed block snapshots record arrays without copying pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { x: u8, p: *u8 };
+        \\export fn start() u8 {
+        \\    var n: u8 = 1;
+        \\    var original = [1]Row{.{ .x = 40, .p = &n }};
+        \\    const rows: [1]Row = blk: {
+        \\        break :blk original;
+        \\    };
+        \\    original[0].x = 99;
+        \\    rows[0].p.* += 1;
+        \\    return rows[0].x + n;
+        \\}
+    , "start", 42);
+}
+
+test "ordinary and generic slice parameters borrow sibling record elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const C = struct {
+        \\    const Op = struct {
+        \\        arg: Arg,
+        \\        const Arg = union(enum) { a: *const u8, b: u8 };
+        \\    };
+        \\    fn wrap(rows: []const Op) u8 { return read(0, rows); }
+        \\    fn read(comptime i: usize, rows: []const Op) u8 {
+        \\        return switch (rows[i].arg) { .a => |ptr| ptr.*, .b => |v| v };
+        \\    }
+        \\};
+        \\export fn start() u8 { const x: u8 = 42; return C.wrap(&.{.{ .arg = .{ .a = &x } }}); }
+    , "start", 42);
+}
+
+test "a comptime switch selects the layout of a mutable loop local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = enum { a, b };
+        \\const A = struct { x: u8 };
+        \\const B = struct { x: u16 };
+        \\fn run(comptime c: Choice, n: u8) u8 {
+        \\    const T = switch (c) { .a => A, .b => B };
+        \\    var result: u8 = 0;
+        \\    for (0..n) |_| {
+        \\        var tmp: T = undefined;
+        \\        tmp.x = 21;
+        \\        result += @intCast(tmp.x);
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
+    , "start", 42);
+}

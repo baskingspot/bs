@@ -796,7 +796,7 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     const cases = [_]Session.Source{
         .{ .path = "lib.zig", .bytes = "const Nested = struct { test {} };" },
         .{ .path = "ok.zig", .bytes = "const dep = @import(\"dep.zig\"); test { if (dep.f() == 1) return error.Fail; }" },
-        .{ .path = "blocked.zig", .bytes = "const other = @import(\"other\"); test {} test {}" },
+        .{ .path = "blocked.zig", .bytes = "const other = @import(\"../other.zig\"); test {} test {}" },
         .{ .path = "invalid.zig", .bytes = "test {" },
     };
     for (cases) |case| {

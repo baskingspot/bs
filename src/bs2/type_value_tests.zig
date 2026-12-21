@@ -16870,3 +16870,46 @@ test "local field queries a parameter pointing to a specialized buffer" {
         \\}
     , "start", 42);
 }
+
+test "computed slice results preserve the tagged union child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\const Node = union(enum) { value: u32, empty };
+        \\fn View(comptime T: type) type {
+        \\    return @Pointer(.slice, @typeInfo([]u8).pointer.attrs, T, null);
+        \\}
+        \\fn view(comptime T: type, nodes: []T) View(T) { return nodes; }
+        \\fn read(nodes: []Node) u32 {
+        \\    return switch (nodes[1]) { .value => |n| n, .empty => 1 };
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Node{ .empty, .{ .value = 42 } };
+        \\    return read(view(Node, &nodes));
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a forwarded builtin target remains a method receiver" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\const builtin = @import("builtin");
+        \\fn read(t: *const std.Target) u8 { return t.value(); }
+        \\fn pass(t: *const std.Target) u8 { return read(t); }
+        \\export fn start() u8 { return comptime pass(&builtin.target); }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes =
+        \\cpu: Cpu,
+        \\pub const Cpu = struct { arch: enum { x86_64, aarch64 } };
+        \\pub fn value(t: *const @This()) u8 {
+        \\    return switch (t.cpu.arch) { .x86_64 => 42, else => 17 };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
