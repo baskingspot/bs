@@ -183,7 +183,11 @@ test "a pointer field preserves a forwarded factory's enum argument" {
         \\}
         \\const Code = struct { const Index = enum(u32) { _ }; };
         \\const State = struct { list: *List(Code.Index), count: usize };
-        \\fn count(st: *const State) usize { return st.count + st.list.items.len; }
+        \\fn read(st: *const State) usize { return st.count + st.list.items.len; }
+        \\fn count(st: *const State) usize {
+        \\    const next: State = .{ .list = st.list, .count = st.count + st.list.items.len };
+        \\    return read(&next);
+        \\}
         \\export fn start() usize {
         \\    var list: List(Code.Index) = .empty;
         \\    const st: State = .{ .list = &list, .count = 42 };

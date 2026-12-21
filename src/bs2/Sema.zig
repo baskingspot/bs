@@ -38378,14 +38378,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     return .{ .enum_slot = .{ .ty = e, .ptr = try s.fieldPtr(ptr.ptr, f.offset), .writable = ptr.writable } };
                 }
                 if (try f.loadSlice(s, ptr, base)) |slice| return slice;
-                const raw = f.field.raw;
-                const zir = &f.file.program.zir;
-                if (f.value == .layout_only and raw.type_body.len != 0 and try Program.generic.Callback.factoryPointer(zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) {
-                    if (ptr.optional or ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
-                    const link = try s.resolveFactoryPointer(f.file, f.owner.container, f.owner.name orelse "", raw, .identity);
-                    const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
-                    return recordBorrow(link.elem, addr, link.writable, ptr.local);
-                }
+                if (try f.loadFactoryPointer(s, ptr, .identity)) |value| return value;
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
@@ -63310,7 +63303,17 @@ const PointerField = struct {
         return recordBorrow(elem, try s.memberPtr(ptr.ptr, f.offset, key), ptr.writable, ptr.local);
     }
 
+    fn loadFactoryPointer(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), use: FactoryPointerUse) !?Local {
+        const raw = f.field.raw;
+        if (f.value != .layout_only or raw.type_body.len == 0 or !try Program.generic.Callback.factoryPointer(&f.file.program.zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) return null;
+        if (ptr.optional or ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
+        const link = try s.resolveFactoryPointer(f.file, f.owner.container, f.owner.name orelse "", raw, use);
+        const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+        return recordBorrow(link.elem, addr, link.writable, ptr.local);
+    }
+
     fn loadRecordPointer(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
+        if (try f.loadFactoryPointer(s, ptr, .layout)) |value| return value;
         const ty = try pointer.decode(&f.file.program.zir, f.ty) orelse return null;
         if (!f.field.underaligned and (ty.passing == .slice or ty.passing == .mutable_slice)) {
             const value = try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, ref) orelse return null;
