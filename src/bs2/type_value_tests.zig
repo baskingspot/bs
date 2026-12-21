@@ -14940,6 +14940,21 @@ test "a nested method initializes a sibling record by its local name" {
     , "start", 42);
 }
 
+test "destructuring a labeled block projects its array after the loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a, const b = label: {
+        \\        var r: [2]u8 = undefined;
+        \\        for (0..2) |i| r[i] = @intCast(13 + i);
+        \\        break :label r;
+        \\    };
+        \\    return a + b * 2 + 1;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime inline loop guard evaluates calls with reflected field names" {
     var s = Session.init(gpa);
     defer s.deinit();

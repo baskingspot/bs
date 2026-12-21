@@ -54490,6 +54490,7 @@ fn emitTuple(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, resul
         // Only a single exit needs no peer type. Snapshot each operand
         // before cleanup, just as for a direct tuple literal.
         if (try s.statementsBeforeReturn(prefix, stores.prefix, result, depth + 1, null)) return error.UnsupportedBody;
+        if (stores.validation) |inst| try s.projectDestructure(try s.validateDestructure(inst, depth), stores.fields);
         for (stores.fields) |field| try s.bindDestructure(field, depth, .function);
     } else try s.destructureExits(block, prefix, stores.prefix, nodes, stores, result, depth + 1);
     try s.runActions(base, stores.actions, false);
@@ -54524,7 +54525,7 @@ fn blockStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index) !Tupl
         }
         return error.UnsupportedBody;
     }
-    return s.breakStores(block, nodes, inner);
+    return s.tupleArmStores(block, nodes, inner, false);
 }
 
 fn tupleArmStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, body: []const Inst.Index, guard: bool) !TupleStores {
@@ -54936,7 +54937,7 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
         const edge = try s.conditionBranch(fallback.guard, guard.condition, depth);
         if (try s.guardReturn(edge, fallback.body, result, false, depth)) return error.UnsupportedBody;
     }
-    try s.storeDestructureArm(fields, stores.peers);
+    try s.storeTupleArm(stores, stores.peers, depth);
 }
 
 fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore, peers: ?[]?Program.Scalar) !void {
