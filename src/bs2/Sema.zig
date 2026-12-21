@@ -45009,6 +45009,10 @@ fn tailBreaks(tree: Ast, node: Ast.Node.Index, depth: u32) bool {
 }
 
 fn storeOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
+    _ = try s.initOptionalRecordValue(ptr, ty, rhs, stores);
+}
+
+fn initOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rhs: Inst.Ref, stores: ?*aggregate.Stores) !bool {
     const p = &s.file.program;
     if (rhs.toIndex()) |i| if (p.tag(i) == .block and !s.locals.contains(rhs)) {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -45020,11 +45024,13 @@ fn storeOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rh
             defer s.optional_label = outer;
             s.optional_label = .{ .owner = i, .ptr = ptr, .ty = ty };
             if (try s.lowerStatements(stmts, body, s.body_result orelse return error.UnsupportedBody, 0)) return error.UnsupportedBody;
-            return;
+            // Individual breaks wrote the payload without a merged value.
+            return ty.publishesBorrow();
         };
     };
     const value = try s.optionalRecordValue(ty, rhs, stores);
     try s.storeOptionalRecord(ptr, value, try s.optionalCompare(.neq, .{ .optional_record = value }));
+    return value.borrows_local;
 }
 
 fn loadOptionalStorage(s: *Sema, storage: RecordValue) !Local {
@@ -50995,7 +51001,9 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 else
                     try s.copyRecordFields(dst, value);
             },
-            .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores),
+            .optional_record => |child| {
+                if (try s.initOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores)) borrows_local = true;
+            },
             .tag => {
                 const ty = try s.fieldEnum(record, field.ty);
                 // AstGen points each conditional arm at the same field type.
@@ -59282,21 +59290,25 @@ const PointerLayout = struct {
             return record;
         }
 
-        // Fresh initialization rejects local borrows in storeOptionalRecordValue.
-        // A by-value read copies the pointer words and keeps the owner's lifetime.
-        // Neither operation grants access to an aliased optional slot.
+        // By-value copies preserve the descriptors' qualifiers and lifetime.
+        // They do not grant access to an aliased optional slot.
         fn optionalPayload(f: Field, s: *Sema, access: enum { alias, snapshot }) !*const Program.Record {
             const record = try f.optionalLayout(s);
-            if (!record.publishesBorrow()) return record;
-            const pointers = access == .snapshot and !record.hasBorrow(.slice);
+            try checkPayload(record, access == .snapshot);
+            return record;
+        }
+
+        fn checkPayload(record: *const Program.Record, snapshot: bool) !void {
+            if (!record.publishesBorrow()) return;
+            const pointers = snapshot and !record.hasBorrow(.slice);
             for (record.fields) |field| switch (field.ty) {
                 .scalar, .packed_record => {},
                 .context => if (!pointers) return error.UnsupportedSignature,
                 .record_pointer => |ptr| if (!pointers or ptr.writable or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return error.UnsupportedSignature,
-                .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedSignature,
+                .record, .record_storage => |child| if (snapshot) try checkPayload(child, true) else return error.UnsupportedSignature,
+                .slice => |slice| if (!snapshot and (slice.writable or slice.elem != .scalar)) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
-            return record;
         }
 
         fn unionStorage(f: *Field, s: *Sema, info: TaggedUnion) !void {

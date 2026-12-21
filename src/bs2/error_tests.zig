@@ -12293,7 +12293,7 @@ test "fallible record results resolve integer field aliases in their defining fi
     files[2].bytes = "pub const Time = struct { bytes: []const u8 };";
     try tests.checkFiles(&s, &files, "start", 1);
     files[2].bytes = "pub const Time = struct { bytes: []u8 };";
-    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 1);
 }
 
 test "declared union results preserve imported enum payloads across edits" {

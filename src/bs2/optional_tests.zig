@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional field snapshots preserve nested writable slices and record identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const List = struct { items: []u8, capacity: usize };
+        \\const Pen = struct { list: List };
+        \\const Other = struct { list: List };
+        \\const Options = struct { pen: ?Pen };
+        \\fn read(p:
+    ;
+    const tail =
+        \\, yes: bool) u8 {
+        \\    const opts = Options{ .pen = if (yes) p else null };
+        \\    const pen = opts.pen orelse return 5;
+        \\    pen.list.items[1] += 2;
+        \\    return pen.list.items[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 3, 35 };
+        \\    return read(.{ .list = .{ .items = &data, .capacity = 2 } }, true) +
+        \\        read(.{ .list = .{ .items = &data, .capacity = 2 } }, false);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Pen" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "options snapshot a caller handle in an optional record field" {
     var s = Session.init(gpa);
     defer s.deinit();
