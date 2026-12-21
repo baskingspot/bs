@@ -15878,6 +15878,27 @@ test "generic bare error results preserve the declared set when forwarded" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "}!void { return failure(u8, n); } export fn start() u8 { run(1) catch return 42; return 0; }", "start"));
 }
 
+test "a captured catch block ending in a noreturn call preserves the switch payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn get(n: u8) error{Bad}!Item {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn stop(_: anyerror) noreturn { unreachable; }
+        \\fn read(n: u8) u8 {
+        \\    const item = switch (n) {
+        \\        0 => Item{ .n = 1 },
+        \\        else => get(n) catch |err| { stop(err); },
+        \\    };
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 { return read(41) + read(0); }
+    , "start", 42);
+}
+
 test "catch captures the merged errors of a void switch" {
     var s = Session.init(gpa);
     defer s.deinit();

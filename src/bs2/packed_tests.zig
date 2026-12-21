@@ -70,6 +70,24 @@ test "packed factory Self result feeds another method through a type parameter" 
     , "start", 1);
 }
 
+test "packed bitcast value borrows its carrier for a const Self method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bits = packed struct {
+        \\    const Self = @This();
+        \\    low: u6,
+        \\    high: u2,
+        \\    fn count(self: *const Self) usize { return @as(usize, self.low) + 1; }
+        \\};
+        \\fn read(byte: u8) usize {
+        \\    const bits: Bits = @bitCast(byte);
+        \\    return bits.count();
+        \\}
+        \\export fn start() u32 { return @intCast(read(169)); }
+    , "start", 42);
+}
+
 test "packed Self crosses value and pointer methods on both sides of a word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

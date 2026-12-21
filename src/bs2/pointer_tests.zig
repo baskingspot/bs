@@ -23440,6 +23440,51 @@ test "try rebinds a record pointer only on success" {
     , "start", 42);
 }
 
+test "nested conditional breaks preserve the chosen writable field address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const R = struct { n: u8 };
+        \\const Wrap = struct { base: R, extra: usize };
+    ;
+    const source =
+        \\fn pick(err: bool, payload: ?u8, a: *Wrap, b: *Wrap) u8 {
+        \\    const p = c: {
+        \\        if (err) {
+        \\            if (payload) |v| {
+        \\                if (v == 5) return 1;
+        \\                if (v == 0) {
+        \\                    if (a.base.n == 0) return 0;
+        \\                    break :c &a.base;
+        \\                }
+        \\                break :c &b.base;
+        \\            } else {
+        \\                break :c &a.base;
+        \\            }
+        \\        } else if (payload) |v| {
+        \\            if (v == 0) break :c &a.base;
+        \\            break :c &b.base;
+        \\        } else {
+        \\            if (a.base.n == 3) return 2;
+        \\            break :c &a.base;
+        \\        }
+        \\    };
+        \\    p.n += 1;
+        \\    if (a.base.n == 4) return 3;
+        \\    if (b.base.n == 16) return 15;
+        \\    return 0;
+        \\}
+        \\fn run(err: bool, payload: ?u8) u8 {
+        \\    var a = Wrap{ .base = .{ .n = 3 }, .extra = 0 };
+        \\    var b = Wrap{ .base = .{ .n = 15 }, .extra = 0 };
+        \\    return pick(err, payload, &a, &b);
+        \\}
+        \\export fn start() u8 { return run(true, null) + run(true, 0) + run(true, 1) + run(false, null) + run(false, 0) + run(false, 1) + run(true, 5); }
+    ;
+    try tests.checkSource(&s, types ++ source, "start", 42);
+    try tests.checkSource(&s, types ++ "inline " ++ source, "start", 42);
+}
+
 test "a pointer label joins an orelse exit and a guarded exit with effects" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

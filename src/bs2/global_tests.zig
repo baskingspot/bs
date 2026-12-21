@@ -6,6 +6,25 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a contextual record constant evaluates its labeled block in declaration scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct {
+        \\    n: u8,
+        \\    pub const initial: T = init: {
+        \\        const n: u8 = if (false) 1 else 41;
+        \\        break :init .{ .n = n };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var t: T = .initial;
+        \\    t.n += 1;
+        \\    return t.n;
+        \\}
+    , "start", 42);
+}
+
 test "a file alias to an imported container array follows edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

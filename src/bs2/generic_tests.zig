@@ -13892,6 +13892,25 @@ test "factory methods pass captured records by value with their declared identit
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "fallible generic returns an explicit optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\fn get(comptime T: type, n: u32) !T {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return Item{ .n = n };
+        \\}
+        \\fn read(n: u32) u32 {
+        \\    const maybe = get(?Item, n) catch return 2;
+        \\    const item = maybe orelse return 4;
+        \\    return item.n;
+        \\}
+        \\export fn start() u32 { return read(36) + read(0) + read(1); }
+    , "start", 42);
+}
+
 test "fallible generic returns a reflected optional record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -26974,6 +26993,90 @@ test "a comptime switch selects the layout of a mutable loop local" {
         \\    return result;
         \\}
         \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
+    , "start", 42);
+}
+
+test "inline calls reuse each factory's integer result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkCompileOnly(&s,
+        \\fn Bits(comptime width: usize) type {
+        \\    return struct {
+        \\        const Int = @Int(.unsigned, width);
+        \\        pub fn get(x: u8) Int { return x; }
+        \\    };
+        \\}
+        \\const A = Bits(8);
+        \\const B = Bits(16);
+        \\export fn start() u8 {
+        \\    var y: u16 = 0;
+        \\    inline for (0..512) |_| {
+        \\        y +%= A.get(1);
+        \\        y +%= B.get(2);
+        \\        y +%= A.get(3);
+        \\    }
+        \\    return if (y == 3072 and B.get(255) +% 1 == 256) 42 else 0;
+        \\}
+    , "start");
+}
+
+test "inline calls reuse a file block dimension without exhausting graph fuel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkCompileOnly(&s,
+        \\const n: usize = size: {
+        \\    const len = 2;
+        \\    if (len == 0) @compileError("empty");
+        \\    break :size len;
+        \\};
+        \\fn pair(x: u8) [n]u8 { return .{ x, x }; }
+        \\export fn start() u8 {
+        \\    var y: u8 = 42;
+        \\    inline for (0..512) |_| {
+        \\        y +%= pair(1)[0];
+        \\        y +%= pair(2)[0];
+        \\        y +%= pair(3)[0];
+        \\    }
+        \\    return y;
+        \\}
+    , "start");
+}
+
+test "selected call initializes an imported packed factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const p = @import("alpha.zig");
+        \\fn run(comptime yes: bool, x: u8) u8 {
+        \\    const a: p.A = if (yes) p.A.make(x) else .{ .a = 2 };
+        \\    return a.a;
+        \\}
+        \\export fn start() u8 { return run(true, 40) + run(false, 99); }
+        },
+        .{ .path = "alpha.zig", .bytes =
+        \\pub const A = Alpha(8);
+        \\fn Alpha(comptime bits: usize) type {
+        \\    return packed struct {
+        \\        a: @Int(.unsigned, bits),
+        \\        pub fn make(x: u8) @This() { return .{ .a = x }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "selected packed initializer accepts both a call and a literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { x: u8 };
+        \\fn make(x: u8) P { return .{ .x = x }; }
+        \\fn run(comptime yes: bool, x: u8) u8 {
+        \\    const p: P = if (yes) make(x) else .{ .x = 2 };
+        \\    return p.x;
+        \\}
+        \\export fn start() u8 { return run(true, 40) + run(false, 99); }
     , "start", 42);
 }
 
