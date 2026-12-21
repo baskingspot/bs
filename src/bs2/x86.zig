@@ -700,9 +700,20 @@ const Emitter = struct {
     frame: Frame,
     bytes: std.ArrayList(u8) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    traps: std.ArrayList(Row) = .empty,
     // Zero is before the prologue, so no reload can match it.
     spill_end: usize = 0,
     spilled: ir.Ref = undefined,
+
+    // Successful checks fall through. Save the branch end and the line
+    // an inline UD2 would inherit, before record installs this value's row.
+    fn trapIf(e: *Emitter, condition: x86.Condition, line: ?u32) !void {
+        try e.put(.{ .jcc_rel32 = .{ .condition = condition, .displacement = 0 } });
+        try e.traps.append(e.arena, .{
+            .offset = e.bytes.items.len,
+            .line_delta = line orelse if (e.rows.getLastOrNull()) |row| row.line_delta else 0,
+        });
+    }
 
     fn record(e: *Emitter, offset: usize, line: u32) !void {
         if (offset == e.bytes.items.len) return;
@@ -1778,10 +1789,7 @@ const Emitter = struct {
             }
         }
         switch (op) {
-            .add_signed, .sub_signed, .mul_signed => {
-                try e.put(.{ .jno_rel8 = 2 });
-                try e.put(.ud2);
-            },
+            .add_signed, .sub_signed, .mul_signed => try e.trapIf(.overflow, value.line),
             .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {
                 try e.put(.{ .jno_rel8 = 0 });
                 const after = e.bytes.items.len;
@@ -1800,10 +1808,7 @@ const Emitter = struct {
                 } else try e.put(.{ .xor_eax = @intCast(limit) });
                 e.bytes.items[after - 1] = @intCast(e.bytes.items.len - after);
             },
-            .add, .sub, .mul => {
-                try e.put(.{ .jnc_rel8 = 2 });
-                try e.put(.ud2);
-            },
+            .add, .sub, .mul => try e.trapIf(.below, value.line),
             .add_sat, .sub_sat, .mul_sat => {
                 // MUL sets carry when the high half of the product is nonzero.
                 const limit = if (op == .sub_sat) 0 else width.mask();
@@ -2317,8 +2322,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (!safe) {
                         try e.loadRcx(b.len);
                         try e.put(.cmp_rax_rcx);
-                        try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
-                        try e.put(.ud2);
+                        try e.trapIf(if (b.inclusive) .above else .above_equal, v.line);
                     }
                 },
                 .xcr0 => {
@@ -2754,6 +2758,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         if (block.line) |line| try e.record(exit_offset, line);
     }
+    for (e.traps.items) |trap| {
+        const target = e.bytes.items.len;
+        try e.bind(trap.offset, target);
+        try e.put(.ud2);
+        try e.record(target, trap.line_delta);
+    }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
 }
 
@@ -3069,6 +3079,49 @@ test "TLS patches only the LEA displacement in mixed binding order" {
     try testing.expectEqualSlices(u8, "\x55\x48\x89\xe5\x48\x8d\x05\x00\x00\x00\x00" ++ tls ++ "\xe8\x00\x00\x00\x00" ++ tls ++ "\x5d\xc3", code.bytes);
 }
 
+test "checked arithmetic falls through and traps on its own line" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .line = 7, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .line = 9, .kind = .{ .binary = .{ .op = .add_signed, .lhs = 2, .rhs = 3 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 5, .line = 10, .exit = .{ .ret = 4 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    try testing.expectStringEndsWith(code.bytes, "\xc3\x0f\x0b\x0f\x0b");
+    const page = try std.posix.mmap(null, code.bytes.len + 14, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page[0..code.bytes.len], code.bytes);
+    // Redirect each UD2 to MOV EAX, line; LEAVE; RET. A swapped target
+    // must fail even if both checks still detect overflow.
+    for ([_]u32{ 7, 9 }, 0..) |line, i| {
+        const offset = code.bytes.len - 4 + i * 2;
+        try testing.expectEqual(Row{ .offset = offset, .line_delta = line }, code.rows[code.rows.len - 2 + i]);
+        const stub = code.bytes.len + i * 7;
+        page[offset] = 0xeb;
+        page[offset + 1] = @intCast(stub - offset - 2);
+        page[stub] = 0xb8;
+        std.mem.writeInt(u32, page[stub + 1 ..][0..4], line, .little);
+        @memcpy(page[stub + 5 ..][0..2], "\xc9\xc3");
+    }
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(42, run(38, 3));
+    try testing.expectEqual(7, run(std.math.maxInt(u64), 1));
+    try testing.expectEqual(9, run(std.math.maxInt(i64), 0));
+    try testing.expectEqual(std.math.maxInt(i64), run(std.math.maxInt(i64) - 1, 0));
+}
+
 test "arithmetic guards match exhaustive byte replay on either branch edge" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3338,7 +3391,9 @@ test "index guards for smaller constants preserve the next synthetic trap's line
     const code = try emit(arena.allocator(), input);
     try testing.expectEqual(2, std.mem.count(u8, code.bytes, "\x0f\x0b"));
     try testing.expectEqual(4, code.rows[1].line_delta);
-    try testing.expectEqual(std.mem.find(u8, code.bytes, "\x0f\x0b").? + 2, code.rows[1].offset);
+    const first = std.mem.find(u8, code.bytes, "\x0f\x0b").?;
+    try testing.expectEqual(Row{ .offset = first, .line_delta = 3 }, code.rows[2]);
+    try testing.expectEqual(Row{ .offset = first + 2, .line_delta = 4 }, code.rows[3]);
 }
 
 test "loop updates reuse dead parameter slots but preserve later reads and parallel copies" {
