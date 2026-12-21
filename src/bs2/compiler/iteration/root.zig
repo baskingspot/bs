@@ -528,7 +528,7 @@ pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
 // A for expression initializes its private index before the store that
 // consumes the assignment. A user's comptime usize can also start at zero.
 pub fn assignmentCounter(tree: Ast, zir: Zir, baseline: Node, stmt: Node, inst: Inst.Index) bool {
-    if (tree.nodeTag(stmt) != .assign) return false;
+    if (!assignment(tree, stmt)) return false;
     const z: Reader = .{ .zir = zir };
     const source = z.data(inst).pl_node.src_node.toAbsolute(baseline);
     return source == ungroup(tree, tree.nodeData(stmt).node_and_node[1]) and tree.fullFor(source) != null and isCounter(zir, z.bin(inst));

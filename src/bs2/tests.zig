@@ -4636,6 +4636,32 @@ test "terminal outer transfers distinguish both exhaustion arms and skip the tai
     };
 }
 
+test "compound assignment consumes a nested for result before the while step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn remaining(limit: usize) usize {
+        \\    var left: usize = 10;
+        \\    var n: usize = 1;
+        \\    while (n <= limit) : (n += 1) {
+        \\        left -= for (0..2) |i| {
+        \\            if (i == n) break i;
+        \\        } else @as(usize, 4);
+        \\    }
+        \\    return left;
+        \\}
+        \\export fn start() usize { return remaining(2); }
+    , "start");
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try prepareGraph(&s, "remaining", &mem);
+    for ([_]usize{ 10, 9, 5 }, 0..) |expected, limit| {
+        try testing.expectEqual(expected, try graph.execute(&.{limit}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    }
+}
+
 test "nested for else carries the unique prefix across input bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
