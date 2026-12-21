@@ -11,6 +11,21 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime complement uses the width of a runtime operand's type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn flip(x: anytype) @TypeOf(x) {
+        \\    return x ^ (comptime ~@as(@TypeOf(x), 0));
+        \\}
+        \\export fn start() u8 {
+        \\    if (flip(@as(u32, 1)) != 0xfffffffe) return 1;
+        \\    if (flip(@as(u64, 3)) != 0xfffffffffffffffc) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime unwrap reads the presence and payload of a frozen field" {
     var s = Session.init(gpa);
     defer s.deinit();

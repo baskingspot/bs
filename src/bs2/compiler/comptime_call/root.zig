@@ -237,7 +237,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         },
         .switch_block_err_union, .array_init, .struct_init, .has_field, .has_decl => {},
         .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
-        .shl, .shr, .shl_sat, .shl_exact, .shr_exact => {},
+        .bit_not, .shl, .shr, .shl_sat, .shl_exact, .shr_exact => {},
         .int, .int_big, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
@@ -267,7 +267,8 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, str
         .optional_payload_safe => if (kind != .structure) return error.UnsupportedBody,
         .validate_struct_init_result_ty, .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
         .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind == .builtin_call) return error.UnsupportedBody,
-        .array_type, .array_cat, .bit_not => if (kind != .array) return error.UnsupportedBody,
+        .array_type, .array_cat => if (kind != .array) return error.UnsupportedBody,
+        .bit_not => if (kind != .array and kind != .scalar) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
