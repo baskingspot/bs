@@ -88801,6 +88801,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const span = try sig.place(&frame.layout, 0);
                 frame.inputs[span.start] = address.ptr;
             }
+        } else if (obj == .packed_value and spec != null and spec.?.params[0].is_comptime) {
+            const param = spec.?.params[0];
+            if (param.optional or param.ty != .ref) return error.TypeMismatch;
+            const actual = obj.packed_value;
+            if (!names.isThis(&callee.zir, param.ty.ref)) {
+                const expected = try named.namedComptimeType(param.ty.ref);
+                if (expected != .value or expected.value != .packed_type) return error.TypeMismatch;
+                const ty: PackedParam = .{ .record = expected.value.packed_type };
+                if (!ty.same(.{ .record = actual.ty })) return error.TypeMismatch;
+            }
+            _ = s.knownInt(.typed(actual.ty.carrier, actual.ref)) orelse return error.RuntimeArgument;
+            instance[0] = try named.inlineLocal(0, obj);
+            inline_only = true;
         } else if (obj == .packed_value or obj == .packed_words) {
             if (spec) |g| {
                 const param = g.params[0];

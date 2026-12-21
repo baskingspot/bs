@@ -39,12 +39,15 @@ test "comptime initializer inherits an imported packed type" {
         \\fn kind() lib.Kind { return .second; }
         \\export fn start() u8 {
         \\    const header: lib.Header = comptime .{ .kind = kind(), .count = 5 };
-        \\    return @bitCast(header);
+        \\    return header.bits();
         \\}
         },
         .{ .path = "lib.zig", .bytes =
         \\pub const Kind = enum(u3) { first = 0, second = 2 };
-        \\pub const Header = packed struct(u8) { kind: Kind, count: u5 };
+        \\pub const Header = packed struct(u8) {
+        \\    kind: Kind, count: u5,
+        \\    pub fn bits(comptime self: Header) u8 { return @bitCast(self); }
+        \\};
         },
     }, "start", 42);
 }
