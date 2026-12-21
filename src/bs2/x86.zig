@@ -114,6 +114,48 @@ const Trace = struct {
     const saved = pcs + capacity * 8;
 };
 
+// A straight-line loop can test i < min(stop, len) once per trip. On
+// failure the original guard distinguishes normal exit from a bad index.
+// Both limits must already exist on entry, and nothing may precede the
+// check in the body. Single-block bodies cannot nest, so one slot suffices.
+fn loopLimit(input: ir.Function, header: usize) ?ir.Ref {
+    const guard = input.blocks[header];
+    if (guard.exit != .branch) return null;
+    const b = guard.exit.branch;
+    if (b.signed or b.op != .lt or b.yes != header + 1) return null;
+    const body = input.blocks[b.yes];
+    if (body.exit != .repeat or body.exit.repeat.target != header or guard.end == body.end) return null;
+    const first = input.values[guard.end].kind;
+    if (first != .bounds) return null;
+    const check = first.bounds;
+    const entry = input.blocks[header - 1].end;
+    if (check.inclusive or check.index != b.lhs or check.len == b.rhs or check.len >= entry or b.rhs >= entry) return null;
+    return check.len;
+}
+
+fn proven(input: ir.Function, block: usize, start: usize, i: usize) bool {
+    const check = input.values[i].kind.bounds;
+    // A direct branch arm has one predecessor in validated IR. Never
+    // infer a fact from the preceding arm of a join or a loop backedge.
+    if (block != 0 and input.blocks[block - 1].exit == .branch) {
+        const b = input.blocks[block - 1].exit.branch;
+        if (!b.signed and b.yes == block and b.lhs == check.index and b.rhs == check.len and
+            (b.op == .lt or (check.inclusive and b.op == .lte))) return true;
+    }
+    // Nearby accesses often repeat the same SSA index, or a smaller
+    // constant. Cap the search even for very large straight-line blocks.
+    for (input.values[@max(start, i -| 24)..i]) |v| {
+        if (v.kind != .bounds) continue;
+        const prev = v.kind.bounds;
+        if (prev.len != check.len or (prev.inclusive and !check.inclusive)) continue;
+        if (prev.index == check.index) return true;
+        const a = input.values[prev.index].kind;
+        const b = input.values[check.index].kind;
+        if (a == .constant and b == .constant and a.constant >= b.constant) return true;
+    }
+    return false;
+}
+
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first clobber.
 // Scalar arithmetic uses RDX, RCX and XMM0/1; packed dwords also use XMM2–4.
@@ -123,6 +165,7 @@ const Frame = struct {
     slots: []i32,
     size: u32 = 0,
     trace_base: i32 = 0,
+    limit_slot: i32 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
     variadic: ?sysv.Arguments = null,
@@ -281,6 +324,9 @@ const Frame = struct {
                     .bounds => |b| {
                         try f.use(b.index, false);
                         try f.reserve(b.len);
+                        // A proven check emits nothing unless its result is used.
+                        f.rax = null;
+                        continue;
                     },
                     .cpuid => |refs| {
                         try f.use(refs[0], false);
@@ -373,6 +419,11 @@ const Frame = struct {
                     for (input.arguments[j.value..][0..j.len]) |ref| try f.use(ref, false);
                 },
                 .enter, .repeat => |t| {
+                    if (block.exit == .enter and f.limit_slot == 0 and loopLimit(input, t.target) != null) {
+                        f.size += 8;
+                        if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+                        f.limit_slot = -@as(i32, @intCast(f.size));
+                    }
                     // Parallel copies can load their sources in any order.
                     const refs = input.arguments[t.start..][0..t.len];
                     if (block.exit == .repeat and t.len > 1) f.reuseLoopSlots(input.blocks[t.target - 1].end, refs, start, block.end);
@@ -406,6 +457,15 @@ const Emitter = struct {
 
     fn record(e: *Emitter, offset: usize, line: u32) !void {
         if (offset == e.bytes.items.len) return;
+        try e.rowAt(offset, line);
+    }
+
+    // A removed check still supplies the line for synthetic instructions
+    // that follow it. An explicit line at that same PC takes precedence.
+    fn rowAt(e: *Emitter, offset: usize, line: u32) !void {
+        if (e.rows.getLastOrNull()) |row| {
+            if (row.offset == offset) _ = e.rows.pop();
+        }
         const previous = if (e.rows.getLastOrNull()) |row| row.line_delta else 0;
         if (line != previous) try e.rows.append(e.arena, .{ .offset = offset, .line_delta = line });
     }
@@ -1562,6 +1622,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     // loop header records its own offset for the backward jump.
     const patches: []usize = if (input.blocks.len == 1) &.{} else try arena.alloc(usize, input.blocks.len);
     var start: usize = 0;
+    var guarded: ?usize = null;
     for (input.blocks, 0..) |block, index| {
         const here = e.bytes.items.len;
         if (start < block.end and input.values[start].kind == .merge) {
@@ -1883,11 +1944,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                 },
                 .bounds => |b| {
+                    const safe = guarded == i or proven(input, index, start, i);
+                    if (safe and slot == 0) {
+                        if (v.line) |line| try e.rowAt(offset_before, line);
+                        continue;
+                    }
                     try e.load(b.index);
-                    try e.loadRcx(b.len);
-                    try e.put(.cmp_rax_rcx);
-                    try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
-                    try e.put(.ud2);
+                    if (!safe) {
+                        try e.loadRcx(b.len);
+                        try e.put(.cmp_rax_rcx);
+                        try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
+                        try e.put(.ud2);
+                    }
                 },
                 .xcr0 => {
                     try e.put(.xor_ecx_ecx);
@@ -2204,7 +2272,26 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         const exit_offset = e.bytes.items.len;
         switch (block.exit) {
             .trap => try e.put(.ud2),
-            .branch => |b| try e.branch(b, index + 1, patches),
+            .branch => |b| {
+                if (index != 0 and input.blocks[index - 1].exit == .enter and loopLimit(input, index) != null) {
+                    try e.load(b.lhs);
+                    try e.put(.{ .load_rcx_rbp = e.frame.limit_slot });
+                    try e.put(.cmp_rax_rcx);
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .below, .displacement = 0 } });
+                    patches[b.yes] = e.bytes.items.len;
+                    try e.loadRcx(b.rhs);
+                    try e.put(.cmp_rax_rcx);
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+                    patches[b.no] = e.bytes.items.len;
+                    if (block.line) |line| try e.record(exit_offset, line);
+                    const trap = e.bytes.items.len;
+                    try e.put(.ud2);
+                    if (input.values[block.end].line) |line| try e.record(trap, line);
+                    guarded = block.end;
+                    continue;
+                }
+                try e.branch(b, index + 1, patches);
+            },
             .jump => |j| {
                 const first = input.blocks[j.target - 1].end;
                 if (j.len == 1) {
@@ -2221,6 +2308,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             },
             .enter, .repeat => |t| {
                 try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);
+                if (block.exit == .enter) if (loopLimit(input, t.target)) |len| {
+                    // A single loop parameter travels in RAX.
+                    if (t.len == 1) try e.put(.mov_r10_rax);
+                    try e.load(len);
+                    try e.loadRcx(input.blocks[t.target].exit.branch.rhs);
+                    try e.put(.cmp_rax_rcx);
+                    try e.put(.{ .jbe_rel8 = 3 });
+                    try e.put(.mov_rax_rcx);
+                    try e.put(.{ .store_rax_rbp = e.frame.limit_slot });
+                    if (t.len == 1) try e.put(.mov_rax_r10);
+                };
                 if (block.exit == .repeat) try e.bind(try e.jump(t.target, index + 1), patches[t.target]);
             },
             .ret => |ref| {
@@ -2422,6 +2520,118 @@ test "stack alignment padding must fit the frame displacement" {
     _ = try emit(arena.allocator(), input);
     values[0].kind.alloc.size += 1;
     try testing.expectError(error.FrameTooLarge, emit(arena.allocator(), input));
+}
+
+test "index guards distinguish loop exit from the first out-of-bounds iteration" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .parameter = 2 } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+            .{ .width = .qword, .line = 17, .kind = .{ .bounds = .{ .index = 4, .len = 2 } } },
+            .{ .width = .qword, .line = 18, .kind = .{ .bounds = .{ .index = 4, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 6, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .constant = 42 } },
+        },
+        .arguments = &.{ 0, 7 },
+        .blocks = &.{
+            .{ .end = 4, .exit = .{ .enter = .carry(1, 0, 1) } },
+            .{ .end = 5, .line = 12, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 4, .rhs = 1, .yes = 2, .no = 3 } } },
+            .{ .end = 8, .exit = .{ .repeat = .carry(1, 1, 1) } },
+            .{ .end = 9, .exit = .{ .ret = 8 } },
+        },
+        .result = .qword,
+    };
+    const replay = try input.prepareReplay();
+    const code = try emit(arena.allocator(), input);
+    try testing.expectEqual(1, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+    const trap = std.mem.find(u8, code.bytes, "\x0f\x0b").?;
+    try testing.expectEqual(Row{ .offset = trap, .line_delta = 17 }, code.rows[1]);
+    const page = try std.posix.mmap(null, code.bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page, code.bytes);
+    // Observe the failing index in RAX with LEAVE; RET in place of UD2.
+    // All normal exits return 42, distinct from every tested index.
+    @memcpy(page[trap..][0..2], "\xc9\xc3");
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (u64, u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    var scratch: [9]u64 = undefined;
+    for (0..5) |start| {
+        for (0..5) |stop| {
+            for (0..5) |len| {
+                const expected = replay.execute(&.{ start, stop, len }, &.{}, &scratch, 64) catch |err| switch (err) {
+                    error.OutOfBounds => @max(start, len),
+                    else => return err,
+                };
+                try testing.expectEqual(expected, run(start, stop, len));
+            }
+        }
+    }
+}
+
+test "index guards require the right edge, signedness and strictness" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 0, .len = 1 } } },
+    };
+    var blocks = [_]ir.Block{
+        .{ .end = 2, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 0, .rhs = 1, .yes = 1, .no = 2 } } },
+        .{ .end = 4, .exit = .{ .ret = 3 } },
+        .{ .end = 4, .exit = .{ .ret = 1 } },
+    };
+    const input: ir.Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .qword };
+    var scratch: [4]u64 = undefined;
+    try testing.expectEqual(1, try input.execute(&.{ 1, 2 }, &.{}, &scratch, 8));
+    try testing.expectEqual(0, std.mem.count(u8, (try emit(arena.allocator(), input)).bytes, "\x0f\x0b"));
+    const b = &blocks[0].exit.branch;
+    b.signed = true;
+    try testing.expectError(error.OutOfBounds, input.execute(&.{ std.math.maxInt(u64), 2 }, &.{}, &scratch, 8));
+    try testing.expect(!proven(input, 1, 2, 2));
+    b.signed = false;
+    b.op = .lte;
+    values[2].kind.bounds.inclusive = true;
+    try testing.expectError(error.OutOfBounds, input.execute(&.{ 2, 2 }, &.{}, &scratch, 8));
+    try testing.expect(proven(input, 1, 2, 2));
+    try testing.expect(!proven(input, 1, 2, 3));
+    std.mem.swap(ir.Ref, &b.yes, &b.no);
+    try testing.expectError(error.OutOfBounds, input.execute(&.{ 3, 2 }, &.{}, &scratch, 8));
+    try testing.expect(!proven(input, 1, 2, 2));
+}
+
+test "index guards for smaller constants preserve the next synthetic trap's line" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 2 } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .line = 3, .kind = .{ .bounds = .{ .index = 1, .len = 0 } } },
+            .{ .width = .qword, .line = 4, .kind = .{ .bounds = .{ .index = 2, .len = 0 } } },
+            .{ .width = .qword, .kind = .{ .bounds = .{ .index = 2, .len = 2 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 6, .exit = .{ .ret = 0 } }},
+        .result = .qword,
+    };
+    var scratch: [6]u64 = undefined;
+    try testing.expectError(error.OutOfBounds, input.execute(&.{3}, &.{}, &scratch, 8));
+    const code = try emit(arena.allocator(), input);
+    try testing.expectEqual(2, std.mem.count(u8, code.bytes, "\x0f\x0b"));
+    try testing.expectEqual(4, code.rows[1].line_delta);
+    try testing.expectEqual(std.mem.find(u8, code.bytes, "\x0f\x0b").? + 2, code.rows[1].offset);
 }
 
 test "loop updates reuse dead parameter slots but preserve later reads and parallel copies" {
