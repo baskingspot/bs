@@ -3055,6 +3055,26 @@ test "loop destructures join typed block exits before the next iteration" {
     , "start", 21);
 }
 
+test "loop destructures mix typed and inferred constants at labeled block exits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        const a: u8, const b = pair: {
+        \\            if (i == 1) break :pair .{ 7, i };
+        \\            break :pair .{ i, @as(u8, 2) };
+        \\        };
+        \\        total += a + b;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(3); }
+    , "start", 14);
+}
+
 test "loop destructures update existing variables across iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

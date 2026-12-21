@@ -682,7 +682,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         if (decl.comptime_token != null) return error.UnsupportedBody;
                         const inferred = decl.ast.type_node == .none;
                         const constant = tree.tokenTag(decl.ast.mut_token) == .keyword_const;
-                        if (tag == .block and (inferred or !constant)) return error.UnsupportedBody;
+                        if (tag == .block and !constant) return error.UnsupportedBody;
                         if (inferred or constant) {
                             const resolve: Inst.Tag = if (inferred) .resolve_inferred_alloc else .make_ptr_const;
                             pos += 1;

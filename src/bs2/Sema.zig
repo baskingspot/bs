@@ -53560,7 +53560,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
     const next = if (stores.inferred)
         try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, stores.fields, .function)
     else
-        try s.prepareDestructure(ds.variables, suffix, stores.fields, null);
+        try s.prepareDestructure(ds.variables, suffix, stores.fields, .{ .block = &stores });
     try s.emitTuple(stores, ds.variables, result, depth);
     if (!stores.inferred) try s.publishDestructure(stores.fields);
     return next;
@@ -53917,6 +53917,7 @@ const SwitchPeers = struct {
 };
 
 const TuplePeers = union(enum) {
+    block: *TupleStores,
     captured: []?Program.Scalar,
     selection: SwitchPeers,
     conditional: struct { block: Inst.Index, other: []const Destructure.FieldStore },
@@ -53950,7 +53951,7 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
                     }
                     break :blk sw.dest.peers;
                 },
-                .conditional => null,
+                .conditional, .block => null,
             };
             if (deferred) |types| {
                 if (p.addresses.contains(field.binding)) return error.UnsupportedBody;
@@ -54020,6 +54021,18 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             if (source == null) return error.UnsupportedBody;
             const ty = switch (source.?) {
                 .captured => unreachable,
+                .block => |stores| {
+                    if (p.tag(alloc) != .alloc_inferred) return error.UnsupportedBody;
+                    // A break can read a block local. Infer the scalar in the
+                    // first live arm and check later stores against that type.
+                    if (stores.peers == null) {
+                        stores.peers = try s.arena.alloc(?Program.Scalar, nodes.len);
+                        @memset(stores.peers.?, null);
+                    }
+                    stores.peers.?[index] = .void_value;
+                    try s.variables.put(s.arena, field.lhs, .{ .ty = .void_value, .ref = null });
+                    continue;
+                },
                 .selection => |*sw| try sw.fieldType(s, nodes, index),
                 .conditional => |pair| blk: {
                     // Query both types without emitting either operand before its arm.
@@ -54188,6 +54201,11 @@ fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, 
             try s.storeDestructureArm(arm, stores.peers);
             const left = s.variables;
             s.variables = incoming;
+            if (stores.peers) |peers| {
+                for (fields, peers) |field, peer| if (peer) |ty| {
+                    s.variables.getPtr(field.lhs).?.ty = ty;
+                };
+            }
             const returned = if (exits) |e| try e.capture(s, before, left) else null;
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
             const yes = try s.endArm(operand);
