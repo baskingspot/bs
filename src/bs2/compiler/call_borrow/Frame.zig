@@ -296,6 +296,7 @@ pub const Future = struct {
                 .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
                 .store => |a| if (a.ptr == ref or a.value == ref) return false,
+                .poison => |a| if (a.dst == ref or a.bytes == ref) return false,
                 .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
                 .copy_bytes => |a| if (a.src == ref or a.dst == ref) return false,
                 .narrow => |a| if (a.operand == ref) return false,
@@ -347,6 +348,9 @@ pub const Future = struct {
             const ok = f.blocks[merge.merge.no].exit;
             if (ok != .jump or ok.jump.len != 1 or f.values[ok.jump.value].kind != .constant or f.values[ok.jump.value].kind.constant != 0) return null;
             const success = successBlock(f, ok.jump.target, status) orelse return null;
+            const call = f.values[producer].kind.call;
+            const size = f.values[f.arguments[call.start + 1]].kind;
+            if (size != .constant or size.constant > 8) return null;
             var slot = l.slot;
             var next = f.blocks[success - 1].end;
             const end = f.blocks[success].end;
@@ -359,7 +363,8 @@ pub const Future = struct {
                 const copy = f.values[next..][0..10];
                 if (copy[1].kind != .load or copy[1].kind.load.ptr != slot or copy[1].kind.load.offset != 0 or copy[1].width != .qword) break;
                 if (copy[2].kind != .store or copy[2].kind.store.ptr != next or copy[2].kind.store.value != next + 1 or copy[2].kind.store.offset != 0 or copy[2].width != .qword) return null;
-                // Only the disjoint error!void result field follows the handle.
+                // Only the disjoint error union follows the handle. A direct
+                // integer payload and its status fit in one word.
                 for ([_]Ref{ next, slot }, 0..) |base, i| {
                     const offset = copy[3 + 2 * i].kind;
                     const ptr = copy[4 + 2 * i].kind;
@@ -368,7 +373,7 @@ pub const Future = struct {
                 if (copy[7].kind != .alloc or copy[8].kind != .copy_bytes or copy[9].kind != .copy_bytes) return null;
                 const read = copy[8].kind.copy_bytes;
                 const dest = copy[9].kind.copy_bytes;
-                if (read.src != next + 6 or read.dst != next + 7 or dest.src != read.dst or dest.dst != next + 4 or read.bytes != 2 or dest.bytes != 2) return null;
+                if (read.src != next + 6 or read.dst != next + 7 or dest.src != read.dst or dest.dst != next + 4 or read.bytes != size.constant or dest.bytes != size.constant) return null;
                 slot = next;
                 next += copy.len;
             }

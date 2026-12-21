@@ -1945,6 +1945,10 @@ const Snapshot = struct {
                 const name = names[choices[0]];
                 const prefix = ":generic:17:std:Io.zig:Future";
                 switch (dep.kind.call.result) {
+                    .error_scalar => |result| {
+                        if (future.method != .concurrent or call.len != 2 or result.payload != .integer or dep.kind.call.result.indirectLayout() != null) return;
+                        if (!std.mem.startsWith(u8, name, prefix ++ "!")) return;
+                    },
                     .error_void, .plain_void => {
                         if (call.len != 2 or (!group and !std.mem.startsWith(u8, name, prefix ++ "!"))) return;
                     },
@@ -1994,7 +1998,7 @@ const Snapshot = struct {
             if (submission.method == .concurrent) {
                 // Unlike async, concurrent takes a length instead of an
                 // eager result slice. Use its private output for the task's
-                // pointer-free status, never the scheduler's userdata.
+                // pointer-free result, never the scheduler's userdata.
                 args[launch.start] = args[launch.start + 3];
                 args[launch.start + 1] = args[launch.start + 7];
             } else args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];

@@ -14242,7 +14242,7 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    return f;
         \\}
     ;
-    const pool =
+    const pool_head =
         \\const Io = @import("../Io.zig");
         \\const A = Io.Alignment;
         \\var packet: [8]u8 align(8) = undefined;
@@ -14252,7 +14252,8 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\    @memset(&packet, 0);
         \\    return null;
         \\}
-        \\var result: [2]u8 align(2) = undefined;
+    ;
+    const submit_impl =
         \\pub fn concurrent(_: ?*anyopaque, _: usize, _: A, in: []const u8, _: A, task: *const fn (*const anyopaque, *anyopaque) void) error{Busy}!*Io.Handle {
         \\    @memcpy(&packet, in);
         \\    const out: []u8 = &result;
@@ -14262,6 +14263,7 @@ test "a scoped future rechecks completion and task publication on replay" {
         \\}
         \\pub fn await(_: ?*anyopaque, _: *Io.Handle, out: []u8, _: A) void { @memcpy(out, &result); }
     ;
+    const pool = pool_head ++ "var result: [2]u8 align(2) = undefined;" ++ submit_impl;
     const prefix =
         \\const Io = @import("std").Io;
         \\const Item = struct { n: u32 };
@@ -14389,6 +14391,19 @@ test "a scoped future rechecks completion and task publication on replay" {
         files[0].bytes = sequential;
         try tests.checkFiles(&s, &files, "start", 41);
     }
+
+    files[3].bytes = pool_head ++ "var result: [8]u8 align(4) = undefined;" ++ submit_impl;
+    const value = prefix ++ "var" ++ launch ++ "concurrent(add, .{&item}) catch return 3; _ = other;";
+    const read = "var n: u32 = undefined; n = try job.await(io); return n; } fn add(item: *Item) error{Bad}!u32 {";
+    const answer = "return item.n + 2; }";
+    files[0].bytes = value ++ "_ = early;" ++ read ++ answer;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = value ++ "_ = early;" ++ read ++ "saved = @intFromPtr(item);" ++ answer;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = value ++ "if (early) return 1;" ++ read ++ answer;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = value ++ "_ = early;" ++ read ++ answer;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "expanded stderr loan ends on every success path with the same receiver" {
