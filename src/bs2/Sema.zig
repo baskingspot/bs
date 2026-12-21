@@ -87622,8 +87622,10 @@ const ArgumentBinding = struct {
                 const proto: Program.generic.Prototype = .{ .func = func, .outer = cb.outer };
                 const info = callee.zir.getFnInfo(func);
                 for (info.param_body[0..info.total_params_len]) |slot| {
-                    const ty = proto.parameter(callee.zir, slot) catch continue;
-                    if (ty != .type_of) continue;
+                    if (callee.tag(slot) != .param_anytype) {
+                        const ty = proto.parameter(callee.zir, slot) catch continue;
+                        if (ty != .type_of) continue;
+                    }
                     const expected = try s.declaredPrototype(decl, proto, instance[0..cb.outer.len]);
                     const key = try s.functionArgument(arg, depth + 1);
                     const value: Callback = .{ .returned = key };

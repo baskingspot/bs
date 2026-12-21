@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime callback pointer with an anytype parameter propagates errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Wrong};
+        \\fn run(cases: anytype, comptime f: *const fn (case: anytype) E!void) !void {
+        \\    for (cases) |tc| try f(tc);
+        \\}
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { value: u8 }{.{ .value = 41 }};
+        \\    const F = struct {
+        \\        fn check(tc: anytype) E!void { if (tc.value != 42) return error.Wrong; }
+        \\    };
+        \\    run(cases, F.check) catch return 42;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "a factory array field uses the imported tagged union's stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
