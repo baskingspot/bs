@@ -8376,6 +8376,33 @@ test "local union methods return a different union and forward its slice" {
     , "start", 42);
 }
 
+test "a union keeps the nominal types captured by its aliases" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const Left = struct { value: u8 };
+        \\const Right = struct { value: u8 };
+        \\fn Choice(comptime T: type, comptime U: type) type {
+        \\    return union {
+        \\        pub const First = T;
+        \\        pub const Second = U;
+        \\        a: u8,
+        \\        b: u8,
+        \\    };
+        \\}
+        \\fn take(x: Right) u8 { return x.value; }
+        \\export fn start() u8 {
+        \\    const A = Choice(Left, Right);
+        \\    if (A != Choice(Left, Right)) return 1;
+        \\    if (A == Choice(Left, Left) or A == Choice(Right, Right)) return 2;
+        \\    if (A.First != Left or A.Second != Right) return 3;
+        \\    const v = A.
+    ;
+    const tail = "{ .value = 42 }; return take(v); }";
+    try tests.checkSource(&session, source ++ "Second" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(source ++ "First" ++ tail, "start"));
+}
+
 test "constructed unions and their generated tags share identity by capture" {
     var session = Session.init(gpa);
     defer session.deinit();

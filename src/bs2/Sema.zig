@@ -17388,6 +17388,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
         if (try Program.Factory.memberInitializer(p, index)) |initial| if (Program.generic.captureSlot(p.zir, initial)) |slot| {
             const arg = try f.capture(p, slot);
             if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+            if (arg == .record_type) return .{ .record_type = arg.record_type };
             if (arg == .factory_type) return .{ .factory = arg.factory_type };
         };
         if (try f.memberType(p, index)) |ty| return .{ .type_value = ty };
@@ -90265,7 +90266,7 @@ fn capturesType(s: *Sema, owner: Inst.Index) bool {
         const item = capture.unwrap();
         if (item != .instruction) continue;
         const value = s.locals.get(item.instruction.toRef()) orelse continue;
-        if (value == .type_value or value == .factory or value == .struct_type or value == .enum_type or value == .union_type) return true;
+        if (value == .type_value or value == .factory or value == .record_type or value == .struct_type or value == .enum_type or value == .union_type) return true;
     }
     return false;
 }
