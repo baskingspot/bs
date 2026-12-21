@@ -211,6 +211,24 @@ test "a generic local callback takes a pointer to its own specialization" {
     , "start", 42);
 }
 
+test "a generic callback reads a mutable record slice context through a const slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn read(ctx: []const Item) u8 { return ctx[0].n; }
+        \\fn apply(ctx: anytype, comptime f: fn (@TypeOf(ctx)) u8) u8 {
+        \\    const W = struct { fn call(c: @TypeOf(ctx)) u8 { return f(c); } };
+        \\    return W.call(ctx);
+        \\}
+        \\fn use(ctx: []Item) u8 { return apply(ctx, read); }
+        \\export fn start() u8 {
+        \\    var items = [_]Item{.{ .n = 42 }};
+        \\    return use(&items);
+        \\}
+    , "start", 42);
+}
+
 test "pass reflected integer info to a typed comptime parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -7677,7 +7677,7 @@ pub const Factory = struct {
         return switch (arg) {
             .void_value, .inferred, .inferred_pointer, .tuple_layout => arg,
             .inferred_array => |a| if (a.mode == .value and a.sentinel == null) .{ .type_arg = .{ .array = .{ .ty = a.ty, .sentinel = null } } } else error.UnsupportedSignature,
-            .inferred_record => |r| if (r.passing == .value) .{ .record_type = r.ty } else error.UnsupportedSignature,
+            .inferred_record => |r| if (r.passing == .value) .{ .record_type = r.ty } else if (r.passing.isSlice()) arg else error.UnsupportedSignature,
             .value_arg => |v| .{ .inferred = v.ty },
             else => error.UnsupportedSignature,
         };
@@ -8593,6 +8593,14 @@ pub const Signature = struct {
                     !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
+            if (ty == .type_of) if (resolver.record_slices[ty.type_of]) |expected| {
+                const passing = actual.passing[i];
+                if (passing != expected.passing and !(expected.passing == .mutable_slice and passing == .slice)) return error.TypeMismatch;
+                const got = actual.parameter(i);
+                if (actual.optional_pointers.isSet(i) or got.alignment != expected.alignment or got.volatile_slice != expected.is_volatile or
+                    got.sequenceType().sentinel() != expected.sentinel() or !got.elem.same(expected.elem)) return error.TypeMismatch;
+                continue;
+            };
             if (try resolver.callbackArray(sig, ty)) |expected| {
                 // The callback may read a mutable context through a const pointer.
                 const passing = actual.passing[i];
@@ -12775,6 +12783,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     .inline_struct => |t| if (arg.packedDeclaration()) try resolver.capturedPackedParameter(index, t.declared) else try resolver.capturedStruct(t.declared.file, t.declared.inst),
                     else => unreachable,
                 });
+            } else if (arg == .inferred_record) {
+                if (decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
+                const slice = arg.inferred_record;
+                sig.passing[index] = slice.passing;
+                sig.alignments[index] = slice.alignment;
+                try sig.sliceElement(index, p, .{ .record = slice.ty.record });
             } else if (arg == .record_type or arg == .factory_type or arg == .tuple_layout) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
                 const record = if (arg == .tuple_layout) arg.tuple_layout.record.? else try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;

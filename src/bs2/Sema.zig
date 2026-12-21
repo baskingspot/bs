@@ -46486,7 +46486,7 @@ fn localScope(s: *Sema, ordinal: usize) !Program.Enclosing {
     return s.localContainerScope(ns.owner, prefix, ns.captures);
 }
 
-fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures: []const Inst.Capture) !Program.Enclosing {
+fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures: []const Inst.Capture) anyerror!Program.Enclosing {
     const p = &s.file.program;
     var scope: Program.Enclosing = .{ .source = s.caller.source(), .prefix = prefix, .owner = owner, .factory = null };
     if (s.caller.enclosing) |outer| if (outer.source == null) {
@@ -46501,18 +46501,33 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     var value: Program.Factory = .init(.{ .local = .{ .prefix = prefix, .source = scope.source.? } }, owner, params, s.caller.instance);
     try s.freezeCaptures(&value);
     if (value.args.len == 0) return scope;
-    // @TypeOf(args) inside a field body captures the parameter itself.
-    // Preserve its reflected tuple schema, never the argument address.
+    // @TypeOf(args) captures the parameter itself. Preserve the type,
+    // never the argument address.
     var specialized: ?[]Program.Argument = null;
     for (captures) |capture| {
         const item = capture.unwrap();
         if (item != .instruction) continue;
         const local = s.locals.get(item.instruction.toRef()) orelse continue;
-        if (local != .tuple_storage) continue;
-        const record = local.tuple_storage.parameter orelse continue;
         const index = std.mem.findScalar(Inst.Index, params, item.instruction) orelse continue;
+        const arg: Program.Argument = switch (local) {
+            .tuple_storage => |tuple| blk: {
+                const record = tuple.parameter orelse continue;
+                break :blk .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
+            },
+            .sequence => |seq| blk: {
+                if (value.args[index] != .fixed or seq.elem != .record or seq.array or seq.array_ptr or seq.allow_zero or seq.sentinel != null) continue;
+                if (!seq.elem.record.fileOwned()) continue;
+                break :blk .{ .inferred_record = .{
+                    .ty = try s.recordTypeArgument(seq.elem.record) orelse continue,
+                    .passing = if (seq.writer == .none) .slice else .mutable_slice,
+                    .alignment = seq.alignment,
+                    .optional = false,
+                } };
+            },
+            else => continue,
+        };
         if (specialized == null) specialized = try s.symbols.dupe(Program.Argument, value.args);
-        specialized.?[index] = .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
+        specialized.?[index] = arg;
     }
     if (specialized) |args| value.args = args;
     // A method can capture a projected constant that the local record's
