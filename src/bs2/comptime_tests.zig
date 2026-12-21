@@ -11,6 +11,21 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime type field preserves an optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: u8, b: ?[]const u8 = null };
+        \\const Info = struct { ty: type };
+        \\fn info(comptime T: type) Info { return .{ .ty = @typeInfo(T).@"struct".field_types[1] }; }
+        \\fn check(comptime T: type) u8 {
+        \\    const x = comptime info(T);
+        \\    return if (x.ty == ?[]const u8) 42 else 0;
+        \\}
+        \\export fn start() u8 { return check(Row); }
+    , "start", 42);
+}
+
 test "a frozen union capture binds a typed comptime argument" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -3850,6 +3850,27 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
         return s.finish(.qword);
     }
+    if (call == .comptime_record and call.comptime_record == .anonymous) {
+        // The graph owns the temporary layout and IR. Keep only declaration
+        // identities and copied constants, and rebuild each view in the caller.
+        const row = call.comptime_record.anonymous;
+        const site = row.ty.site orelse return error.UnsupportedSignature;
+        if (row.scope != null or site.schema().field_names.len != row.values.len) return error.UnsupportedSignature;
+        const fields = try parent.arena.alloc(Comptime.MetadataField, row.values.len);
+        for (row.values, fields) |v, *field| field.* = switch (v) {
+            .type_value => |ty| if (ty == .ref and ty.ref.toIndex() == null) .{ .builtin = ty.ref } else return error.UnsupportedSignature,
+            .optional_pointer_type, .reflected_pointer => |ptr| blk: {
+                if (ptr.child != .ref or ptr.child.ref.toIndex() != null) return error.UnsupportedSignature;
+                break :blk if (v == .optional_pointer_type) .{ .optional_pointer = ptr } else .{ .pointer_type = ptr };
+            },
+            .record_attrs => |a| if (a.factory == null and a.owner.schema().captures.len == 0) .{ .attrs = .{ .owner = a.owner, .index = a.index } } else return error.UnsupportedSignature,
+            .sequence => |seq| if (seq.constString()) .{ .string = try parent.arena.dupe(u8, try s.knownBytes(seq)) } else return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        result.* = .{ .direct = .{ .metadata = .{ .site = site, .fields = fields } } };
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+        return s.finish(.byte);
+    }
     if (call == .union_slot and call.union_slot.ty.kind == .@"extern") {
         const slot = call.union_slot;
         // An extern union has no active member to serialize. Preserve the
@@ -5479,7 +5500,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
         if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info or field.* == .enum_literal) continue;
         if (field.* == .record_attrs or field.* == .union_attrs or field.* == .reified_attrs or field.* == .tuple_attrs) continue;
         if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .nominal_type or field.* == .void_value) continue;
-        if (field.* == .enum_type or field.* == .struct_type or field.* == .reflected_pointer or field.* == .record_type or field.* == .union_type or field.* == .error_set) continue;
+        if (field.* == .enum_type or field.* == .struct_type or field.* == .reflected_pointer or field.* == .optional_pointer_type or field.* == .record_type or field.* == .union_type or field.* == .error_set) continue;
         const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
         field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
     }
@@ -15571,7 +15592,7 @@ fn scalarFromBits(scalar: Program.Scalar, bits: u64) !ScalarValue {
 
 fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
     return switch (evaluated.result) {
-        .function, .optional_type => return error.UnsupportedExpression,
+        .function, .optional_type, .metadata => return error.UnsupportedExpression,
         .float_literal => |x| .literal(x),
         .literal => |n| if (n == .small) .{ .integer = .{ .number = n.small, .ty = null } } else return error.UnsupportedExpression,
         .word => |word| if (word != .scalar) return error.UnsupportedExpression else try scalarFromBits(word.scalar, evaluated.bits),
@@ -20549,6 +20570,26 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     }
     if (value.result == .type_value) return .{ .type_value = value.result.type_value };
     if (value.result == .reflected_pointer) return .{ .reflected_pointer = value.result.reflected_pointer };
+    if (value.result == .metadata) {
+        const row = value.result.metadata;
+        const labels = try s.arena.alloc([]const u8, row.fields.len);
+        const values = try s.arena.alloc(Local, row.fields.len);
+        for (row.fields, labels, values, 0..) |field, *label, *item, index| {
+            label.* = row.site.fieldName(index);
+            item.* = switch (field) {
+                .builtin => |ref| .{ .type_value = .{ .ref = ref } },
+                .pointer_type => |ptr| .{ .reflected_pointer = ptr },
+                .optional_pointer => |ptr| .{ .optional_pointer_type = ptr },
+                .attrs => |a| .{ .record_attrs = .{ .owner = a.owner, .index = a.index } },
+                .string => |bytes| blk: {
+                    var text = try s.inlineString(.{ .literal = bytes });
+                    text.sequence.array_ptr = false;
+                    break :blk text;
+                },
+            };
+        }
+        return .{ .comptime_record = .{ .anonymous = .{ .ty = .{ .site = row.site, .labels = labels }, .values = values } } };
+    }
     if (value.result == .aggregate) return .{ .aggregate = value.result.aggregate };
     if (value.result == .field_names) return .{ .field_names = value.result.field_names };
     if (value.result == .field_types) return .{ .field_types = value.result.field_types };
@@ -94377,7 +94418,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         const ty = try s.bindingValue(ref, depth + 1);
         switch (ty) {
-            .type_value, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set, .factory, .reflected_pointer => {},
+            .type_value, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set, .factory, .reflected_pointer, .optional_pointer_type => {},
             else => return error.TypeMismatch,
         }
         if (optional) {

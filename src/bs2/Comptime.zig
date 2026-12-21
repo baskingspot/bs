@@ -73,6 +73,7 @@ pub const Result = union(enum) {
     string: Program.Argument.String,
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
+    metadata: struct { site: Program.StructFields.Declaration, fields: []const MetadataField },
     field_names: Program.StructFields,
     labels: []const []const u8,
     field_types: []const Program.TupleField,
@@ -84,6 +85,13 @@ pub const Result = union(enum) {
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
+};
+pub const MetadataField = union(enum) {
+    builtin: Inst.Ref,
+    optional_pointer: pointer.Reflection,
+    pointer_type: pointer.Reflection,
+    attrs: struct { owner: Program.StructFields.Declaration, index: usize },
+    string: []const u8,
 };
 pub const Vector = union(enum) {
     words: struct { lane: Int, values: []const Literal },
