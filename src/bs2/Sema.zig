@@ -11227,8 +11227,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 if (mutable and rhs == .undef and aligned == null) if ((try p.typeOperand(ty)).toIndex()) |t| {
                     if (p.tag(t) == .optional_type) if (try s.contextRecordType(try p.typeOperand(p.data(t).un_node.operand))) |record| {
-                        const storage = try s.stackSpace(try record.layout.withPresence(true));
-                        try s.locals.put(s.arena, ref, .{ .optional_record_storage = .{ .ptr = storage, .ty = record, .borrow = .writable, .local_projection = true, .borrows_local = record.hasBorrow(.slice) } });
+                        try s.bindOptionalRecordStorage(ref, record);
                         store = null;
                         continue;
                     };
@@ -45533,6 +45532,11 @@ fn initOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rhs
     return value.borrows_local;
 }
 
+fn bindOptionalRecordStorage(s: *Sema, ref: Inst.Ref, record: *const Program.Record) !void {
+    const storage = try s.stackSpace(try record.layout.withPresence(true));
+    try s.locals.put(s.arena, ref, .{ .optional_record_storage = .{ .ptr = storage, .ty = record, .borrow = .writable, .local_projection = true, .borrows_local = record.hasBorrow(.slice) } });
+}
+
 fn loadOptionalStorage(s: *Sema, storage: RecordValue) !Local {
     var value = try s.loadOptionalRecord(storage.ptr, storage.ty);
     value.optional_record.borrows_local = storage.borrows_local;
@@ -53799,7 +53803,7 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     }
     const sel = try s.typeSwitch(sw) orelse {
         const key, var cases = try s.decodeSwitch(sw, depth, .known_statement);
-        if (cases.capture != null) return error.UnsupportedBody;
+        if (cases.capture != null and (s.locals.get(cases.operand) orelse return error.UnsupportedBody) != .union_slot) return error.UnsupportedBody;
         const guard = try s.destructureGuard(sw, key, &cases, label);
         const incoming = s.variables;
         const locals = s.locals;
@@ -54705,6 +54709,10 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             continue;
         };
         const binding = try s.typeBinding(operand);
+        if (binding == .optional_record_type and p.tag(alloc) == .alloc_mut) {
+            try s.bindOptionalRecordStorage(field.lhs, binding.optional_record_type);
+            continue;
+        }
         if (binding == .type_value and binding.type_value == .optional) {
             try s.bindWideOptional(field.lhs, binding.type_value.optional, .undef);
             continue;
@@ -101388,7 +101396,7 @@ fn aggregateSwitchExit(s: *Sema, sw: frontend.Zir.UnwrappedSwitchBlock) !?Inst.I
 
 fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch } {
     const statement = switch (mode) {
-        .returns, .loop_statement => true,
+        .returns, .loop_statement, .known_statement => true,
         .return_expression, .initializer, .expression => false,
         else => return error.UnsupportedExpression,
     };

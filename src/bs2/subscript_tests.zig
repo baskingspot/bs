@@ -104,6 +104,24 @@ test "anytype loop recovers the record element of a forwarded factory field" {
     }, "start", 42);
 }
 
+test "destructure a runtime union capture into an optional record and a bool" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = struct { x: u32, y: u32 };
+        \\const State = union(enum) { initial, hit: struct { point: P, flag: bool } };
+        \\fn read(out: *u8, state: State) error{Bad}!void {
+        \\    var point: ?P, const flag: bool = switch (state) {
+        \\        .initial => .{ null, false },
+        \\        .hit => |h| .{ h.point, h.flag },
+        \\    };
+        \\    if (point) |pt| { point = null; out.* = if (flag) @intCast(pt.x) else 1; return; }
+        \\    try read(out, .{ .hit = .{ .point = .{ .x = 42, .y = 4 }, .flag = true } });
+        \\}
+        \\export fn start() u8 { var n: u8 = 0; read(&n, .initial) catch return 1; return n; }
+    , "start", 42);
+}
+
 test "destructure into a new mutable optional record" {
     var s = Session.init(gpa);
     defer s.deinit();
