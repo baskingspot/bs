@@ -21935,6 +21935,17 @@ pub const NamedParams = struct {
         const s = params.sema;
         const p = &params.file.program;
         const i = ref.toIndex().?;
+        if (p.tag(i) == .field_ptr_load) {
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (field.lhs.toIndex()) |lhs| if (Program.generic.captureSlot(p.zir, lhs) != null) {
+                const scope = params.enclosing orelse return error.UnsupportedSignature;
+                var walk: SetWalk = .{ .sema = s, .params = params };
+                var builder: Program.SetBuilder = .empty;
+                try walk.visitField(&builder, p, scope.container(), i);
+                if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                return builder.finish(s.symbols);
+            };
+        }
         var fields: [names.max_fields][]const u8 = undefined;
         var arg_fields: [names.max_fields][]const u8 = undefined;
         var argument: ?names.Path = null;

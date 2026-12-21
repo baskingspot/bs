@@ -13710,6 +13710,41 @@ test "nested factory method merges error sets from a captured sibling" {
     , "start", 42);
 }
 
+test "nested factory method returns a sibling with its qualified error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const First = error{Empty};
+        \\const Second = error{Full};
+        \\fn Store(comptime T: type) type {
+        \\    return struct {
+        \\        const Row = struct {
+        \\            n: T,
+        \\            fn open(self: Row) Check.OpenError!Check {
+        \\                if (self.n == 0) return error.Empty;
+        \\                if (self.n > 5) return error.Full;
+        \\                return .{ .count = self.n };
+        \\            }
+        \\        };
+        \\        const Check = struct {
+        \\            pub const OpenError = First || Second;
+        \\            count: T,
+        \\        };
+        \\    };
+        \\}
+        \\const Small = Store(u8);
+        \\fn score(n: u8) u8 {
+        \\    const row = Small.Row{ .n = n };
+        \\    const check = row.open() catch |err| return switch (err) { error.Empty => 10, error.Full => 30 };
+        \\    return check.count;
+        \\}
+        \\export fn start() u8 {
+        \\    if (score(0) != 10 or score(2) != 2 or score(6) != 30) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "factory methods resolve private sibling error set aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

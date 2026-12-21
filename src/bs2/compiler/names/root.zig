@@ -171,6 +171,7 @@ pub fn setPrefix(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) error
         };
         switch (tags[@backingInt(i)]) {
             .import, .ref, .decl_ref, .field_ptr => {},
+            .extended => if (pos != 0 or zir.instructions.items(.data)[@backingInt(i)].extended.opcode != .closure_get) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
     }
