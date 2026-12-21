@@ -39,6 +39,24 @@ test "a sibling factory reflects a record from a borrowed enum specialization" {
     try testing.expectEqual(1, s.committed.?.units.count());
 }
 
+test "array pointer type names preserve constness and sentinels" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn matches(value: anytype, expected: []const u8) bool {
+        \\    const name = @typeName(value);
+        \\    if (name.len != expected.len) return false;
+        \\    for (name, expected) |x, y| if (x != y) return false;
+        \\    return true;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!matches(@TypeOf("hello"), "*const [5:0]u8")) return 1;
+        \\    if (!matches(*[3]u16, "*[3]u16")) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "a forwarded factory field preserves a declared packed key alongside an enum" {
     var s = Session.init(gpa);
     defer s.deinit();

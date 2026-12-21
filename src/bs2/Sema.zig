@@ -36547,6 +36547,11 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
             .zero_enum => return error.UnsupportedExpression,
             else => try s.typeSpelling(try scalarTypeValue(payload.scalar())),
         }}),
+        .array_pointer => |ptr| {
+            if (ptr.alignment != null or ptr.allow_zero) return error.UnsupportedExpression;
+            const child = try s.typeSpelling(.{ .array = .{ .ty = ptr.ty, .sentinel = ptr.sentinel } });
+            return s.arena.print("*{s}{s}", .{ if (ptr.mode == .read_only) "const " else "", child });
+        },
         .single_pointer => |ptr| {
             if (ptr.alignment != null) return error.UnsupportedExpression;
             const child = switch (ptr.child) {
