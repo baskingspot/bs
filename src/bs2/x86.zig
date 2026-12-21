@@ -573,6 +573,9 @@ const Emitter = struct {
     frame: Frame,
     bytes: std.ArrayList(u8) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    // Zero is before the prologue, so no reload can match it.
+    spill_end: usize = 0,
+    spilled: ir.Ref = undefined,
 
     fn record(e: *Emitter, offset: usize, line: u32) !void {
         if (offset == e.bytes.items.len) return;
@@ -700,6 +703,12 @@ const Emitter = struct {
     fn load(e: *Emitter, ref: ir.Ref) !void {
         const v = e.frame.values[ref];
         const slot = e.frame.slots[ref];
+        // A spill leaves RAX intact. Match the end PC so even a scratch
+        // instruction between the spill and reload invalidates forwarding.
+        if (e.spill_end == e.bytes.items.len and e.spilled == ref) {
+            if (v.width != .qword) try e.put(.mov_eax_eax);
+            return;
+        }
         if (Frame.register(slot)) |reg| return e.move(ref, reg, 0);
         if (slot != 0) return e.put(if (v.width == .qword) .{ .load_rax_rbp = slot } else .{ .load_eax_rbp = slot });
         try e.materialize(v);
@@ -1795,6 +1804,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     while (index < input.blocks.len) : (index += 1) {
         const block = input.blocks[index];
         const here = e.bytes.items.len;
+        e.spill_end = 0;
         if (start < block.end and input.values[start].kind == .merge) {
             const m = input.values[start].kind.merge;
             try e.bind(patches[m.yes], here);
@@ -2400,7 +2410,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .binary => try e.binary(i, guard),
                 // Spilling the low result uses MOV, which preserves OF and CF.
                 .overflow => |sign| try e.put(.{ .setcc_al = if (sign == .signed) .overflow else .below }),
-                .copy => |ref| try e.load(ref),
+                .copy => |ref| {
+                    // Keep a PC for a standalone copy with a source line.
+                    if (slot == 0 and v.line != null) e.spill_end = 0;
+                    try e.load(ref);
+                },
                 .widen => |ref| {
                     try e.load(ref);
                     try e.widen(input.values[ref].width);
@@ -2461,7 +2475,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     } else if (n.bits < @backingInt(v.width)) try e.clearPadding(n.bits);
                 },
             }
-            if (slot != 0) try e.store(i);
+            if (slot != 0) {
+                try e.store(i);
+                e.spill_end = e.bytes.items.len;
+                e.spilled = @intCast(i);
+            }
             if (v.line) |line| {
                 if (offset_before == e.bytes.items.len and v.kind == .binary and unitStride(input.values, i))
                     try e.rowAt(offset_before, line)
@@ -2471,6 +2489,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         }
         start = block.end;
         const exit_offset = e.bytes.items.len;
+        // A fallthrough transfer can be the only instruction on its line.
+        if (block.line != null and (block.exit == .jump or block.exit == .enter)) e.spill_end = 0;
         switch (block.exit) {
             .trap => try e.put(.ud2),
             .branch => |b| {
@@ -3509,6 +3529,40 @@ pub fn testWrapper(code: Code, callee: usize) ![]align(std.heap.page_size_min) u
     std.mem.writeInt(i32, page[at..][0..4], @intCast(end - at - 4), .little);
     try std.process.protectMemory(page, .{ .read = true, .execute = true });
     return page;
+}
+
+test "a spilled address feeds the next load directly but survives a call" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Probe = struct {
+        fn change(p: *u64) callconv(.c) u64 {
+            p.* += 7;
+            return 0;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .copy = 0 } },
+            .{ .width = .qword, .line = 3, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+            .{ .width = .qword, .line = 4, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+            .{ .width = .qword, .line = 5, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add_wrap, .lhs = 2, .rhs = 4 } } },
+        },
+        .arguments = &.{1},
+        .blocks = &.{.{ .end = 6, .exit = .{ .ret = 5 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    try std.testing.expectEqual(3, code.rows[0].line_delta);
+    try std.testing.expectEqualSlices(u8, "\x48\x8b\x00", code.bytes[code.rows[0].offset..][0..3]);
+    const page = try testWrapper(code, @intFromPtr(&Probe.change));
+    defer std.posix.munmap(page);
+    const run: *const fn (*u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    var value: u64 = 0x100000003;
+    try std.testing.expectEqual(0x20000000d, run(&value));
 }
 
 test "adjacent scalar loads reuse only the exact ordinary access in RAX" {
