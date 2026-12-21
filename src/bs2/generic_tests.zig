@@ -8,6 +8,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime slice parameter computes its record element from an earlier argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Slot(comptime T: type) type { return struct { n: T }; }
+        \\fn make(comptime s: []const u8) [s.len]Slot(u8) {
+        \\    return .{ .{ .n = 7 }, .{ .n = 40 } };
+        \\}
+        \\fn read(comptime T: type, comptime slots: []const Slot(T)) usize {
+        \\    return slots[1].n + slots.len;
+        \\}
+        \\export fn start() usize {
+        \\    const slots = comptime make("ab");
+    ;
+    try tests.checkSource(&s, source ++ "return read(u8, &slots); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "return read(i8, &slots); }", "start"));
+}
+
 test "array bounds follow nested declarations on a captured type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

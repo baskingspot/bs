@@ -304,7 +304,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     optional = true;
                     break :blk ty;
                 }
-                if (inst.tag == .param) if (try computedSlice(zir, param, body, params[0..i], captures)) |slice| break :blk slice;
+                if (try computedSlice(zir, param, body, params[0..i], captures)) |slice| break :blk slice;
                 if (body.len >= 4) {
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];

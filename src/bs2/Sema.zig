@@ -88100,12 +88100,15 @@ const ArgumentBinding = struct {
             if (value != .record_array_address) return error.TypeMismatch;
             if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
             break :blk .{ .record_slice = value.record_array_address };
-        } else if (param.is_comptime and (param.ty == .slice or param.ty == .array)) blk: {
+        } else if (param.is_comptime and (param.ty == .slice or param.ty == .computed_slice or param.ty == .array)) blk: {
             if (param.optional) return error.UnsupportedSignature;
             const target: Program.Result.Slice = if (param.ty == .array) array: {
                 const a = param.ty.array;
                 if (a.mode != .read_only or a.sentinel == null) return error.UnsupportedSignature;
                 break :array .{ .elem = try callee.element(a.elem), .passing = .const_array, .sentinel_bits = a.sentinel };
+            } else if (param.ty == .computed_slice) computed: {
+                if (param.ty.computed_slice.writable) return error.UnsupportedSignature;
+                break :computed try named.computedSlice(decl.decl, param.ty.computed_slice, instance[0..index]);
             } else slice: {
                 const slice = param.ty.slice;
                 if (slice.writable or slice.parameter != null or slice.aligned != null) return error.UnsupportedSignature;
