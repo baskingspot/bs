@@ -91684,10 +91684,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if ((child == .address and child.address.identity != null) or (child == .incomplete and child.incomplete != null)) inline_only = true;
             }
             // A record passed as a type can still point into its caller's factory scope.
-            if (instance[index] == .record_type) {
-                var factory: ?*const Program.Factory = instance[index].record_type.record.factory;
-                while (factory) |f| : (factory = f.parent) inline_only = inline_only or borrowsScope(f);
-            }
+            if (borrowsRecordScope(instance[index])) inline_only = true;
             if (instance[index] == .factory_type or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
@@ -92456,6 +92453,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         // Keep it in the checked namespace, out of persistent factory keys.
         if (inline_only and !call_context.name_only and !borrowsEnum(instance)) {
             for (instance, 0..) |arg, n| {
+                if (borrowsRecordScope(arg)) break;
                 if (arg == .inline_local and named.inline_locals[n].* == .union_type) break;
             } else break :factory_call;
         }
@@ -93420,9 +93418,19 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) anyer
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = word.kind.constant } } };
 }
 
+// A factory capturing a nested record also borrows its lexical parents.
+// Queuing a method would leave reflection reading a discarded specialization.
+fn borrowsRecordScope(arg: Program.Argument) bool {
+    if (arg != .record_type) return false;
+    var factory: ?*const Program.Factory = arg.record_type.record.factory;
+    while (factory) |f| : (factory = f.parent) if (borrowsScope(f)) return true;
+    return false;
+}
+
 fn borrowsScope(factory: *const Program.Factory) bool {
     if (factory.scratch_receiver) return true;
     for (factory.args) |arg| switch (arg) {
+        .record_type => if (borrowsRecordScope(arg)) return true,
         .inline_enum, .inline_local => return true,
         .options => |o| if (o.borrowed) return true,
         .inline_struct => |fields| if (fields != .declared) return true,

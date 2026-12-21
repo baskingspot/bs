@@ -11,6 +11,34 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling factory reflects a record from a borrowed enum specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Tag = enum(u8) { a, b };
+        \\fn Map(comptime K: type) type {
+        \\    return struct {
+        \\        const Hash = u32;
+        \\        const Data = struct { hash: Hash, key: K };
+        \\        const List = lib.List(Data);
+        \\        fn read() usize { return List.size(); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Map(Tag).read(); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn size() usize { return @sizeOf(@typeInfo(T).@"struct".field_types[0]); }
+        \\    };
+        \\}
+        },
+    }, "start", 4);
+    try testing.expectEqual(1, s.committed.?.units.count());
+}
+
 test "a forwarded factory field preserves a declared packed key alongside an enum" {
     var s = Session.init(gpa);
     defer s.deinit();
