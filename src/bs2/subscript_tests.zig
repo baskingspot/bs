@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "return a mutable slice of ordinary union storage from a many pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = struct { pub const Storage = union { n: u8, word: usize }; };
+        \\fn view(base: usize, len: usize) []Op.Storage {
+        \\    const ptr: [*]Op.Storage = @ptrFromInt(base);
+        \\    return ptr[0..len];
+        \\}
+        \\export fn start() u8 {
+        \\    var data: [4]usize = undefined;
+        \\    const items = view(@intFromPtr(&data), 2);
+        \\    items[0] = .{ .n = 2 };
+        \\    items[1] = .{ .n = 40 };
+        \\    return items[0].n + items[1].n;
+        \\}
+    , "start", 42);
+}
+
 test "replace a mutable slice in an array field through a pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

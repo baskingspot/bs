@@ -5,6 +5,20 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "named record alignment in a sibling method follows qualified fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { const Reader = struct { n: usize }; };
+        \\const Context = struct { byte: u8, reader: Types.Reader, vec: [1][]u8 };
+        \\const Streams = extern struct {
+        \\    len: u32,
+        \\    fn alignment() usize { return @alignOf(Context); }
+        \\};
+        \\export fn start() usize { return Streams.alignment(); }
+    , "start", 8);
+}
+
 test "factory rows take their width from a record layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

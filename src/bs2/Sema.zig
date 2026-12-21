@@ -799,6 +799,9 @@ const Variable = struct {
                 }
             }
             if (slot.ty == .error_void) {
+                if (slot.ty.errors()) |set| if (s.locals.get(rhs)) |value| {
+                    if (value == .captured_error) return s.failureCode(value, set, .implicit);
+                };
                 try s.checkVoidPayload(rhs, 0);
                 return s.add(try s.constant(0, byte));
             }
@@ -12608,7 +12611,7 @@ const LayoutQuery = struct {
             };
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load) {
                 if (try q.sema.tryImportRecord(ref)) |record| return .{ .record = record };
-                if (try q.taggedElement(ref)) |elem| return elem;
+                if (try q.unionElement(ref)) |elem| return elem;
                 if (recordIdentity(try q.sema.typeBinding(ref))) |record| return .{ .record = record };
             }
             if (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null)) {
@@ -12729,7 +12732,7 @@ const LayoutQuery = struct {
             };
             if (p.tag(i) == .decl_val and q.scalar == null and q.file == q.sema.file)
                 return q.sema.recordElement(ref) catch |err| switch (err) {
-                    error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
+                    error.UnsupportedSignature => try q.unionElement(ref) orelse blk: {
                         const name = try p.declName(ref);
                         const binding = try q.sema.caller.lookup(name);
                         if (binding != .file) {
@@ -12786,12 +12789,19 @@ const LayoutQuery = struct {
         };
     }
 
-    fn taggedElement(q: LayoutQuery, ref: Inst.Ref) !?Program.Element {
+    fn unionElement(q: LayoutQuery, ref: Inst.Ref) !?Program.Element {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const def = try q.unionDefinition(ref, &reached) orelse return null;
-        if (def.file.program.zir.getUnionDecl(def.extended().?).kind != .tagged_enum) return null;
+        const owner = def.extended().?;
+        const kind = def.file.program.zir.getUnionDecl(owner).kind;
+        if (kind == .auto) {
+            try q.sema.visit(reached.items);
+            const elem = try q.sema.unionSliceElement(try q.sema.namedUnion(def.file, owner));
+            return elem;
+        }
+        if (kind != .tagged_enum) return null;
         var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &reached };
-        const tagged = try params.taggedStorage(def.file, def.extended().?, def.union_name.?, &reached);
+        const tagged = try params.taggedStorage(def.file, owner, def.union_name.?, &reached);
         const elem = try params.taggedElement(tagged);
         return elem;
     }
@@ -13555,6 +13565,7 @@ const LayoutQuery = struct {
             }
             if (alignedSlice(p, i)) return true;
             if (mode == .global) continue;
+            if (p.tag(i) == .field_ptr_load) return true;
             const elem = if (p.tag(i) == .array_type) blk: {
                 const ty = try p.arrayType(i.toRef());
                 if ((try p.typeOperand(ty.len)).toIndex()) |len| {
@@ -13564,14 +13575,11 @@ const LayoutQuery = struct {
             } else i.toRef();
             if (try PointerLayout.siblingCall(p, container, elem) != null) return true;
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl and p.zir.getUnionDecl(i).kind == .auto) return true;
-            if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
-            var parts: [names.max_fields][]const u8 = undefined;
-            const path = names.read(&p.zir, i.toRef(), null, &parts) catch continue;
-            if (container != .main_struct_inst and try namespace.siblingDecl(&p.zir, .{ .owner = container, .scope = .file }, path) != null) return true;
-            if (p.tag(i) == .decl_val) {
-                const alias = p.decls.get(path.start.decl) orelse continue;
-                if (try PointerLayout.blockAlias(p, alias) != null) return true;
-            }
+            if (p.tag(i) != .decl_val) continue;
+            const name = try p.declName(i.toRef());
+            if (container != .main_struct_inst and try namespace.siblingDecl(&p.zir, .{ .owner = container, .scope = .file }, .decl(name)) != null) return true;
+            const alias = p.decls.get(name) orelse continue;
+            if (try PointerLayout.blockAlias(p, alias) != null) return true;
         }
         return false;
     }

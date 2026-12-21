@@ -11970,7 +11970,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                         return .{ .slice = .{ .elem = .{ .record = r }, .passing = ptr.passing } };
                 }
                 if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and (named or qualified) and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
-                    const child = try resolver.signatureType(ptr.elem);
+                    const child = resolver.signatureType(ptr.elem) catch |err| {
+                        if (err != error.UnsupportedSignature or ptr.passing != .mutable_slice) return err;
+                        const elem = try resolver.mutableSliceElement(ptr.elem);
+                        return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
+                    };
                     if (child == .integer and child.integer.bits() <= 64)
                         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = child.integer } }, .passing = ptr.passing } };
                     if (child == .array)

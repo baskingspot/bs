@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assign a narrowed switch capture to a void error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { err: ?error{Skip, First, Last} };
+        \\fn check(item: *const Item) error{Last, First}!void {
+        \\    var other: error{Last, First}!void = {};
+        \\    if (item.err) |err| switch (err) {
+        \\        error.Skip => {},
+        \\        else => |e| other = e,
+        \\    };
+        \\    return other;
+        \\}
+        \\export fn start() u8 {
+        \\    var item = Item{ .err = error.Skip };
+        \\    check(&item) catch return 1;
+        \\    item.err = error.Last;
+        \\    check(&item) catch |err| return if (err == error.Last) 42 else 2;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "while discards a void success payload and stops polling on break" {
     var s = Session.init(gpa);
     defer s.deinit();
