@@ -3951,6 +3951,7 @@ test "local breaks skip the outer result in a labeled capture" {
     try tests.checkSource(&s, prefix ++ "const n = v + 1; if (n == 3) break :inner;" ++ suffix, "start", 42);
     try tests.checkSource(&s, prefix ++ "const n = if (v != 2) token: { break :token v + 1; } else break :inner;" ++ suffix, "start", 42);
     try tests.checkSource(&s, prefix ++ "const n = if (v == 2) break :inner else v + 1;" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "const opt: ?u8 = if (v == 2) null else v + 1; const n = opt orelse break :inner;" ++ suffix, "start", 42);
 }
 
 test "else-if captures initialize the same labeled record" {

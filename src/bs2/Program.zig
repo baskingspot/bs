@@ -6746,6 +6746,9 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         const peer = info.ret_ty_is_generic and body.len == 2;
         const expand = switch (p.tag(last)) {
             .vector_type => !info.inferred_error_set,
+            // Ordinary arguments can determine a result length only while
+            // interpreting the call, even if a runtime site passes literals.
+            .array_type => info.ret_ty_is_generic and @TypeOf(resolver) != @TypeOf(null) and resolver.sema.evaluation.depth != 0,
             .decl_val => @TypeOf(resolver) != @TypeOf(null) and resolver.vector_result != null,
             .typeof_builtin, .block => peer,
             .extended => switch (p.data(last).extended.opcode) {
@@ -6758,6 +6761,16 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         if (expand) {
             const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
             const signature = try generic.decodeAt(p.zir, func, buf, site, captures);
+            if (signature.result == .array) {
+                const array = signature.result.array;
+                const root = array.len.toIndex() orelse return signature;
+                if (p.tag(root) == .mul or p.tag(root) == .add or p.tag(root) == .sub) {
+                    const bin = p.zir.extraData(Inst.Bin, p.data(root).pl_node.payload_index).data;
+                    for (array.params, buf) |param, *slot| {
+                        if (bin.lhs == param.toRef() or bin.rhs == param.toRef()) slot.is_comptime = true;
+                    }
+                }
+            }
             return signature;
         }
     }
@@ -10407,7 +10420,10 @@ pub const Signature = struct {
             const len = if (array.computed) |root| blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.resultDimension(decl, root, sig.instance);
-            } else try arrayDimension(sig.instance, p, array, resolver);
+            } else if (@TypeOf(resolver) != @TypeOf(null) and array.named_len)
+                try resolver.signatureDimension(array.len, array.params, sig.instance)
+            else
+                try arrayDimension(sig.instance, p, array, resolver);
             if (array.mode == .value) {
                 const payload = try arrayResult(sig.instance, p, array, len, resolver, decl);
                 sig.result = switch (spec.wrapper) {

@@ -133,6 +133,29 @@ test "returned slice method borrows a record capturing a local enum" {
     , "start", 42);
 }
 
+test "a pointer field retains its factory alias for method lookup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub fn get(self: *const @This()) T { return self.n; }
+        \\    };
+        \\}
+        \\const Keys = struct { const Index = enum(u32) { a = 42 }; };
+        \\const Item = Box(Keys.Index);
+        \\const Holder = struct { value: *const Item, data: [4]?u64 };
+        \\fn read(h: *const Holder) u32 { return @intFromEnum(h.value.get()); }
+        \\export fn start() u32 {
+        \\    const item: Item = .{ .n = .a };
+        \\    var h: Holder = undefined;
+        \\    h.value = &item;
+        \\    return read(&h);
+        \\}
+    , "start", 42);
+}
+
 test "separate result dimensions release their temporary graphs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -26994,6 +27017,80 @@ test "a comptime switch selects the layout of a mutable loop local" {
         \\}
         \\export fn start() u8 { return run(.a, 1) + run(.b, 1); }
     , "start", 42);
+}
+
+test "a captured record's type member can be bound before calling its method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Alpha(comptime I: type) type {
+        \\    return packed struct {
+        \\        a: I,
+        \\        pub fn get(x: u8) @This() { return .{ .a = @truncate(x) }; }
+        \\    };
+        \\}
+        \\const A = Alpha(u4);
+        \\const U = union(enum) { x: struct { pub const T = A; n: u8 }, none };
+        \\const R = struct { u: U };
+        \\fn read(r: *const R) u8 {
+        \\    switch (r.u) {
+        \\        .x => |s| {
+        \\            const T = @TypeOf(s).T;
+        \\            return @as(u8, T.get(s.n).a) + 32;
+        \\        },
+        \\        .none => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(&.{ .u = .{ .x = .{ .n = 26 } } }); }
+    , "start", 42);
+}
+
+test "reflected slice child distinguishes packed specializations with equal layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const F = enum { high, low };
+        \\fn Alpha(comptime f: F) type {
+        \\    return packed struct {
+        \\        const bits: usize = switch (f) { .high => 8, .low => 8 };
+        \\        pub const T = @Int(.unsigned, bits);
+        \\        a: T,
+        \\    };
+        \\}
+        \\const A = Alpha(.high);
+        \\const P = Alpha(.low);
+        \\fn run(dst: anytype) u8 {
+        \\    const T = @typeInfo(@TypeOf(dst)).pointer.child;
+        \\    const low = switch (T) { P => true, else => false };
+        \\    const either = switch (T) { P, A => true, else => false };
+        \\    if (!low and either) return 41;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = [_]A{.{.a=40},.{.a=2}};
+        \\    const y = [_]P{.{.a=1}};
+        \\    return run(@as([]const A, &x)) + run(@as([]const P, &y));
+        \\}
+    , "start", 42);
+}
+
+test "a comptime call binds ordinary arguments in named array result lengths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const n = 2;
+        \\fn fill(scale: i32, value: i32) [n * scale]i32 { return @splat(value); }
+        \\export fn start() u8 {
+        \\    const a =
+    ;
+    const tail =
+        \\ fill(2, 40);
+        \\    const b = comptime fill(1, 2);
+        \\    return @intCast(a[3] + b[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "comptime" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(source ++ tail, "start"));
 }
 
 test "inline calls reuse each factory's integer result type" {

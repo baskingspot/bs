@@ -23335,6 +23335,22 @@ test "field assignment loads the current record pointer from a mutable local" {
     , "start", 42);
 }
 
+test "a const pointer field gives a declaration literal its record type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Child = struct {
+        \\    n: u32,
+        \\    const empty: Child = .{ .n = 42 };
+        \\};
+        \\const Holder = struct { value: *const Child };
+        \\export fn start() u32 {
+        \\    const h: Holder = .{ .value = &.empty };
+        \\    return h.value.n;
+        \\}
+    , "start", 42);
+}
+
 test "a byte pointer can relocate an error code alongside a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -23449,29 +23465,35 @@ test "nested conditional breaks preserve the chosen writable field address" {
     ;
     const source =
         \\fn pick(err: bool, payload: ?u8, a: *Wrap, b: *Wrap) u8 {
+        \\    var seen: u8 = 0;
+        \\    var saved: u8 = undefined;
         \\    const p = c: {
         \\        if (err) {
         \\            if (payload) |v| {
         \\                if (v == 5) return 1;
+        \\                seen = 1;
         \\                if (v == 0) {
         \\                    if (a.base.n == 0) return 0;
         \\                    break :c &a.base;
         \\                }
+        \\                saved = b.base.n;
         \\                break :c &b.base;
         \\            } else {
         \\                break :c &a.base;
         \\            }
         \\        } else if (payload) |v| {
         \\            if (v == 0) break :c &a.base;
+        \\            saved = b.base.n;
         \\            break :c &b.base;
         \\        } else {
         \\            if (a.base.n == 3) return 2;
         \\            break :c &a.base;
         \\        }
         \\    };
+        \\    if (seen != @intFromBool(err and payload != null)) unreachable;
         \\    p.n += 1;
         \\    if (a.base.n == 4) return 3;
-        \\    if (b.base.n == 16) return 15;
+        \\    if (b.base.n == 16) return saved;
         \\    return 0;
         \\}
         \\fn run(err: bool, payload: ?u8) u8 {

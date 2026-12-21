@@ -4665,6 +4665,23 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     try testing.expectError(error.TypeMismatch, s.begin(mask ++ "return @bitCast(@as(@Vector(8, bool), matches)); }", "main"));
 }
 
+test "a selected vector block copies into its own zero-filled array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(comptime limit: bool, src: []const u8) u8 {
+        \\    const v: @Vector(4, u8) = if (limit) blk: {
+        \\        var result: [4]u8 = @splat(0);
+        \\        const n = src.len;
+        \\        @memcpy(result[0..n], src);
+        \\        break :blk result;
+        \\    } else src[0..4].*;
+        \\    return v[0] + v[1] + v[3];
+        \\}
+        \\export fn start() u8 { return run(true, &.{40, 2}); }
+    , "start", 42);
+}
+
 test "a shuffle evaluates its mask call without taking the missing field trap" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
