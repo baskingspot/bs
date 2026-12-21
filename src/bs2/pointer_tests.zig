@@ -15687,6 +15687,34 @@ test "a by-value method receiver in a loop still checks publication through anot
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out.saved = bytes; " ++ end, "start"));
 }
 
+test "a loop lends a by-value integer array until a handle publishes its address" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Out = struct { n: u8, saved: []const u8 };
+        \\export fn start() u8 {
+        \\    var out = Out{ .n = 0, .saved = "" };
+        \\    run(.{ .ctx = &out }, true);
+        \\    return out.n;
+        \\}
+        \\fn run(h: Handle, flag: bool) void {
+        \\    const row = if (flag) [3]u8{ 1, 42, 3 } else [3]u8{ 4, 5, 6 };
+        \\    for (0..2) |_| take(row, h);
+        \\}
+        \\fn take(row: [3]u8, h: Handle) void {
+        \\    const out: *Out = @ptrCast(@alignCast(h.ctx));
+        \\    out.n = row[1];
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    const publish = head ++ "out.saved = &row; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(publish, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(publish, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "a loop lends an immutable record snapshot and a scalar option to an opaque destination" {
     const caller =
         \\const Options = struct { index: usize };

@@ -82858,6 +82858,7 @@ const CallArguments = struct {
     byte_tables: call_borrow.Inputs = .empty,
     byte_table_base: ?Table = null,
     snapshots: call_borrow.Inputs = .empty,
+    local_array_value: bool = false,
     scratch_input: ?u8 = null,
     local_scalar: bool = false,
     records: std.ArrayList(RecordPointer) = .empty,
@@ -83877,6 +83878,7 @@ const CallArguments = struct {
                 }
             }
             try s.includeSequence(a, arg, seq);
+            if (ty.passing == .array_value and seq.local_storage and ty.elem == .scalar and ty.elem.scalar == .integer) a.local_array_value = true;
             if (span.len != 0) a.inputs[slot] = seq.ptr;
             if (ty.passing.isSlice()) {
                 if (ty.elem == .slice and seq.local_storage and !ty.passing.isMutableSlice()) {
@@ -89319,7 +89321,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else {
             // An explicit &record need not be first. Match the actual ABI
             // word, since generic arguments can occupy zero or many slots.
-            var local_snapshot = false;
+            var local_snapshot = frame.local_array_value;
             owner = for (frame.records.items) |arg| {
                 if (arg.local and arg.value_slot != null and arg.address_slot == null) local_snapshot = true;
                 if (!arg.local_address or !arg.owned) continue;
