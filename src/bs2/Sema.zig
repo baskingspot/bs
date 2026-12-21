@@ -1289,7 +1289,7 @@ const UnionValue = struct {
     fn canPublishSnapshot(v: UnionValue) bool {
         if (!v.runtime_parameter or v.address != null) return false;
         return switch (v.payload.*) {
-            .void_value, .integer, .boolean, .float => true,
+            .void_value, .integer, .boolean, .float, .enum_value => true,
             .record => |r| !r.borrows_local,
             .tagged_field => |field| !field.borrows_local and !field.ty.has_slice and !field.ty.mayBorrowPointer(),
             .sequence => |seq| !seq.array and !seq.local_storage and seq.elem == .scalar,

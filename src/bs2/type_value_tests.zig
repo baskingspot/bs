@@ -11,6 +11,30 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union with a slice alternative can publish an enum snapshot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { _ };
+        \\const Node = union(enum) { id: []const u8, jump: Index };
+        \\fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn put(self: *@This(), item: T) void {
+        \\            const dest = &self.items[0];
+        \\            dest.* = item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes: [1]Node = undefined;
+        \\    var list: List(Node) = .{ .items = &nodes };
+        \\    list.put(.{ .jump = @fromBackingInt(42) });
+        \\    return @backingInt(list.items[0].jump);
+        \\}
+    , "start", 42);
+}
+
 test "a nested union resolves its payload alias and runs its comptime check" {
     var s = Session.init(gpa);
     defer s.deinit();
