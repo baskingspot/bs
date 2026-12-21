@@ -7,6 +7,52 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline return bypasses the guarded label's fallthrough value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn choose(n: u8) u8 {
+        \\    const value = pick: {
+        \\        if (n == 1) {
+        \\            const a = n + 4;
+        \\            break :pick a;
+        \\        }
+        \\        if (n == 2) return 0;
+        \\        break :pick n + 14;
+        \\    };
+        \\    return value + 10;
+        \\}
+        \\fn run(n: u8) u8 { return choose(n); }
+        \\export fn start() u8 { return run(1) + run(2) + run(3); }
+    , "start", 42);
+}
+
+test "guarded labeled breaks copy record values from either arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Pair = @import("lib.zig").Pair;
+        \\fn lookup(first: bool) ?Pair {
+        \\    if (!first) return null;
+        \\    return .{ .a = 12, .b = 5 };
+        \\}
+        \\fn choose(first: bool) u8 {
+        \\    var value: Pair = pick: {
+        \\        if (lookup(first)) |a| break :pick a;
+        \\        var b: Pair = .{ .a = 6, .b = 18 };
+        \\        b.b += 1;
+        \\        break :pick b;
+        \\    };
+        \\    value.a += value.b;
+        \\    return value.a;
+        \\}
+        \\export fn start() u8 { return choose(true) + choose(false); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Pair = struct { a: u8, b: u8 };" },
+    }, "start", 42);
+}
+
 test "labeled break initializes a tagged union or returns an error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

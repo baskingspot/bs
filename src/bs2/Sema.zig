@@ -9681,10 +9681,15 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         };
         const taken = s.variables;
         var pointer_value = if (left == .incomplete_pointer and !left.incomplete_pointer.optional) try OptionalSingle.fromLocal(left) else null;
-        var peers: LoopValue = .{ .depth = depth, .arg_type = null };
+        var peers: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = left == .record and left.record.borrow == .none };
         const a = if (pointer_value) |addr| addr.ptr else try peers.join(s, left);
+        const supplied: [3]ir.Ref = if (s.inline_depth != 0) .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, result.storage().integer()), a } else undefined;
         const yes = try s.endArm(a);
         try s.beginElse(edge.runtime);
+        // The early exit can precede the last break. Its unused value must
+        // dominate every return split, even before peer resolution.
+        const returning = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
+        const unused = if (returning != null) try s.add(.{ .width = .byte, .kind = .{ .constant = 0 } }) else undefined;
         const right = blk: {
             s.variables = try incoming.clone(s.arena);
             const locals = s.locals;
@@ -9695,7 +9700,6 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
                 if (exits != (statements.len == 1)) return error.UnsupportedBody;
             } else if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) return error.UnsupportedBody;
             if (statements.len > 1 and !try s.lowerStatements(statements[1..], body[pos + 1 ..], result, depth + 1)) return error.UnsupportedBody;
-            if (pending != s.early_returns.items.len) return error.UnsupportedBody;
             const value = s.locals.get(inst.toRef()) orelse return error.UnsupportedBody;
             if (pointer_value) |*addr| {
                 if (value != .incomplete_pointer or value.incomplete_pointer.optional) return error.TypeMismatch;
@@ -9706,11 +9710,22 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             break :blk try peers.join(s, value);
         };
         const ty: Program.Scalar = if (pointer_value != null) .{ .integer = usize_type } else try peers.resolveLiterals(s);
-        const no = try s.endArm(right);
         var plan = try assignment_join.plan(incoming, taken, s.variables);
         s.variables = incoming;
-        try s.mergeDefinitions(edge.runtime, yes, no, &plan, &.{.{ a, right }});
-        const joined = try s.merge(edge.runtime, yes, no, ty.storage());
+        const joined = if (pending == s.early_returns.items.len) blk: {
+            const no = try s.endArm(right);
+            try s.mergeDefinitions(edge.runtime, yes, no, &plan, &.{.{ a, right }});
+            break :blk try s.merge(edge.runtime, yes, no, ty.storage());
+        } else blk: {
+            if (plan.len != 0 or returning == null) return error.UnsupportedBody;
+            s.values.items[unused].width = ty.storage();
+            const zero = try s.coerce(.{ .literal = 0 }, byte);
+            const empty = try s.coerce(.{ .literal = 0 }, result.storage().integer());
+            const words = try s.joinReturnArms(pending, 3, .{ returning.?, undefined, unused }, .{ zero, empty, right }, incoming);
+            const merged = try s.mergeWords(edge.runtime, yes, try s.endArm(words[0]), 3, supplied, words);
+            try s.resumeGuardedReturn(merged[0], merged[1]);
+            break :blk merged[2];
+        };
         try s.bindConst(inst.toRef(), if (pointer_value) |*addr| ptr: {
             addr.ptr = joined;
             break :ptr addr.payload();
@@ -49140,8 +49155,12 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
         return copy;
     }
     const tag = p.tag(target.toIndex() orelse return null);
-    if (tag != .decl_val and !(tag == .field_ptr_load and caught)) return null;
-    const ty = try s.contextRecordType(target) orelse return null;
+    if (tag != .decl_val and !(tag == .field_ptr_load and p.tag(op) == .block)) return null;
+    const ty = try s.contextRecordType(target) orelse blk: {
+        // A labeled break can target a local alias for an imported record.
+        if (tag != .decl_val or p.tag(op) != .block) return null;
+        break :blk try s.tryImportRecord(target) orelse return null;
+    };
     if (ty.kind == .tuple) return null;
     const source = local orelse try s.infer(rhs, depth + 1, null);
     if (source == .record and source.record.borrow == .none and ty.sameType(source.record.ty)) {
