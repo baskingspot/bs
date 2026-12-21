@@ -93069,6 +93069,25 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
     return f;
 }
 
+// Resolve the child in the prototype's scope, before another file assembles
+// the reflected parameter tuple. Local @This() aliases follow call signatures.
+fn prototypeRecord(s: *Sema, child: Inst.Ref) !?Program.Argument.RecordType {
+    const idx = child.toIndex() orelse return null;
+    const t = switch (s.file.program.tag(idx)) {
+        .decl_val => blk: {
+            if (s.caller.enclosing) |scope| if (scope.source != null) {
+                var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
+                if (try params.selfType(child, false)) |record| return .{ .record = record, .symbol = scope.prefix };
+            };
+            break :blk try s.typeBinding(child);
+        },
+        .call, .field_call => try s.infer(child, 0, null),
+        else => return null,
+    };
+    if (t != .factory or t.factory.factory_file.?.program.data(t.factory.owner).extended.opcode != .struct_decl) return null;
+    return .{ .record = try s.factoryLayout(t.factory), .symbol = t.factory.prefix };
+}
+
 fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     const slot = try s.arena.create(Local);
     const p = &s.file.program;
@@ -93080,18 +93099,9 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
                 const child = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
                 if (child == .anyopaque_type)
                     break :blk pointerTypeValue(try s.pointerReflection(ptr));
-                // The child type is relative to this prototype, not the file
-                // that later assembles the reflected parameter tuple.
-                if (child.toIndex()) |idx| factory: {
-                    if (ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or ptr.flags.has_align) break :factory;
-                    const t = switch (p.tag(idx)) {
-                        .decl_val => try s.typeBinding(child),
-                        .call, .field_call => try s.infer(child, 0, null),
-                        else => break :factory,
-                    };
-                    if (t != .factory or t.factory.factory_file.?.program.data(t.factory.owner).extended.opcode != .struct_decl) break :factory;
-                    break :blk .{ .record_pointer_type = .{
-                        .ty = .{ .record = try s.factoryLayout(t.factory), .symbol = t.factory.prefix },
+                if (ptr.size == .one and !ptr.flags.is_volatile and !ptr.flags.is_allowzero and !ptr.flags.has_align) {
+                    if (try s.prototypeRecord(child)) |ty| break :blk .{ .record_pointer_type = .{
+                        .ty = ty,
                         .passing = .forSingle(ptr.flags.is_mutable, false),
                         .optional = false,
                     } };

@@ -7303,6 +7303,29 @@ test "a reflected return type switch captures the error union payload" {
     , "start", 13);
 }
 
+test "a local callback reflects its inferred error union through a self pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inspect(comptime f: anytype) u8 {
+        \\    switch (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?)) {
+        \\        .error_union => |info| return if (info.payload == void) 42 else 1,
+        \\        else => return 2,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const Runner = struct {
+        \\        const Runner = @This();
+        \\        count: usize,
+        \\        fn reader(run: *Runner, thread_idx: usize) !void {
+        \\            if (thread_idx >= run.count) return error.Invalid;
+        \\        }
+        \\    };
+        \\    return inspect(Runner.reader);
+        \\}
+    , "start", 42);
+}
+
 test "error reflection preserves merge order and distinguishes empty from open" {
     var s = Session.init(gpa);
     defer s.deinit();
