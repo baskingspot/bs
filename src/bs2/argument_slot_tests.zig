@@ -6,6 +6,25 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "slice parameters preserve fixed row stride and constness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn copy(src: []";
+    const tail =
+        \\[3]u16, dst: [][3]u16) void {
+        \\    dst[1][0] = src[2][1];
+        \\}
+        \\export fn start() u8 {
+        \\    const src = [3][3]u16{ .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 7, 42, 9 } };
+        \\    var dst = [2][3]u16{ .{ 10, 11, 12 }, .{ 13, 14, 15 } };
+        \\    copy(&src, &dst);
+        \\    return @intCast(dst[1][0]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const " ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
 test "anytype preserves the address of a captured local record across files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

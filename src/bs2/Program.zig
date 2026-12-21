@@ -12379,6 +12379,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     try error_flow.optionalChild(p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body));
                     nested = elem;
                 } else if (passing.terminated()) nested = try p.optionalElement(ref);
+                if ((passing == .slice or passing == .mutable_slice) and ref.toIndex() != null and p.tag(ref.toIndex().?) == .array_type) {
+                    const array = try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 2], ref, &.{}) orelse return error.UnsupportedSignature;
+                    const len = try Signature.arrayDimension(&.{}, p, array, resolver);
+                    const leaf = try Signature.fixedArrayLen(&.{}, p, array, len, resolver);
+                    nested = .{ .row = .{ .leaf = leaf, .rows = null } };
+                }
             }
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) if (generic.captureSlot(p.zir, param_body[0])) |slot| {
                 if (@TypeOf(resolver) != @TypeOf(null) and (passing == .slice or passing == .mutable_slice)) {
