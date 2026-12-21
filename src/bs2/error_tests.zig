@@ -1535,6 +1535,28 @@ test "loop return runs errdefer only on the failing iteration" {
     , "start", 118);
 }
 
+test "comptime loop errdefer stores through a pointer only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(text: []const u8, end: *usize) error{Bad}!void {
+        \\    var i: usize = 0;
+        \\    while (i != text.len) : (i += 1) {
+        \\        errdefer end.* = i + 1;
+        \\        if (text[i] == '!') return error.Bad;
+        \\    }
+        \\}
+        \\fn run() usize {
+        \\    var end: usize = 99;
+        \\    scan("ok", &end) catch return 0;
+        \\    if (end != 99) return 1;
+        \\    scan("abc!d", &end) catch return end;
+        \\    return 2;
+        \\}
+        \\export fn start() usize { return comptime run(); }
+    , "start", 4);
+}
+
 test "loop errdefer stores the failing index through a pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

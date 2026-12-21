@@ -70144,9 +70144,12 @@ fn deferredPointerStore(s: *Sema, stmt: Ast.Node.Index) !bool {
     const tree = s.file.program.tree;
     const action = tree.nodeData(stmt).node;
     if (!iteration.assignment(tree, action) or tree.nodeTag(tree.nodeData(action).node_and_node[0]) != .deref) return false;
+    if (s.query_depth != 0) return error.UnsupportedBody;
+    // Comptime stores run in the interpreter. There is no native frame to
+    // retain, and pointerInteger rejects interpreter addresses.
+    if (s.evaluation.depth != 0) return true;
     // Even @intFromPtr can publish local storage or a caller's loan.
     // Expanded bodies share the enclosing frame and its retention checks.
-    if (s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
     if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
     s.retention.lent_inputs = .full;
     return true;
