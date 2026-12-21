@@ -3071,6 +3071,30 @@ test "while joins feed subsequent assignments and return guards without evaluati
     if (tests.native) try tests.execute(image, .{ .exited = 47 });
 }
 
+test "an inline return skips a boolean assignment only on the exiting path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn pick(n: u8) u8 {
+        \\    var b: bool = undefined;
+        \\    if (n == 1) {
+        \\        b = true;
+        \\    } else if (n == 2) {
+    ;
+    const tail =
+        \\    } else return 7;
+        \\    return if (b) 12 else 23;
+        \\}
+        \\fn run(n: u8) u8 { return pick(n); }
+        \\export fn start() u8 {
+        \\    if (run(1) != 12 or run(2) != 23) return 1;
+        \\    return run(3) + 35;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "b = false;" ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ tail, "start"));
+}
+
 test "a conditional record address writes the selected original while a value keeps its snapshot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

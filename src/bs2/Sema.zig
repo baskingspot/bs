@@ -40851,7 +40851,7 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
         if (v.ty == .optional) return s.bindWideOptional(ref, v.ty.optional, .undef);
         if (v.plainInteger())
             v.uninitialized_slot = try s.stackScalar(v.ty, null, v.ty.layout().alignment);
-    } else if ((v.ty == .float or (s.inline_depth != 0 and v.plainInteger())) and v.ref == null and v.comptime_depth == null and s.evaluation.depth == 0) {
+    } else if ((v.ty == .float or (s.inline_depth != 0 and (v.plainInteger() or v.ty == .boolean))) and v.ref == null and v.comptime_depth == null and s.evaluation.depth == 0) {
         // An unreadable edge still needs a dominating, correctly sized transfer.
         v.partial = .{ .value = try s.undefinedLane(v.ty) };
     }
