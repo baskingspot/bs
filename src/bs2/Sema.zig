@@ -43707,14 +43707,9 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
         .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice) or r.ty.scalarFields()) {
             // A later loop may overwrite the source slot on every iteration,
             // even when the optional itself is declared outside the loop.
-            for (r.ty.fields) |field| switch (field.ty) {
-                .scalar => {},
-                .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedBody,
-                else => return error.UnsupportedBody,
-            };
             const ptr = try s.stackSpace(try r.ty.layout.withPresence(true));
             try s.storeOptionalRecord(ptr, r, try s.optionalCompare(.neq, value));
-            value = .{ .optional_record_storage = .{ .ptr = ptr, .ty = r.ty, .borrow = .writable, .local_projection = true, .borrows_local = r.ty.hasBorrow(.slice) } };
+            value = .{ .optional_record_storage = .{ .ptr = ptr, .ty = r.ty, .borrow = .writable, .local_projection = true, .borrows_local = r.ty.publishesBorrow() } };
         } else {
             const slot: OptionalRecordSlot = .{ .ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 }), .ty = r.ty };
             try slot.store(s, r);

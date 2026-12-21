@@ -183,6 +183,35 @@ test "optional field snapshots mix a pointer with a slice array" {
     , "start", 42);
 }
 
+test "mutable optional records snapshot nested options across loop iterations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { entries: []const Entry = &.{}, n: u8 = 17 };
+        \\const Entry = struct { name: []const u8, options: Options = .{} };
+        \\fn read(o: Options) u8 {
+        \\    var first: ?Entry = null;
+        \\    var last: ?Entry = null;
+        \\    for (o.entries) |entry| {
+        \\        if (first == null) first = entry;
+        \\        last = entry;
+        \\    }
+        \\    const saved = first orelse return 0;
+        \\    first = last;
+        \\    if (first.?.options.n != 25) return 2;
+        \\    first = null;
+        \\    if (first != null) return 1;
+        \\    return saved.options.n + last.?.options.n;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{}) + read(.{ .entries = &.{
+        \\        .{ .name = "a" },
+        \\        .{ .name = "b", .options = .{ .n = 25 } },
+        \\    } });
+        \\}
+    , "start", 42);
+}
+
 test "optional records outside a loop retain different iterations of the same source" {
     var s = Session.init(gpa);
     defer s.deinit();
