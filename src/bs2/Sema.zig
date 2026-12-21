@@ -2945,6 +2945,7 @@ const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: Scalar
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
+anonymous_types: std.AutoHashMapUnmanaged(Program.StructFields.Declaration, Program.Anonymous) = .empty,
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
@@ -77238,7 +77239,14 @@ fn queryAnonymous(s: *Sema, index: usize) !?Local {
         const root = (p.result(body) catch return null).toIndex() orelse return null;
         if (p.tag(root) == .struct_init_anon) {
             try s.visit(reached.items);
-            return s.computedContainer(file.declaration(ordinal), root);
+            if (s.replaying) return error.UnsupportedExpression;
+            // Repeated @TypeOf queries on the same file constant share the
+            // field types, never the initializer's temporary addresses.
+            const key: Program.StructFields.Declaration = .{ .file = file, .inst = root };
+            if (s.anonymous_types.get(key)) |ty| return .{ .struct_type = .{ .anonymous = ty } };
+            const value = try s.computedContainer(file.declaration(ordinal), root) orelse return null;
+            if (value == .struct_type and value.struct_type == .anonymous) try s.anonymous_types.put(s.arena, key, value.struct_type.anonymous);
+            return value;
         }
         if (p.tag(root) != .field_ptr_load and p.tag(root) != .decl_val) return null;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -91653,6 +91661,7 @@ fn resumeOutput(s: *Sema, from: *Sema) void {
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;
+    s.anonymous_types = from.anonymous_types;
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;
     s.incomplete_types = from.incomplete_types;
