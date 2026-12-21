@@ -70005,12 +70005,12 @@ fn returnsErrorIdentity(s: *const Sema) bool {
 fn endFailure(s: *Sema, result: ir.Ref, actions: []const Inst.Index, status: ir.Ref, slot: ?ir.Ref) !void {
     if (!s.returnsErrorIdentity()) return s.endExit(result, actions, status);
     if (slot) |ptr| {
-        if (ptr != s.return_ptr) try s.copyToFreshArray(s.return_ptr.?, ptr, 8);
+        if (ptr != s.return_ptr) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = s.return_ptr.?, .src = ptr, .bytes = 8, .error_identity = true } } });
         return s.endExit(result, actions, status);
     }
     const codes = s.error_names.?;
     const identity = try s.captureIdentity(.{ .names = codes, .ref = status });
-    try s.storeWord(s.return_ptr.?, usize_type, 0, identity);
+    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = identity, .error_identity = true } } });
     const failed = try s.coerce(.{ .literal = 1 }, byte);
     const code = if (codes.lookup("SkipZigTest")) |skip| try s.replaceStatus(status, failed, skip, 2) else failed;
     try s.endExit(code, actions, code);

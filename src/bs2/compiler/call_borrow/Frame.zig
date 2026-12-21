@@ -808,6 +808,9 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.union_word) .union_word else if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
             .atomic_load => |ptr| if (v.width == .qword) .{ .op = .load, .dst = i, .src = ptr } else continue,
             .store => |st| blk: {
+                // Failure shares the result slot, but its error name can never
+                // be the destination of a store through the success pointer.
+                if (st.error_identity) continue;
                 if (v.width != .qword and f.values[st.value].kind == .load and st.offset == 0 and f.values[st.ptr].kind == .binary) {
                     const l = f.values[st.value].kind.load;
                     if (l.offset == 0 and f.values[l.ptr].kind == .binary) try steps.append(scratch, .{ .op = .load, .dst = st.value, .src = l.ptr });
@@ -856,6 +859,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 break :blk .{ .op = .move, .dst = i, .src = c.dst };
             },
             inline .copy_bytes, .comptime_move, .snapshot_bytes => |c, tag| blk: {
+                if (tag == .copy_bytes and c.error_identity) continue;
                 const len = if (@hasField(@TypeOf(c), "bytes")) c.bytes else @backingInt(c.mask_width);
                 if (len != 0) try steps.append(scratch, .{
                     .op = .copy,

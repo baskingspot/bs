@@ -7614,6 +7614,46 @@ test "local tagged union argument reaches a nested factory field" {
     , "start", 41);
 }
 
+test "a queued union slice lends its address to local entries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Buffer = union(enum) { bytes: []u8, empty };
+        \\const Entry = struct { addr: usize, len: usize };
+        \\const Queue = struct {
+        \\    entries: []Entry,
+        \\    fn next(q: *Queue, i: usize) !*Entry {
+        \\        if (i >= q.entries.len) return error.Full;
+        \\        return
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\    fn read(q: *Queue, b: Buffer) !*Entry {
+        \\        const e = try q.next(1);
+        \\        switch (b) { .bytes => |bytes| prepare(e, bytes), .empty => return error.Empty }
+        \\        return e;
+        \\    }
+        \\};
+        \\var saved: Entry = undefined;
+        \\export fn start() u8 {
+        \\    var entries: [2]Entry = undefined;
+        \\    var queue = Queue{ .entries = &entries };
+        \\    var bytes = [_]u8{ 1, 40, 3 };
+        \\    const e = queue.read(.{ .bytes = bytes[1..] }) catch return 1;
+        \\    if (e.addr != @intFromPtr(&bytes[1])) return 2;
+        \\    return bytes[1] + @as(u8, @intCast(e.len));
+        \\}
+        \\fn prepare(e: *Entry, bytes: []u8) void {
+        \\    e.* = .{ .addr = @intFromPtr(bytes.ptr), .len = bytes.len };
+    ;
+    const local = source ++ " &q.entries[i]" ++ tail;
+    try tests.checkSource(&s, local ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " &saved" ++ tail ++ "}", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "saved = e.*; }", "start"));
+    try tests.checkSource(&s, local ++ "}", "start", 42);
+}
+
 test "a queue method returns the byte count of its captured union slice" {
     var session = Session.init(gpa);
     defer session.deinit();

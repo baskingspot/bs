@@ -790,7 +790,7 @@ pub const Value = struct {
         },
         // Only a typed pointer store can certify a field independently of
         // other addresses stored in the same allocation.
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false, allocator_handle: bool = false },
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false, allocator_handle: bool = false, error_identity: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
@@ -822,6 +822,8 @@ pub const Value = struct {
             src: Ref,
             dst: Ref,
             bytes: u32,
+            /// Failure writes an error name into the hidden pointer result.
+            error_identity: bool = false,
             /// Only a whole union copy preserves the input's active field.
             union_copy: bool = false,
             /// A checked array payload capture reads just this field.
