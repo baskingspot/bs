@@ -7,6 +7,21 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record initializer skips the join on early return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Edge = struct { a: u8, b: u8 };
+        \\fn run(x: u8, y: u8) u8 {
+        \\    const e: Edge = if (x < y) .{ .a = x, .b = 10 } else if (x > y) .{ .a = y, .b = 20 } else {
+        \\        return 5;
+        \\    };
+        \\    return e.a + e.b;
+        \\}
+        \\export fn start() u8 { return run(3, 7) + run(9, 4) + run(6, 6); }
+    , "start", 42);
+}
+
 test "a guarded label break skips an inline early return and its fallthrough writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

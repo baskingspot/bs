@@ -58143,9 +58143,30 @@ fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
 
 fn recordInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.Node.Index, dest: Inst.Ref, ty: Inst.Ref, record: *const Program.Record, depth: u32) !RecordValue {
     const p = &s.file.program;
-    if (arm.len < 2 or try p.voidTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
     const last = arm[arm.len - 2];
     const node = ungroup(p.tree, expr);
+    const operand = try p.result(arm);
+    if (operand != .void_value) {
+        // An else-if with one terminating arm forwards the live block's
+        // result even though its initializer writes directly into dest.
+        const nested_if = p.tree.fullIf(node) orelse return error.UnsupportedExpression;
+        if (operand != last.toRef() or p.tag(last) != .block) return error.UnsupportedExpression;
+        const cond = try p.conditional(last);
+        const edge = try s.conditionBranch(last, cond.condition, depth);
+        const flow = value_flow.plan(null, @backingInt(last), valueTarget(p, cond.yes), valueTarget(p, cond.no));
+        const yes = switch (flow.result()) {
+            .yes => true,
+            .no => false,
+            else => return error.UnsupportedExpression,
+        };
+        if (edge == .runtime) {
+            try s.valueExit(last, node, edge, if (yes) cond.no else cond.yes, !yes, depth);
+        } else if (edge.known != yes) return error.UnsupportedBody;
+        const child = if (yes) nested_if.ast.then_expr else nested_if.ast.else_expr.unwrap() orelse return error.UnsupportedExpression;
+        return s.recordInitArm(last, if (yes) cond.yes else cond.no, child, dest, ty, record, depth + 1);
+    }
     if (p.tag(last) == .store_node) {
         const store = p.zir.extraData(Inst.Bin, p.data(last).pl_node.payload_index).data;
         if (store.lhs != dest) return error.UnsupportedExpression;
