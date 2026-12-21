@@ -25087,6 +25087,51 @@ pub const NamedParams = struct {
         if (params.call == null) try params.sema.reads.append(params.sema.arena, .declSource(&params.file.program, index));
     }
 
+    fn computedReturnType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
+        const s = params.sema;
+        if (s.values.items.len == 0 or params.enclosing != null) return params.computedType(decl, call, instance);
+        // Borrowed locals still need the original frame. Only literal views
+        // with a constant extent can move into a fresh interpreter graph.
+        for (instance, 0..) |arg, i| switch (arg) {
+            .type_arg, .record_type, .string, .enum_arg, .value_arg, .literal => {},
+            .inline_local => {
+                const local = params.inline_locals[i].*;
+                if (local == .function_record) continue;
+                if (local != .sequence) break;
+                const seq = local.sequence;
+                if (seq.writer != .none or seq.present != null or seq.backing != null or seq.borrow != null or seq.sentinel_binding != null or seq.table != null) break;
+                const ptr = s.values.items[seq.ptr].kind;
+                if (ptr != .data or s.bindings.items[ptr.data].dependency.kind != .literal_aggregate or s.values.items[seq.len].kind != .constant) break;
+            },
+            else => break,
+        } else return params.isolatedType(decl, call, instance, null);
+        return params.computedType(decl, call, instance);
+    }
+
+    // Only the signature's inputs belong to its comptime prefix. Keep the
+    // caller's parameters, effects and unfinished branches in the caller.
+    fn isolatedType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument, baseline: ?Ast.Node.Index) anyerror!CallResult {
+        const s = params.sema;
+        var frame = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
+        frame.inline_depth = s.inline_depth;
+        const saved = params.inline_locals;
+        defer params.inline_locals = saved;
+        for (instance, 0..) |arg, i| {
+            if (arg != .inline_local or saved[i].* != .sequence) continue;
+            const copy = try s.arena.create(Local);
+            copy.* = try frame.captureLocal(s, call.params[i].toRef(), saved[i].*);
+            params.inline_locals[i] = copy;
+        }
+        // The caller already observed the literals. Their private bindings
+        // disappear with this frame and must not reserve dependency ordinals.
+        frame.resumeAnalysis(s);
+        defer s.resumeAnalysis(&frame);
+        params.sema = &frame;
+        defer params.sema = s;
+        errdefer s.childFailure(&frame);
+        return params.computedTypeAt(decl, call, instance, baseline);
+    }
+
     fn computedType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
         return params.computedTypeAt(decl, call, instance, null);
     }
@@ -25370,19 +25415,7 @@ pub const NamedParams = struct {
             .file => |index| p.decls.values()[index],
             .local => |local| (local.method orelse return error.UnsupportedSignature).*,
         };
-        // The field's only inputs are factory captures. Keep the requesting
-        // function's runtime parameters and open control flow out of its IR.
-        const s = params.sema;
-        const result = blk: {
-            var frame = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
-            frame.inline_depth = s.inline_depth;
-            frame.resumeAnalysis(s);
-            defer s.resumeAnalysis(&frame);
-            params.sema = &frame;
-            defer params.sema = s;
-            errdefer s.childFailure(&frame);
-            break :blk try params.computedTypeAt(decl, call, &.{}, p.zir.getStructDecl(factory.owner).fields_baseline_src_node);
-        };
+        const result = try params.isolatedType(decl, call, &.{}, p.zir.getStructDecl(factory.owner).fields_baseline_src_node);
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
         if (result == .inline_array_type) return .{ .array = result.inline_array_type };
@@ -91631,7 +91664,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 kind = if (s.evaluation.depth == 0 or ty.type_value.vector.indirect()) .inline_vector else .vector;
             } else sig.result = try NamedParams.valueResult(ty.type_value);
         } else if (g.wrapper == .plain and g.result == .type_call) {
-            const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| {
+            const ty = named.computedReturnType(decl.decl, g.result.type_call, instance) catch |err| {
                 if (err == error.BranchQuotaExceeded and s.diagnostic != null) {
                     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                     try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "generic function instantiated here");

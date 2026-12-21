@@ -13889,6 +13889,25 @@ test "a type factory counts filtered elements for an array dimension" {
     , "start", 42);
 }
 
+test "a computed return type counts tuple fields inside a runtime caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Items(comptime items: []const u8) type {
+        \\    var n: usize = 0;
+        \\    for (items) |_| n += 1;
+        \\    var types: [n]type = undefined;
+        \\    types[0] = u8;
+        \\    types[1] = u8;
+        \\    types[2] = u8;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn make(comptime items: []const u8) Items(items) { return .{ 1, 2, 3 }; }
+        \\fn size(x: u8) u8 { return x + make("abc")[2]; }
+        \\export fn start() u8 { return size(39); }
+    , "start", 42);
+}
+
 test "comptime type arrays preserve reified struct identity" {
     var s = Session.init(gpa);
     defer s.deinit();
